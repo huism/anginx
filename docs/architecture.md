@@ -86,6 +86,56 @@ EventLoop
   （简化方案：先实现 请求行→header→location 匹配→handler 的直线流程）
 - 模块系统：nginx `ngx_http_module_t` 回调集 → Rust trait `HttpModule`
 
+## M2 设计：TCP 层（listen / accept / connection）
+
+对照 nginx `src/core/ngx_connection.c`、`src/event/ngx_event_accept.c`：
+
+### listener（对照 `ngx_create_listen`/`ngx_open_listen`）
+
+- `socket(AF_INET/AF_INET6, SOCK_STREAM)` + `SO_REUSEADDR`（+ `SO_REUSEPORT` 可选，
+  对照 `reuseport` 指令）
+- `bind` + `listen(backlog)`（对照 `NGX_LISTEN_BACKLOG = 511`）
+- 非阻塞模式（对照 nginx `ngx_nonblocking`；io_uring 下非严格必需，保持语义一致）
+- 类型：`Listener { fd, addr: SocketAddr }`
+
+### accept（对照 `ngx_event_accept`）
+
+- **`IORING_OP_ACCEPT` multi-shot**（内核 ≥ 5.19）：每个 listen fd 一个常驻 SQE，
+  内核自动重新挂载；CQE `res` = 新连接 fd，addr 缓冲区收到 peer 地址
+- 对照 nginx 的差异：nginx 需 epoll 边沿触发 + `accept4` 循环排空 accept queue；
+  multi-shot 由内核维护队列排空，用户态零额外系统调用
+- accept 后：`TCP_NODELAY`（对照 `ngx_event_accept` 中 nodelay 逻辑，
+  nginx 由 `tcp_nodelay` 指令控制）→ 构造 Connection → 注册首个 Read SQE
+- listen fd 关闭时 multi-shot accept 自然终止（CQE 报错），对照 nginx close listen
+
+### connection（对照 `ngx_connection_t`）
+
+- `Connection { fd, peer: SocketAddr, state, read: ReadChain, write: Chain }`
+- 状态：`Reading / Writing / Closed`（对照 nginx read/write handler 切换）
+- **read 完成**：`res > 0` → 数据入 ReadChain → 上层回调；
+  `res == 0` → 对端关闭（对照 nginx `ngx_event_closed`）；
+  `res < 0` → 错误关闭（对照 `ngx_connection_error`）
+- **write 完成**：`res == len` → 完成；`res < len` → 部分写，余量重提交
+  （对照 `ngx_writev_chain` 循环；io_uring 下无需 nginx 的 EV_WRITE 挂接状态机）
+- 生命周期：Rust 所有权管理（对照 nginx `ngx_free_connection`/`ngx_close_connection`
+  的引用计数与延迟关闭——M2 先直接关闭，deferred close 语义需要时再引入）
+
+### user_data cookie 方案（M2 关键设计）
+
+每个在途 SQE 需映射回任务对象。方案：**slab 分配器**
+（`Vec<Option<Arc<...>>>`，cookie = 索引），完成事件按 cookie 取回任务、
+回调后可归还或销毁。对照 nginx 用指针直存 epoll_data——Rust 用索引表替代
+原始指针（安全且可调试）。
+
+### M2 验证目标：echo server
+
+- bin 示例：解析 `listen` 指令 → Listener → accept → read → write 回显
+- 集成测试（VM 内）：
+  1. 单客户端回显往返
+  2. 并发多客户端（≥ 100 连接）
+  3. 大数据传输（> 64KB，验证多段读写与部分写重提交）
+  4. 客户端半关闭/全关闭语义
+
 ## 测试策略
 
 - 单元测试：纯逻辑（buffer、conf 词法、HTTP 解析状态机）覆盖率优先

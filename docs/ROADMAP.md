@@ -17,13 +17,20 @@
 
 对照 nginx `src/core/` + `src/event/`：
 
-- [ ] **buffer/chain**：`ngx-core` 中实现缓冲区与缓冲链（对照 `ngx_buf_t`、`ngx_chain_t`、`ngx_cycle.c` 的 buffer 管理）
-- [ ] **日志系统**：error log / 级别（对照 `ngx_log.c`、`ngx_log.h` 的 NGX_LOG_DEBUG..NGX_LOG_ERR）
-- [ ] **io_uring 事件循环**：`ngx-event` 中实现 Ring 封装（SQ/CQ 管理、批量提交、完成事件分发）
-- [ ] **定时器**：io_uring timeout 或时间轮（对照 `ngx_timer.c` / `ngx_event_timer` 语义）
-- [ ] **信号处理**：signalfd + io_uring（对照 `ngx_signal.c`：QUIT/TERM/HUP/USR1/USR2/WINCH）
-- [ ] **配置解析骨架**：`ngx-conf` 实现 nginx 配置文件词法分析（对照 `ngx_conf_file.c`），支持 `worker_processes`、`events{}`、`http{}` 块
-- [ ] 单元测试：buffer、timer、conf 词法
+- [x] **buffer/chain**：`ngx-core::buf`（Buf/WritableBuf/Chain/ReadChain；
+      决策：Bytes+Vec 链，不复刻 C 标志位——architecture.md）
+- [x] **日志系统**：`ngx-core::log`（级别对照 ngx_log.h，格式对照 ngx_log_error，宏）
+- [x] **io_uring 事件循环**：`ngx-event::ring`（EventLoop：push/flush/wait/CQE 分发）
+      ——代码完成，待 colima VM 内验证
+- [x] **定时器**：`ngx-event::timer`（决策：per-task IORING_OP_TIMEOUT + TimeoutRemove，
+      对照 ngx_add_timer/ngx_del_timer）——待 VM 验证
+- [x] **信号处理**：`ngx-event::signal`（决策：signalfd 替代 nginx 信号管道，
+      master/worker 信号集对照 ngx_signal.c）——待 VM 验证
+- [x] **配置解析**：`ngx-conf`（词法对照 ngx_conf_read_token + Directive 树解析）；
+      主程序 `-t/-c/-v/-V/-h` 完成；指令语义分派（worker_processes/events/http）
+      移入 M2/M3
+- [x] 单元测试：宿主机 52 个通过（core 11 + conf 21 + bin 20）；
+      ngx-event 测试待 VM 执行
 
 ## M2 TCP 层
 
