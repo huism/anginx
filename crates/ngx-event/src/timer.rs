@@ -1,0 +1,113 @@
+//! 定时器。
+//!
+//! 对照 nginx `src/event/ngx_event_timer.c` / `ngx_add_timer` 语义：
+//! nginx 用红黑树 + 堆组织定时器，epoll_wait 超时参数取最近到期时间。
+//!
+//! M1 决策（见 docs/architecture.md 未决问题）：
+//! 采用 **per-task `IORING_OP_TIMEOUT` SQE** 方案——每个定时任务一个
+//! 可取消的 Timeout 操作（`TimeoutRemove` 取消，对照 ngx_del_timer），
+//! 由内核维护到期，无需用户态时间轮。性能对比留待 M9 基准测试。
+
+use std::time::Duration;
+
+use io_uring::opcode;
+use io_uring::squeue;
+use io_uring::types::Timespec;
+
+/// Duration → io_uring Timespec。
+pub fn timespec(d: Duration) -> Timespec {
+    d.into()
+}
+
+/// 构造一次性 Timeout SQE（到期后 CQE res = 0；可被 TimeoutRemove 取消，
+/// 取消时 res = -ECANCELED）。
+///
+/// 对照 `ngx_add_timer(ev, timer)`：注册一个到期回调。
+pub fn one_shot(d: Duration, user_data: u64) -> squeue::Entry {
+    let ts = timespec(d);
+    opcode::Timeout::new(&ts).build().user_data(user_data)
+}
+
+/// 构造周期性 Timeout SQE（每 `d` 到期一次，count 为重复次数，
+/// 0 = 无限，直到 TimeoutRemove）。
+///
+/// 对照 nginx 周期任务（如 ngx_event_timer 的周期检查）语义。
+pub fn periodic(d: Duration, count: u32, user_data: u64) -> squeue::Entry {
+    let ts = timespec(d);
+    use io_uring::types::TimeoutFlags;
+    opcode::Timeout::new(&ts)
+        .count(count)
+        .flags(TimeoutFlags::MULTISHOT)
+        .build()
+        .user_data(user_data)
+}
+
+/// 构造取消 Timeout 的 SQE（对照 `ngx_del_timer`）。
+///
+/// `target_user_data`：原 Timeout/Periodic SQE 的 user_data（内核据此定位请求）。
+/// `self_user_data`：本取消操作自身 CQE 的 user_data（确认用）。
+///
+/// 被取消的 Timeout 其 CQE 返回 `-ECANCELED`。
+pub fn remove(target_user_data: u64, self_user_data: u64) -> squeue::Entry {
+    opcode::TimeoutRemove::new(target_user_data)
+        .build()
+        .user_data(self_user_data)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ring::EventLoop;
+
+    #[test]
+    fn timespec_from_duration() {
+        let ts = timespec(Duration::from_millis(1500));
+        // Timespec 内部字段私有，仅验证构造不 panic；
+        // 精确值由 ring 集成测试（timeout_fires）间接验证。
+        let _ = ts.sec(0);
+    }
+
+    #[test]
+    fn one_shot_entry_builds() {
+        let e = one_shot(Duration::from_millis(10), 1);
+        assert_eq!(e.get_user_data(), 1);
+        assert_eq!(e.get_opcode() as i32, opcode::Timeout::CODE as i32);
+    }
+
+    #[test]
+    fn periodic_entry_builds() {
+        let e = periodic(Duration::from_millis(10), 3, 2);
+        assert_eq!(e.get_user_data(), 2);
+    }
+
+    #[test]
+    fn remove_entry_builds() {
+        let e = remove(11, 22);
+        assert_eq!(e.get_user_data(), 22);
+        assert_eq!(e.get_opcode() as i32, opcode::TimeoutRemove::CODE as i32);
+    }
+
+    #[test]
+    fn cancel_timeout_via_ring() {
+        // 长超时 + 立即取消：原 Timeout CQE 应返回 -ECANCELED
+        let mut l = EventLoop::new().unwrap();
+        let ts = timespec(Duration::from_secs(10));
+        assert!(l.push(opcode::Timeout::new(&ts).build().user_data(1)));
+        assert!(l.push(remove(1, 2)));
+        l.flush().unwrap();
+
+        let mut got_cancel = false;
+        let mut got_ack = false;
+        l.wait(2, |res, ud| match ud {
+            1 => {
+                assert_eq!(res, -(libc::ECANCELED as i32));
+                got_cancel = true;
+            }
+            2 => got_ack = true,
+            other => panic!("意外 user_data {}", other),
+        })
+        .unwrap();
+        assert!(got_cancel, "原 Timeout 应被取消");
+        assert!(got_ack, "取消操作应有确认 CQE");
+    }
+}
