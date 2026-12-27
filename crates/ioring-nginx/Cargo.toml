@@ -10,6 +10,7 @@ path = "src/main.rs"
 
 [dependencies]
 ngx-core = { path = "../ngx-core" }
-ngx-event = { path = "../ngx-event" }
 ngx-conf = { path = "../ngx-conf" }
-ngx-http = { path = "../ngx-http" }
+# M2 起引入（ngx-event 仅 Linux 可编译，宿主机开发时 bin 暂不依赖）：
+# ngx-event = { path = "../ngx-event" }
+# ngx-http = { path = "../ngx-http" }

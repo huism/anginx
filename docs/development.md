@@ -38,7 +38,7 @@ VM 内进入方式：`colima ssh`。
 
 ```bash
 # 宿主机
-colima start                          # 若 VM 未运行
+colima start --cpu 4 --memory 4 --disk 20 --runtime none   # 首次创建/启动
 scripts/vm-setup.sh                   # 仅首次（幂等）
 
 scripts/dev.sh build                  # = VM 内 cargo build
@@ -47,6 +47,20 @@ scripts/dev.sh fmt                    # = VM 内 cargo fmt
 scripts/dev.sh clippy                 # = VM 内 cargo clippy
 scripts/dev.sh run -- -c conf/nginx.conf   # 任意参数透传
 ```
+
+**注意**：`colima start` 必须带 `--runtime none`——colima 默认尝试配置 docker
+运行时，宿主机无 docker CLI 时启动失败。本项目只用 VM 作 Linux 构建/测试环境，
+不需要容器运行时。
+
+## 平台限制（重要）
+
+- `ngx-event` 依赖 io_uring，**仅 Linux 可编译**（crate 内有 compile_error 门禁）。
+- 宿主机（macOS）上整个 workspace `cargo build` 会失败，属预期行为。
+- 宿主机只能开发/测试平台无关 crate：
+  ```bash
+  cargo test -p ngx-core -p ngx-conf    # 宿主机可跑
+  ```
+- 全量构建/测试（含 ngx-event、ngx-http、bin）必须在 VM 内：`scripts/dev.sh test`。
 
 `scripts/dev.sh` 通过 `colima ssh` 在 VM 内执行命令，工作目录为项目根。
 

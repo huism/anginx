@@ -1,12 +1,169 @@
 //! ioring-nginx 主程序。
 //!
 //! 对照 nginx `src/core/nginx.c`：main 入口、命令行解析、
-//! master/worker 进程模型（M8）、信号分发（M1/M8）。
+//! master/worker 进程模型（M8）、信号分发（M8）。
+//!
+//! M1 范围：命令行（-c/-p/-e/-t/-q/-v/-V/-h）、配置加载与测试模式、
+//! 日志初始化。Run 模式的事件循环/监听在 M2 接入。
+
+mod cli;
+mod config;
+
+use std::path::Path;
+
+use cli::Options;
 
 fn main() {
-    println!(
-        "ioring-nginx {} (io_uring async nginx)",
-        env!("CARGO_PKG_VERSION")
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match run(&args) {
+        Ok(code) => std::process::exit(code),
+        Err(e) => {
+            eprintln!("ioring-nginx: {}", e);
+            std::process::exit(1);
+        }
+    }
+}
+
+/// 默认配置文件路径（对照 nginx 编译期默认 NGX_CONF = prefix/conf/nginx.conf；
+/// M1 简化为相对当前目录）。
+const DEFAULT_CONFIG: &str = "conf/nginx.conf";
+
+fn run(args: &[String]) -> Result<i32, String> {
+    let opts = cli::parse(args).map_err(|e| e.to_string())?;
+
+    if opts.help {
+        print!("{}", cli::help_text());
+        return Ok(0);
+    }
+    if opts.version {
+        // 对照 nginx -v："nginx version: nginx/1.27.4"
+        println!("nginx version: ioring-nginx/{}", env!("CARGO_PKG_VERSION"));
+        return Ok(0);
+    }
+    if opts.version_full {
+        println!("nginx version: ioring-nginx/{}", env!("CARGO_PKG_VERSION"));
+        println!("built with: rust (io_uring async nginx)");
+        // 对照 nginx -V 输出 configure arguments；M9 补充构建信息
+        return Ok(0);
+    }
+
+    let config_path = opts
+        .config
+        .clone()
+        .unwrap_or_else(|| DEFAULT_CONFIG.to_string());
+
+    match config::load(Path::new(&config_path)) {
+        Ok(cfg) => {
+            if opts.test {
+                // 对照 nginx -t 输出格式
+                if !opts.quiet {
+                    println!(
+                        "ioring-nginx: the configuration file {} syntax is ok",
+                        config_path
+                    );
+                    println!(
+                        "ioring-nginx: configuration file {} test is successful",
+                        config_path
+                    );
+                }
+                Ok(0)
+            } else {
+                run_server(&opts, &cfg)
+            }
+        }
+        Err(e) => {
+            eprintln!(
+                "ioring-nginx: configuration file {} test failed",
+                config_path
+            );
+            eprintln!("{}", e);
+            Ok(1)
+        }
+    }
+}
+
+/// Run 模式（M1 占位）：初始化日志后报告事件循环未接入。
+/// M2：创建 io_uring 事件循环、解析 listen、进入 accept/read/write 主循环。
+fn run_server(opts: &Options, cfg: &config::LoadedConfig) -> Result<i32, String> {
+    // 日志初始化：-e 文件或配置中 error_log 指令（M2 解析指令后覆盖）。
+    // 重复初始化（测试场景并发调用）幂等容忍。
+    let log_file = opts.error_log.as_deref();
+    if let Err(e) = ngx_core::log::init(ngx_core::log::NOTICE, log_file.map(Path::new)) {
+        if e.kind() != std::io::ErrorKind::AlreadyExists {
+            return Err(format!("failed to init logger: {}", e));
+        }
+    }
+
+    ngx_core::ngx_notice!(
+        "ioring-nginx {} starting, config: {} ({} directives)",
+        env!("CARGO_PKG_VERSION"),
+        cfg.path.display(),
+        cfg.directives.len()
     );
-    // TODO(M1): 命令行解析（-c 配置文件、-t 测试配置、-v 版本）
+
+    Err("event loop not implemented yet (M2)".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::path::PathBuf;
+
+    fn args(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// 每个测试用唯一文件名，避免并行测试间相互覆盖/删除。
+    fn tmp_config(name: &str, content: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "ioring-nginx-main-test-{}-{}.conf",
+            std::process::id(),
+            name
+        ));
+        fs::write(&path, content).unwrap();
+        path
+    }
+
+    #[test]
+    fn help_exits_zero() {
+        assert_eq!(run(&args(&["-h"])).unwrap(), 0);
+    }
+
+    #[test]
+    fn version_exits_zero() {
+        assert_eq!(run(&args(&["-v"])).unwrap(), 0);
+        assert_eq!(run(&args(&["-V"])).unwrap(), 0);
+    }
+
+    #[test]
+    fn test_mode_success() {
+        let path = tmp_config("success", "worker_processes 1;\nevents { }\n");
+        let code = run(&args(&["-t", "-c", path.to_str().unwrap()])).unwrap();
+        assert_eq!(code, 0);
+        fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn test_mode_failure() {
+        let path = tmp_config("failure", "events {\n"); // 未闭合块
+        let code = run(&args(&["-t", "-c", path.to_str().unwrap()])).unwrap();
+        assert_eq!(code, 1);
+        fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn run_mode_placeholder_m2() {
+        // M1：Run 模式在日志初始化后报告事件循环未实现
+        let path = tmp_config("runmode", "worker_processes 1;\n");
+        let r = run(&args(&["-c", path.to_str().unwrap()]));
+        assert!(r.is_err());
+        assert!(r.unwrap_err().contains("M2"));
+        fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn unknown_option_error() {
+        assert!(run(&args(&["-x"])).is_err());
+    }
 }

@@ -35,6 +35,18 @@ pub enum LexError {
     UnexpectedEndInQuote { line: usize },
 }
 
+impl std::fmt::Display for LexError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            LexError::UnexpectedEndInQuote { line } => {
+                write!(f, "line {}: unexpected end of file in quoted string", line)
+            }
+        }
+    }
+}
+
+impl std::error::Error for LexError {}
+
 /// 增量式词法分析器。
 pub struct Lexer<'a> {
     src: &'a [u8],
