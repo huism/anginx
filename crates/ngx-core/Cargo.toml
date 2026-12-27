@@ -1,0 +1,7 @@
+[package]
+name = "ngx-core"
+description = "ioring-nginx 基础设施：buffer/chain、日志、工具（对照 nginx src/core）"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]

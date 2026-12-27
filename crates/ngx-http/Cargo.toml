@@ -1,0 +1,9 @@
+[package]
+name = "ngx-http"
+description = "ioring-nginx HTTP 层：协议解析、请求处理、功能模块（对照 nginx src/http）"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+ngx-core = { path = "../ngx-core" }
+ngx-event = { path = "../ngx-event" }

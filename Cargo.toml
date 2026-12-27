@@ -1,0 +1,21 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/ngx-core",
+    "crates/ngx-event",
+    "crates/ngx-conf",
+    "crates/ngx-http",
+    "crates/ioring-nginx",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+repository = "https://github.com/huism007/ioring-nginx"
+
+# 开发期统一调优配置（发布配置留待 M9）
+[profile.dev]
+opt-level = 1
+
+[profile.release]
+lto = true

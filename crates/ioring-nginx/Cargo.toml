@@ -1,0 +1,15 @@
+[package]
+name = "ioring-nginx"
+description = "基于 io_uring 的异步 nginx 复刻（Rust 实现）"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "ioring-nginx"
+path = "src/main.rs"
+
+[dependencies]
+ngx-core = { path = "../ngx-core" }
+ngx-event = { path = "../ngx-event" }
+ngx-conf = { path = "../ngx-conf" }
+ngx-http = { path = "../ngx-http" }
