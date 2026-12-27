@@ -8,6 +8,7 @@
 //! 任务注册表（cookie → handler slab）与连接集成在 M2 引入。
 
 use std::io;
+use std::os::unix::io::AsRawFd;
 
 use io_uring::{squeue, IoUring};
 
@@ -33,7 +34,14 @@ impl EventLoop {
 
     /// 推入一个 SQE 到提交队列。SQ 满时返回 `false`（对照 nginx 无此概念，
     /// io_uring 特有背压；调用方应重试或扩容）。
-    pub fn push(&mut self, entry: squeue::Entry) -> bool {
+    ///
+    /// # Safety
+    ///
+    /// SQE 引用的所有内存（读写缓冲、sockaddr 等）必须在操作**完成之前**
+    /// 保持有效且不被其他代码变更（io_uring crate 的 push 安全契约，
+    /// 对照 man io_uring_enter）。本项目约定：M2 起由任务对象（slab 中
+    /// Arc 持有）承载 SQE 引用的缓冲，任务存活期即操作存活期。
+    pub unsafe fn push(&mut self, entry: squeue::Entry) -> bool {
         self.ring.submission().push(&entry).is_ok()
     }
 
@@ -68,7 +76,7 @@ impl EventLoop {
 
     /// ring fd（供 signalfd/额外 fd 注册或诊断）。
     pub fn ring_fd(&self) -> libc::c_int {
-        self.ring.submitter().as_raw_fd()
+        self.ring.as_raw_fd()
     }
 
     /// 内核是否支持某 opcode（对照能力探测；降级路径用）。
@@ -102,7 +110,8 @@ mod tests {
     fn nop_completes() {
         let mut l = EventLoop::new().unwrap();
         let sqe = opcode::Nop::new().build().user_data(7);
-        assert!(l.push(sqe));
+        // SAFETY: Nop/Timeout SQE 不引用外部缓冲，无生命周期约束
+        assert!(unsafe { l.push(sqe) });
         l.flush().unwrap();
 
         let mut seen = false;
@@ -120,14 +129,20 @@ mod tests {
         let mut l = EventLoop::new().unwrap();
         let ts: Timespec = Duration::from_millis(20).into();
         let sqe = opcode::Timeout::new(&ts).build().user_data(99);
-        assert!(l.push(sqe));
+        // SAFETY: Nop/Timeout SQE 不引用外部缓冲，无生命周期约束
+        assert!(unsafe { l.push(sqe) });
 
         let start = std::time::Instant::now();
         let mut fired = false;
         l.wait(1, |res, ud| {
             assert_eq!(ud, 99);
-            // 超时到期：res == 0（one-shot 无剩余）；取消路径为 -ECANCELED
-            assert_eq!(res, 0, "到期 Timeout 的 res 应为 0");
+            // 到期 Timeout 的 CQE res 默认为 -ETIME（内核语义）；
+            // 取消路径为 -ECANCELED；设 ETIME_SUCCESS flag 则到期为 0。
+            assert_eq!(
+                res,
+                -(libc::ETIME as i32),
+                "到期 Timeout 的 res 应为 -ETIME"
+            );
             fired = true;
         })
         .unwrap();
@@ -143,7 +158,8 @@ mod tests {
         // SQ 批量推入 + 一次收割
         let mut l = EventLoop::new().unwrap();
         for i in 0..10u64 {
-            assert!(l.push(opcode::Nop::new().build().user_data(i)));
+            // SAFETY: Nop 不引用外部缓冲
+            assert!(unsafe { l.push(opcode::Nop::new().build().user_data(i)) });
         }
         l.flush().unwrap();
 

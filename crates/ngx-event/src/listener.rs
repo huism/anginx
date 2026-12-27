@@ -10,9 +10,8 @@ use std::io;
 use std::mem;
 use std::net::SocketAddr;
 use std::os::unix::io::RawFd;
-use std::ptr;
 
-use libc::{socklen_t, sockaddr, sockaddr_storage};
+use libc::{sockaddr, sockaddr_storage, socklen_t};
 
 /// 对照 nginx `NGX_LISTEN_BACKLOG`（src/core/ngx_connection.h）。
 pub const NGX_LISTEN_BACKLOG: i32 = 511;
@@ -42,15 +41,16 @@ impl Listener {
         let result = (|| -> io::Result<()> {
             // SO_REUSEADDR（对照 nginx ngx_open_listen 前的 setsockopt）
             let one: libc::c_int = 1;
-            setsockopt_checked(
-                fd,
-                libc::SOL_SOCKET,
-                libc::SO_REUSEADDR,
-                &one,
-            )?;
+            setsockopt_checked(fd, libc::SOL_SOCKET, libc::SO_REUSEADDR, &one)?;
 
             // bind
-            let r = unsafe { libc::bind(fd, &sa as *const sockaddr, sa_len) };
+            let r = unsafe {
+                libc::bind(
+                    fd,
+                    &sa as *const sockaddr_storage as *const sockaddr,
+                    sa_len,
+                )
+            };
             if r < 0 {
                 return Err(io::Error::last_os_error());
             }
@@ -145,7 +145,9 @@ fn to_sockaddr(addr: SocketAddr) -> io::Result<(libc::c_int, sockaddr_storage, s
     let mut storage: sockaddr_storage = unsafe { mem::zeroed() };
     match addr {
         SocketAddr::V4(v4) => {
-            let sa = unsafe { &mut *((&mut storage) as *mut sockaddr_storage as *mut libc::sockaddr_in) };
+            let sa = unsafe {
+                &mut *((&mut storage) as *mut sockaddr_storage as *mut libc::sockaddr_in)
+            };
             sa.sin_family = libc::AF_INET as _;
             sa.sin_port = v4.port().to_be();
             sa.sin_addr.s_addr = u32::from(*v4.ip()).to_be();
@@ -153,7 +155,9 @@ fn to_sockaddr(addr: SocketAddr) -> io::Result<(libc::c_int, sockaddr_storage, s
             Ok((libc::AF_INET, storage, len))
         }
         SocketAddr::V6(v6) => {
-            let sa = unsafe { &mut *((&mut storage) as *mut sockaddr_storage as *mut libc::sockaddr_in6) };
+            let sa = unsafe {
+                &mut *((&mut storage) as *mut sockaddr_storage as *mut libc::sockaddr_in6)
+            };
             sa.sin6_family = libc::AF_INET6 as _;
             sa.sin6_port = v6.port().to_be();
             // in6_addr：16 字节按网络序摆放
@@ -182,7 +186,7 @@ fn from_sockaddr(storage: &sockaddr_storage, _len: socklen_t) -> io::Result<Sock
         f if f == libc::AF_INET6 => {
             let sa = unsafe { &*(storage as *const sockaddr_storage as *const libc::sockaddr_in6) };
             let mut octets = [0u8; 16];
-            octets.copy_from_slice(unsafe { &sa.sin6_addr.s6_addr });
+            octets.copy_from_slice(&sa.sin6_addr.s6_addr);
             Ok(SocketAddr::new(
                 std::net::Ipv6Addr::from(octets).into(),
                 u16::from_be(sa.sin6_port),
@@ -199,6 +203,7 @@ fn from_sockaddr(storage: &sockaddr_storage, _len: socklen_t) -> io::Result<Sock
 mod tests {
     use super::*;
     use std::io::{Read, Write};
+    use std::ptr;
 
     #[test]
     fn bind_localhost_v4() {
@@ -219,7 +224,11 @@ mod tests {
     fn nonblocking_flag_set() {
         let l = Listener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
         let flags = unsafe { libc::fcntl(l.fd(), libc::F_GETFL, 0) };
-        assert_ne!(flags & libc::O_NONBLOCK, 0, "应为非阻塞（对照 ngx_nonblocking）");
+        assert_ne!(
+            flags & libc::O_NONBLOCK,
+            0,
+            "应为非阻塞（对照 ngx_nonblocking）"
+        );
     }
 
     #[test]
@@ -237,14 +246,15 @@ mod tests {
             }
             let e = io::Error::last_os_error();
             assert!(
-                e.raw_os_error() == Some(libc::EAGAIN) || e.raw_os_error() == Some(libc::EWOULDBLOCK),
+                e.raw_os_error() == Some(libc::EAGAIN)
+                    || e.raw_os_error() == Some(libc::EWOULDBLOCK),
                 "accept 意外错误: {}",
                 e
             );
             attempts += 1;
             assert!(attempts < 1000, "accept 持续 EAGAIN");
             std::thread::sleep(std::time::Duration::from_millis(1));
-        }
+        };
 
         // 回显往返
         stream.write_all(b"ping").unwrap();
@@ -252,11 +262,7 @@ mod tests {
         unsafe {
             let mut used = 0;
             while used < 4 {
-                let n = libc::read(
-                    fd,
-                    &mut buf[used] as *mut u8 as *mut _,
-                    4 - used,
-                );
+                let n = libc::read(fd, &mut buf[used] as *mut u8 as *mut _, 4 - used);
                 assert!(n > 0);
                 used += n as usize;
             }

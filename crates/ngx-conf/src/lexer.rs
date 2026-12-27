@@ -179,7 +179,7 @@ impl<'a> Lexer<'a> {
                     // 普通字符（含多字节 UTF-8）：首字节 + 后续续字节（>= 0x80）
                     let start = self.pos;
                     self.bump();
-                    while self.peek().map_or(false, |c| c >= 0x80) {
+                    while self.peek().is_some_and(|c| c >= 0x80) {
                         self.bump();
                     }
                     out.push_str(std::str::from_utf8(&self.src[start..self.pos]).unwrap_or(""));

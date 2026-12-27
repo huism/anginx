@@ -109,7 +109,10 @@ pub fn init(level: u8, file: Option<&Path>) -> io::Result<()> {
     let core = LogCore { level, writer };
     match LOGGER.set(Mutex::new(core)) {
         Ok(()) => Ok(()),
-        Err(_) => Err(io::Error::other("logger already initialized")),
+        Err(_) => Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "logger already initialized",
+        )),
     }
 }
 

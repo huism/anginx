@@ -4,7 +4,7 @@
 //! M1 支持 -c/-p/-e/-t/-q/-v/-V/-h；-s（发信号给 master）留待 M8。
 //! 决策：暂不支持 getopt 合并短选项（如 `-tc`），需要时再实现。
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Options {
     /// -c：配置文件路径
     pub config: Option<String>,
@@ -22,21 +22,6 @@ pub struct Options {
     pub version_full: bool,
     /// -h / -?：帮助
     pub help: bool,
-}
-
-impl Default for Options {
-    fn default() -> Self {
-        Options {
-            config: None,
-            prefix: None,
-            error_log: None,
-            test: false,
-            quiet: false,
-            version: false,
-            version_full: false,
-            help: false,
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

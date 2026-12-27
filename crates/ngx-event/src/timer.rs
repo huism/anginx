@@ -19,8 +19,12 @@ pub fn timespec(d: Duration) -> Timespec {
     d.into()
 }
 
-/// 构造一次性 Timeout SQE（到期后 CQE res = 0；可被 TimeoutRemove 取消，
-/// 取消时 res = -ECANCELED）。
+/// 构造一次性 Timeout SQE。
+///
+/// CQE 语义（内核默认）：**到期 res = -ETIME**；被 [`remove`] 取消
+/// res = -ECANCELED。如需到期返回 0，构造时加
+/// `types::TimeoutFlags::ETIME_SUCCESS`。
+/// M2 连接超时处理据此区分"超时"与"取消"。
 ///
 /// 对照 `ngx_add_timer(ev, timer)`：注册一个到期回调。
 pub fn one_shot(d: Duration, user_data: u64) -> squeue::Entry {
@@ -92,8 +96,10 @@ mod tests {
         // 长超时 + 立即取消：原 Timeout CQE 应返回 -ECANCELED
         let mut l = EventLoop::new().unwrap();
         let ts = timespec(Duration::from_secs(10));
-        assert!(l.push(opcode::Timeout::new(&ts).build().user_data(1)));
-        assert!(l.push(remove(1, 2)));
+        // SAFETY: ts 为局部变量，存活期覆盖 flush（内核在 SQE 处理时
+        // 才读取 timespec 内容并复制）；TimeoutRemove 无缓冲引用。
+        assert!(unsafe { l.push(opcode::Timeout::new(&ts).build().user_data(1)) });
+        assert!(unsafe { l.push(remove(1, 2)) });
         l.flush().unwrap();
 
         let mut got_cancel = false;
