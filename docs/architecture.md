@@ -98,15 +98,29 @@ EventLoop
 - 非阻塞模式（对照 nginx `ngx_nonblocking`；io_uring 下非严格必需，保持语义一致）
 - 类型：`Listener { fd, addr: SocketAddr }`
 
-### accept（对照 `ngx_event_accept`）
+### accept（对照 `ngx_event_accept`）—— **决策变更：single-shot 链式**
 
-- **`IORING_OP_ACCEPT` multi-shot**（内核 ≥ 5.19）：每个 listen fd 一个常驻 SQE，
-  内核自动重新挂载；CQE `res` = 新连接 fd，addr 缓冲区收到 peer 地址
-- 对照 nginx 的差异：nginx 需 epoll 边沿触发 + `accept4` 循环排空 accept queue；
-  multi-shot 由内核维护队列排空，用户态零额外系统调用
-- accept 后：`TCP_NODELAY`（对照 `ngx_event_accept` 中 nodelay 逻辑，
-  nginx 由 `tcp_nodelay` 指令控制）→ 构造 Connection → 注册首个 Read SQE
-- listen fd 关闭时 multi-shot accept 自然终止（CQE 报错），对照 nginx close listen
+原计划 `IORING_OP_ACCEPT` multi-shot（内核 ≥ 5.19 常驻 SQE），
+**M2 实证后改为 single-shot + 完成后重注册（链式）**。
+
+**坑记录（2026-12-27，kernel 6.8.0-117-generic 实证）**：
+内核 6.8 的 `io_accept_prep`（io_uring/net.c）改变了 SQE ABI——
+multishot 标志从 `sqe->accept_flags` 移到 `sqe->ioprio`，
+`accept_flags` 改为只承载 socket 标志（`SOCK_CLOEXEC|SOCK_NONBLOCK`）。
+而 **io-uring crate 0.7.x 与 liburing 2.5 仍按旧 ABI** 把 MULTISHOT
+写入 accept_flags → 内核校验 `accept_flags & ~(SOCK_CLOEXEC|SOCK_NONBLOCK)`
+命中 → **-EINVAL**（纯 liburing C 程序复现，排除 Rust 层因素）。
+
+single-shot 布局两代 ABI 一致、跨内核版本稳定；代价是每连接多一次
+SQE push（io_uring 批量提交摊薄系统调用）。M9 基准测试时评估
+crate 适配 multishot 后切回。
+
+其余设计不变：
+- CQE `res` = 新连接 fd；peer 地址经 `getpeername(fd)` 逐连接获取
+  （规避共享 addr 缓冲的覆盖竞争，即使回到 multi-shot 也建议此法）
+- accept 后：`TCP_NODELAY`（对照 nginx `tcp_nodelay` 默认 on）→
+  构造 Connection → 注册首个 Read SQE → 重注册下一个 accept SQE
+- accept 错误：记录并保持服务器运行（TODO M9：EMFILE 退避重试）
 
 ### connection（对照 `ngx_connection_t`）
 
@@ -151,10 +165,16 @@ EventLoop
 | 2026-12-27 | buffer 数据用 `bytes::Bytes`，chain 用 `Vec<Buf>` 而非侵入式链表 | Rust 安全优先；io_uring READV/WRITEV 天然接受 iovec 数组，Vec 表示链可直接转换；nginx 侵入式链表是其 C 内存管理的产物，非功能必需 |
 | 2026-12-27 | 不复刻 ngx_buf_t 的标志位（temporary/memory/buffered 等） | 这些是 C 内存池管理的实现细节；Rust 所有权 + Chain 结构本身表达链终止语义。用户可见行为（读写、分块、filter 链）保持对齐 |
 
+| 2026-12-27 | accept 用 single-shot 链式（弃 multi-shot） | kernel 6.8 ABI 变更 + crate/liburing 未适配，见上文坑记录 |
+| 2026-12-27 | CQE 处理"take-out-modify-reinsert"模式 | 旧 cookie 世代+1 自动失效，防迟到 CQE 误命中；配合 slab 世代机制 |
+| 2026-12-27 | read_buf 用 UnsafeCell + no-alias 纪律 | SQE 需要 *mut；状态机保证在途期间无人访问；单线程事件循环（与 nginx worker 同构） |
+| 2026-12-27 | Connection 手动 impl Send/Sync（thread confinement） | slab 中 Arc<Connection> 需 Send；对象移入事件循环线程后不再跨线程共享 |
+
 ## 未决问题（随开发记录决策）
 
 | 问题 | 状态 | 决策 |
 |---|---|---|
-| 定时器：per-conn TIMEOUT op vs 时间轮 | 未决 | M1 |
+| 定时器：per-conn TIMEOUT op vs 时间轮 | **已决（M1）** | per-task IORING_OP_TIMEOUT + TimeoutRemove |
 | phase engine 是否复刻 | 未决 | M3 |
 | 日志时间戳：UTC（手写 civil-from-days）vs 引入 chrono 对齐 nginx localtime | 未决 | M1 先 UTC |
+| multishot accept 何时切回 | 未决 | M9（待 crate 适配 kernel 6.8+ ABI 或自构造 SQE） |

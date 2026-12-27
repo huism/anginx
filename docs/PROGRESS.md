@@ -4,22 +4,36 @@
 
 ## 当前状态
 
-- **里程碑**：M0 ✅ 完成，M1 ✅ 完成（VM 全量验证通过），**M2 进行中**
+- **里程碑**：M0 ✅ M1 ✅ M2 ✅（echo server VM 验证），**M3 待启动**
 - **最后更新**：2026-12-27（会话 1）
-- **测试基线**：VM 内 74 测试全过（core 17 + conf 21 + event 16 + bin 20），
+- **测试基线**：VM 内 **79 测试全过**（core 17 + conf 21 + event 21 + bin 20），
   clippy 无实质警告，fmt 通过
 
-## 下一步（按顺序，M2）
+## 下一步（按顺序，M3 HTTP/1.1 基础）
 
-1. **multi-shot accept 集成**：Listener + `IORING_OP_ACCEPT`（MULTISHOT flag）
-   常驻 SQE；CQE res = 新 fd；注意 sockaddr 缓冲生命周期（存入任务对象，
-   由 slab Arc 承载——见 ring.rs push 安全契约）
-2. **Connection 结构**：fd/peer/state/read(ReadChain)/write(Chain)；
-   read/write SQE 注册与完成回调（对照 architecture.md M2 设计节）
-3. **echo server 示例**（bin 或 example）：listen → accept → read → write 回显
-4. **集成测试**（VM 内）：单客户端回显、并发 ≥100 连接、>64KB 大数据、
-   半关闭/全关闭语义
-5. M2 收尾后进入 M3（HTTP 解析，参考 docs/research/nginx-http-parsing.md）
+参考调研文档：**docs/research/nginx-http-parsing.md**（nginx HTTP 层设计要点）
+
+1. **ngx-http 请求解析状态机**：请求行（方法/URI/版本）+ header 行，
+   增量解析（跨任意字节边界，io_uring 分片读）；对照 ngx_http_parse.c
+2. **HTTP 连接处理**：基于 M2 echo 框架扩展——读缓冲中的 HTTP 解析、
+   响应构造（状态行/header/body）、keepalive 循环
+3. **错误语义**：400/408/414/501/505 等（调研文档第 3 节清单）
+4. **静态文件服务**：root/index 指令、Content-Type 推断（mime.types 子集）
+5. 集成测试：curl 语义对齐（200/404/400、keepalive、大响应）
+
+**M3 前的架构决策待定**（见 architecture.md 未决问题）：phase engine
+是否复刻、解析器组织方式（状态机 vs 组合子）。
+
+## M2 完成记录（2026-12-27）
+
+- echo server 框架：single-shot 链式 accept + getpeername + Connection
+  状态机（Reading/Writing）+ take-out-modify-reinsert + 心跳停止机制
+- **重大坑发现与修复**（详见 architecture.md 决策记录）：
+  1. kernel 6.8 accept ABI 变更（multishot 标志移至 ioprio）→
+     crate/liburing 旧布局 EINVAL → 改 single-shot 链式
+  2. timer API 悬垂指针（局部 Timespec）→ 显式 &Timespec + 堆对象纪律
+  3. UnsafeCell no-alias 纪律 + thread confinement Send/Sync
+- 5 个集成测试：单客户端/同连接多轮/50 并发/256KB/槽位复用
 
 ## 已完成（会话 1）
 
@@ -68,3 +82,17 @@
   - ring_fd 用 IoUring AsRawFd；listener 语法/cast 修正
 - M2 预备完成：slab（cookie 表）、listener（bind/accept 验证通过）、
   M2 设计文档、M3 调研报告（docs/research/nginx-http-parsing.md）
+
+### 2026-12-27 会话 1（续二：M2 echo server 与 ABI 坑攻坚）
+
+- echo server 框架完成并 VM 验证（79 测试全过）：
+  single-shot 链式 accept、Connection 状态机、keepalive 回显、
+  50 并发、256KB 大数据、优雅停止
+- **kernel 6.8 accept ABI 坑**：诊断路径 = echo 挂起 → 线程 wchan
+  （io_cqring_wait）→ liburing C 对照实验（排除 crate）→ 下载 mainline
+  v6.8 io_uring/net.c 找到 io_accept_prep 验证逻辑 → 确认 multishot
+  标志移至 ioprio 而 crate/liburing 2.5 仍旧布局 → 改 single-shot 链式
+- **timer 悬垂指针坑**：局部 Timespec 在提交前析构 → API 改显式
+  &Timespec + 心跳 timespec 改 Box 堆对象
+- 架构文档更新：决策记录表新增 4 条（single-shot、take-out-modify-
+  reinsert、UnsafeCell 纪律、thread confinement）

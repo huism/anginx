@@ -33,13 +33,18 @@
       移入 M2/M3
 - [x] 单元测试：VM 内 74 个全过（core 17 + conf 21 + event 16 + bin 20）
 
-## M2 TCP 层 🔄（进行中）
+## M2 TCP 层 ✅（2026-12-27 VM 验证，79 测试全过）
 
 - [x] listen socket 创建（`ngx-event::listener`：SO_REUSEADDR/backlog=511/非阻塞，
       对照 ngx_open_listen；VM 验证通过）
-- [ ] io_uring multi-shot accept（对照 `ngx_epoll` + `ngx_accept` 流程）
-- [ ] 连接生命周期管理：read/write 异步 IO（对照 `ngx_connection_t`、`ngx_readv_chain`/`ngx_writev_chain`）
-- [ ] TCP echo server 示例 + 集成测试（并发连接、大数据传输）
+- [x] io_uring accept（**决策变更：single-shot 链式**——kernel 6.8 ABI 变更
+      致 crate/liburing 的 multi-shot 布局 EINVAL，纯 liburing C 实证；
+      坑记录见 architecture.md；对照 ngx_event_accept 流程）
+- [x] 连接生命周期管理：read/write 异步 IO（`ngx-event::echo::Connection`，
+      对照 ngx_connection_t / ngx_readv_chain / ngx_writev_chain 语义；
+      take-out-modify-reinsert + slab 世代失效机制）
+- [x] TCP echo server 示例 + 集成测试（单客户端/同连接多轮 keepalive/
+      50 并发/256KB 大数据/slab 槽位复用，5 测试全过）
 
 ## M3 HTTP/1.1 基础
 
