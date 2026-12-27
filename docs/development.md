@@ -1,0 +1,57 @@
+# 开发环境
+
+## 宿主机（macOS）
+
+- macOS 26 arm64（Apple Silicon M1）
+- 工具：Homebrew、git、Rust（宿主机可选，仅用于编辑器支持/语法检查；
+  **构建与测试必须在 Linux VM 内**，因为 io_uring 是 Linux 专属）
+
+## Linux VM：colima
+
+colima 是轻量级容器/虚拟机工具（基于 lima），在 Apple Silicon 上运行原生 aarch64 Linux。
+
+### 宿主机侧
+
+```bash
+brew install colima          # 首次安装
+colima start                 # 启动默认 VM
+colima status                # 查看状态
+colima stop                  # 停止（不用时建议停止以省资源）
+```
+
+默认配置：Ubuntu（aarch64）、4 CPU、4GB 内存。
+如需自定义资源：`colima start --cpu 4 --memory 4 --disk 20`。
+
+colima 默认把宿主机 `$HOME` 以可写方式挂载进 VM，
+因此项目目录 `~/code/ioring_nginx` 在 VM 内路径相同：`/Users/huism/code/ioring_nginx`。
+
+### VM 内环境（由 scripts/vm-setup.sh 幂等完成）
+
+1. 验证内核版本：`uname -r`（需 ≥ 5.10；io_uring 完整功能建议 ≥ 6.1）
+2. 安装构建依赖：`build-essential`（gcc/make，rustc 链接器需要）
+3. 安装 Rust 工具链：rustup（stable aarch64-unknown-linux-gnu）
+4. 验证 io_uring 可用性：编译运行最小探测程序
+
+VM 内进入方式：`colima ssh`。
+
+## 日常工作流
+
+```bash
+# 宿主机
+colima start                          # 若 VM 未运行
+scripts/vm-setup.sh                   # 仅首次（幂等）
+
+scripts/dev.sh build                  # = VM 内 cargo build
+scripts/dev.sh test                   # = VM 内 cargo test
+scripts/dev.sh fmt                    # = VM 内 cargo fmt
+scripts/dev.sh clippy                 # = VM 内 cargo clippy
+scripts/dev.sh run -- -c conf/nginx.conf   # 任意参数透传
+```
+
+`scripts/dev.sh` 通过 `colima ssh` 在 VM 内执行命令，工作目录为项目根。
+
+## 注意事项
+
+- 挂载目录上的编译 I/O 较慢属正常现象；如成为瓶颈，可改为 rsync 到 VM 内路径编译（未决优化）
+- VM 重启后 cargo 缓存仍在 VM 磁盘内，无需重装
+- 修改代码在宿主机（macOS 编辑器）进行，构建测试进 VM —— 同一份文件，双向可见
