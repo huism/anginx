@@ -3,38 +3,40 @@
 > 总体策略：自底向上，先打通"事件循环 → TCP → HTTP"主干，再逐层复刻 nginx 功能。
 > 每个里程碑结束时：测试完备、文档更新、git 提交。
 
-## M0 环境与骨架 ✅→🔄（进行中）
+## M0 环境与骨架 ✅（2026-12-27 完成）
 
 - [x] 调研环境，确定技术方案（Rust + io_uring + colima VM）
 - [x] git 仓库初始化
 - [x] nginx 参考源码下载（vendor/nginx-1.27.4）
 - [x] 文档体系建立（CLAUDE.md / ROADMAP / PROGRESS / architecture / development）
-- [ ] colima VM 安装与初始化（Rust 工具链、内核版本验证 ≥ 5.10）
-- [ ] cargo workspace 骨架，VM 内 `cargo build` 通过
-- [ ] `scripts/dev.sh` 开发助手脚本可用
+- [x] colima VM 安装与初始化（内核 6.8.0 ≥ 5.10 ✓、rustup 1.101.0、io_uring 探测通过）
+- [x] cargo workspace 骨架，VM 内 `cargo build`/`cargo test` 通过
+- [x] `scripts/dev.sh` 开发助手脚本可用（cargo 包装器）
 
-## M1 核心基础设施
+## M1 核心基础设施 ✅（2026-12-27 VM 验证通过，74 测试全过）
 
 对照 nginx `src/core/` + `src/event/`：
 
 - [x] **buffer/chain**：`ngx-core::buf`（Buf/WritableBuf/Chain/ReadChain；
       决策：Bytes+Vec 链，不复刻 C 标志位——architecture.md）
 - [x] **日志系统**：`ngx-core::log`（级别对照 ngx_log.h，格式对照 ngx_log_error，宏）
-- [x] **io_uring 事件循环**：`ngx-event::ring`（EventLoop：push/flush/wait/CQE 分发）
-      ——代码完成，待 colima VM 内验证
+- [x] **slab**：`ngx-core::slab`（cookie 对象表：索引+世代号，替代 nginx
+      epoll_data 指针直存）
+- [x] **io_uring 事件循环**：`ngx-event::ring`（EventLoop：push/flush/wait/CQE 分发；
+      push 为 unsafe fn，安全契约文档化）——VM 验证通过
 - [x] **定时器**：`ngx-event::timer`（决策：per-task IORING_OP_TIMEOUT + TimeoutRemove，
-      对照 ngx_add_timer/ngx_del_timer）——待 VM 验证
+      对照 ngx_add_timer/ngx_del_timer；到期 res=-ETIME、取消 -ECANCELED）——VM 验证通过
 - [x] **信号处理**：`ngx-event::signal`（决策：signalfd 替代 nginx 信号管道，
-      master/worker 信号集对照 ngx_signal.c）——待 VM 验证
+      master/worker 信号集对照 ngx_signal.c）——VM 验证通过
 - [x] **配置解析**：`ngx-conf`（词法对照 ngx_conf_read_token + Directive 树解析）；
       主程序 `-t/-c/-v/-V/-h` 完成；指令语义分派（worker_processes/events/http）
       移入 M2/M3
-- [x] 单元测试：宿主机 52 个通过（core 11 + conf 21 + bin 20）；
-      ngx-event 测试待 VM 执行
+- [x] 单元测试：VM 内 74 个全过（core 17 + conf 21 + event 16 + bin 20）
 
-## M2 TCP 层
+## M2 TCP 层 🔄（进行中）
 
-- [ ] listen socket 创建（对照 `ngx_listen.c`：reuseport、backlog）
+- [x] listen socket 创建（`ngx-event::listener`：SO_REUSEADDR/backlog=511/非阻塞，
+      对照 ngx_open_listen；VM 验证通过）
 - [ ] io_uring multi-shot accept（对照 `ngx_epoll` + `ngx_accept` 流程）
 - [ ] 连接生命周期管理：read/write 异步 IO（对照 `ngx_connection_t`、`ngx_readv_chain`/`ngx_writev_chain`）
 - [ ] TCP echo server 示例 + 集成测试（并发连接、大数据传输）

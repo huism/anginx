@@ -4,19 +4,22 @@
 
 ## 当前状态
 
-- **里程碑**：M0 接近完成（colima VM 创建中），M1 进行中
+- **里程碑**：M0 ✅ 完成，M1 ✅ 完成（VM 全量验证通过），**M2 进行中**
 - **最后更新**：2026-12-27（会话 1）
+- **测试基线**：VM 内 74 测试全过（core 17 + conf 21 + event 16 + bin 20），
+  clippy 无实质警告，fmt 通过
 
-## 下一步（按顺序）
+## 下一步（按顺序，M2）
 
-1. **完成 colima VM 搭建**：`colima start --cpu 4 --memory 4 --disk 20 --runtime none`
-   （注意：必须 `--runtime none`，否则 colima 因缺少 docker CLI 启动失败；
-   默认挂载 $HOME 可写，VM 内路径与宿主机一致）
-2. **VM 内初始化**：`colima ssh -- bash scripts/vm-setup.sh`（内核检查 + build-essential + rustup + io_uring 探测）
-3. **VM 内验证 workspace**：`scripts/dev.sh build && scripts/dev.sh test`
-4. **M1 继续**：ngx-event io_uring 事件循环（Ring 封装、accept/read/write/timeout、信号）
-   - 代码可先写，测试需在 VM 内跑
-5. M1 收尾：主程序骨架（-c/-t/-v 命令行 + 加载配置 + 启动事件循环）
+1. **multi-shot accept 集成**：Listener + `IORING_OP_ACCEPT`（MULTISHOT flag）
+   常驻 SQE；CQE res = 新 fd；注意 sockaddr 缓冲生命周期（存入任务对象，
+   由 slab Arc 承载——见 ring.rs push 安全契约）
+2. **Connection 结构**：fd/peer/state/read(ReadChain)/write(Chain)；
+   read/write SQE 注册与完成回调（对照 architecture.md M2 设计节）
+3. **echo server 示例**（bin 或 example）：listen → accept → read → write 回显
+4. **集成测试**（VM 内）：单客户端回显、并发 ≥100 连接、>64KB 大数据、
+   半关闭/全关闭语义
+5. M2 收尾后进入 M3（HTTP 解析，参考 docs/research/nginx-http-parsing.md）
 
 ## 已完成（会话 1）
 
@@ -32,12 +35,13 @@
 - [x] M1：ngx-event ring/timer/signal 代码（io-uring crate API 经源码调研）
 - [x] 决策记录：io-uring crate（tokio-rs 0.7.x）、Bytes+Vec 链设计、
       per-task Timeout、signalfd 方案（architecture.md）
-- [x] M2 设计文档 + listener.rs 代码（待 VM 验证）
-- [ ] VM 工具链初始化（vm-setup.sh 运行中：build-essential + rustup + io_uring 探测）
-- [ ] M1 验证：VM 内全量 `cargo test`（ngx-event 测试首次执行）
-
-**下一步**：vm-setup 完成后 → `scripts/dev.sh test` 全量验证 →
-修复发现的问题 → M2（slab cookie + multi-shot accept + connection + echo server）
+- [x] M1：ngx-core slab（cookie 对象表：索引+世代号，6 测试）
+- [x] M2 预备：listener.rs（bind/accept/非阻塞/回显，5 测试）+ 设计文档
+- [x] M0：VM 工具链初始化完成（build-essential + rustup 1.101.0 + io_uring 探测通过）
+- [x] **M1 验证：VM 内全量 cargo test 通过（74 测试）**，修复见
+      commit `fix: ngx-event VM 验证修复`（push unsafe 契约、
+      Timeout 到期 res=-ETIME 语义、AsRawFd、listener 语法）
+- [x] M3 调研：docs/research/nginx-http-parsing.md（nginx HTTP 层设计要点）
 
 ## 会话日志
 
@@ -50,3 +54,17 @@
 - 建立文档体系：README、CLAUDE.md、docs/{ROADMAP,PROGRESS,architecture,development}.md
 - 提交：`docs: 项目初始化...`、`build: workspace 骨架...`（见 git log）
 - colima 安装中（brew），VM 初始化待下个会话完成
+
+### 2026-12-27 会话 1（续：VM 搭建与 M1 验证）
+
+- colima VM 创建成功；踩坑记录：`--runtime none`（无 docker CLI）+
+  `--mount /Users/huism:w`（默认只读挂载）——已写入 development.md 与
+  宿主机 Desktop/README.md
+- VM 内工具链：内核 6.8.0-117、rustup stable 1.101.0、io_uring 探测通过
+- dev.sh 修复：cargo 包装器（`dev.sh test` 曾命中 bash 内建 test 命令）
+- **M1 全量验证通过：VM 内 74 测试全过**。修复：
+  - `EventLoop::push` → unsafe fn（io_uring 安全契约文档化）
+  - Timeout 到期 CQE res = -ETIME（非 0）；取消 = -ECANCELED
+  - ring_fd 用 IoUring AsRawFd；listener 语法/cast 修正
+- M2 预备完成：slab（cookie 表）、listener（bind/accept 验证通过）、
+  M2 设计文档、M3 调研报告（docs/research/nginx-http-parsing.md）
