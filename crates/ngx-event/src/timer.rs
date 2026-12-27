@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use io_uring::opcode;
 use io_uring::squeue;
-use io_uring::types::Timespec;
+use io_uring::types::{TimeoutFlags, Timespec};
 
 /// Duration → io_uring Timespec。
 pub fn timespec(d: Duration) -> Timespec {
@@ -26,20 +26,24 @@ pub fn timespec(d: Duration) -> Timespec {
 /// `types::TimeoutFlags::ETIME_SUCCESS`。
 /// M2 连接超时处理据此区分"超时"与"取消"。
 ///
+/// # 生命周期纪律（重要）
+///
+/// SQE 持有 `*const Timespec`，内核在 **SQE 处理时**（提交之后）才读取
+/// timespec 内容。调用方必须保证 `ts` 存活至提交与处理完成：
+/// 推荐将 Timespec 存于长生命周期对象（堆/结构体字段，注意对象
+/// move 后栈字段地址会变，堆地址稳定）；切勿传临时局部变量的引用。
+///
 /// 对照 `ngx_add_timer(ev, timer)`：注册一个到期回调。
-pub fn one_shot(d: Duration, user_data: u64) -> squeue::Entry {
-    let ts = timespec(d);
-    opcode::Timeout::new(&ts).build().user_data(user_data)
+pub fn one_shot(ts: &Timespec, user_data: u64) -> squeue::Entry {
+    opcode::Timeout::new(ts).build().user_data(user_data)
 }
 
-/// 构造周期性 Timeout SQE（每 `d` 到期一次，count 为重复次数，
-/// 0 = 无限，直到 TimeoutRemove）。
+/// 构造周期性 Timeout SQE（每 `ts` 周期到期一次，count 为重复次数，
+/// 0 = 无限重复，直到 TimeoutRemove）。生命周期纪律同 [`one_shot`]。
 ///
 /// 对照 nginx 周期任务（如 ngx_event_timer 的周期检查）语义。
-pub fn periodic(d: Duration, count: u32, user_data: u64) -> squeue::Entry {
-    let ts = timespec(d);
-    use io_uring::types::TimeoutFlags;
-    opcode::Timeout::new(&ts)
+pub fn periodic(ts: &Timespec, count: u32, user_data: u64) -> squeue::Entry {
+    opcode::Timeout::new(ts)
         .count(count)
         .flags(TimeoutFlags::MULTISHOT)
         .build()
@@ -73,14 +77,16 @@ mod tests {
 
     #[test]
     fn one_shot_entry_builds() {
-        let e = one_shot(Duration::from_millis(10), 1);
+        let ts = timespec(Duration::from_millis(10));
+        let e = one_shot(&ts, 1);
         assert_eq!(e.get_user_data(), 1);
         assert_eq!(e.get_opcode() as i32, opcode::Timeout::CODE as i32);
     }
 
     #[test]
     fn periodic_entry_builds() {
-        let e = periodic(Duration::from_millis(10), 3, 2);
+        let ts = timespec(Duration::from_millis(10));
+        let e = periodic(&ts, 3, 2);
         assert_eq!(e.get_user_data(), 2);
     }
 
