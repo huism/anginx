@@ -11,7 +11,6 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
-repository = "https://github.com/huism007/ioring-nginx"
 
 # 开发期统一调优配置（发布配置留待 M9）
 [profile.dev]

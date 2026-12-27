@@ -93,11 +93,18 @@ EventLoop
 - 所有测试在 colima VM（Linux）内运行；CI 阶段（M4 后）用 GitHub Actions runner
 - 与 nginx 行为对齐测试：同一请求打 nginx 与本项目，比对状态行/关键 header
 
+## 已定决策记录
+
+| 日期 | 决策 | 依据 |
+|---|---|---|
+| 2026-12-27 | 使用 `io-uring` crate（tokio-rs/io-uring 低层绑定，v0.7.x） | 官方维护、活跃更新（2026-11）、8400 万下载；tokio-uring 已停更（2024）且我们不用 tokio 调度器 |
+| 2026-12-27 | buffer 数据用 `bytes::Bytes`，chain 用 `Vec<Buf>` 而非侵入式链表 | Rust 安全优先；io_uring READV/WRITEV 天然接受 iovec 数组，Vec 表示链可直接转换；nginx 侵入式链表是其 C 内存管理的产物，非功能必需 |
+| 2026-12-27 | 不复刻 ngx_buf_t 的标志位（temporary/memory/buffered 等） | 这些是 C 内存池管理的实现细节；Rust 所有权 + Chain 结构本身表达链终止语义。用户可见行为（读写、分块、filter 链）保持对齐 |
+
 ## 未决问题（随开发记录决策）
 
 | 问题 | 状态 | 决策 |
 |---|---|---|
-| io-uring crate vs 自写 syscall 绑定 | 未决 | M1 前评估 |
-| buffer chain 用侵入式链表还是 Vec | 未决 | M1 |
 | 定时器：per-conn TIMEOUT op vs 时间轮 | 未决 | M1 |
 | phase engine 是否复刻 | 未决 | M3 |
+| 日志时间戳：UTC（手写 civil-from-days）vs 引入 chrono 对齐 nginx localtime | 未决 | M1 先 UTC |
