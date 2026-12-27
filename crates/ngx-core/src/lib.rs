@@ -7,6 +7,7 @@
 
 pub mod buf;
 pub mod log;
+pub mod slab;
 
 /// 按级别输出一条日志，对照 `ngx_log_error(level, log, ...)` 宏。
 #[macro_export]
