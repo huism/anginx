@@ -14,16 +14,21 @@ colima 是轻量级容器/虚拟机工具（基于 lima），在 Apple Silicon �
 
 ```bash
 brew install colima          # 首次安装
-colima start                 # 启动默认 VM
+colima start --cpu 4 --memory 4 --disk 20 --runtime none --mount /Users/huism:w
 colima status                # 查看状态
 colima stop                  # 停止（不用时建议停止以省资源）
 ```
 
-默认配置：Ubuntu（aarch64）、4 CPU、4GB 内存。
-如需自定义资源：`colima start --cpu 4 --memory 4 --disk 20`。
+**两个必须参数**（踩坑记录）：
 
-colima 默认把宿主机 `$HOME` 以可写方式挂载进 VM，
-因此项目目录 `~/code/ioring_nginx` 在 VM 内路径相同：`/Users/huism/code/ioring_nginx`。
+1. `--runtime none`：colima 默认配置 docker 运行时，宿主机无 docker CLI 时
+   `colima start` 直接失败。本项目只用 VM 作构建/测试环境，不需要容器运行时。
+2. `--mount /Users/huism:w`：colima 默认把宿主机 $HOME **只读**挂载进 VM，
+   构建（cargo 写 target/）需要可写，必须加 `:w` 后缀。
+
+挂载进 VM 后，项目目录路径不变：`/Users/huism/code/ioring_nginx`。
+VM 规格：aarch64 Ubuntu 24.04、内核 6.8.0、4 CPU、4GB 内存、20GB 磁盘、
+macOS Virtualization.Framework（vz）+ virtiofs 挂载。
 
 ### VM 内环境（由 scripts/vm-setup.sh 幂等完成）
 
