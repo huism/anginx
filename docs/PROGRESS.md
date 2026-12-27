@@ -22,10 +22,22 @@
 
 - [x] M0：git 仓库、文档体系、脚本（fetch-nginx/vm-setup/dev）
 - [x] M0：cargo workspace 骨架（5 crate）
+- [x] M0：colima VM 创建成功（aarch64 Ubuntu 24.04、内核 6.8.0、vz + virtiofs）
+      ——踩坑：必须 `--runtime none` + `--mount /Users/huism:w`（已记录 development.md
+      与宿主机 Desktop/README.md）
 - [x] M1：ngx-core buffer/chain（Buf/WritableBuf/Chain/ReadChain，11 测试）
-- [x] M1：ngx-core 日志系统（级别对照 ngx_log.h、时间戳/行格式、宏，含在 11 测试内）
+- [x] M1：ngx-core 日志系统（级别对照 ngx_log.h、时间戳/行格式、宏）
 - [x] M1：ngx-conf 词法 + 指令树解析（21 测试）
-- [x] 决策记录：io-uring crate（tokio-rs 0.7.x）、Bytes+Vec 链设计（architecture.md）
+- [x] M1：bin 命令行（-c/-p/-e/-t/-q/-v/-V/-h）+ 配置加载（20 测试）
+- [x] M1：ngx-event ring/timer/signal 代码（io-uring crate API 经源码调研）
+- [x] 决策记录：io-uring crate（tokio-rs 0.7.x）、Bytes+Vec 链设计、
+      per-task Timeout、signalfd 方案（architecture.md）
+- [x] M2 设计文档 + listener.rs 代码（待 VM 验证）
+- [ ] VM 工具链初始化（vm-setup.sh 运行中：build-essential + rustup + io_uring 探测）
+- [ ] M1 验证：VM 内全量 `cargo test`（ngx-event 测试首次执行）
+
+**下一步**：vm-setup 完成后 → `scripts/dev.sh test` 全量验证 →
+修复发现的问题 → M2（slab cookie + multi-shot accept + connection + echo server）
 
 ## 会话日志
 

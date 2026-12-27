@@ -14,8 +14,10 @@ compile_error!(
     "ngx-event 依赖 io_uring，仅支持 Linux。请在 colima VM 内构建/测试（见 docs/development.md）"
 );
 
+pub mod listener;
 pub mod ring;
 pub mod signal;
 pub mod timer;
 
+pub use listener::Listener;
 pub use ring::EventLoop;
