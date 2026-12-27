@@ -14,5 +14,6 @@ if [ $# -eq 0 ]; then
     set -- cargo build
 fi
 
-# cargo 由 rustup 安装于 ~/.cargo/bin，login shell 未必加载，显式前置 PATH
-colima ssh -- "export PATH=\"\$HOME/.cargo/bin:\$PATH\" && cd '$ROOT' && $*"
+# 注意：colima ssh 把参数原样传递，复合命令必须用 bash -c 包装；
+# cargo 由 rustup 安装于 ~/.cargo/bin，显式前置 PATH。
+colima ssh -- bash -c "export PATH=\"\$HOME/.cargo/bin:\$PATH\"; cd '$ROOT'; $*"
