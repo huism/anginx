@@ -63,15 +63,26 @@ impl EventLoop {
     where
         F: FnMut(i32, u64),
     {
+        let events = self.poll(want)?;
+        for (res, ud) in events {
+            f(res, ud);
+        }
+        Ok(())
+    }
+
+    /// 两阶段 API 第一阶段：提交并阻塞等待，返回收集到的 CQE 列表
+    /// `(result, user_data)`。
+    ///
+    /// 与 [`wait`] 的区别：分发由调用方在**取回列表后**进行，
+    /// 从而可完全可变地访问宿主结构（事件循环服务器模式：
+    /// `poll` → `dispatch`，避免闭包捕获与 ring 可变借用冲突）。
+    pub fn poll(&mut self, want: usize) -> io::Result<Vec<(i32, u64)>> {
         self.ring.submit_and_wait(want)?;
         let mut events: Vec<(i32, u64)> = Vec::new();
         for cqe in self.ring.completion() {
             events.push((cqe.result(), cqe.user_data()));
         }
-        for (res, ud) in events {
-            f(res, ud);
-        }
-        Ok(())
+        Ok(events)
     }
 
     /// ring fd（供 signalfd/额外 fd 注册或诊断）。
