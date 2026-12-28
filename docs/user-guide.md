@@ -1,0 +1,297 @@
+# anginx user guide
+
+> 🌐 **English** (default) | [中文](user-guide.zh.md)
+
+> Version target: repository main (M0–M9 and the long-term backlog
+> complete). Semantics contrast nginx 1.27.4; see
+> [§8](#8-known-deviations-and-limitations) for deviations and
+> limitations.
+
+## 1. Overview
+
+anginx is an asynchronous HTTP server reimplementing nginx with Rust +
+io_uring (Linux only): master/worker multi-process model, HTTP/1.1 and
+HTTP/2 (h2c prior-knowledge + TLS ALPN), static file serving, reverse
+proxy with upstreams, TLS (rustls).
+
+**Platform requirements**: Linux (kernel ≥ 5.x, io_uring; developed
+and verified on 6.8). Non-Linux platforms can only run the pure-logic
+tests (h2 frames/HPACK/parsers); the server itself must be built and
+run on Linux (see `docs/development.md`).
+
+## 2. Build and run
+
+```bash
+# run directly on Linux
+cargo build --release          # artifact: target/release/anginx
+./target/release/anginx -t -c conf/nginx.conf   # config test
+./target/release/anginx -c conf/nginx.conf      # foreground start
+```
+
+Default config file `conf/nginx.conf` (relative to the current
+directory; nginx uses prefix/conf/nginx.conf — simplification note).
+
+## 3. Command line
+
+Mirrors nginx.c getopt (option string `hv?Vtqde:c:p:s:`; merged short
+options not supported yet):
+
+| Option | Description |
+|---|---|
+| `-c file` | configuration file |
+| `-p prefix` | prefix (relative roots are based on it) |
+| `-e file` | error log file (default stderr) |
+| `-t` | test the configuration (syntax + load) without starting |
+| `-q` | suppress non-error messages while testing |
+| `-v` / `-V` | version / version with build info |
+| `-d` | daemon mode: fork → setsid → second fork → stdio to /dev/null (mirrors ngx_daemon) |
+| `-h` / `-?` | help |
+| `-g directives` | global directive string (mirrors ngx_conf_params → ngx_conf_param: the in-memory string goes through the same parser, before the config file; the merged `-g"v"` form is supported; reused on reload re-read). Deviations: for same-named scalar directives the file value wins (mirroring nginx's later-parse-wins — same semantics); duplicate block directives do not report "duplicate" (the -g block is ignored by first-hit lookup) |
+| `-s signal` | send a signal to the running master: `stop`\|`quit`\|`reopen`\|`reload` (mirrors ngx_signal_process: read the pid file → kill) |
+
+## 4. Configuration file structure
+
+```nginx
+worker_processes 4;            # main: worker count (default 1; auto = CPU count)
+pid logs/nginx.pid;            # main: pid file (default logs/nginx.pid, relative to prefix)
+
+events { worker_connections 1024; }   # main: per-worker connection limit
+
+http {
+    access_log logs/access.log combined;   # http: access log (off disables)
+    error_page 502 503 504 /5x.html;       # http: global error pages
+
+    upstream backend {
+        server 127.0.0.1:9001;
+        server 127.0.0.1:9002 weight=2;
+        keepalive 32;
+    }
+
+    server {
+        listen 127.0.0.1:8080;
+        # listen 443 ssl;  + certificate directives → TLS
+        root html;
+        index index.html;
+
+        location /api/ {
+            proxy_pass http://backend/;    # prefix replacement semantics
+            proxy_read_timeout 30s;
+        }
+
+        location /assets/ {
+            alias /var/www/assets;
+            autoindex off;
+        }
+    }
+}
+```
+
+Directive inheritance: unset at server level → inherits from http
+level; unset at location level → inherits from server level (mirrors
+nginx merge semantics; gzip/client_max_body_size/error_page etc.
+support three-level merging).
+
+## 5. Directive reference
+
+### main context
+
+| Directive | Syntax / default | Description |
+|---|---|---|
+| `worker_processes` | `n\|auto`, default **1** | worker process count; auto = CPU parallelism; n ≥ 1 (mirrors ngx_core_module) |
+| `pid` | `path`, default **logs/nginx.pid** | master pid file (written/removed/read by `-s`; mirrors ngx_create_pidfile) |
+| `events` | `events { worker_connections N; }` | per-worker connection limit (default 1024; over-limit closes after accept + warning, mirrors ngx_get_connection) |
+
+### http context
+
+| Directive | Syntax / default | Description |
+|---|---|---|
+| `access_log` | `path [combined]\|off`, default **off** (nginx defaults to on with logs/access.log combined) | combined format only; unknown format names warn and fall back |
+| `error_page` | `codes... target;` (targets below) | global error pages (three-level inheritance) |
+| `client_max_body_size` | `size`, default **1m** | k/m suffixes; over limit → 413 |
+| `gzip` | `on\|off`, default **off** | response compression switch |
+| `gzip_types` | `type...`, default **text/html** | compressible MIME list |
+| `gzip_min_length` | `size`, default **20** | responses below this length are not compressed |
+| `gzip_comp_level` | `1..9`, default **1** | flate2 compression level |
+| `gzip_vary` | `on\|off`, default **off** | append `Vary: Accept-Encoding` to compressed responses (mirrors ngx_http_header_filter's gzip_vary; uncompressed responses get no Vary) |
+| `sub_filter` | `string replacement;` (multiple allowed, applied in declaration order) | response body text replacement (mirrors ngx_http_sub_filter_module; three-level inheritance) |
+| `sub_filter_types` | `type...`, default **text/html** | MIME list participating in replacement; `*` = all types |
+| `sub_filter_once` | `on\|off`, default **on** | on = replace only the first occurrence; off = replace all |
+| `upstream` | `upstream name { server addr[:port] [weight=N]; keepalive N; }` | upstream group; weighted round-robin scheduling (mirrors ngx_http_upstream_get_round_robin_peer); keepalive idle connection pool |
+| `keepalive_timeout` | `time`, default **75s** | idle keepalive connections close on timeout (mirrors the ngx_http_keepalive idle timer; three-level inheritance location→server→http — §8 deviation row) |
+
+### server context
+
+| Directive | Syntax / default | Description |
+|---|---|---|
+| `listen` | `addr[:port] [ssl]` | listening address; the ssl flag enables TLS (certificate directives required). Multiple listeners implemented (mirrors the ngx_open_listening_sockets array: address dedup, multiple servers on one address share a socket routed by Host/SNI; ssl grouped by the first server of that address — deviation: mixed ssl on one address takes the first server) |
+| `ssl_certificate` | `path` | PEM certificate chain (rustls + ring; loaded at bind time, failure falls back leniently to plaintext — §8) |
+| `ssl_certificate_key` | `path` | PEM private key |
+| `server_name` | `name...` | participates in Host routing (mirrors ngx_http_find_virtual_server: exact > leading wildcard `*.suffix` > trailing wildcard `prefix.*` > regex `~pat` > default server; case-insensitive; parse-time validation EMERG). Participates in TLS SNI certificate selection (exact / first-label wildcard, §8); deviations: the `default_server` flag is not parsed (default = the first server); TLS connection server selection is by Host (nginx prefers SNI) |
+| `root` | `path`, default **html** | static root |
+| `index` | `file...`, default **index.html** | default files for directories |
+| `etag` | `on\|off`, default off | ETag ("%xT-%xO" format mirrors nginx) |
+| `autoindex` | `on\|off`, default off | directory listing |
+| `error_page` | see below | server-level error pages |
+| `client_max_body_size` / `gzip*` / `sub_filter*` | same as http level | inheritance override |
+| `proxy_pass` | `URL` (`http://host[:port][/uri]` or `http://upstream-name[/uri]`) | reverse proxy; with a URI, location prefix replacement (mirrors plcf->uri semantics); supported over h2c (scoped — §8); TLS-h2 → 501 |
+| `proxy_connect_timeout` / `proxy_read_timeout` / `proxy_send_timeout` | `time`, default **60s** | proxy timeouts (s/m/h/ms/bare seconds); timeout → 504 |
+
+### location context
+
+Matching (mirrors the ngx_http_core_find_location algorithm, since
+M9):
+
+1. **Exact** `location = /uri` — wins immediately
+2. **`^~` longest prefix** `location ^~ /uri` — wins and skips regex
+   locations (mirrors noregex)
+3. **Regex** `location ~ pattern` (sensitive) / `~* pattern`
+   (insensitive) — first hit in declaration order wins
+4. **Prefix** `location /uri` — longest-first fallback
+
+Named locations (`@name`) are implemented (mirrors
+ngx_http_named_location: `error_page <code> @name` and
+`try_files ... @name` internal redirects — keep the original URI and
+swap loc_conf for static serving; deviation: no uri_changes cycle
+guard). Regex capture variables are implemented (`$1..$9` in
+`alias` — mirrors ngx_http_sub_variables; under regex locations the
+alias is the whole expansion result). Other variable forms
+unsupported (§8). Modifiers support both spaced and glued forms
+(mirrors ngx_http_core_location: `location = /x` and `location =/x`
+are equivalent; same for `~`/`~*`/`^~`). Directives inside the block:
+
+| Directive | Description |
+|---|---|
+| `root` / `index` / `etag` / `autoindex` | same semantics as server level |
+| `alias` | path mapping (prefix replacement: location prefix → alias directory) |
+| `try_files` | `file... [=/uri\|=code]`: stat in order (`$uri`/`$uri/` variables), the last argument is not stat-ed; all miss → fallback (internal URI or status code; mirrors the try_files handler loop) |
+| `error_page` / `client_max_body_size` / `gzip*` / `sub_filter*` | same semantics as server level |
+| `concat` | `on\|off`, default off | merged multi-file delivery (mirrors ngx_http_concat_module; location level only) |
+| `concat_files` | `file...` (root-relative) | list of files to merge; any missing → 404 |
+| `concat_unique` | `on\|off`, default **on** | on = duplicate files merged only once |
+| `concat_delimiter` | `string`, default **empty** | inter-file delimiter |
+| `proxy_pass` + `proxy_*_timeout` | same semantics as server level |
+
+### error_page semantics (mirrors ngx_http_error_page)
+
+- `error_page 404 /404.html;` → internal page (err_status always
+  overrides: response status = the configured target code… see the M4
+  record)
+- `error_page 500 502 503 504 =503 /err.html;` → status override
+- `error_page 403 https://err.example/403;` → external redirect (302)
+- `@name` named location: implemented (mirrors ngx_http_named_location
+  — keeps the original URI and swaps loc_conf; if the target itself
+  errors, fall back to the built-in page — recursion guard)
+- recursion guard (mirrors recursive_error_pages off); three-level
+  inheritance (http → server → location)
+
+## 6. Process model and operations
+
+Mirrors ngx_master_process_cycle / ngx_worker_process_cycle (M8):
+
+- **master**: binds listen (fds inherited by workers), writes the pid
+  file, forks `worker_processes` workers, signal main loop (blocking
+  signalfd).
+- **worker**: own io_uring event loop; signal semantics: `QUIT`
+  graceful stop, `TERM`/`INT` immediate termination, `USR1` log
+  reopen.
+- **Signal control**:
+
+| Signal / `-s` | Behavior |
+|---|---|
+| `TERM` / `stop` | fast stop: workers exit immediately, master reaps then removes the pid file and exits. Escalation implemented (mirrors ngx_master_process_cycle): 50ms-start setitimer exponential backoff (SIGALRM via signalfd) re-sends TERM, delay > 1000ms → one-shot SIGKILL fallback — hung workers get reaped too |
+| `QUIT` / `quit` | graceful stop: worker stops accepting, closes idle keepalive connections, exits after in-flight requests drain (mirrors ngx_worker_process_cycle) |
+| `HUP` / `reload` | smooth restart: re-read config (failure keeps old workers and reports the error) → fork new generation → 100ms → old generation QUIT; unchanged listen addresses reuse fds, changed ones rebind; pid path change creates new / removes old |
+| `USR1` / `reopen` | reopen logs: access/error logs close+open by path (rotation scenario: old content stays in the renamed file) |
+| `USR2` | binary upgrade: fork+execv the new binary (NGINX environment inherits listen fds; `.oldbin` pid yields — §8 deviation row) |
+| `WINCH` | noaccept: master broadcasts → workers stop accepting new connections, in-flight served as usual (mirrors ngx_noaccepting; the USR2→WINCH→HUP handover semantics) |
+
+- **Run modes**: foreground by default (container/systemd friendly);
+  `-d` provides daemon mode (mirrors ngx_daemon). Deviation: nginx
+  binds listen before daemonizing (bind errors visible in the
+  foreground) — this project binds inside the daemon process.
+- **Worker abnormal exit**: clean exit (exit 0) outside the stopping
+  phase auto-respawns; non-zero exit / crash does not respawn
+  (prevents crash loops — recorded difference from nginx RESPAWN).
+
+## 7. Protocol feature scope
+
+**HTTP/1.1**: keep-alive (HTTP/1.0 requires an explicit
+`Connection: keep-alive`, mirroring nginx), pipelining (batched
+requests in one segment — trailing bytes kept for re-feed, mirrors
+ngx_http_keepalive_handler; surplus CL bytes and bytes past the
+chunked terminator are both kept and re-fed), request bodies
+(Content-Length / chunked, client_max_body_size 413/400), the full
+conditional-request group (If-Modified-Since / If-None-Match /
+If-Range / If-Unmodified-Since → 304/412), Last-Modified, ETag,
+single-range Range (206/416), 301 for directories without trailing
+slash, autoindex, alias, try_files, error_page, gzip (AE q-value
+decision chain), sub_filter (response body replacement), concat
+(multi-file merge), access log (combined, 4k buffer + heartbeat
+flush), HEAD, HTTP/0.9.
+
+**Reverse proxy**: **streaming pass-through** (CL pass-through /
+chunked incremental decode+re-encode / UntilClose EOF-delimited —
+ping-pong chunk direct delivery; **all status codes** — ≥300 streams
+too, mirroring the copy loop not checking status codes with
+proxy_intercept_errors default off), buffered fallback (bodyless
+statuses 204/304/1xx / HTTP/0.9), upstream weighted round-robin +
+keepalive connection pool, proxy timeout group (504), 502 failure
+path + error_page, request header filtering (hop-by-hop / hide),
+`$proxy_host` semantics (mirrors proxy_create_request set_vars).
+
+**TLS**: rustls (ring backend) TLS 1.2/1.3; io_uring non-blocking
+handshake; ALPN (h2).
+
+**HTTP/2**: h2c prior-knowledge (`curl --http2-prior-knowledge`) +
+TLS ALPN h2 (`curl --http2`); multiplexing; self-contained HPACK
+(static table mirrors ngx_http_v2_table.c; Huffman decoding reuses
+the hpack crate); SETTINGS first frame, PING echo, WINDOW_UPDATE
+consumption credit, RST/GOAWAY error paths; **h2c proxy_pass
+implemented** (scoped — §8 deviation row).
+
+## 8. Known deviations and limitations
+
+| Item | Status | Description |
+|---|---|---|
+| Streaming architecture | mostly implemented | static-file io_uring async reads + proxy streaming pass-through (CL pass-through / chunked incremental decode+re-encode / UntilClose EOF → client chunked) implemented; deviations: gzip-eligible static falls back to synchronous reads; bodyless statuses (204/304/1xx) and 0.9 forward buffered; h2 materializes fully — see `docs/benchmarks/m9-report.md` |
+| h2 × proxy | h2c implemented (scoped) | dedicated slab stream task carries the upstream state machine (single active stream + queued serialization; single-writer discipline: SETTINGS lead channel + deferred frame flush while busy). Deviations: h2c only (TLS-h2 proxy → 501); per-stream dedicated upstream connection (no pool reuse); synchronous resolve; RST_STREAM aborts the active stream |
+| SNI multi-certificates | implemented | exact + first-label wildcard `*.name` + default fallback (mirrors ngx_http_ssl_module); deviations: regex server_name / longest-suffix preference not implemented |
+| close_notify delivery | best-effort | alert sent before connection destruction; non-blocking fd EAGAIN/short-write tolerated (nginx also does not guarantee delivery) |
+| daemon mode | implemented (-d) | mirrors ngx_daemon double fork/setsid/stdio redirection; bind errors exit silently inside the daemon (deviation) |
+| USR2 | implemented (scoped) | mirrors ngx_exec_new_binary: pid file yields to .oldbin + listen fd inheritance (no rebind) + new generation forks its own workers; old generation yields via WINCH/QUIT. Deviations: single listener, no upgrade lock, execv via std Command::exec, argv[0] not PATH-resolved |
+| QUIT drain | implemented | idle h2 connections not reclaimed separately (contrast v2 stream-level idle checks) |
+| worker_connections | enforced | default 1024 (nginx 512/768/1024 varies by build — deviation); accept_mutex not needed (shared listen fd + kernel distribution) |
+| pipelining | implemented | surplus bytes after CL and after the chunked terminator are kept and re-fed (mirrors the keepalive handler) |
+| location matching | exact/^~/regex/named implemented | named locations `@name` (error_page/try_files internal redirects) and regex capture variables (alias `$1..$9`) implemented; deviations: capture variables only in alias (proxy_pass regex URIs are forbidden anyway); multi-char forms support consecutive digits (`$10`) and braces (`${1}`) — letter-named variables (`${host}` etc.) need a variable-resolution layer, unsupported for now |
+| server_name routing | implemented | full exact/wildcard/regex/default semantics (mirrors the ngx_hash_find_combined order); deviations: the `default_server` flag, TLS SNI server preference, cross-server regex global declaration order (this project flattens per server) |
+| upstream weight | scheduled | weighted round-robin (rr_pick faithfully ports ngx_http_upstream_get_round_robin_peer; equal weights = strict alternation); deviations: least_conn/hash and other algorithms not implemented |
+| upstream dead-connection retry | implemented | mirrors ngx_http_upstream_test_next/next: error/timeout before response headers → next peer (group round-robin advance) or same-host reconnect (stale keepalive silent retry — cached → tries increment); POST/LOCK/PATCH not retried after full send. Deviations: `proxy_next_upstream`/`_tries`/`_timeout` directives not implemented (fixed error+timeout semantics with budget = server count); max_fails/down health marking not implemented |
+| DNS | async resolution + TTL cache + multi-address rotation | simplified ngx_resolver: getaddrinfo on a background thread + heartbeat-polled collection (notification delay ≤100ms — deviation); **TTL cache (fixed 30s — mirrors resolver `valid=` semantics, directive not implemented) + multi-address rotation + address-level failover** (mirrors round_robin naddrs peer budget — connect-failure retry rotates to the next address); deviation: h2 stream tasks still synchronously resolve the first address |
+| h2 flow control | implemented (connection + stream level) | sent DATA constrained by min(conn window, stream window) (over-window held, resumed on WINDOW_UPDATE); receive-side window enforcement: connection overrun → CONNECTION_FLOW_CONTROL_ERROR + GOAWAY, stream overrun → RST_STREAM(FLOW_CONTROL_ERROR) (connection continues); INITIAL_WINDOW_SIZE takes effect (new-stream initial value + open-stream delta adjustment). Deviations: MAX_FRAME_SIZE chunks at 16384; PRIORITY is scoped scheduling (serial proxy queue by dependency satisfaction + weight — no nginx priority-tree bandwidth allocation, no priority_limit throttling) |
+| error log reload/USR1 | implemented | reload re-applies the error_log directive (mirrors ngx_init_cycle: path change switches the writer / level update — `log::reconfigure`); USR1 also reopens the master's own error_log by path (mirrors ngx_reopen_logs); inherited by worker fork. Deviations: multiple `error_log` directives — only the first takes effect; default level notice |
+| TLS certificate load failure | lenient plaintext fallback | nginx errors at config time |
+| PQ cipher suites | none | ring backend (aws-lc needs cmake, not pulled in) |
+| keepalive_timeout | implemented | idle-timeout close executed (mirrors the ngx_http_keepalive idle timer; io_uring Timeout SQE + shutdown sends FIN). Three-level inheritance (location→server→http, default 75s mirroring nginx). Deviations: the timeout value is taken from the listener's default server at accept time (Host-routed server/location-level overrides don't participate); not applicable to h2 connections (multiplexed idle semantics differ); the `0` value (nginx disables keepalive) is not enforced |
+| custom module conf | `module_kv` extension slot | transitional stand-in for nginx's `void*` conf slot (`docs/modules.md` D2) |
+| sub_filter | implemented (scoped) | mirrors ngx_http_sub_filter_module: types/once/pairwise replacement in declaration order, HEAD not replaced (header_only), Content-Type media-range matching. Deviations: streaming file responses materialize fully before replacement (synchronous read — nginx buffers the whole output-filter chain); replacement strings are not re-scanned recursively (same as nginx); variable replacement (`sub_filter $var`) unsupported |
+| concat | implemented (scoped) | mirrors ngx_http_concat_module: concat_files list merged delivery (root-relative concatenation), unique dedup, delimiter spacing, missing file 404. Deviations: materialized merge (synchronous reads concatenated into one body — nginx merges streaming via a subrequest chain); directives location-level only (nginx allows unique/delimiter at http/server); Content-Type from the first file, Last-Modified from the newest mtime, no ETag; subrequest semantics (per-file gzip etc.) not involved |
+
+## 9. Testing and benchmarks
+
+```bash
+cargo test --workspace         # full Linux test suite (current baseline 480)
+scripts/ci.sh                  # local CI: build/test/clippy -D warnings/fmt/release
+bash scripts/bench-m9.sh       # benchmark (Linux; nginx comparison report:
+                               # docs/benchmarks/m9-report.md)
+cargo llvm-cov --workspace     # coverage (cargo-llvm-cov)
+```
+
+The test system (unit / integration e2e / fuzz) and the coverage
+workflow are detailed in the testing section of
+[development.md](development.md); runnable examples per feature are
+in [examples.md](examples.md).
+
+Tests must run in full on Linux; non-Linux platforms can run the
+platform-independent subset (`cargo test -p ngx-core -p ngx-conf
+-p ngx-http -p ngx-main` — io_uring/fork modules are cfg-gated and
+skipped automatically).
