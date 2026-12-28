@@ -9,14 +9,14 @@
   匹配、HTTP/1.1 pipelining）。架构性遗留项（流式三件套、h2
   proxy_pass 等）移入长期 backlog——依据见基准报告（缓冲架构无
   功能缺口，吞吐达 nginx 84%–98%）
-- **最后更新**：2026-12-27（会话 6：模块插件化——注册表组装 +
-  阶段引擎 + 内置模块拆分；产品更名 ioring-nginx → **iouring-nginx**）
+- **最后更新**：2026-12-28（会话 7：backlog 收尾——chunked 响应
+  发送、h2c proxy_pass（独立流任务架构））
 - **crate 命名**：内部 crate 统一 `ngx-*` 功能域命名——
   原 `crates/ioring-nginx` 已更名 `crates/ngx-main`；产物二进制名即
   产品名 **`iouring-nginx`**（2026-12-27 用户要求全局更名；版本横幅 /
   Server 头 / 文档一致；仓库目录名不变）
-- **测试基线**：VM 内 **420 测试全过**（conf 24+5fuzz、core 18、
-  event 26、http 261 单元+32fuzz+6 组装集成、main 34+12e2e 等）；
+- **测试基线**：VM 内 **431 测试全过**（conf 24+5fuzz、core 18、
+  event 26、http 单元+fuzz+组装集成、main e2e 等）；
   宿主机纯逻辑子集跨平台；clippy --all-targets -D warnings 双侧
   零警告；cargo fmt 通过；**行覆盖率 92.93%（会话 6 backlog 批次
   后重测；最低 ngx-main/main.rs 84.65%——残余为不可注入的 fork/
@@ -24,17 +24,18 @@
 
 ## 下一步（里程碑已全部完成——长期 backlog，不承诺时间）
 
-1. **流式架构三件套**：io_uring 异步文件读/写、流式 proxy 回传、
-   chunked 响应发送（基准：大文件 84% nginx——sendfile 缺位）
-2. **h2 下 proxy_pass**：每流独立上游状态机设计（M7 偏差 501）
+1. ~~流式架构三件套~~ **已完成（会话 6/7）**：io_uring 异步文件读、
+   流式 proxy 回传（CL/chunked/UntilClose）、chunked 响应发送
+   （基准：大文件 84% nginx——sendfile 缺位余留）
+2. ~~h2 下 proxy_pass~~ **h2c scoped 实现（会话 7）**：独立流任务 +
+   单活跃流 + 排队串行；偏差见 user-guide §8（TLS-h2 → 501、无池
+   复用、同步 resolve、无流级窗口强制）
 3. ~~小项清理~~ **已完成（会话 6 backlog 批次）**：SNI 多证书、
    daemon 模式、WINCH noaccept、QUIT 在途排空、chunked
    pipelining 超出字节、upstream 加权轮询、异步 DNS、h2 发送侧
    流控、worker_connections 强制。余留：USR2 二进制升级（告警
    忽略）、h2 PRIORITY 调度（无队列——受理不调度）
-4. **流式三件套余量**：chunked 响应发送（响应恒 CL）；h2 proxy_pass
-   （流式 proxy 回传 CL framing 已完成——会话 6）
-5. CI remote 化（GitHub Actions 生效）；基准换 wrk/wrk2（外部仓库
+4. CI remote 化（GitHub Actions 生效）；基准换 wrk/wrk2（外部仓库
    构建受安全策略限制时维持 ab）
 
 ## M5 完成记录（2026-12-27，会话 4）
@@ -175,6 +176,44 @@
     ngx_http_keepalive_handler）；e2e x2（同段双 GET、POST(CL)+GET
     上游 body 纯净断言）；偏差：chunked 终止块后超出字节仍丢弃
 - 测试增长：VM 326 → 336（http 230 → 240）；宿主机纯逻辑 179
+
+## 会话 7 记录（2026-12-28）
+
+- **chunked 响应发送**（提交 5867840，流式三件套收尾）：
+  - `ChunkDecoder`（chunked.rs）：Size/Data/Crlf/Done 增量状态机 +
+    CRLF 跨 feed 尾攒器（≤2 字节截断——两处排障：CRLF 分割卡死 /
+    尾攒超限误判 InvalidDelimiter）；`StreamFraming` 枚举
+    {Length/Chunked/UntilClose} 统一流式 proxy 定界
+  - proxy 流式回传扩展：上游 chunked → 增量解码重编码客户端
+    chunked；UntilClose → EOF 定界 + 客户端 chunked 收尾
+  - 测试：proxy_streamed_chunked_upstream、
+    proxy_streamed_until_close_large + 解码器单元测试（性质对照
+    decode_chunked）；基线 429
+- **h2c proxy_pass**（M7 501 偏差修复——独立流任务架构）：
+  - **架构**：`Task::H2Stream` 专属 slab 任务承载按流组织的上游
+    状态机（对照 ngx_http_v2 stream → ngx_http_upstream 绑定）；
+    `H2Shared{busy, active, queue, abort}` 单活跃流 + 排队串行；
+    单写者纪律——busy 期 conn 任务帧入 pending_frames 由流任务
+    代刷；**SETTINGS 先行通道**（lead_frames：首 feed 帧在流任务
+    首写前代刷——RFC 7540 §6.5）
+  - **状态机**：Connect → UpstreamWrite → UpstreamRead →
+    ClientWrite ping-pong；Complete 单读快路径（小响应一次
+    HEADERS+DATA——排障记录：proxy_parse Complete 臂 take status，
+    须先于 hdr_done 分支处理）；h2_error_frames / RST_STREAM
+    中止（H2Event::StreamReset 新增）/ GOAWAY 语义
+  - **偏差**（user-guide §8 记录）：仅 h2c（TLS-h2 proxy → 501，
+    rustls writer 属 conn 任务）；每流独立上游连接（无池复用）；
+    同步 resolve；DATA 无流级窗口强制；单活跃流（并发请求排队）
+  - 排障记录：e2e 空响应根因 = SETTINGS 被 busy 分支延迟到流帧
+    之后上线（nghttp2 首帧必须 SETTINGS）——lead_frames 通道 +
+    dispatch 延迟 spawn 修复；测试断言 `:status: 200` 应为
+    `HTTP/2 200`（curl -i 呈现差异）；双流测试后端需多连接
+    （spawn_backend_n——每流独立上游连接）
+  - 测试：h2c_proxy_pass、h2c_proxy_queued_streams；
+    rst_stream_closes_stream 适配 StreamReset 事件；基线 429 →
+    **431** 全过；clippy/fmt 零警告
+- 余留 backlog：USR2 二进制升级、h2 PRIORITY 调度、CI remote 化、
+  wrk 基准（安全策略限制维持 ab）
 
 ## 会话 6 记录（2026-12-27）
 

@@ -205,15 +205,15 @@ ALPN（h2）。
 **HTTP/2**：h2c prior-knowledge（`curl --http2-prior-knowledge`）+
 TLS ALPN h2（`curl --http2`）；多路复用；自研 HPACK（静态表对照
 ngx_http_v2_table.c；Huffman 解码复用 hpack crate）；SETTINGS 首帧、
-PING 回显、WINDOW_UPDATE 消费回补、RST/GOAWAY 错误路径。
-**h2 下 proxy_pass 返回 501**（上游状态机按连接组织——§8）。
+PING 回显、WINDOW_UPDATE 消费回补、RST/GOAWAY 错误路径；
+**h2c proxy_pass 已实现**（scoped——§8 偏差行）。
 
 ## 8. 已知偏差与限制
 
 | 项 | 状态 | 说明 |
 |---|---|---|
 | 流式架构 | 大部分实现 | 静态文件 io_uring 异步读 + proxy 流式回传（CL 透传 / chunked 增量解码重编码 / UntilClose EOF 定界→客户端 chunked）已实现；偏差：gzip 适用时静态回退同步读；≥300 状态与 0.9 缓冲转发；h2 物化全量——见 `docs/benchmarks/m9-report.md` |
-| h2 × proxy | 501 | 多路复用与按连接上游状态机冲突，留后续设计 |
+| h2 × proxy | h2c 已实现（scoped） | 独立 slab 流任务承载上游状态机（单活跃流 + 排队串行；单写者纪律：SETTINGS 先行通道 + busy 期帧延迟代刷）。偏差：仅 h2c（TLS-h2 proxy → 501）；每流独立上游连接（无池复用）；同步 resolve；DATA 无流级窗口强制；RST_STREAM 中止活跃流 |
 | SNI 多证书 | 已实现 | 精确 + 首段通配 `*.name` + default 回退（对照 ngx_http_ssl_module）；偏差：正则 server_name / 最长后缀优先未实现 |
 | close_notify 送达 | best-effort | 连接销毁前发 alert；非阻塞 fd EAGAIN/短写容忍（对照 nginx 亦不保证送达） |
 | daemon 模式 | 已实现（-d） | 对照 ngx_daemon 双 fork/setsid/stdio 重定向；bind 错误在 daemon 内静默退出（偏差） |
