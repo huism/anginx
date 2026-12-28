@@ -4,28 +4,58 @@
 
 ## 当前状态
 
-- **里程碑**：M0 ✅ M1 ✅ M2 ✅ M3 ✅ M4 ✅（**HTTP/1.1 全功能静态服务
-  + 代理前置能力齐备**，VM 全量验证），**M5（反向代理）待启动**
-- **最后更新**：2026-12-27（会话 3）
-- **测试基线**：VM 内 **235 测试全过**（core 17 + conf 21 + event 21 +
-  http 156 + bin 20）；宿主机纯逻辑 122+ 全过；clippy --all-targets
-  零警告；cargo fmt 通过
+- **里程碑**：M0 ✅ M1 ✅ M2 ✅ M3 ✅ M4 ✅ **M5 ✅**（**反向代理与
+  upstream 完成**：proxy_pass 缓冲转发 + upstream 轮询/keepalive +
+  超时指令组 + chunked 请求体，VM 全量验证），**M6（TLS）待启动**
+- **最后更新**：2026-12-27（会话 4）
+- **测试基线**：VM 内 **279 测试全过**（bin 20 + conf 21 + core 17 +
+  event 21 + http 200）；宿主机纯逻辑全过；clippy --all-targets
+  -D warnings 零警告；cargo fmt 通过
 
-## 下一步（按顺序，M5 反向代理与 upstream）
+## 下一步（按顺序，M6 TLS）
 
-1. **proxy_pass 基础**：请求转发（对照 ngx_http_proxy_module 的请求
-   构造：Host/Connection/X-Forwarded-For 头处理）、上游连接建立
-   （io_uring connect）、响应回传（流式）
-2. **upstream 块**：server 列表 + round-robin 负载均衡起步
-   （对照 ngx_http_upstream_round_robin.c）
-3. **流式架构**（自 M4 移入，与 proxy 一并设计）：chunked 发送、
-   io_uring 异步文件读/写、请求体转发
-4. **proxy 指令组**：proxy_buffer、proxy_connect_timeout/read_timeout
-   等超时指令
-5. **集成测试**：VM 内搭真实后端（可用本项目自身或 python http.server）
-   验证代理语义
-6. **CI 收尾**：workflow 已编写（.github/workflows/ci.yml），待用户
-   配置 GitHub remote 后生效验证
+1. **rustls 集成**：`listen 443 ssl` + 证书/密钥指令（ssl_certificate/
+   ssl_certificate_key）；握手状态机（非阻塞 fd + 读写字节驱动 rustls）
+2. **SNI 虚拟主机**：握手期 server_name 选择（对照 ngx_http_ssl_module
+   的 SNI 回调）
+3. **HTTP/1.1 over TLS 集成测试**（自签证书 + rustls 客户端验证）
+4. proxy_pass https 上游（M6 内评估，可延后）
+
+## M5 完成记录（2026-12-27，会话 4）
+
+- **M5.1 proxy_pass 缓冲转发**（88955d6）：proxy.rs 纯逻辑层
+  （build_proxy_request 对照 proxy_create_request：$proxy_host 端口
+  规则、排除头集合、空值头跳过；响应头过滤对照 hide_headers +
+  hop-by-hop；body 帧判定）；http_server 代理状态机
+  （ProxyConnecting/Sending/Receiving + io_uring Connect/Read/Write；
+  上游响应增量解析：状态行 + 头块行扫描 + chunked 解码/CL/UntilClose；
+  502 失败路径 + error_page 后处理）；e2e x8
+- **M5.2 upstream 块 + 轮询**（ed61632）：upstream 指令组
+  （server addr[:port] [weight=N]，IPv6）；取模轮询；$proxy_host =
+  组名（vendor 1141 行 set_vars(&url) 核对）；keepalive 重置残留清理
+  fix
+- **M5.3 chunked 请求体接收**（531db15）：TE: chunked 放行；全缓冲
+  累积 + decode_chunked 完成解码；proxy 解码后 CL 转发（对照
+  proxy_request_buffering on）；413/400 路径
+- **M5.4 proxy 超时指令组**（ba95f15）：proxy_connect/read/send_timeout
+  （逐指令继承，缺省 60s）；Timeout SQE 每操作重臂（世代失效免取消）；
+  -ETIME → 504
+- **M5.5 upstream keepalive**（87c2077）：keepalive N 指令；空闲连接池
+  （入池条件：帧完整 + 上游未 close + 队列未满）；复用路径跳过
+  connect；Connection: keep-alive 请求头
+- **偏差记录（留 M9 性能阶段）**：流式架构三件套——io_uring 异步文件
+  读（静态同步读维持）、流式 proxy 回传（缓冲转发维持）、chunked
+  发送（缓冲响应恒 CL，无功能缺口）；死空闲连接复用不重试；阻塞 DNS
+  resolve（首地址）；加权轮询（weight 已解析未调度）；pipelining；
+  location 完整匹配（radix tree/正则）
+
+## 会话 4 日志（2026-12-27）
+
+- M5.1–M5.5 五个 commit（见上）；每步 VM 全量测试 + clippy -D warnings
+- 语义核对：vendor ngx_http_proxy_module.c（create_request/set_vars/
+  eval 1141 行）、ngx_http_upstream.c（connect/keepalive 模块）
+- 修复：keepalive 请求周期残留（pending_request 未清 → 第二请求误入
+  body 阶段）；validate 方法 405 与 proxy 放行顺序
 
 参考调研文档：**docs/research/nginx-http-parsing.md**（解析语义已验证完毕）
 

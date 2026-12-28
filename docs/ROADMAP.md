@@ -84,17 +84,22 @@
       文件读（随 proxy 流式架构一并设计）、pipelining、location
       完整匹配（radix tree/正则，随 M7 HTTP/2 需求评估）
 
-## M5 反向代理与 upstream
+## M5 反向代理与 upstream ✅（2026-12-27 完成，VM 全量测试通过）
 
 对照 `src/http/modules/ngx_http_proxy_module.c`、`ngx_http_upstream*.c`：
 
-- [ ] proxy_pass：请求转发、响应回传（流式）
-- [ ] upstream 块：server 列表、负载均衡（round-robin 起步）
-- [ ] proxy buffer、超时指令（proxy_connect_timeout 等）
-- [ ] keepalive 到 upstream
-- [ ] **自 M4 移入**：chunked 发送（流式响应必需）、io_uring 异步
-      文件读/写（流式架构）、chunked 接收（请求体）
-- [ ] 集成测试：搭真实后端验证代理语义
+- [x] proxy_pass：请求转发、响应回传（M5.1 缓冲转发；流式移 M9）
+- [x] upstream 块：server 列表、负载均衡（M5.2 round-robin；加权
+      调度移后续——weight 已解析）
+- [x] 超时指令（M5.4 proxy_connect/read/send_timeout → 504；
+      proxy_buffer 随流式架构移 M9）
+- [x] keepalive 到 upstream（M5.5 空闲连接池；死连接重试留后续）
+- [x] chunked 接收（请求体）（M5.3 全缓冲解码）
+- [x] 集成测试：搭测试内 TCP 后端验证代理语义（e2e x14：转发/头替换/
+      chunked/UntilClose/HEAD/502/前缀替换/继承/轮询/超时/keepalive）
+- [ ] **移入 M9（性能阶段）**：流式架构三件套——io_uring 异步文件
+      读/写、流式 proxy 回传、chunked 发送（缓冲架构下无功能缺口：
+      响应恒 CL 帧化、静态同步读）；pipelining；location 完整匹配
 
 ## M6 TLS
 
