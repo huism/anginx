@@ -14,7 +14,7 @@ toolchain + python3 + curl/openssl — see `docs/development.md`).
 
 ```bash
 example/deploy.sh    # one-click: build → certs/large file → start backend → start server → self-check
-example/test.sh      # feature test suite (53 assertions)
+example/test.sh      # feature test suite (64 assertions)
 example/stop.sh      # stop
 ```
 
@@ -40,11 +40,12 @@ example/
 |---|---|---|
 | Static serving / index | `curl http://127.0.0.1:18080/` | 200 + homepage HTML |
 | ETag / conditional requests | `curl -i http://127.0.0.1:18080/css/style.css` to get the ETag, then `curl -i -H 'If-None-Match: <etag>' …` | 304 |
-| If-Modified-Since | `curl -i -H 'If-Modified-Since: Wed, 01 Jan 2050 00:00:00 GMT' …/css/style.css` | 304 |
+| If-Modified-Since | `curl -i -H "If-Modified-Since: <Last-Modified value>" …/css/style.css`（exact 语义：与 mtime 相等 → 304；未来日期 → 200） | 304 |
 | Range single range | `curl -i -H 'Range: bytes=0-99' http://127.0.0.1:18080/downloads/large.bin` | 206 + `Content-Range: bytes 0-99/1048576` |
 | Multi-range multipart | `curl -i -H 'Range: bytes=0-99,200-299' …/large.bin` | 206 + `multipart/byteranges` (per-part Content-Range) |
 | Range out-of-bounds | `curl -i -H 'Range: bytes=99999999-' …/large.bin` | 416 + `Content-Range: bytes */1048576` |
-| Large file download | open `/downloads/large.bin` in a browser (1 MiB, io_uring async chunked reads) | full download |
+| max_ranges | `curl -i -H 'Range: bytes=0-99,200-299' …/dl1/large.bin` (`max_ranges 1` location) | multi-range over limit → full 200; single range still 206 |
+| Large file download (sendfile) | open `/downloads/large.bin` in a browser (1 MiB; `sendfile on` → io_uring splice zero-copy path) | full download, sha256-identical (test.sh group B) |
 | autoindex | http://127.0.0.1:18080/files/ | directory listing |
 | Directory redirect | `curl -i http://127.0.0.1:18080/files` | 301 → `/files/` |
 | gzip + Vary | `curl -s -D - -o /dev/null -H 'Accept-Encoding: gzip' …/css/style.css` | `Content-Encoding: gzip` + `Vary: Accept-Encoding` |
@@ -52,8 +53,12 @@ example/
 | try_files | http://127.0.0.1:18080/probe/anything | falls back to index.html |
 | Regex + alias captures | http://127.0.0.1:18080/avatar/1 , `/avatar/2` | `www/img/avatar$1.svg` expansion |
 | error_page 404 | http://127.0.0.1:18080/does-not-exist | custom 404 page (status stays 404) |
+| sub_filter | http://127.0.0.1:18080/sub-demo.html | `</body>` replaced with demo markup (literal match, `once on`) |
+| concat | http://127.0.0.1:18080/concat/ | `files/a.txt` + `files/b.txt` merged with delimiter |
 | Reverse proxy | http://127.0.0.1:18080/api/echo | backend JSON echo (proxy_pass → upstream) |
 | Prefix replacement | `curl http://127.0.0.1:18080/v1/echo` | backend receives `/api/echo` |
+| Variable URI in proxy_pass | `curl http://127.0.0.1:18080/var-uri/x` | template `…?u=$uri&tag=demo` expanded server-side |
+| proxy_next_upstream | `curl -i …/retry-demo/status/502` | `http_502` retry policy (single-server group → 502 passed through) |
 | Chunked request body | `curl -H 'Transfer-Encoding: chunked' -d data …/api/echo` | decoded echo |
 | Upstream keepalive pool | two consecutive `curl …/api/echo`, then check `…/api/stats` | connections does not grow (connection reuse) |
 | Proxy timeout 504 | `curl -i http://127.0.0.1:18080/slow/x` (read timeout 1s, backend sleeps 3s) | 504 |
@@ -65,10 +70,11 @@ example/
 | HTTP/2 (h2c) | `curl -s --http2-prior-knowledge -o /dev/null -w '%{http_version}\n' http://127.0.0.1:18080/` | `2` |
 | Proxy under h2 | `curl -s --http2-prior-knowledge http://127.0.0.1:18080/api/echo` | JSON echo |
 | TLS + ALPN h2 | `curl -sk --http2 -o /dev/null -w '%{http_version}\n' https://127.0.0.1:18443/` | `2` (self-signed cert needs `-k`) |
+| Proxy under TLS-h2 | `curl -sk --http2 https://127.0.0.1:18443/api/echo` | JSON echo (shared TLS session, encrypted response frames written stream-side) |
 | keep-alive reuse | test.sh group G (two requests on one connection) | two complete responses |
 | keepalive_timeout | http://127.0.0.1:18085/ idle for 2s | server closes the connection |
 | Concurrency | test.sh: 50 concurrent static + 30 concurrent proxy | all 200 |
-| access_log | `cat example/run/access.log` | combined-format request line |
+| access_log / log_format | `cat example/run/access.log` | custom `demo` format: `$remote_addr [$time_iso8601] "$request" $status …` |
 | USR1 log rotation | `mv run/access.log run/access.log.old && kill -USR1 $(cat run/nginx.pid)` | new log file rebuilt |
 | HUP reload | `kill -HUP $(cat run/nginx.pid)` then request again | service as usual (error.log shows reconfiguring) |
 | Graceful stop | `example/stop.sh` | TERM → worker exits → master removes pid |
@@ -85,8 +91,6 @@ example/
 
 ## Known deviations (observable in the demo)
 
-- `proxy_pass` under TLS-h2 → 501 (scoped limitation — see
-  docs/user-guide.md §8)
 - gzip does not compress HEAD requests (no body — mirrors nginx
   semantics, not a defect)
 - low-level features like upstream dead-connection retry,

@@ -1,0 +1,77 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>anginx 功能演示</title>
+<link rel="stylesheet" href="/css/style.css">
+</head>
+<body>
+<header>
+  <h1>anginx</h1>
+  <p class="sub">Rust + io_uring 复刻 nginx —— 功能演示站点</p>
+</header>
+
+<main>
+<section>
+  <h2>1. 静态服务</h2>
+  <ul>
+    <li><a href="/css/style.css">样式表</a>（本页正在使用——gzip + Vary）</li>
+    <li><a href="/files/">目录列表 autoindex</a>（/files/）</li>
+    <li><a href="/files">无尾斜杠目录 → 301 跳转</a></li>
+    <li><a href="/downloads/large.bin">1 MiB 大文件下载</a>（Range 分段基础）</li>
+    <li><a href="/avatar/1">正则 + alias 捕获变量</a>（/avatar/1 → avatar1.svg）</li>
+  </ul>
+  <p class="hint">命令行体验 Range / 条件请求 / multipart：见 example/test.sh 与 README「功能地图」。</p>
+</section>
+
+<section>
+  <h2>2. 反向代理（upstream + keepalive 池）</h2>
+  <p>下方按钮调用 <code>/api/echo</code>（proxy_pass → 127.0.0.1:18082 后端，
+     upstream keepalive 连接池复用）：</p>
+  <button id="echo-btn">GET /api/echo</button>
+  <button id="stats-btn">GET /api/stats</button>
+  <button id="chunked-btn">GET /api/chunked（流式）</button>
+  <pre id="api-out">（点击按钮查看响应）</pre>
+  <ul>
+    <li><code>/v1/echo</code> —— 前缀替换演示（→ 后端 /api/echo）</li>
+    <li><a href="/slow/">/slow/ —— 读超时 1s → 504</a>（后端睡 3s）</li>
+    <li><code>/api/status/418</code> —— 上游状态码透传</li>
+  </ul>
+</section>
+
+<section>
+  <h2>3. 错误页与路由</h2>
+  <ul>
+    <li><a href="/nope-such-page">自定义 404 页</a>（error_page 404 /404.html）</li>
+    <li><a href="/probe/spa/route">try_files fallback → index.html</a></li>
+    <li>用 <code>Host: alt.local</code> 访问本端口 → alternate 站点（server_name 路由）</li>
+    <li><a href="http://127.0.0.1:18081/">第二 listener：18081 端口</a></li>
+  </ul>
+</section>
+
+<section>
+  <h2>4. HTTP/2 与 TLS</h2>
+  <ul>
+    <li>h2c（同端口 18080）：<code>curl --http2-prior-knowledge http://127.0.0.1:18080/</code></li>
+    <li>TLS + ALPN h2：<code>curl -k --http2 https://127.0.0.1:18443/</code>
+        （<a href="https://127.0.0.1:18443/">浏览器点击此处，自签证书需确认</a>）</li>
+  </ul>
+</section>
+
+<section>
+  <h2>5. 连接行为</h2>
+  <ul>
+    <li>keep-alive：本页所有请求复用同一条 TCP 连接</li>
+    <li><a href="http://127.0.0.1:18085/">18085 端口：keepalive_timeout 2s</a>（空闲 2 秒后服务端关闭）</li>
+    <li>chunked 请求体：<code>curl -H 'Transfer-Encoding: chunked' -d data http://127.0.0.1:18080/api/echo</code></li>
+  </ul>
+</section>
+</main>
+
+<footer>
+  <p>anginx example —— 部署：<code>example/deploy.sh</code>，测试：<code>example/test.sh</code>，停止：<code>example/stop.sh</code></p>
+</footer>
+<script src="/js/app.js"></script>
+</body>
+</html>

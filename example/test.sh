@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # ============================================================
 # anginx 演示站功能测试套件（Linux 直接执行，curl 断言）。
-# 覆盖：静态/缓存/Range/multipart/gzip/路由/代理/h2/TLS/
+# 覆盖：静态/缓存/Range/multipart/max_ranges/gzip/sendfile/路由/
+#       代理（变量 URI/重试策略）/sub_filter/concat/h2/TLS/
 #       连接行为/并发/日志/运维信号。
 # 前置：先运行 example/deploy.sh。
 # ============================================================
@@ -53,8 +54,13 @@ expect "css 200 + text/css" "$(hdrs "$BASE/css/style.css" | tr -d '\r')" "text/c
 etag=$(hdrs "$BASE/css/style.css" | tr -d '\r' | awk -F': ' 'tolower($1)=="etag"{print $2}')
 if [ -n "$etag" ]; then ok "ETag 头存在（${etag}）"; else bad "ETag 头存在" "无 ETag（etag on 未生效?）"; fi
 c=$(code -H "If-None-Match: $etag" "$BASE/css/style.css"); expect_eq "If-None-Match → 304" "$c" "304"
+# If-Modified-Since：exact 语义（nginx 缺省）——与 Last-Modified 相等 → 304；
+# 未来日期 ≠ mtime → 200（对照 not_modified_filter：exact 模式 ims != lm 即 serve）
+lm=$(hdrs "$BASE/css/style.css" | tr -d '\r' | awk -F': ' 'tolower($1)=="last-modified"{print $2}')
+c=$(code -H "If-Modified-Since: $lm" "$BASE/css/style.css")
+expect_eq "If-Modified-Since（与 Last-Modified 相等）→ 304" "$c" "304"
 c=$(code -H "If-Modified-Since: Wed, 01 Jan 2050 00:00:00 GMT" "$BASE/css/style.css")
-expect_eq "If-Modified-Since（未来）→ 304" "$c" "304"
+expect_eq "If-Modified-Since（未来日期，exact 语义）→ 200" "$c" "200"
 c=$(code -I "$BASE/css/style.css"); expect_eq "HEAD → 200" "$c" "200"
 cl_count=$(curl -sI -m 5 "$BASE/css/style.css" | tr -d '\r' | grep -ci '^content-length:')
 expect_eq "HEAD 响应 Content-Length 唯一（无重复头）" "$cl_count" "1"
@@ -74,7 +80,12 @@ expect "multipart 含两段 Content-Range" "$mp" "Content-Range: bytes 200-299/$
 
 c=$(code -H "Range: bytes=99999999-" "$BASE/downloads/large.bin"); expect_eq "越界 Range → 416" "$c" "416"
 
-# 大文件下载完整性（发送文件）：源文件 sha256 与下载比对
+# max_ranges 1（/dl1/）：单区间不受限（206），多区间超限 → 完整 200
+c=$(code -H "Range: bytes=0-99" "$BASE/dl1/large.bin"); expect_eq "max_ranges 1：单区间 → 206" "$c" "206"
+c=$(code -H "Range: bytes=0-99,200-299" "$BASE/dl1/large.bin"); expect_eq "max_ranges 1：多区间超限 → 200（完整响应）" "$c" "200"
+
+# 大文件下载完整性（sendfile on → io_uring splice 零拷贝路径）：
+# 源文件 sha256 与下载比对（splice 字节精确性验证）
 sha256() {
     if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1"; else shasum -a 256 "$1"; fi
 }
@@ -112,6 +123,13 @@ expect "try_files fallback（/probe/x → index）" "$(body "$BASE/probe/spa/rou
 c404=$(code "$BASE/nope-such-page"); expect_eq "不存在路径 → 404" "$c404" "404"
 expect "自定义 404 页" "$(body "$BASE/nope-such-page")" "自定义错误页"
 
+# sub_filter（响应体字面量替换）
+expect "sub_filter 替换（</body> 注入）" "$(body "$BASE/sub-demo.html")" "<p>sub_filter demo</p></body>"
+# concat（多文件合并，delimiter 分隔）
+cj=$(body "$BASE/concat/")
+expect "concat 合并（含文件 A 内容）" "$cj" "演示文件 A"
+expect "concat 合并（含文件 B 内容）" "$cj" "演示文件 B"
+
 # ============================================================
 head2 "E. 反向代理（upstream / keepalive / 超时 / 限制）"
 # ============================================================
@@ -125,6 +143,13 @@ cj=$(curl -s -m 10 -H 'Transfer-Encoding: chunked' -d 'chunked-body-demo' "$BASE
 expect "chunked 请求体解码回显" "$cj" "chunked-body-demo"
 vj=$(body "$BASE/v1/echo")
 expect "前缀替换（/v1/echo → 后端 /api/echo）" "$vj" '"/api/echo"'
+# proxy_pass 变量 URI（模板自带 ?——原始查询串不透传，变量求值注入）
+vv=$(body "$BASE/var-uri/x")
+expect '变量 URI（$uri 求值）' "$vv" "u=/var-uri/x"
+expect "变量 URI（模板常量 tag）" "$vv" "tag=demo"
+# proxy_next_upstream（http_502 重试；单服务器组 → 最终仍透传 502）
+expect "retry-demo 路由（前缀替换到 /api/）" "$(body "$BASE/retry-demo/echo")" '"method": "GET"'
+c=$(code "$BASE/retry-demo/status/502"); expect_eq "proxy_next_upstream http_502（单服务器组透传 502）" "$c" "502"
 
 # upstream keepalive 池复用（增量口径——池内连接可能早已建立）：
 # 预热 1 请求后快照，再 2 请求 → 后端 TCP 连接数增量 = 0（全复用）
@@ -160,6 +185,9 @@ expect "h2c 下 proxy_pass" "$h2j" '"method": "GET"'
 c=$(code -sk "$TLS/"); expect_eq "TLS https → 200" "$c" "200"
 v=$(curl -sk -m 10 --http2 -o /dev/null -w '%{http_version}' "$TLS/")
 expect_eq "TLS ALPN 协商 h2" "$v" "2"
+# TLS-h2 下 proxy_pass（共享 rustls 会话，流任务代写加密响应帧）
+tj=$(curl -sk -m 10 --http2 "$TLS/api/echo")
+expect "TLS-h2 下 proxy_pass" "$tj" '"method": "GET"'
 
 # ============================================================
 head2 "G. 连接行为与并发"
@@ -233,10 +261,11 @@ expect_eq "并发 30x 代理全 200" "$auniq" "200 "
 # ============================================================
 head2 "H. 日志与运维信号"
 # ============================================================
-if grep -q 'GET /api/echo' "$HERE/run/access.log" 2>/dev/null; then
-    ok "access_log（combined）记录代理请求"
+# log_format demo：$remote_addr [$time_iso8601] "$request" $status ...
+if grep -Eq '^[0-9.]+ \[[0-9]{4}-[0-9]{2}-[0-9]{2}T.*"GET /api/echo HTTP/1.1" 200 ' "$HERE/run/access.log" 2>/dev/null; then
+    ok "access_log（log_format demo 自定义格式）记录代理请求"
 else
-    bad "access_log（combined）记录代理请求" "run/access.log 无 GET /api/echo 行"
+    bad "access_log（log_format demo 自定义格式）" "run/access.log 无 demo 格式的 GET /api/echo 行"
 fi
 
 # USR1 日志轮转：改名旧文件 → USR1 → 新 access.log 重建并记录新请求
