@@ -168,16 +168,50 @@ pub fn expand_alias_captures(
     let mut out = String::with_capacity(src.len());
     let bytes: Vec<char> = src.chars().collect();
     let mut i = 0;
+    // 捕获替换（captures Vec 索引 N-1 ↔ $N）：
+    // → `$N`/`$NN` 连续数字形式（对照 nginx 多位解析 `$10`）
+    // → `${N}`/`${NN}` 花括号形式（多字符消歧：`${1}x` vs `$1x`）
+    // → `${name}` 字母名形式不支持（变量解析层留后续——字面保留）
     while i < bytes.len() {
-        if bytes[i] == '$' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit() {
-            let n = (bytes[i + 1] as u8 - b'0') as usize; // 1..=9
-            if let Some(cs) = &caps {
-                if let Some(Some(m)) = cs.get(n - 1) {
-                    out.push_str(m);
+        if bytes[i] == '$' && i + 1 < bytes.len() {
+            if bytes[i + 1] == '{' {
+                if let Some(close) = bytes[i + 2..].iter().position(|&c| c == '}') {
+                    let name: String = bytes[i + 2..i + 2 + close].iter().collect();
+                    if !name.is_empty() && name.chars().all(|c| c.is_ascii_digit()) {
+                        let n: usize = name.parse().unwrap_or(0);
+                        if n >= 1 {
+                            if let Some(cs) = &caps {
+                                if let Some(Some(m)) = cs.get(n - 1) {
+                                    out.push_str(m);
+                                }
+                            }
+                        }
+                        i += close + 3; // ${ + name + }
+                        continue;
+                    }
                 }
+                // 非法/字母名 → 字面保留（`$` 单字符推进）
+                out.push(bytes[i]);
+                i += 1;
+                continue;
             }
-            i += 2;
-            continue;
+            if bytes[i + 1].is_ascii_digit() {
+                let mut j = i + 1;
+                while j < bytes.len() && bytes[j].is_ascii_digit() {
+                    j += 1;
+                }
+                let name: String = bytes[i + 1..j].iter().collect();
+                let n: usize = name.parse().unwrap_or(0);
+                if n >= 1 {
+                    if let Some(cs) = &caps {
+                        if let Some(Some(m)) = cs.get(n - 1) {
+                            out.push_str(m);
+                        }
+                    }
+                }
+                i = j;
+                continue;
+            }
         }
         out.push(bytes[i]);
         i += 1;
@@ -1149,6 +1183,44 @@ mod tests {
         assert_eq!(
             expand_alias_captures(Path::new("/d/"), None, b"/img/a"),
             PathBuf::from("/d/")
+        );
+    }
+
+    /// 多字符变量名形式（对照 nginx `$10` 多位解析与 `${1}` 花括号）：
+    /// 连续数字 / `${N}` / 字母名字面保留。
+    #[test]
+    fn expand_alias_multichar_vars() {
+        // 三捕获组正则
+        let re = crate::config::compile_regex(r"^/p/(\w+)/(\w+)/(\w+)$", false).unwrap();
+        // 连续数字解析：`$12` 解析为变量 12（组不存在 → 空）——
+        // 而非旧行为的 `$1` + 字面 "2"（那会得 "/d/a2"）
+        assert_eq!(
+            expand_alias_captures(Path::new("/d/$12"), Some(&re), b"/p/a/b/c"),
+            PathBuf::from("/d/")
+        );
+        // 组 2/3 正常替换
+        assert_eq!(
+            expand_alias_captures(Path::new("/d/$2-$3"), Some(&re), b"/p/a/b/c"),
+            PathBuf::from("/d/b-c")
+        );
+        // 花括号形式：${1} 与 $1 等价；${1}x 消歧（x 不是捕获名一部分）
+        assert_eq!(
+            expand_alias_captures(Path::new("/d/${1}x"), Some(&re), b"/p/a/b/c"),
+            PathBuf::from("/d/ax")
+        );
+        assert_eq!(
+            expand_alias_captures(Path::new("/d/${2}"), Some(&re), b"/p/a/b/c"),
+            PathBuf::from("/d/b")
+        );
+        // 字母名 ${host} 不支持 → 字面保留（变量解析层留后续）
+        assert_eq!(
+            expand_alias_captures(Path::new("/d/${host}"), Some(&re), b"/p/a/b/c"),
+            PathBuf::from("/d/${host}")
+        );
+        // $0 → 空（对照未定义变量）
+        assert_eq!(
+            expand_alias_captures(Path::new("/d/$0x"), Some(&re), b"/p/a/b/c"),
+            PathBuf::from("/d/x")
         );
     }
 
