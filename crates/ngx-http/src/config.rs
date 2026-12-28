@@ -135,7 +135,8 @@ pub struct ProxyPassConfig {
 }
 
 /// upstream 组内单服务器（对照 `ngx_http_upstream_server_t` 子集）。
-/// weight：M5.2 存储但调度为简单轮询（加权轮询留后续）。
+/// weight：加权轮询调度权重（http_server `rr_pick`，对照
+/// ngx_http_upstream_round_robin_peer_t.weight；须 ≥ 1）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpstreamServer {
     pub host: String,
@@ -143,8 +144,8 @@ pub struct UpstreamServer {
     pub weight: u32,
 }
 
-/// upstream 块（对照 `ngx_http_upstream_module.c` 指令组；M5.2：
-/// server 列表 + 轮询；无容错摘除/一致性哈希）。
+/// upstream 块（对照 `ngx_http_upstream_module.c` 指令组；
+/// server 列表 + 加权轮询；无容错摘除/一致性哈希）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpstreamConfig {
     pub name: String,
@@ -760,8 +761,8 @@ pub(crate) fn parse_proxy_pass(d: &Directive) -> Result<ProxyPassConfig, ConfigE
 /// `server addr[:port] [weight=N] ...;`。
 ///
 /// M5.2 偏差记录：max_fails/fail_timeout/backups 等容错参数解析
-/// 但不生效（无失败摘除机制）；weight 存储但调度为简单轮询
-/// （加权轮询留后续）。
+/// 但不生效（无失败摘除机制）；weight 经加权轮询调度生效
+/// （http_server `rr_pick`）。
 pub(crate) fn parse_upstream(
     name: &str,
     block: &[Directive],

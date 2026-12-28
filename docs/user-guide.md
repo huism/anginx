@@ -184,8 +184,8 @@ ngx_http_core_location：`location = /x` 与 `location =/x` 等价；
 
 **HTTP/1.1**：keep-alive（HTTP/1.0 须显式 `Connection: keep-alive`，
 对照 nginx）、pipelining（同段批量多请求——尾字节留存重喂，对照
-ngx_http_keepalive_handler；chunked 请求终止块后的超出字节仍丢弃，
-偏差记录）、请求体（Content-Length / chunked，client_max_body_size
+ngx_http_keepalive_handler；CL 超出字节与 chunked 终止块后超出字节
+均留存重喂）、请求体（Content-Length / chunked，client_max_body_size
 413/400）、条件请求全组（If-Modified-Since / If-None-Match / If-Range /
 If-Unmodified-Since → 304/412）、Last-Modified、ETag、Range 单区间
 （206/416）、目录无尾斜杠 301、autoindex、alias、try_files、
@@ -218,7 +218,7 @@ PING 回显、WINDOW_UPDATE 消费回补、RST/GOAWAY 错误路径。
 | USR2 / WINCH | 未实现 | 告警忽略 |
 | QUIT 排空 | 未实现 | 在途连接随 worker 退出关闭 |
 | worker_connections | 不强制 | accept_mutex 不需要（共享 listen fd + 内核分发） |
-| pipelining | 已实现（M9） | chunked 请求终止块后的超出字节仍丢弃（偏差） |
+| pipelining | 已实现 | CL 与 chunked 终止块后的超出字节均留存重喂（对照 keepalive handler） |
 | location 匹配 | 精确/^~/正则已实现（M9） | 命名 location `@name`、正则捕获变量（alias `$1`）未实现 |
 | server_name 路由 | 未实现 | 解析存储但不参与路由 |
 | upstream weight | 未调度 | 解析存储，轮询等权 |

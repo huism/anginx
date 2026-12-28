@@ -44,7 +44,9 @@ use ngx_event::signal::SignalWatcher;
 use ngx_event::timer::{one_shot, timespec};
 
 use crate::chunked::{decode_chunked, ChunkedError};
-use crate::config::{ErrorPageConfig, HttpConfig, ProxyPassConfig, ProxyTimeouts, ServerConfig};
+use crate::config::{
+    ErrorPageConfig, HttpConfig, ProxyPassConfig, ProxyTimeouts, ServerConfig, UpstreamServer,
+};
 use crate::h2::{H2Conn, H2Event, PREFACE};
 use crate::modules::{
     default_registry, FilterCtx, LogCtx, ModuleRegistry, Phase, PhaseCtx, PhaseOutcome, ProxyPlan,
@@ -436,6 +438,53 @@ impl Drop for HttpConn {
     }
 }
 
+/// upstream 加权轮询调度状态（对照 ngx_http_upstream_round_robin_t：
+/// `peers[].{weight, effective_weight, current_weight}` + `last` 游标；
+/// 单 worker 线程 → 非原子可变状态，与 nginx 的每周期 RR 结构一致）。
+struct RrGroup {
+    /// current_weight（有符号；选中后减 total——对照 ngx 算法尾步）
+    current: Vec<i64>,
+    /// effective_weight（初值 = weight；peer current ≤ 0 时逐步 +1，
+    /// 对照 `if (peer->effective_weight < peer->weight) ++` 分支）
+    effective: Vec<i64>,
+    /// last：最近选中 peer 下标（下次从 last % n 起扫）
+    last: usize,
+}
+
+impl RrGroup {
+    fn new(servers: &[UpstreamServer]) -> Self {
+        RrGroup {
+            current: vec![0; servers.len()],
+            effective: servers.iter().map(|s| s.weight as i64).collect(),
+            last: 0,
+        }
+    }
+}
+
+/// 加权轮询选择（对照 `ngx_http_upstream_get_round_robin_peer`
+/// 核心循环：`for (; peer->current_weight <= 0; peer = next) {
+/// peer->current_weight += peer->effective_weight; ... }
+/// peer->current_weight -= total;`）。weights 均 ≥ 1（配置期校验），
+/// 循环必终止。
+fn rr_pick(weights: &[u32], st: &mut RrGroup) -> usize {
+    let total: i64 = weights.iter().map(|&w| w as i64).sum();
+    let n = weights.len();
+    let mut i = st.last % n;
+    loop {
+        if st.current[i] > 0 {
+            break;
+        }
+        st.current[i] += st.effective[i];
+        if st.effective[i] < weights[i] as i64 {
+            st.effective[i] += 1;
+        }
+        i = (i + 1) % n;
+    }
+    st.current[i] -= total;
+    st.last = i;
+    i
+}
+
 /// 跨线程停止句柄。
 pub struct ServerHandle {
     stop: Arc<AtomicBool>,
@@ -469,9 +518,10 @@ pub struct HttpServer {
     log_file: Option<std::fs::File>,
     /// 日志缓冲（对照 nginx buffer=4k/64k：满即写；心跳兜底 flush）。
     log_buf: Vec<u8>,
-    /// upstream 轮询计数（索引 = config.upstreams 下标；对照
-    /// ngx_http_upstream_round_robin_t 的调度状态）
-    rr_counters: Vec<AtomicUsize>,
+    /// upstream 加权轮询调度状态（索引 = config.upstreams 下标；
+    /// 对照 ngx_http_upstream_round_robin_t。单 worker 线程 →
+    /// 非原子可变状态，与 nginx 每周期 RR 结构一致）
+    rr_state: Vec<RrGroup>,
     /// upstream 空闲连接池（键 (host, port)；对照
     /// ngx_http_upstream_keepalive_module 的队列。M5.5 偏差记录：
     /// 死连接复用不重试——写/读错误 → 502，对照 nginx 的
@@ -571,11 +621,12 @@ impl HttpServer {
             None => None,
         };
 
-        // upstream 轮询计数器（每上游组一个；对照
-        // ngx_http_upstream_round_robin 的 current 指针——M5.2 简化
-        // 为全局取模轮询，加权调度留后续）
-        let rr_counters: Vec<AtomicUsize> = (0..config.upstreams.len())
-            .map(|_| AtomicUsize::new(0))
+        // upstream 加权轮询调度状态（对照 ngx_http_upstream_round_robin
+        // 初始化：effective_weight = weight，current_weight = 0）
+        let rr_state: Vec<RrGroup> = config
+            .upstreams
+            .iter()
+            .map(|u| RrGroup::new(&u.servers))
             .collect();
 
         // TLS server 配置（对照 ngx_http_ssl_module 的证书/密钥加载；
@@ -622,7 +673,7 @@ impl HttpServer {
             signal_cookie,
             log_file,
             log_buf: Vec::new(),
-            rr_counters,
+            rr_state,
             upstream_pool: HashMap::new(),
             tls: tls_config,
         };
@@ -1266,8 +1317,8 @@ impl HttpServer {
         // body 阶段（对照 ngx_http_discard_request_body：header 完成
         // 后、响应发出前读尽 body；M4 discard 语义：计数不存储）。
         // 此阶段所有读入字节均属 body（M9 pipelining：超出 CL 的字节
-        // 留存 pipeline_buf 待重喂——对照 keepalive handler；chunked
-        // 终止块后的超出字节仍丢弃——偏差记录）。
+        // 与 chunked 终止块后的超出字节均留存 pipeline_buf 待重喂
+        // ——对照 keepalive handler）。
         if conn.in_body_phase() {
             // chunked body（对照 ngx_http_request_body chunked 状态机
             // ——M5.x 全缓冲：累积原始字节，完成解码）
@@ -1812,7 +1863,14 @@ impl HttpServer {
             return ChunkedOutcome::TooLarge;
         }
         match decode_chunked(&conn.body_buf) {
-            Ok((decoded, _)) => {
+            Ok((decoded, consumed)) => {
+                // pipelining：终止块后的超出字节 = 后续请求（留存
+                // pipeline_buf 待响应后重喂——对照
+                // ngx_http_keepalive_handler；M9 偏差已修复）
+                if consumed < conn.body_buf.len() {
+                    conn.pipeline_buf
+                        .extend_from_slice(&conn.body_buf[consumed..]);
+                }
                 conn.body_buf = decoded;
                 ChunkedOutcome::Complete
             }
@@ -1858,15 +1916,13 @@ impl HttpServer {
         } else {
             Vec::new()
         };
-        // 目标解析：命名 upstream → 轮询选择组内服务器（对照
-        // ngx_http_upstream_get_round_robin_peer；M5.2 简化取模轮询）；
-        // 字面 host → DNS resolve（M5.1 偏差：阻塞、取首地址，
-        // 异步 c-ares 留后续）。
+        // 目标解析：命名 upstream → 加权轮询选择组内服务器（对照
+        // ngx_http_upstream_get_round_robin_peer）；字面 host → DNS
+        // resolve（M5.1 偏差：阻塞、取首地址，异步 c-ares 留后续）。
         let (target_host, target_port): (String, u16) = match self.config.find_upstream(&pp.host) {
             Some(idx) => {
-                let u = &self.config.upstreams[idx];
-                let c = self.rr_counters[idx].fetch_add(1, Ordering::Relaxed);
-                let srv = &u.servers[c % u.servers.len()];
+                let i = self.rr_pick(idx);
+                let srv = &self.config.upstreams[idx].servers[i];
                 (srv.host.clone(), srv.port)
             }
             None => (pp.host.clone(), pp.port),
@@ -2442,6 +2498,17 @@ impl HttpServer {
         let log_line = self.run_log_phase(&conn, req, &resp);
         let body_only = req.line.version.is_09();
         self.apply_response(conn, &resp, body_only, log_line);
+    }
+
+    /// 加权轮询选择（组内服务器下标；对照
+    /// ngx_http_upstream_get_round_robin_peer——调度状态随请求推进）。
+    fn rr_pick(&mut self, idx: usize) -> usize {
+        let weights: Vec<u32> = self.config.upstreams[idx]
+            .servers
+            .iter()
+            .map(|s| s.weight)
+            .collect();
+        rr_pick(&weights, &mut self.rr_state[idx])
     }
 
     /// 阶段引擎推进（对照 ngx_http_core_run_phases）：
@@ -4060,6 +4127,31 @@ mod tests {
         jh.join().unwrap();
     }
 
+    /// chunked 请求体 + pipelining：终止块后的超出字节 = 请求 2，
+    /// 经重喂正常服务（对照 ngx_http_keepalive_handler；M9 偏差修复
+    /// 验证——原实现丢弃超出字节致请求 2 挂起）。
+    #[test]
+    fn pipelined_after_chunked_body() {
+        let root = test_root("pipe-chunked");
+        let (jh, handle, addr) = spawn(&root);
+        let mut s = connect(addr);
+        s.write_all(
+            b"GET /up HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\nGET /hello.txt HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
+        )
+        .unwrap();
+        let mut r = BufReader::new(s);
+        // 请求 1：/up 不存在 → 404（chunked body 丢弃语义照走）
+        let resp1 = read_message(&mut r);
+        assert_eq!(resp1.status, 404);
+        // 请求 2：终止块后字节重喂 → 正常服务
+        let resp2 = read_message(&mut r);
+        assert_eq!(resp2.status, 200);
+        assert_eq!(resp2.body, b"hello world");
+        handle.stop();
+        jh.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
     // ---- M4 try_files 端到端 ----
 
     fn try_files_config(root: &Path, tf: Vec<String>) -> Arc<HttpConfig> {
@@ -4658,9 +4750,39 @@ mod tests {
     }
 
     #[test]
+    fn rr_weighted_round_robin_nginx_algorithm() {
+        use crate::config::UpstreamServer;
+        let srv = |w| UpstreamServer {
+            host: "h".into(),
+            port: 1,
+            weight: w,
+        };
+        // 等权 → 严格交替（保持原取模轮询行为）
+        let w2 = [1u32, 1];
+        let mut st = RrGroup::new(&[srv(1), srv(1)]);
+        let seq: Vec<usize> = (0..6).map(|_| rr_pick(&w2, &mut st)).collect();
+        assert_eq!(seq, vec![0, 1, 0, 1, 0, 1]);
+
+        // weight 2:1 → 3 周期内 A 占 2（nginx 加权轮询分布）
+        let w21 = [2u32, 1];
+        let mut st = RrGroup::new(&[srv(2), srv(1)]);
+        let picks: Vec<usize> = (0..12).map(|_| rr_pick(&w21, &mut st)).collect();
+        let a = picks.iter().filter(|&&i| i == 0).count();
+        let b = picks.iter().filter(|&&i| i == 1).count();
+        assert_eq!((a, b), (8, 4), "picks: {:?}", picks);
+
+        // 三服务器 1:1:2 → 份额与权重成比例
+        let w = [1u32, 1, 2];
+        let mut st = RrGroup::new(&[srv(1), srv(1), srv(2)]);
+        let picks: Vec<usize> = (0..40).map(|_| rr_pick(&w, &mut st)).collect();
+        let c = [0, 1, 2].map(|k| picks.iter().filter(|&&i| i == k).count());
+        assert_eq!(c, [10, 10, 20], "counts: {:?}", c);
+    }
+
+    #[test]
     fn proxy_upstream_round_robin() {
-        // 两后端组：请求 1 → A，请求 2 → B（取模轮询）；同连接
-        // keepalive 复用验证
+        // 两后端组（等权加权轮询 = 交替）：请求 1 → A，请求 2 → B；
+        // 同连接 keepalive 复用验证
         let (addr_a, rx_a) =
             spawn_backend(|_| b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nA".to_vec());
         let (addr_b, rx_b) =
