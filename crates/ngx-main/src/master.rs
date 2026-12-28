@@ -25,8 +25,9 @@
 //! - QUIT 优雅（worker 侧已实现排空：停止接受 + 关闭空闲
 //!   keepalive + 在途完成后退出）；h2 空闲连接不单独回收（偏差
 //!   记录于 docs/user-guide.md §8）
-//! - reload 不重初始化 error_log（logger 为进程级 OnceLock——对照
-//!   ngx_init_cycle 的 cycle 级文件重开）
+//! - reload 重应用 error_log 指令（对照 ngx_init_cycle 重新解析：
+//!   路径变化切换 writer / 级别更新；USR1 master 自身 error_log
+//!   亦按路径重开——对照 ngx_reopen_logs）
 //! - accept_mutex 不需要（single-shot 链式 accept + 多 worker 共享
 //!   同一 listen fd，内核 io_uring 唤醒自然分发）；worker_connections
 //!   已强制（对照 ngx_get_connection 限额告警）
@@ -263,8 +264,12 @@ pub fn run(params: MasterParams) -> Result<i32, String> {
             }
             libc::SIGHUP => reload(&mut state),
             libc::SIGUSR1 => {
-                // 对照 ngx_reopen 分支（master 自身 error log 不重开——偏差记录）
+                // 对照 ngx_reopen_logs：master 自身 error_log 按路径
+                // 重开 + 广播 worker（access_log/error_log 均重开）
                 ngx_core::ngx_notice!("reopening logs");
+                if let Err(e) = ngx_core::log::reopen() {
+                    ngx_core::ngx_error!("error_log reopen failed: {}", e);
+                }
                 broadcast(&state, libc::SIGUSR1);
             }
             libc::SIGUSR2 => {
@@ -445,8 +450,7 @@ fn reload(state: &mut MasterState) {
     }
     ngx_core::ngx_notice!("reconfiguring");
 
-    // 重读 + 解释（对照 ngx_init_cycle；error_log/logger 不重初始化——
-    // 偏差记录）
+    // 重读 + 解释（对照 ngx_init_cycle）
     let cfg = match config::load_with_param(&state.conf_path, state.conf_param.as_deref()) {
         Ok(c) => c,
         Err(e) => {
@@ -471,6 +475,23 @@ fn reload(state: &mut MasterState) {
             return;
         }
     };
+    // error_log 指令重应用（对照 ngx_init_cycle 重新解析 error_log：
+    // 路径变化切换 writer / 级别更新；worker fork 继承 logger 状态）
+    match config::parse_error_log(&cfg.directives) {
+        Ok(Some((path, level))) => {
+            if let Err(e) =
+                ngx_core::log::reconfigure(level.unwrap_or(ngx_core::log::NOTICE), Some(&path))
+            {
+                ngx_core::ngx_error!("reconfiguring failed: error_log: {}", e);
+                return;
+            }
+        }
+        Ok(None) => {} // 无指令 → 维持当前 logger
+        Err(e) => {
+            ngx_core::ngx_error!("reconfiguring failed: {}", e);
+            return;
+        }
+    }
     let built = match build_config(&cfg, state.prefix.as_deref()) {
         Ok(b) => b,
         Err(e) => {

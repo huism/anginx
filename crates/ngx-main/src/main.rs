@@ -94,10 +94,20 @@ fn run(args: &[String]) -> Result<i32, String> {
 /// Run 模式：初始化日志 → 解析 http 块 → HTTP 服务器主循环。
 /// 非 Linux 平台报告限制（io_uring 仅 Linux）。
 fn run_server(opts: &Options, cfg: &config::LoadedConfig) -> Result<i32, String> {
-    // 日志初始化：-e 文件或配置中 error_log 指令（M4 解析指令后覆盖）。
-    // 重复初始化（测试场景并发调用）幂等容忍。
-    let log_file = opts.error_log.as_deref();
-    if let Err(e) = ngx_core::log::init(ngx_core::log::NOTICE, log_file.map(Path::new)) {
+    // 日志初始化：error_log 指令优先（对照 nginx 配置文件解析后于
+    // -e 生效），无指令 → -e 文件；均无 → stderr。级别缺省 notice
+    // （对照 nginx error_log 缺省级别）。重复初始化（测试场景并发
+    // 调用）幂等容忍。
+    let (log_file, log_level): (Option<std::path::PathBuf>, u8) =
+        match config::parse_error_log(&cfg.directives) {
+            Ok(Some((p, l))) => (Some(p), l.unwrap_or(ngx_core::log::NOTICE)),
+            Ok(None) => match opts.error_log.as_deref() {
+                Some(p) => (Some(std::path::PathBuf::from(p)), ngx_core::log::NOTICE),
+                None => (None, ngx_core::log::NOTICE),
+            },
+            Err(e) => return Err(e),
+        };
+    if let Err(e) = ngx_core::log::init(log_level, log_file.as_deref()) {
         if e.kind() != std::io::ErrorKind::AlreadyExists {
             return Err(format!("failed to init logger: {}", e));
         }

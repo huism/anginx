@@ -139,6 +139,30 @@ pub fn reopen() -> io::Result<()> {
     }
 }
 
+/// 重配置 logger（对照 ngx_init_cycle 对 error_log 指令的重新解析：
+/// HUP reload 后路径变化 → 切换 writer；级别恒更新。同路径不重开
+/// ——避免无谓 churn；轮转场景走 [`reopen`]）。
+/// 打开失败 → 保留旧 writer 并返回 Err。
+pub fn reconfigure(level: u8, file: Option<&Path>) -> io::Result<()> {
+    let mut core = logger().lock().unwrap_or_else(|e| e.into_inner());
+    let changed = match (core.path.as_deref(), file) {
+        (None, None) => false,
+        (Some(a), Some(b)) => a != b,
+        _ => true,
+    };
+    core.level = level;
+    if !changed {
+        return Ok(());
+    }
+    let writer: Box<dyn Write + Send> = match file {
+        None => Box::new(io::stderr()),
+        Some(p) => Box::new(OpenOptions::new().create(true).append(true).open(p)?),
+    };
+    core.writer = writer;
+    core.path = file.map(|p| p.to_path_buf());
+    Ok(())
+}
+
 /// 输出一条日志，对照 `ngx_log_error(level, log, ...)`。
 pub fn log(level: u8, args: fmt::Arguments) {
     let core = logger();

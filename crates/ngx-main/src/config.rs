@@ -118,6 +118,40 @@ pub fn parse_worker_processes(value: Option<&str>) -> Result<usize, String> {
     }
 }
 
+/// error_log 指令解析（对照 ngx_core_module 的 error_log 条目：
+/// `error_log file [level];`——级别名数值对齐 ngx_log.h）。
+/// Ok(None) = 无指令；Err = 语法/级别名无效（对照 "invalid level
+/// in \"error_log\""）。
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn parse_error_log(directives: &[Directive]) -> Result<Option<(PathBuf, Option<u8>)>, String> {
+    let d = match directives.iter().find(|d| d.name == "error_log") {
+        Some(d) => d,
+        None => return Ok(None),
+    };
+    let path = match d.args.first() {
+        Some(p) => PathBuf::from(p.as_str()),
+        None => return Err("no path specified in \"error_log\"".to_string()),
+    };
+    let level = match d.args.get(1) {
+        None => None,
+        Some(v) => {
+            let l = match v.as_str() {
+                "debug" => ngx_core::log::DEBUG,
+                "info" => ngx_core::log::INFO,
+                "notice" => ngx_core::log::NOTICE,
+                "warn" => ngx_core::log::WARN,
+                "error" => ngx_core::log::ERROR,
+                "crit" => ngx_core::log::CRIT,
+                "alert" => ngx_core::log::ALERT,
+                "emerg" => ngx_core::log::EMERG,
+                other => return Err(format!("invalid level in \"error_log\", \"{}\"", other)),
+            };
+            Some(l)
+        }
+    };
+    Ok(Some((path, level)))
+}
+
 /// worker_connections 缺省（偏差记录：nginx 缺省随构建/平台 512/768/
 /// 1024——本项目定 1024）。
 pub const DEFAULT_WORKER_CONNECTIONS: usize = 1024;
@@ -196,6 +230,37 @@ mod tests {
     /// -g 全局指令串（对照 ngx_conf_param）：解析并入指令树；
     /// 同名标量文件值生效（首命中查找——对照 nginx 文件后解析胜）；
     /// 串语法错误先行浮现。
+    /// error_log directive parsing (contrast ngx_core_module: path + optional level;
+    /// invalid level name -> Err)
+    #[test]
+    fn parse_error_log_directive() {
+        let path = tmp_config("errlog", "error_log /tmp/e1.log warn;\n");
+        let cfg = load(&path).unwrap();
+        let (p, l) = parse_error_log(&cfg.directives).unwrap().unwrap();
+        assert_eq!(p, PathBuf::from("/tmp/e1.log"));
+        assert_eq!(l, Some(ngx_core::log::WARN));
+
+        // no level -> None
+        let path2 = tmp_config("errlog2", "error_log /tmp/e2.log;\n");
+        let cfg2 = load(&path2).unwrap();
+        let (_, l2) = parse_error_log(&cfg2.directives).unwrap().unwrap();
+        assert_eq!(l2, None);
+
+        // no directive -> Ok(None)
+        let path3 = tmp_config("errlog3", "worker_processes 1;\n");
+        let cfg3 = load(&path3).unwrap();
+        assert!(parse_error_log(&cfg3.directives).unwrap().is_none());
+
+        // invalid level name -> Err
+        let path4 = tmp_config("errlog4", "error_log /tmp/e4.log bogus;\n");
+        let cfg4 = load(&path4).unwrap();
+        assert!(parse_error_log(&cfg4.directives).is_err());
+
+        for p in [&path, &path2, &path3, &path4] {
+            fs::remove_file(p).ok();
+        }
+    }
+
     #[test]
     fn load_with_param_merges() {
         let path = tmp_config(
