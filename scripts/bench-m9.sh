@@ -1,7 +1,7 @@
 #!/bin/sh
-# M9 基准测试：anginx vs nginx 1.27.4（Linux 直接运行）。
+# 基准测试：anginx vs nginx 1.27.4（Linux 直接运行）。
 #
-# 前提（见 docs/PROGRESS.md M9 记录与宿主机 ~/Desktop/README.md 安装记录）：
+# 前提（结果报告见 docs/benchmarks/m9-report.md）：
 # - nginx 1.27.4 已构建：vendor/nginx-1.27.4 内
 #   `./configure --prefix=/tmp/nginx-bench && make -j4`（objs/nginx 存在）
 # - release 二进制：`cargo build --release -p ngx-main`
