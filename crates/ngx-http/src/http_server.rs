@@ -63,7 +63,9 @@ use crate::h2::{H2Conn, H2Event, StreamPriority, PREFACE};
 use crate::modules::{
     default_registry, FilterCtx, LogCtx, ModuleRegistry, Phase, PhaseCtx, PhaseOutcome, ProxyPlan,
 };
-use crate::parse::status_line::{parse_status_line, ParsedStatusLine};
+use crate::parse::status_line::{
+    parse_status_line, ParsedStatusLine, StatusLineFeed, StatusLineParser,
+};
 use crate::parse::{
     HeaderError, HeadersFeed, HeadersParser, HttpVersion, Method, ParseError, ParsedHeader,
     ParsedRequest, RequestError, RequestFeed, RequestLine, RequestParser, UriFlags,
@@ -484,6 +486,11 @@ struct ProxySession {
     resp_buf: Vec<u8>,
     /// 响应头解析（状态行完成后启动；对照 u->headers_in）
     hdr_parser: HeadersParser,
+    /// 状态行流式校验器（对照 ngx_http_parse_status_line 逐字节
+    /// 状态机——非法字节即时 502，无须等待完整 LF）
+    sl_parser: StatusLineParser,
+    /// 已喂入流式校验器的字节数
+    sl_fed: usize,
     status: Option<ParsedStatusLine>,
     /// 状态行消费长度（头块起点）
     status_consumed: usize,
@@ -856,6 +863,8 @@ impl ProxySession {
             req_off: 0,
             resp_buf: Vec::new(),
             hdr_parser: HeadersParser::default(),
+            sl_parser: StatusLineParser::new(),
+            sl_fed: 0,
             status: None,
             status_consumed: 0,
             headers: Vec::new(),
@@ -3010,6 +3019,8 @@ impl HttpServer {
                                 req_off: 0,
                                 resp_buf: Vec::new(),
                                 hdr_parser: HeadersParser::default(),
+                                sl_parser: StatusLineParser::new(),
+                                sl_fed: 0,
                                 status: None,
                                 status_consumed: 0,
                                 headers: Vec::new(),
@@ -3754,6 +3765,8 @@ impl HttpServer {
                 req_off: 0,
                 resp_buf: Vec::new(),
                 hdr_parser: HeadersParser::default(),
+                sl_parser: StatusLineParser::new(),
+                sl_fed: 0,
                 status: None,
                 status_consumed: 0,
                 headers: Vec::new(),
@@ -3940,6 +3953,8 @@ impl HttpServer {
             req_off: 0,
             resp_buf: Vec::new(),
             hdr_parser: HeadersParser::default(),
+            sl_parser: StatusLineParser::new(),
+            sl_fed: 0,
             status: None,
             status_consumed: 0,
             headers: Vec::new(),
@@ -4477,6 +4492,15 @@ impl HttpServer {
     fn proxy_parse(sess: &mut ProxySession, eof: bool) -> ProxyParseOutcome {
         // 1. 状态行（对照 ngx_http_parse_status_line）
         if sess.status.is_none() {
+            // 流式增量校验：新到字节逐字节过状态机——非法即时 502
+            //（无须等待完整 LF；对照 process_status_line 的逐字节语义）
+            if sess.sl_fed < sess.resp_buf.len() {
+                match sess.sl_parser.feed(&sess.resp_buf[sess.sl_fed..]) {
+                    Ok(StatusLineFeed::NeedMore) | Ok(StatusLineFeed::Line(_)) => {}
+                    Err(_) => return ProxyParseOutcome::BadGateway,
+                }
+                sess.sl_fed = sess.resp_buf.len();
+            }
             let first_lf = match sess.resp_buf.iter().position(|&b| b == b'\n') {
                 Some(p) => p,
                 None => {
@@ -8165,6 +8189,34 @@ mod tests {
         let mut r = BufReader::new(s);
         let resp = read_message(&mut r);
         assert_eq!(resp.status, 502);
+        handle.stop();
+        jh.join().unwrap();
+    }
+
+    /// 上游发出非法状态行字节且不关连接——流式校验即时 502
+    ///（对照逐字节状态机：无须等待完整 LF/EOF；旧全行解析会一直等）。
+    #[test]
+    fn proxy_early_invalid_status_line_502() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                // 非法前缀、无 LF、保持连接
+                let _ = stream.write_all(b"GARBAGE");
+                std::thread::sleep(std::time::Duration::from_secs(5));
+            }
+        });
+        let cfg = proxy_config(Some(pp("127.0.0.1", addr.port(), None)), vec![]);
+        let (jh, handle, saddr) = spawn_config(cfg);
+        let mut s = connect(saddr);
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        s.write_all(b"GET /x HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut r = BufReader::new(s);
+        let resp = read_message(&mut r);
+        assert_eq!(resp.status, 502, "非法状态行字节应即时 502");
         handle.stop();
         jh.join().unwrap();
     }

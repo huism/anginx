@@ -28,4 +28,6 @@ pub use request_line::{
     FeedResult, HttpVersion, Method, ParseError, RequestLine, RequestLineParser, UriFlags,
     MAX_HEADER_LINE,
 };
-pub use status_line::{parse_status_line, ParsedStatusLine, StatusLineError};
+pub use status_line::{
+    parse_status_line, ParsedStatusLine, StatusLineError, StatusLineFeed, StatusLineParser,
+};

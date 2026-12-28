@@ -57,7 +57,7 @@ use std::time::UNIX_EPOCH;
 
 use crate::http_date::parse_http_time;
 use crate::parse::{HttpVersion, Method};
-use crate::response::{error_page, format_http_date, server_string, HttpResponse, StreamedFile};
+use crate::response::{error_page, format_http_date, HttpResponse, StreamedFile};
 
 /// Request context for serving (assembled by the http layer from
 /// ParsedRequest + configuration).

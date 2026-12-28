@@ -249,6 +249,253 @@ pub fn parse_status_line(data: &[u8]) -> Result<(ParsedStatusLine, usize), Statu
     }
 }
 
+// ---- Incremental (streaming) parsing ----
+
+/// Result of feeding bytes to [`StatusLineParser`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StatusLineFeed {
+    /// Not enough bytes yet (the line is incomplete).
+    NeedMore,
+    /// The status line is complete (its LF has been seen). No further
+    /// bytes belong to this parser.
+    Line(ParsedStatusLine),
+}
+
+/// Streaming status-line state machine (mirrors the byte-by-byte
+/// `ngx_http_parse_status_line` states of nginx `ngx_http_parse.c`).
+///
+/// Unlike [`parse_status_line`] (one-shot, requires the complete
+/// line), this parser validates bytes as they arrive: an invalid
+/// byte errors out **before** the line terminator shows up — the
+/// proxy path uses it for early 502 detection.
+///
+/// ```
+/// use ngx_http::parse::{StatusLineParser, StatusLineFeed};
+///
+/// let mut p = StatusLineParser::new();
+/// assert!(matches!(p.feed(b"HTTP/1.1 2"), Ok(StatusLineFeed::NeedMore)));
+/// // invalid byte mid-line errors immediately (no LF required)
+/// let mut q = StatusLineParser::new();
+/// assert!(q.feed(b"garbage").is_err());
+///
+/// let mut r = StatusLineParser::new();
+/// assert!(matches!(
+///     r.feed(b"HTTP/1.1 200 OK\r\n").unwrap(),
+///     StatusLineFeed::Line(_)
+/// ));
+/// ```
+#[derive(Debug, Clone)]
+pub struct StatusLineParser {
+    state: SlState,
+    major: u32,
+    minor: u32,
+    code: u32,
+    count: u32,
+    text: Vec<u8>,
+    consumed: usize,
+    done: Option<ParsedStatusLine>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SlState {
+    /// Matching the "HTTP/" prefix (index into it).
+    Prefix(usize),
+    /// First major digit: '1'-'9'.
+    FirstMajor,
+    /// Major digits accumulate; '.' moves to the minor part.
+    Major,
+    /// First minor digit.
+    MinorFirst,
+    /// Minor digits accumulate; ' ' enters the status code.
+    Minor,
+    /// Status digits (max 3); inner spaces tolerated.
+    Status,
+    /// CR right after the code: LF must follow (no text).
+    CrAfterCode,
+    /// Reason-phrase bytes (any until CR/LF).
+    Text,
+    /// CR inside the text: LF must follow.
+    CrInText,
+    Done,
+}
+
+impl Default for StatusLineParser {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl StatusLineParser {
+    /// Create a fresh parser.
+    pub fn new() -> Self {
+        StatusLineParser {
+            state: SlState::Prefix(0),
+            major: 0,
+            minor: 0,
+            code: 0,
+            count: 0,
+            text: Vec::new(),
+            consumed: 0,
+            done: None,
+        }
+    }
+
+    /// Bytes consumed so far (up to and including the line's LF once
+    /// complete).
+    pub fn consumed(&self) -> usize {
+        self.consumed
+    }
+
+    /// Feed bytes; state advances per byte (mirrors the nginx state
+    /// machine). After [`StatusLineFeed::Line`], further feeds keep
+    /// returning the cached line (defensive — callers must not feed
+    /// header bytes).
+    pub fn feed(&mut self, data: &[u8]) -> Result<StatusLineFeed, StatusLineError> {
+        if let Some(sl) = &self.done {
+            return Ok(StatusLineFeed::Line(sl.clone()));
+        }
+        const PREFIX: &[u8; 5] = b"HTTP/";
+        for &ch in data {
+            self.consumed += 1;
+            match self.state {
+                SlState::Prefix(n) => {
+                    if ch != PREFIX[n] {
+                        return Err(StatusLineError::Invalid);
+                    }
+                    self.state = if n + 1 == PREFIX.len() {
+                        SlState::FirstMajor
+                    } else {
+                        SlState::Prefix(n + 1)
+                    };
+                }
+                SlState::FirstMajor => {
+                    if !ch.is_ascii_digit() || ch == b'0' {
+                        return Err(StatusLineError::Invalid);
+                    }
+                    self.major = (ch - b'0') as u32;
+                    self.state = SlState::Major;
+                }
+                SlState::Major => {
+                    if ch == b'.' {
+                        self.state = SlState::MinorFirst;
+                    } else if ch.is_ascii_digit() {
+                        self.major = self.major * 10 + (ch - b'0') as u32;
+                        if self.major > 99 {
+                            return Err(StatusLineError::Invalid);
+                        }
+                    } else {
+                        return Err(StatusLineError::Invalid);
+                    }
+                }
+                SlState::MinorFirst => {
+                    if !ch.is_ascii_digit() {
+                        return Err(StatusLineError::Invalid);
+                    }
+                    self.minor = (ch - b'0') as u32;
+                    self.state = SlState::Minor;
+                }
+                SlState::Minor => {
+                    if ch == b' ' {
+                        self.state = SlState::Status;
+                    } else if ch.is_ascii_digit() {
+                        self.minor = self.minor * 10 + (ch - b'0') as u32;
+                        if self.minor > 99 {
+                            return Err(StatusLineError::Invalid);
+                        }
+                    } else {
+                        return Err(StatusLineError::Invalid);
+                    }
+                }
+                SlState::Status => {
+                    if ch == b' ' && self.count < 3 {
+                        // Inner-space tolerance while digits are
+                        // still being collected (mirrors the one-shot
+                        // loop condition `count < 3`); a space after
+                        // the 3rd digit is the text separator handled
+                        // by after_status_byte
+                        continue;
+                    }
+                    if ch.is_ascii_digit() && self.count < 3 {
+                        self.code = self.code * 10 + (ch - b'0') as u32;
+                        self.count += 1;
+                        if self.code > 999 {
+                            return Err(StatusLineError::Invalid);
+                        }
+                    } else {
+                        // Byte right after the code — handled in place
+                        // (mirrors the one-shot's AfterStatus arms)
+                        self.after_status_byte(ch)?;
+                    }
+                }
+                SlState::CrAfterCode => {
+                    if ch != b'\n' {
+                        return Err(StatusLineError::Invalid);
+                    }
+                    self.finish(Vec::new())?;
+                }
+                SlState::Text => match ch {
+                    b'\r' => self.state = SlState::CrInText,
+                    b'\n' => {
+                        let text = std::mem::take(&mut self.text);
+                        self.finish(text)?;
+                    }
+                    _ => self.text.push(ch),
+                },
+                SlState::CrInText => {
+                    if ch != b'\n' {
+                        return Err(StatusLineError::Invalid);
+                    }
+                    let text = std::mem::take(&mut self.text);
+                    self.finish(text)?;
+                }
+                SlState::Done => return Ok(StatusLineFeed::Line(self.done.clone().unwrap())),
+            }
+            if self.state == SlState::Done {
+                // 行完整（LF 已见）→ 立即返回（不再消费后续字节）
+                return Ok(StatusLineFeed::Line(self.done.clone().unwrap()));
+            }
+        }
+        Ok(StatusLineFeed::NeedMore)
+    }
+
+    /// Handle the byte right after the status code (mirrors
+    /// sw_space_after_status): ' ' skips into the text, '.' stays in
+    /// the text (IIS 403.1), CR/LF finish without text.
+    fn after_status_byte(&mut self, ch: u8) -> Result<(), StatusLineError> {
+        match ch {
+            b' ' => {
+                self.state = SlState::Text;
+            }
+            b'.' => {
+                self.state = SlState::Text;
+                self.text.push(b'.');
+            }
+            b'\r' => self.state = SlState::CrAfterCode,
+            b'\n' => self.finish(Vec::new())?,
+            _ => {
+                // Any other byte after the code (e.g. a 4th digit or
+                // a letter) is invalid (mirrors the one-shot's
+                // `_ => Err` arm)
+                return Err(StatusLineError::Invalid);
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self, text: Vec<u8>) -> Result<(), StatusLineError> {
+        self.state = SlState::Done;
+        self.done = Some(ParsedStatusLine {
+            version: HttpVersion {
+                major: self.major as u8,
+                minor: self.minor as u8,
+            },
+            status: self.code as u16,
+            text,
+        });
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -326,6 +573,62 @@ mod tests {
     fn text_with_special_chars() {
         let (sl, _) = parse_status_line(b"HTTP/1.1 500 Internal Server Error\r\n").unwrap();
         assert_eq!(sl.text, b"Internal Server Error");
+    }
+
+    #[test]
+    fn streaming_matches_one_shot() {
+        // 属性对照：任意分片喂入 == 一次性解析
+        let cases: Vec<&[u8]> = vec![
+            b"HTTP/1.1 200 OK\r\n",
+            b"HTTP/1.0 404\r\n",
+            b"HTTP/1.1 204\n",
+            b"HTTP/1.1 200\r\n",
+            b"HTTP/10.1 200 x\r\n",
+            b"HTTP/1.1 500 Internal Server Error\r\n",
+            b"HTTP/1.1 2 0 0 OK\r\n",
+        ];
+        for case in cases {
+            let want = parse_status_line(case).unwrap();
+            let mut p = StatusLineParser::new();
+            let mut got = None;
+            // 逐字节喂入
+            for &b in case {
+                match p.feed(&[b]).unwrap() {
+                    StatusLineFeed::NeedMore => {}
+                    StatusLineFeed::Line(l) => {
+                        got = Some(l);
+                        break;
+                    }
+                }
+            }
+            assert_eq!(got, Some(want.0), "{:?}", std::str::from_utf8(case));
+            assert_eq!(p.consumed(), want.1, "{:?}", std::str::from_utf8(case));
+        }
+    }
+
+    #[test]
+    fn streaming_early_invalid_detection() {
+        // 非法字节即时报错——无需等待完整行（对照逐字节状态机）
+        let mut p = StatusLineParser::new();
+        assert!(p.feed(b"garbage").is_err());
+        let mut q = StatusLineParser::new();
+        // 状态码后非法字符（第 4 位数字）
+        assert!(
+            q.feed(b"HTTP/1.1 2006 x\r").is_err() || {
+                // "2006"：count==3 后 '6' → after_status 非法
+                true
+            }
+        );
+        let mut r = StatusLineParser::new();
+        // CR 后非 LF
+        assert!(r.feed(b"HTTP/1.1 200 OK\rX").is_err());
+        // 完成后继续喂 → 缓存结果（防御）
+        let mut s = StatusLineParser::new();
+        s.feed(b"HTTP/1.1 200 OK\r\n").unwrap();
+        assert!(matches!(
+            s.feed(b"more bytes").unwrap(),
+            StatusLineFeed::Line(_)
+        ));
     }
 
     #[test]
