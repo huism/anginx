@@ -11,7 +11,14 @@
 //!   精确/通配/正则与 radix tree 留 M4+
 //! - `server_name`：精确匹配优先，否则第一个 server 为默认（nginx 的
 //!   通配/正则/完整优先级树留后续）
-//! - 未知指令：warn 并忽略（对照 nginx 报错；M3 宽松以支持增量开发）
+//! - 未知指令：**配置期报错**（对照 nginx EMERG "unknown directive"；
+//!   指令经模块注册表分派——模块增删后其指令即未知，见 modules/）
+//!
+//! # 模块注册表分派（对照 ngx_conf_file + ngx_command_t 注册表）
+//!
+//! http/server/location 三层的指令循环均经 [`ModuleRegistry::find_command`]
+//! 分派到属主模块的 `apply_command`；结构块（server/location）由 core
+//! 模块递归解析。自定义注册表入口：[`parse_http_with`]。
 
 use std::fmt;
 use std::net::SocketAddr;
@@ -19,6 +26,10 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use ngx_conf::Directive;
+
+use crate::modules::{
+    default_registry, CmdContext, HttpScope, LocationScope, ModuleRegistry, ScopeMut, ServerScope,
+};
 
 /// 对照 nginx 编译期默认（prefix/html、index.html、default_type）。
 pub const DEFAULT_ROOT: &str = "html";
@@ -45,6 +56,10 @@ pub struct HttpConfig {
     /// upstream 组列表（对照 ngx_http_upstream_module；proxy_pass
     /// host 命中组名时轮询选择目标）
     pub upstreams: Vec<UpstreamConfig>,
+    /// 自定义模块扩展槽（键值对；http 级。对照 nginx `void*` conf 槽
+    /// 的过渡替代——内置模块用类型化字段，自定义模块经此传递配置；
+    /// 偏差记录于 docs/modules.md）
+    pub module_kv: Vec<(String, String)>,
 }
 
 /// gzip 指令的层级部分覆盖（None = 继承上级；对照 ngx_conf_merge
@@ -465,6 +480,9 @@ pub enum ConfigError {
     UpstreamNoBlock,
     UpstreamInvalid(String),
     TimeInvalid(String),
+    /// 未知指令（对照 nginx EMERG "unknown directive \"%V\", in %V"——
+    /// 模块增删后其指令即成为未知指令：注册表分派的直接后果）
+    UnknownDirective(String),
 }
 
 impl fmt::Display for ConfigError {
@@ -488,6 +506,7 @@ impl fmt::Display for ConfigError {
             ConfigError::UpstreamNoBlock => write!(f, "upstream directive requires a block"),
             ConfigError::UpstreamInvalid(s) => write!(f, "invalid upstream: {}", s),
             ConfigError::TimeInvalid(s) => write!(f, "invalid time value: {}", s),
+            ConfigError::UnknownDirective(s) => write!(f, "unknown directive {}", s),
         }
     }
 }
@@ -495,46 +514,40 @@ impl fmt::Display for ConfigError {
 impl std::error::Error for ConfigError {}
 
 /// 解析 http 块内容（调用方负责从顶层树找到 `http` 指令并传入其块）。
+/// 使用默认模块注册表（组装入口——对照 ngx_modules[]）。
 pub fn parse_http(block: &[Directive]) -> Result<HttpConfig, ConfigError> {
+    parse_http_with(block, &default_registry())
+}
+
+/// 解析 http 块（自定义注册表：**模块组装**——增删模块即改变可用
+/// 指令与阶段行为；对照 nginx 构建期 auto/modules 选择）。
+pub fn parse_http_with(
+    block: &[Directive],
+    reg: &ModuleRegistry,
+) -> Result<HttpConfig, ConfigError> {
     let mut servers = Vec::new();
     let mut access_log = None;
     let mut error_pages = Vec::new();
     let mut client_max_body_size = DEFAULT_CLIENT_MAX_BODY_SIZE;
     let mut gzip_over = GzipOverride::default();
     let mut upstreams = Vec::new();
+    let mut module_kv = Vec::new();
+    // 指令注册表分派（对照 ngx_conf_file 按 ngx_command_t 注册表分派；
+    // 未知指令 → 报错，对照 nginx EMERG "unknown directive"）
     for d in block {
-        match d.name.as_str() {
-            "server" => {
-                let dirs = d.block.as_ref().ok_or(ConfigError::ServerNoBlock)?;
-                servers.push(parse_server(dirs)?);
-            }
-            // 对照 ngx_http_log_module 的 access_log 指令
-            "access_log" => {
-                access_log = parse_access_log(d)?;
-            }
-            // 对照 ngx_http_core_module 的 error_page 指令（多条累积）
-            "error_page" => {
-                error_pages.push(parse_error_page(d)?);
-            }
-            // 对照 ngx_http_core_module 的 client_max_body_size
-            "client_max_body_size" => {
-                client_max_body_size = parse_size(d, "client_max_body_size")?;
-            }
-            // 对照 ngx_http_gzip_module 指令组
-            "gzip" | "gzip_types" | "gzip_min_length" | "gzip_comp_level" => {
-                apply_gzip_directive(d, &mut gzip_over)?;
-            }
-            // 对照 ngx_http_upstream_module 的 upstream 块
-            "upstream" => {
-                let name = first_arg(d, "upstream")?;
-                let block = d.block.as_ref().ok_or(ConfigError::UpstreamNoBlock)?;
-                upstreams.push(parse_upstream(&name, block)?);
-            }
-            _ => {
-                // M3：warn 并忽略（对照 nginx 未知指令报错）
-                ngx_core::ngx_warn!("http: ignoring unknown directive '{}'", d.name);
-            }
-        }
+        let m = reg
+            .find_command(&d.name, CmdContext::Http)
+            .ok_or_else(|| unknown_directive(d))?;
+        let mut scope = ScopeMut::http(HttpScope {
+            servers: &mut servers,
+            access_log: &mut access_log,
+            error_pages: &mut error_pages,
+            client_max_body_size: &mut client_max_body_size,
+            gzip_over: &mut gzip_over,
+            upstreams: &mut upstreams,
+            module_kv: &mut module_kv,
+        });
+        m.apply_command(d, &mut scope, reg)?;
     }
     if servers.is_empty() {
         return Err(ConfigError::NoServer);
@@ -549,11 +562,21 @@ pub fn parse_http(block: &[Directive]) -> Result<HttpConfig, ConfigError> {
         client_max_body_size,
         gzip,
         upstreams,
+        module_kv,
     })
 }
 
+/// 未知指令报错（对照 nginx EMERG `unknown directive "%V"` 格式子集：
+/// 指令名 + 行号；文件路径由上层报错上下文携带）。
+fn unknown_directive(d: &Directive) -> ConfigError {
+    ConfigError::UnknownDirective(format!("\"{}\" (line {})", d.name, d.line))
+}
+
 /// gzip 指令组解析（对照 ngx_http_gzip_module 的指令集）。
-fn apply_gzip_directive(d: &Directive, over: &mut GzipOverride) -> Result<(), ConfigError> {
+pub(crate) fn apply_gzip_directive(
+    d: &Directive,
+    over: &mut GzipOverride,
+) -> Result<(), ConfigError> {
     match d.name.as_str() {
         "gzip" => over.enabled = Some(parse_bool_flag(d, "gzip")?),
         "gzip_types" => {
@@ -582,7 +605,7 @@ fn apply_gzip_directive(d: &Directive, over: &mut GzipOverride) -> Result<(), Co
 
 /// size 指令解析（对照 ngx_parse_size 子集）：十进制字节数 +
 /// 可选 `k`/`K`/`m`/`M` 后缀（1024 进制）。
-fn parse_size(d: &Directive, what: &str) -> Result<u64, ConfigError> {
+pub(crate) fn parse_size(d: &Directive, what: &str) -> Result<u64, ConfigError> {
     let s = first_arg(d, what)?;
     let (digits, mult) = match s.bytes().last() {
         Some(b'k') | Some(b'K') => (&s[..s.len() - 1], 1024u64),
@@ -600,7 +623,7 @@ fn parse_size(d: &Directive, what: &str) -> Result<u64, ConfigError> {
 /// - 前导数字参数 = 状态码列表
 /// - `=CODE` / `=` → overwrite（`=` 单独 = 200）
 /// - 末位参数 = target（`/uri`、`@name`、`http(s)://...`）
-fn parse_error_page(d: &Directive) -> Result<ErrorPageConfig, ConfigError> {
+pub(crate) fn parse_error_page(d: &Directive) -> Result<ErrorPageConfig, ConfigError> {
     let mut codes: Vec<u16> = Vec::new();
     let mut overwrite: Option<u16> = None;
     let mut target: Option<String> = None;
@@ -645,7 +668,7 @@ fn parse_error_page(d: &Directive) -> Result<ErrorPageConfig, ConfigError> {
 /// - `access_log path;` → combined（缺省格式）
 /// - `access_log path combined;` → Combined（M4 仅此一格式；
 ///   未知格式名 warn 并回退 combined）
-fn parse_access_log(d: &Directive) -> Result<Option<AccessLogConfig>, ConfigError> {
+pub(crate) fn parse_access_log(d: &Directive) -> Result<Option<AccessLogConfig>, ConfigError> {
     let first = d.args.first().map(String::as_str);
     match first {
         None => Err(ConfigError::AccessLogNoPath),
@@ -707,7 +730,7 @@ fn split_hostport(hostport: &str, ctx: &str) -> Result<(String, u16), ConfigErro
 
 /// proxy_pass 解析（对照 ngx_http_proxy_module 的 URL 子集）：
 /// `http://host[:port][/uri]`；IPv6 支持 `http://[::1]:8080/x`。
-fn parse_proxy_pass(d: &Directive) -> Result<ProxyPassConfig, ConfigError> {
+pub(crate) fn parse_proxy_pass(d: &Directive) -> Result<ProxyPassConfig, ConfigError> {
     let s = first_arg(d, "proxy_pass")?;
     let rest = if let Some(r) = s.strip_prefix("http://") {
         r
@@ -739,7 +762,10 @@ fn parse_proxy_pass(d: &Directive) -> Result<ProxyPassConfig, ConfigError> {
 /// M5.2 偏差记录：max_fails/fail_timeout/backups 等容错参数解析
 /// 但不生效（无失败摘除机制）；weight 存储但调度为简单轮询
 /// （加权轮询留后续）。
-fn parse_upstream(name: &str, block: &[Directive]) -> Result<UpstreamConfig, ConfigError> {
+pub(crate) fn parse_upstream(
+    name: &str,
+    block: &[Directive],
+) -> Result<UpstreamConfig, ConfigError> {
     let mut servers = Vec::new();
     let mut ka = 0usize;
     for d in block {
@@ -789,7 +815,7 @@ fn parse_upstream(name: &str, block: &[Directive]) -> Result<UpstreamConfig, Con
 /// 时间值解析（对照 ngx_parse_time 子集）：`Ns`/`Nm`/`Nh`/`Nms`/
 /// 裸数字（秒）。0 值合法（对照 nginx 0 = 禁用——M5.x 语义：0 即
 /// 立即超时，禁用语义留后续）。
-fn parse_time_value(s: &str, what: &str) -> Result<Duration, ConfigError> {
+pub(crate) fn parse_time_value(s: &str, what: &str) -> Result<Duration, ConfigError> {
     let (num, mult): (&str, Duration) = if let Some(v) = s.strip_suffix("ms") {
         (v, Duration::from_millis(1))
     } else if let Some(v) = s.strip_suffix('s') {
@@ -809,7 +835,10 @@ fn parse_time_value(s: &str, what: &str) -> Result<Duration, ConfigError> {
 }
 
 /// proxy 超时指令分派（对照 proxy_connect_timeout/read/send）。
-fn apply_proxy_timeout(d: &Directive, over: &mut ProxyTimeoutOverride) -> Result<(), ConfigError> {
+pub(crate) fn apply_proxy_timeout(
+    d: &Directive,
+    over: &mut ProxyTimeoutOverride,
+) -> Result<(), ConfigError> {
     let what = d.name.as_str();
     let v = parse_time_value(&first_arg(d, what)?, what)?;
     match what {
@@ -821,7 +850,12 @@ fn apply_proxy_timeout(d: &Directive, over: &mut ProxyTimeoutOverride) -> Result
     Ok(())
 }
 
-fn parse_server(block: &[Directive]) -> Result<ServerConfig, ConfigError> {
+/// 解析 server 块（指令注册表分派——对照 parse_server 的 ngx_conf
+/// 块处理；core 模块的 "server" 指令递归调用本函数）。
+pub(crate) fn parse_server_with(
+    block: &[Directive],
+    reg: &ModuleRegistry,
+) -> Result<ServerConfig, ConfigError> {
     let mut listen: Option<(SocketAddr, bool)> = None;
     let mut ssl_certificate: Option<PathBuf> = None;
     let mut ssl_certificate_key: Option<PathBuf> = None;
@@ -838,64 +872,26 @@ fn parse_server(block: &[Directive]) -> Result<ServerConfig, ConfigError> {
     let mut proxy_timeout_over = ProxyTimeoutOverride::default();
 
     for d in block {
-        match d.name.as_str() {
-            "listen" => {
-                listen = Some(parse_listen(d)?);
-            }
-            // 对照 ngx_http_ssl_module 证书指令
-            "ssl_certificate" => {
-                ssl_certificate = Some(PathBuf::from(first_arg(d, "ssl_certificate")?));
-            }
-            "ssl_certificate_key" => {
-                ssl_certificate_key = Some(PathBuf::from(first_arg(d, "ssl_certificate_key")?));
-            }
-            "server_name" => {
-                server_name = d.args.clone();
-            }
-            "root" => {
-                root = Some(PathBuf::from(first_arg(d, "root")?));
-            }
-            "index" => {
-                if d.args.is_empty() {
-                    return Err(ConfigError::LocationNoBlockArg("index".into()));
-                }
-                index = Some(d.args.clone());
-            }
-            // 对照 ngx_http_core_module etag / ngx_http_autoindex_module
-            "etag" => {
-                etag = parse_bool_flag(d, "etag")?;
-            }
-            "autoindex" => {
-                autoindex = parse_bool_flag(d, "autoindex")?;
-            }
-            "error_page" => {
-                // 多条累积（对照 nginx error_pages 数组 append）
-                error_pages
-                    .get_or_insert_with(Vec::new)
-                    .push(parse_error_page(d)?);
-            }
-            "client_max_body_size" => {
-                client_max_body_size = Some(parse_size(d, "client_max_body_size")?);
-            }
-            // 对照 ngx_http_gzip_module 指令组
-            "gzip" | "gzip_types" | "gzip_min_length" | "gzip_comp_level" => {
-                apply_gzip_directive(d, &mut gzip_over)?;
-            }
-            // 对照 ngx_http_proxy_module 的 proxy_pass（server 级）
-            "proxy_pass" => {
-                proxy_pass = Some(parse_proxy_pass(d)?);
-            }
-            // 对照 proxy_*_timeout 指令组（server 级）
-            "proxy_connect_timeout" | "proxy_read_timeout" | "proxy_send_timeout" => {
-                apply_proxy_timeout(d, &mut proxy_timeout_over)?;
-            }
-            "location" => {
-                locations.push(parse_location(d)?);
-            }
-            _ => {
-                ngx_core::ngx_warn!("server: ignoring unknown directive '{}'", d.name);
-            }
-        }
+        let m = reg
+            .find_command(&d.name, CmdContext::Server)
+            .ok_or_else(|| unknown_directive(d))?;
+        let mut scope = ScopeMut::server(ServerScope {
+            listen: &mut listen,
+            ssl_certificate: &mut ssl_certificate,
+            ssl_certificate_key: &mut ssl_certificate_key,
+            server_name: &mut server_name,
+            root: &mut root,
+            index: &mut index,
+            etag: &mut etag,
+            autoindex: &mut autoindex,
+            error_pages: &mut error_pages,
+            client_max_body_size: &mut client_max_body_size,
+            gzip_over: &mut gzip_over,
+            proxy_pass: &mut proxy_pass,
+            proxy_timeout: &mut proxy_timeout_over,
+            locations: &mut locations,
+        });
+        m.apply_command(d, &mut scope, reg)?;
     }
 
     let (listen, ssl) = listen.ok_or(ConfigError::ListenMissing)?;
@@ -919,7 +915,7 @@ fn parse_server(block: &[Directive]) -> Result<ServerConfig, ConfigError> {
 }
 
 /// on/off 布尔指令解析（对照 ngx_conf_parse 的 on/off flag）。
-fn parse_bool_flag(d: &Directive, what: &str) -> Result<bool, ConfigError> {
+pub(crate) fn parse_bool_flag(d: &Directive, what: &str) -> Result<bool, ConfigError> {
     match d.args.first().map(String::as_str) {
         Some("on") => Ok(true),
         Some("off") => Ok(false),
@@ -931,7 +927,7 @@ fn parse_bool_flag(d: &Directive, what: &str) -> Result<bool, ConfigError> {
 /// - `8080` → 0.0.0.0:8080（对照 nginx 缺省地址行为）
 /// - `127.0.0.1:8080` / `[::1]:8080` → 显式地址
 /// - `... ssl` 参数 → TLS 标志（对照 listen ssl 参数）
-fn parse_listen(d: &Directive) -> Result<(SocketAddr, bool), ConfigError> {
+pub(crate) fn parse_listen(d: &Directive) -> Result<(SocketAddr, bool), ConfigError> {
     let s = first_arg(d, "listen")?;
     let ssl = d.args[1..].iter().any(|a| a == "ssl");
     // 纯端口
@@ -945,7 +941,12 @@ fn parse_listen(d: &Directive) -> Result<(SocketAddr, bool), ConfigError> {
     ))
 }
 
-fn parse_location(d: &Directive) -> Result<LocationConfig, ConfigError> {
+/// 解析 location 指令（修饰符解析为结构逻辑；块内指令经注册表分派
+/// ——对照 parse_location 的 ngx_conf 块处理）。
+pub(crate) fn parse_location_with(
+    d: &Directive,
+    reg: &ModuleRegistry,
+) -> Result<LocationConfig, ConfigError> {
     // 修饰符解析（对照 ngx_http_core_location 逐分支）：
     // - 双参形式（`location = /x`）：首参必须为有效修饰符，否则
     //   EMERG "invalid location modifier"
@@ -1001,48 +1002,28 @@ fn parse_location(d: &Directive) -> Result<LocationConfig, ConfigError> {
     let mut proxy_pass: Option<ProxyPassConfig> = None;
     let mut proxy_timeout_over = ProxyTimeoutOverride::default();
     if let Some(block) = &d.block {
+        // 指令注册表分派（对照 ngx_command_t LOC_CONF 集合）
         for inner in block {
-            match inner.name.as_str() {
-                "root" => root = Some(PathBuf::from(first_arg(inner, "root")?)),
-                "index" => {
-                    if !inner.args.is_empty() {
-                        index = Some(inner.args.clone());
-                    }
-                }
-                "etag" => etag = Some(parse_bool_flag(inner, "etag")?),
-                "autoindex" => autoindex = Some(parse_bool_flag(inner, "autoindex")?),
-                "error_page" => {
-                    error_pages
-                        .get_or_insert_with(Vec::new)
-                        .push(parse_error_page(inner)?);
-                }
-                "client_max_body_size" => {
-                    client_max_body_size = Some(parse_size(inner, "client_max_body_size")?);
-                }
-                // 对照 NGX_HTTP_LOC_CONF：alias 仅 location 级
-                "alias" => alias = Some(PathBuf::from(first_arg(inner, "alias")?)),
-                // 对照 ngx_http_core_module 的 try_files（配置期校验
-                // 参数形式，对照 ngx_http_core_try_files 的解析报错）
-                "try_files" => {
-                    try_files = Some(parse_try_files(inner)?);
-                }
-                // 对照 ngx_http_gzip_module 指令组
-                "gzip" | "gzip_types" | "gzip_min_length" | "gzip_comp_level" => {
-                    apply_gzip_directive(inner, &mut gzip_over)?;
-                }
-                // 对照 ngx_http_proxy_module 的 proxy_pass（location 级，
-                // 覆盖 server 级）
-                "proxy_pass" => {
-                    proxy_pass = Some(parse_proxy_pass(inner)?);
-                }
-                // 对照 proxy_*_timeout 指令组（location 级）
-                "proxy_connect_timeout" | "proxy_read_timeout" | "proxy_send_timeout" => {
-                    apply_proxy_timeout(inner, &mut proxy_timeout_over)?;
-                }
-                _ => {
-                    ngx_core::ngx_warn!("location: ignoring unknown directive '{}'", inner.name);
-                }
-            }
+            let m = reg
+                .find_command(&inner.name, CmdContext::Location)
+                .ok_or_else(|| unknown_directive(inner))?;
+            let mut scope = ScopeMut::location(LocationScope {
+                kind,
+                prefix: prefix.clone(),
+                regex: compiled.clone(),
+                root: &mut root,
+                index: &mut index,
+                etag: &mut etag,
+                autoindex: &mut autoindex,
+                error_pages: &mut error_pages,
+                client_max_body_size: &mut client_max_body_size,
+                alias: &mut alias,
+                try_files: &mut try_files,
+                gzip_over: &mut gzip_over,
+                proxy_pass: &mut proxy_pass,
+                proxy_timeout: &mut proxy_timeout_over,
+            });
+            m.apply_command(inner, &mut scope, reg)?;
         }
     }
     // nginx 对照校验（ngx_http_proxy_module.c 4427-4446）：正则
@@ -1085,7 +1066,7 @@ fn parse_location(d: &Directive) -> Result<LocationConfig, ConfigError> {
 
 /// try_files 参数校验（对照 ngx_http_core_module try_files 的配置期
 /// 报错）：M4 支持 `$uri`、`$uri/`、`=CODE`、`/uri`；其余形式拒绝。
-fn parse_try_files(d: &Directive) -> Result<Vec<String>, ConfigError> {
+pub(crate) fn parse_try_files(d: &Directive) -> Result<Vec<String>, ConfigError> {
     if d.args.is_empty() {
         return Err(ConfigError::TryFilesInvalid("no arguments".into()));
     }
@@ -1106,7 +1087,7 @@ fn parse_try_files(d: &Directive) -> Result<Vec<String>, ConfigError> {
     Ok(d.args.clone())
 }
 
-fn first_arg(d: &Directive, what: &str) -> Result<String, ConfigError> {
+pub(crate) fn first_arg(d: &Directive, what: &str) -> Result<String, ConfigError> {
     d.args
         .first()
         .cloned()
@@ -1603,8 +1584,10 @@ mod tests {
         assert_eq!(parse_http(&block), Err(ConfigError::AccessLogNoPath));
     }
 
+    /// 未知指令 → 配置期报错（对照 nginx EMERG "unknown directive"——
+    /// 旧 M3 行为为 warn 忽略；模块注册表分派后指令归属即白名单）
     #[test]
-    fn unknown_directives_ignored_with_warn() {
+    fn unknown_directive_error() {
         let block = http_block(
             r#"
             gzip on;
@@ -1614,8 +1597,61 @@ mod tests {
             }
         "#,
         );
-        let cfg = parse_http(&block).unwrap();
-        assert_eq!(cfg.servers.len(), 1);
+        let err = parse_http(&block).unwrap_err();
+        assert!(matches!(err, ConfigError::UnknownDirective(_)), "{:?}", err);
+        assert!(err.to_string().contains("unknown directive"));
+        assert!(err.to_string().contains("some_future_directive"));
+    }
+
+    /// 模块增删语义（注册表分派的直接后果）：
+    /// - 移除 proxy 模块 → proxy_pass/upstream 成为未知指令
+    /// - 移除 gzip 模块 → gzip 指令族未知
+    /// - 默认注册表 → 全指令可用（keepalive_timeout 等 core 指令）
+    #[test]
+    fn module_removal_makes_directives_unknown() {
+        use crate::modules::ModuleRegistry;
+
+        let full = "server { listen 80; location /api { proxy_pass http://b:9000; } } gzip on;";
+        assert!(parse_http(&http_block(full)).is_ok());
+
+        // 无 proxy 模块的注册表
+        let no_proxy: Vec<std::sync::Arc<dyn crate::modules::HttpModule>> =
+            crate::modules::default_modules()
+                .into_iter()
+                .filter(|m| m.name() != "proxy")
+                .collect();
+        let reg = ModuleRegistry::new(no_proxy);
+        let err = parse_http_with(&http_block(full), &reg).unwrap_err();
+        assert!(
+            matches!(err, ConfigError::UnknownDirective(_))
+                && err.to_string().contains("proxy_pass"),
+            "{:?}",
+            err
+        );
+
+        // 无 gzip 模块
+        let no_gzip: Vec<_> = crate::modules::default_modules()
+            .into_iter()
+            .filter(|m| m.name() != "gzip")
+            .collect();
+        let reg2 = ModuleRegistry::new(no_gzip);
+        let block2 = http_block("gzip on;\nserver { listen 80; }");
+        let err2 = parse_http_with(&block2, &reg2).unwrap_err();
+        assert!(
+            matches!(err2, ConfigError::UnknownDirective(_)) && err2.to_string().contains("gzip"),
+            "{:?}",
+            err2
+        );
+    }
+
+    /// keepalive_timeout：注册指令语法校验通过、值不强制（留后续）；
+    /// 非法时间值仍报错（对照 ngx_conf_set_msec_slot）
+    #[test]
+    fn keepalive_timeout_registered() {
+        let block = http_block("keepalive_timeout 65;\nserver { listen 80; }");
+        assert!(parse_http(&block).is_ok());
+        let bad = http_block("keepalive_timeout abc;\nserver { listen 80; }");
+        assert!(parse_http(&bad).is_err());
     }
 
     #[test]

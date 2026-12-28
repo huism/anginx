@@ -25,7 +25,7 @@ use std::io;
 use std::mem;
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::os::unix::io::RawFd;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -46,6 +46,9 @@ use ngx_event::timer::{one_shot, timespec};
 use crate::chunked::{decode_chunked, ChunkedError};
 use crate::config::{ErrorPageConfig, HttpConfig, ProxyPassConfig, ProxyTimeouts, ServerConfig};
 use crate::h2::{H2Conn, H2Event, PREFACE};
+use crate::modules::{
+    default_registry, FilterCtx, LogCtx, ModuleRegistry, Phase, PhaseCtx, PhaseOutcome, ProxyPlan,
+};
 use crate::parse::status_line::{parse_status_line, ParsedStatusLine};
 use crate::parse::{
     HeaderError, HeadersFeed, HeadersParser, HttpVersion, Method, ParseError, ParsedHeader,
@@ -54,7 +57,7 @@ use crate::parse::{
 use crate::proxy::{self, BodyFraming};
 use crate::response::{error_page, HttpResponse};
 use crate::static_mod;
-use crate::uri::{normalize, NormalizeError};
+use crate::uri::normalize;
 
 /// 读缓冲容量（对照 nginx `client_header_buffer_size`/大缓冲升级机制的
 /// 单缓冲简化：8192 与 large_client_header_buffers 缺省一致）。
@@ -334,6 +337,11 @@ struct HttpConn {
     pending_request: Option<ParsedRequest>,
     /// body 剩余字节数（0 = 无 body 阶段或已完成）
     body_left: u64,
+    /// 模块阶段决议产物（对照 ngx_http_request_t 承载 content handler
+    /// 决策结果）：请求头完成期由阶段引擎产出（PREACCESS → CONTENT），
+    /// body 读尽时消费——proxy 计划或内容响应（二选一）
+    pending_plan: Option<ProxyPlan>,
+    pending_resp: Option<HttpResponse>,
     /// proxy：body 存储转发标志（M5.1 缓冲转发；static 仍为丢弃）
     proxy_body_store: bool,
     /// proxy：已收 body 字节（存储转发；对照 u->request_bufs 来源；
@@ -379,6 +387,8 @@ impl HttpConn {
             log_line: None,
             pending_request: None,
             body_left: 0,
+            pending_plan: None,
+            pending_resp: None,
             proxy_body_store: false,
             body_buf: Vec::new(),
             chunked_body: false,
@@ -446,6 +456,9 @@ pub struct HttpServer {
     /// 心跳 timespec：**必须堆上**（生命周期纪律，见 echo.rs）。
     heartbeat_ts: Box<Timespec>,
     config: Arc<HttpConfig>,
+    /// 模块注册表（组装入口——对照 ngx_modules[]：决定指令可用性
+    /// 与阶段行为；增删模块即增删功能）
+    registry: ModuleRegistry,
     stop: Arc<AtomicBool>,
     running: bool,
     accept_cookie: Cookie,
@@ -497,7 +510,7 @@ impl HttpServer {
 
     pub fn bind_with(config: Arc<HttpConfig>, server: &ServerConfig) -> io::Result<Self> {
         let listener = Listener::bind(server.listen)?;
-        Self::with_listener_for(config, listener, server)
+        Self::with_listener_for(config, listener, server, default_registry())
     }
 
     /// 以预绑定 listener 构造（M8 master/worker fork 继承：master 绑定
@@ -505,13 +518,25 @@ impl HttpServer {
     /// config.servers[0]——M3 单 listener 决策）。
     pub fn with_listener(config: Arc<HttpConfig>, listener: Listener) -> io::Result<Self> {
         let server = config.servers[0].clone();
-        Self::with_listener_for(config, listener, &server)
+        Self::with_listener_for(config, listener, &server, default_registry())
+    }
+
+    /// 自定义模块注册表构造（**组装入口**——对照 ngx_modules[] 选择：
+    /// 增删模块改变可用指令与阶段行为；配置侧配合 parse_http_with）。
+    pub fn with_modules(
+        config: Arc<HttpConfig>,
+        listener: Listener,
+        registry: ModuleRegistry,
+    ) -> io::Result<Self> {
+        let server = config.servers[0].clone();
+        Self::with_listener_for(config, listener, &server, registry)
     }
 
     fn with_listener_for(
         config: Arc<HttpConfig>,
         listener: Listener,
         server: &ServerConfig,
+        registry: ModuleRegistry,
     ) -> io::Result<Self> {
         let ring = EventLoop::new()?;
         let mut slab = Slab::new();
@@ -589,6 +614,7 @@ impl HttpServer {
             }),
             heartbeat_ts: Box::new(Duration::from_millis(HEARTBEAT_MS).into()),
             config,
+            registry,
             stop: Arc::new(AtomicBool::new(false)),
             running: false,
             accept_cookie,
@@ -1252,16 +1278,7 @@ impl HttpServer {
                         let nc = self.slab.insert(Task::Conn(conn));
                         self.register_read(nc);
                     }
-                    ChunkedOutcome::Complete => {
-                        let req = conn.pending_request.clone().expect("body 阶段有暂存请求");
-                        match self.proxy_context(&req) {
-                            Some((pp, uri, to)) => self.start_proxy(conn, pp, uri, to),
-                            None => {
-                                let req = conn.pending_request.take().expect("body 阶段有暂存请求");
-                                self.finish_request(conn, &req);
-                            }
-                        }
-                    }
+                    ChunkedOutcome::Complete => self.body_complete(conn),
                     ChunkedOutcome::TooLarge => self.chunked_body_error(conn, 413),
                     ChunkedOutcome::Malformed => self.chunked_body_error(conn, 400),
                 }
@@ -1282,19 +1299,7 @@ impl HttpServer {
                     .extend_from_slice(&data[before as usize..]);
             }
             if conn.body_left == 0 {
-                if conn.proxy_body_store {
-                    let req = conn.pending_request.clone().expect("body 阶段有暂存请求");
-                    match self.proxy_context(&req) {
-                        Some((pp, uri, to)) => self.start_proxy(conn, pp, uri, to),
-                        None => {
-                            let req = conn.pending_request.take().expect("body 阶段有暂存请求");
-                            self.finish_request(conn, &req);
-                        }
-                    }
-                } else {
-                    let req = conn.pending_request.take().expect("body 阶段有暂存请求");
-                    self.finish_request(conn, &req);
-                }
+                self.body_complete(conn);
             } else {
                 let nc = self.slab.insert(Task::Conn(conn));
                 self.register_read(nc);
@@ -1342,37 +1347,42 @@ impl HttpServer {
                     if !err_pages.is_empty() {
                         resp = self.apply_error_page(err_pages, resp, req.line.version, server);
                     }
-                    // access log（对照 finalize：校验失败也记录）
-                    let log_line = if self.config.access_log.is_some() {
-                        Some(self.format_log_line(&conn, &req, &resp))
-                    } else {
-                        None
-                    };
+                    // LOG 阶段（对照 finalize：校验失败也记录）
+                    let log_line = self.run_log_phase(&conn, &req, &resp);
                     self.apply_response(conn, &resp, false, log_line);
                     return;
                 }
 
-                // M5.1 proxy 分支（对照 ngx_http_proxy_handler 在
-                // content phase 的分派时机）：proxy_pass 命中 →
-                // 上游转发管线。上游 uri：location 前缀替换
-                // （对照 plcf->location.len 替换 + 尾部拼接）。
-                let proxy_ctx: Option<(ProxyPassConfig, Vec<u8>, ProxyTimeouts)> =
-                    server.effective_proxy_pass(loc).map(|pp| {
-                        let pp = pp.clone();
-                        let timeouts = server.effective_proxy_timeouts(loc);
-                        let upstream_uri = match (pp.uri.as_ref(), loc) {
-                            (Some(u), Some(l)) => {
-                                let mut v = u.as_bytes().to_vec();
-                                v.extend_from_slice(
-                                    normalized.get(l.prefix.len()..).unwrap_or(b""),
-                                );
-                                v
-                            }
-                            (Some(u), None) => u.as_bytes().to_vec(),
-                            (None, _) => normalized.to_vec(),
-                        };
-                        (pp, upstream_uri, timeouts)
-                    });
+                // ==== 阶段引擎（对照 ngx_http_core_phase_engine：
+                // PREACCESS → ACCESS → CONTENT 决议在请求头完成期——proxy 决策
+                // 影响 body 接收模式（存储转发 vs 丢弃），对照
+                // ngx_http_proxy_handler 的分派时机）====
+                let keep_alive = decide_keep_alive(&req);
+                let phase_ctx = PhaseCtx {
+                    req: &req,
+                    normalized: &normalized,
+                    http: &self.config,
+                    server,
+                    loc,
+                    keep_alive,
+                    root: server.effective_root(loc),
+                    index: server.effective_index(loc),
+                    etag: server.effective_etag(loc),
+                    autoindex: server.effective_autoindex(loc),
+                };
+                let outcome = self.run_phases(&phase_ctx);
+                // 决议产物存 conn（body 读尽消费——对照 ngx_http_request_t
+                // 承载 content handler 决策结果的时序）
+                match outcome {
+                    PhaseOutcome::Proxy(plan) => conn.pending_plan = Some(plan),
+                    PhaseOutcome::Response(resp) => conn.pending_resp = Some(resp),
+                    PhaseOutcome::Next => {
+                        // 无内容模块命中（如 static 被移除后的注册表）→
+                        // 404（对照阶段引擎无 handler 语义）
+                        conn.pending_resp = Some(error_page(req.line.version, 404, keep_alive));
+                    }
+                }
+                let is_proxy = conn.pending_plan.is_some();
 
                 // body 阶段入口（对照 CL 校验通过后 discard 时机）：
                 // 本 chunk 剩余字节（consumed 偏移后）属 body 起始
@@ -1387,7 +1397,7 @@ impl HttpServer {
                                 .extend_from_slice(&data[start + cl as usize..]);
                         }
                         // proxy：存储转发；static：丢弃（M4 语义）
-                        conn.proxy_body_store = proxy_ctx.is_some();
+                        conn.proxy_body_store = is_proxy;
                         if conn.proxy_body_store {
                             let take = (rest as usize).min(cl as usize);
                             conn.body_buf.extend_from_slice(&data[start..start + take]);
@@ -1395,14 +1405,7 @@ impl HttpServer {
                         conn.body_left = cl.saturating_sub(rest);
                         conn.pending_request = Some(req);
                         if conn.body_left == 0 {
-                            match proxy_ctx {
-                                Some((pp, uri, to)) => self.start_proxy(conn, pp, uri, to),
-                                None => {
-                                    let req =
-                                        conn.pending_request.take().expect("body 阶段有暂存请求");
-                                    self.finish_request(conn, &req);
-                                }
-                            }
+                            self.body_complete(conn);
                         } else {
                             let nc = self.slab.insert(Task::Conn(conn));
                             self.register_read(nc);
@@ -1418,7 +1421,7 @@ impl HttpServer {
                     .unwrap_or(false);
                 if chunked_body {
                     conn.chunked_body = true;
-                    conn.proxy_body_store = proxy_ctx.is_some();
+                    conn.proxy_body_store = is_proxy;
                     conn.body_limit = server
                         .effective_client_max_body_size(loc, self.config.client_max_body_size);
                     let start = consumed.min(data.len());
@@ -1429,13 +1432,7 @@ impl HttpServer {
                             let nc = self.slab.insert(Task::Conn(conn));
                             self.register_read(nc);
                         }
-                        ChunkedOutcome::Complete => match proxy_ctx {
-                            Some((pp, uri, to)) => self.start_proxy(conn, pp, uri, to),
-                            None => {
-                                let req = conn.pending_request.take().expect("body 阶段有暂存请求");
-                                self.finish_request(conn, &req);
-                            }
-                        },
+                        ChunkedOutcome::Complete => self.body_complete(conn),
                         ChunkedOutcome::TooLarge => self.chunked_body_error(conn, 413),
                         ChunkedOutcome::Malformed => self.chunked_body_error(conn, 400),
                     }
@@ -1446,13 +1443,8 @@ impl HttpServer {
                 if data.len() > consumed {
                     conn.pipeline_buf.extend_from_slice(&data[consumed..]);
                 }
-                match proxy_ctx {
-                    Some((pp, uri, to)) => {
-                        conn.pending_request = Some(req);
-                        self.start_proxy(conn, pp, uri, to);
-                    }
-                    None => self.finish_request(conn, &req),
-                }
+                conn.pending_request = Some(req);
+                self.body_complete(conn);
             }
             RequestFeed::Err(e) => {
                 ngx_core::ngx_warn!("request parse error: {:?}", e);
@@ -1539,10 +1531,10 @@ impl HttpServer {
                         headers,
                         &body,
                     );
-                    // access log（M7 偏差：响应构造即记录——对照
-                    // HTTP/1 路径写完成后记录）
-                    if self.config.access_log.is_some() {
-                        let line = self.format_log_line(&conn, &req, &resp);
+                    // LOG 阶段（对照 NGX_HTTP_LOG_PHASE；M7 偏差：响应
+                    // 构造即记录——对照 HTTP/1 路径写完成后记录）
+                    let log_line = self.run_log_phase(&conn, &req, &resp);
+                    if let Some(line) = log_line {
                         self.log_line_to_buf(&line);
                     }
                     let f = {
@@ -1638,11 +1630,31 @@ impl HttpServer {
         if let Err(resp) = self.validate_request(&req, server, loc) {
             return (err_resp(resp.status), req);
         }
-        // M7 偏差：proxy_pass 不支持（上游状态机按连接组织）
-        if server.effective_proxy_pass(loc).is_some() {
-            return (err_resp(501), req);
-        }
-        let resp = self.serve_response(&req);
+        // 阶段引擎（对照 HTTP/1 时序；M7 偏差：proxy → 501——上游
+        // 状态机按连接组织，与 h2 多路复用冲突，留后续）
+        let keep_alive = decide_keep_alive(&req);
+        let phase_ctx = PhaseCtx {
+            req: &req,
+            normalized: &normalized,
+            http: &self.config,
+            server,
+            loc,
+            keep_alive,
+            root: server.effective_root(loc),
+            index: server.effective_index(loc),
+            etag: server.effective_etag(loc),
+            autoindex: server.effective_autoindex(loc),
+        };
+        let outcome = self.run_phases(&phase_ctx);
+        let resp = match outcome {
+            PhaseOutcome::Proxy(_) => return (err_resp(501), req),
+            PhaseOutcome::Response(r) => r,
+            // 无内容模块命中（注册表增删后果）→ 404
+            PhaseOutcome::Next => error_page(version, 404, keep_alive),
+        };
+        // 后处理链（error_page → 过滤器 → HEAD；LOG 阶段由调用方执行
+        // ——h2 响应构造即记录，M7 偏差）
+        let resp = self.postprocess_response(&req, resp);
         (resp, req)
     }
 
@@ -2004,35 +2016,6 @@ impl HttpServer {
         self.register_proxy_connect(nc);
     }
 
-    /// proxy 上下文解析（server/loc 匹配 + 上游 uri 计算）。
-    /// body 阶段完成路径复用（Done 分支已算过一次，此处重算——
-    /// M5.1 简化，避免跨相位携带借用）。
-    #[allow(dead_code)]
-    fn proxy_context(
-        &self,
-        req: &ParsedRequest,
-    ) -> Option<(ProxyPassConfig, Vec<u8>, ProxyTimeouts)> {
-        let normalized = normalize(&req.line.uri, req.line.uri_flags).ok()?;
-        let path_str = String::from_utf8_lossy(&normalized).into_owned();
-        let host = req
-            .header("host")
-            .map(|v| String::from_utf8_lossy(v).into_owned());
-        let server = self.config.find_server(host.as_deref());
-        let loc = self.config.find_location(server, &path_str);
-        let pp = server.effective_proxy_pass(loc)?.clone();
-        let upstream_uri = match (pp.uri.as_ref(), loc) {
-            (Some(u), Some(l)) => {
-                let mut v = u.as_bytes().to_vec();
-                v.extend_from_slice(normalized.get(l.prefix.len()..).unwrap_or(b""));
-                v
-            }
-            (Some(u), None) => u.as_bytes().to_vec(),
-            (None, _) => normalized.to_vec(),
-        };
-        let timeouts = server.effective_proxy_timeouts(loc);
-        Some((pp, upstream_uri, timeouts))
-    }
-
     /// Connect CQE（对照 ngx_event_connect_peer 回调）。
     fn on_proxy_connect(&mut self, res: i32, cookie: Cookie) {
         let task = match self.slab.remove(cookie) {
@@ -2295,10 +2278,10 @@ impl HttpServer {
             let server = &self.config.servers[0];
             resp = self.apply_error_page(&self.config.error_pages, resp, pc.version, server);
         }
-        let log_line = if self.config.access_log.is_some() {
-            req.map(|r| self.format_log_line(&conn, r, &resp))
-        } else {
-            None
+        // LOG 阶段（对照 NGX_HTTP_LOG_PHASE；模块未配置 → None）
+        let log_line = match req {
+            Some(r) => self.run_log_phase(&conn, r, &resp),
+            None => None,
         };
         self.apply_response(conn, &resp, body_only, log_line);
     }
@@ -2315,10 +2298,10 @@ impl HttpServer {
             let server = &self.config.servers[0];
             resp = self.apply_error_page(&self.config.error_pages, resp, version, server);
         }
-        let log_line = if self.config.access_log.is_some() {
-            req.map(|r| self.format_log_line(&conn, r, &resp))
-        } else {
-            None
+        // LOG 阶段（对照 NGX_HTTP_LOG_PHASE；模块未配置 → None）
+        let log_line = match req {
+            Some(r) => self.run_log_phase(&conn, r, &resp),
+            None => None,
         };
         self.apply_response(conn, &resp, false, log_line);
     }
@@ -2377,41 +2360,125 @@ impl HttpServer {
         self.register_write(nc);
     }
 
-    /// access log 行构造（对照 ngx_http_log_request 的 combined 布局；
-    /// `$request` 由解析结果重组，0.9 无版本段）。
-    fn format_log_line(&self, conn: &HttpConn, req: &ParsedRequest, resp: &HttpResponse) -> String {
+    /// body 读尽分派（对照 ngx_http_read_client_request_body 完成回调）：
+    /// proxy 计划 → 上游管线（存储 body 为转发源）；内容响应 → 响应定稿。
+    /// 决议产物由阶段引擎在请求头完成期存入 conn（对照
+    /// ngx_http_request_t 承载 content handler 决策结果）。
+    fn body_complete(&mut self, mut conn: HttpConn) {
+        let (plan, resp) = (conn.pending_plan.take(), conn.pending_resp.take());
+        match (plan, resp) {
+            (Some(plan), _) => self.start_proxy(conn, plan.pass, plan.upstream_uri, plan.timeouts),
+            (None, Some(resp)) => {
+                let req = conn.pending_request.take().expect("body 阶段有暂存请求");
+                self.finalize_response(conn, &req, resp);
+            }
+            (None, None) => {
+                // 防御：无决议产物（阶段解析恒产出 Proxy 或 Response，
+                // 理论不可达）→ 500
+                let req = conn.pending_request.take().expect("body 阶段有暂存请求");
+                let resp = error_page(req.line.version, 500, false);
+                self.finalize_response(conn, &req, resp);
+            }
+        }
+    }
+
+    /// 响应后处理链（对照 core 的 handler 后处理 + 输出过滤链）：
+    /// error_page → 响应过滤器（模块注册表：gzip 等）→ HEAD body 语义。
+    /// server/loc 重推导（M4 简化：请求周期上下文重算——与原
+    /// serve_response 同源；模块阶段决议产物已含内容响应）。
+    fn postprocess_response(&self, req: &ParsedRequest, mut resp: HttpResponse) -> HttpResponse {
+        let version = req.line.version;
+        let normalized = match normalize(&req.line.uri, req.line.uri_flags) {
+            Ok(n) => n,
+            // 防御：头部阶段已归一化（此处再失败仅可能为决议产物
+            // 缺失路径）→ 400
+            Err(_) => return error_page(version, 400, false),
+        };
+        let path_str = String::from_utf8_lossy(&normalized).into_owned();
+        let host = req
+            .header("host")
+            .map(|v| String::from_utf8_lossy(v).into_owned());
+        let server = self.config.find_server(host.as_deref());
+        let loc = self.config.find_location(server, &path_str);
+
+        // error_page 后处理（对照 ngx_http_special_response_handler：
+        // 状态码命中配置 → 内部错误页/外部重定向；M4：仅一层，
+        // 目标自身出错回退内置页——对照 recursive_error_pages off）
+        if resp.status >= 400 {
+            let err_pages = self.config.effective_error_pages(server, loc);
+            if !err_pages.is_empty() {
+                resp = self.apply_error_page(err_pages, resp, version, server);
+            }
+        }
+
+        // 响应过滤器链（对照 ngx_http_output_filter：gzip 模块等——
+        // 注册表顺序）
+        let fctx = FilterCtx {
+            req,
+            http: &self.config,
+            server,
+            loc,
+        };
+        self.registry.run_filters(&fctx, &mut resp);
+
+        // HEAD：空 body + Content-Length = 原始大小（对照 header_only
+        // 语义：长度头保留，body 不发；304 例外——无 CL/无 body）
+        if req.line.method == Method::Head && resp.status != 304 {
+            let len = resp.body.len();
+            resp.body.clear();
+            resp.headers
+                .push(("Content-Length".into(), len.to_string()));
+        }
+        resp
+    }
+
+    /// 响应定稿（对照请求周期收尾：后处理链 → LOG 阶段 → 写出）。
+    /// 日志行内容由 access_log 模块的 LOG 处理器产出；文件写入/缓冲
+    /// 属传输层职责（log_file/log_buf）。
+    fn finalize_response(&mut self, conn: HttpConn, req: &ParsedRequest, resp: HttpResponse) {
+        let resp = self.postprocess_response(req, resp);
+        // LOG 阶段（对照 NGX_HTTP_LOG_PHASE：ngx_http_log_handler
+        // finalize 记录）
+        let log_line = self.run_log_phase(&conn, req, &resp);
+        let body_only = req.line.version.is_09();
+        self.apply_response(conn, &resp, body_only, log_line);
+    }
+
+    /// 阶段引擎推进（对照 ngx_http_core_run_phases）：
+    /// PreAccess → Access → Content 依次推进；首个非 Next 结果
+    /// 终止（对照 NGX_DECLINED 才进入下一阶段），全部 Next →
+    /// Next（无内容模块命中——注册表增删后果）。
+    fn run_phases(&self, ctx: &PhaseCtx<'_>) -> PhaseOutcome {
+        for phase in [Phase::PreAccess, Phase::Access, Phase::Content] {
+            let outcome = self.registry.run_phase(phase, ctx);
+            if !matches!(outcome, PhaseOutcome::Next) {
+                return outcome;
+            }
+        }
+        PhaseOutcome::Next
+    }
+
+    /// LOG 阶段执行（对照 NGX_HTTP_LOG_PHASE handler 链；定稿/校验
+    /// 失败/h2 即时记录三路径共用）。
+    fn run_log_phase(
+        &self,
+        conn: &HttpConn,
+        req: &ParsedRequest,
+        resp: &HttpResponse,
+    ) -> Option<String> {
+        let remote = conn.peer.ip().to_string();
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        let uri = String::from_utf8_lossy(&req.line.uri);
-        let request = if req.line.version.is_09() {
-            format!("{} {}", req.line.method.as_str(), uri)
-        } else {
-            format!(
-                "{} {} HTTP/{}.{}",
-                req.line.method.as_str(),
-                uri,
-                req.line.version.major,
-                req.line.version.minor
-            )
-        };
-        let referer = req
-            .header("referer")
-            .map(|v| String::from_utf8_lossy(v).into_owned());
-        let user_agent = req
-            .header("user-agent")
-            .map(|v| String::from_utf8_lossy(v).into_owned());
-        let remote = conn.peer.ip().to_string();
-        crate::access_log::format_combined(&crate::access_log::LogFields {
+        let lctx = LogCtx {
+            req,
+            resp,
             remote_addr: &remote,
-            time_secs: now,
-            request: &request,
-            status: resp.status,
-            body_bytes_sent: resp.body.len(),
-            referer: referer.as_deref(),
-            user_agent: user_agent.as_deref(),
-        })
+            now_secs: now,
+            http: &self.config,
+        };
+        self.registry.run_log(&lctx)
     }
 
     /// 语义校验（对照 process_request_headers 检查链；location 配置
@@ -2485,10 +2552,11 @@ impl HttpServer {
             }
         }
 
-        // 4. 方法支持（proxy_pass 命中时 proxy 模块接受任意方法——对照
-        //    handler 分派；否则 static module 只处理 GET/HEAD，其余
-        //    NGX_DECLINED → core 层 405；语义校验之后才判定）
-        if server.effective_proxy_pass(loc).is_none()
+        // 4. 方法支持（模块能力聚合查询——对照 handler 分派期语义：
+        //    proxy 模块对该 location 接受任意方法（proxy_pass 命中）；
+        //    否则 static 只处理 GET/HEAD，其余 NGX_DECLINED → core
+        //    层 405；语义校验之后才判定）
+        if !self.registry.accepts_any_method_for(server, loc)
             && req.line.method != Method::Get
             && req.line.method != Method::Head
         {
@@ -2496,135 +2564,6 @@ impl HttpServer {
         }
 
         Ok(())
-    }
-
-    /// 响应构造（对照 handler 分派 + static + error_page + HEAD；
-    /// 校验通过后调用。normalize/匹配重算——与 validate_request 的
-    /// 重复计算为 M4 简化，M9 优化时合并请求周期上下文）。
-    fn serve_response(&self, req: &ParsedRequest) -> HttpResponse {
-        let version = req.line.version;
-
-        // keepalive 意图（对照 Connection 头 + 版本默认）
-        let keep_alive = decide_keep_alive(req);
-
-        // URI 归一化（对照 process_request_uri；%00 / .. 越界 → 400）
-        let normalized = match normalize(&req.line.uri, req.line.uri_flags) {
-            Ok(n) => n,
-            Err(NormalizeError::NullByte) | Err(NormalizeError::DotDotOverflow) => {
-                return error_page(version, 400, false)
-            }
-        };
-        let path_str = String::from_utf8_lossy(&normalized).into_owned();
-
-        // server/location 匹配（首 server + 最长前缀 location）
-        let host = req
-            .header("host")
-            .map(|v| String::from_utf8_lossy(v).into_owned());
-        let server = self.config.find_server(host.as_deref());
-        let loc = self.config.find_location(server, &path_str);
-        let root = server.effective_root(loc);
-        let index = server.effective_index(loc);
-
-        // 静态服务（对照 ngx_http_static_handler + M4 扩展：
-        // 条件请求/Range/目录跳转/autoindex 在 serve 内处理）
-        let sreq = static_mod::StaticRequest {
-            method: req.line.method,
-            version,
-            keep_alive,
-            etag_enabled: server.effective_etag(loc),
-            autoindex: server.effective_autoindex(loc),
-            args: req.line.args.as_deref(),
-            range: req.header("range"),
-            if_modified_since: req.header("if-modified-since"),
-            if_none_match: req.header("if-none-match"),
-            if_match: req.header("if-match"),
-            if_unmodified_since: req.header("if-unmodified-since"),
-        };
-        // try_files 预检（对照 ngx_http_try_files_module phase；M4：
-        // $uri / $uri/ / =CODE / /uri fallback；@name 不支持）
-        let early = match loc {
-            Some(l) => l
-                .try_files
-                .as_ref()
-                .and_then(|tf| self.try_files_precheck(tf, l, &normalized, &root, &index, &sreq)),
-            None => None,
-        };
-
-        // root/alias 分派（对照 map_uri_to_path 的 root/alias 双路径）
-        let mut resp = match early {
-            Some(r) => r,
-            None => match loc {
-                Some(l) if l.alias.is_some() => {
-                    let alias = l.alias.as_ref().unwrap();
-                    let fs = static_mod::map_alias_path(alias, &normalized, l.prefix.len());
-                    static_mod::serve_path(&fs, &normalized, &index, &sreq)
-                }
-                _ => static_mod::serve(&root, &index, &normalized, &sreq),
-            },
-        };
-
-        // error_page 后处理（对照 ngx_http_special_response_handler：
-        // 状态码命中配置 → 内部错误页/外部重定向；M4：仅一层，
-        // 目标自身出错回退内置页——对照 recursive_error_pages off）
-        if resp.status >= 400 {
-            let err_pages = self.config.effective_error_pages(server, loc);
-            if !err_pages.is_empty() {
-                resp = self.apply_error_page(err_pages, resp, version, server);
-            }
-        }
-
-        // gzip（对照 ngx_http_gzip_module：仅 200 + GET + 类型命中 +
-        // Accept-Encoding gzip + 长度阈值；HEAD 不压缩——无 body 语义）
-        if resp.status == 200
-            && req.line.method == Method::Get
-            && !resp
-                .headers
-                .iter()
-                .any(|(n, _)| n.eq_ignore_ascii_case("Content-Encoding"))
-        {
-            let gz = self.config.effective_gzip(server, loc);
-            let ct = resp
-                .headers
-                .iter()
-                .find(|(n, _)| n.eq_ignore_ascii_case("Content-Type"))
-                .map(|(_, v)| v.as_str());
-            if crate::gzip::should_compress(&gz, ct, resp.body.len(), req.header("accept-encoding"))
-            {
-                match crate::gzip::compress(&resp.body, gz.comp_level) {
-                    Ok(compressed) => {
-                        resp.body = compressed;
-                        resp.headers
-                            .push(("Content-Encoding".into(), "gzip".into()));
-                        // Content-Length 由 serialize 按压缩后 body 长度
-                        // 自动补（对照 gzip 链替换 content_length）
-                    }
-                    Err(e) => ngx_core::ngx_warn!("gzip failed: {}", e),
-                }
-            }
-        }
-
-        // HEAD：空 body + Content-Length = 原始大小（对照 header_only
-        // 语义：长度头保留，body 不发；304 例外——无 CL/无 body）
-        if req.line.method == Method::Head && resp.status != 304 {
-            let len = resp.body.len();
-            resp.body.clear();
-            resp.headers
-                .push(("Content-Length".into(), len.to_string()));
-        }
-        resp
-    }
-
-    /// 请求完成 → 响应 + access log + 写出（body 读尽或无 body 时）。
-    fn finish_request(&mut self, conn: HttpConn, req: &ParsedRequest) {
-        let body_only = req.line.version.is_09();
-        let resp = self.serve_response(req);
-        // access log 行（对照 ngx_http_log_handler finalize 记录）
-        let log_line = if self.config.access_log.is_some() {
-            Some(self.format_log_line(&conn, req, &resp))
-        } else {
-            None
-        };
-        self.apply_response(conn, &resp, body_only, log_line);
     }
 
     /// error_page 处理（对照 ngx_http_send_error_page）：
@@ -2707,131 +2646,6 @@ impl HttpServer {
             ep.target
         );
         error_page(version, final_status, resp.keep_alive)
-    }
-
-    /// try_files 预检（对照 ngx_http_try_files_module 的循环语义）：
-    /// - 非末位参数：stat 目标（`$uri` 文件测试 / `$uri/` 目录测试 /
-    ///   字面 `/uri` 文件测试）；命中 → 对应响应（`$uri` 命中 →
-    ///   None 走正常流程；`$uri/` 命中 → 目录处理；字面命中 →
-    ///   serve_path）
-    /// - 末位参数：恒不 stat——`=CODE` → 错误响应；`/uri` → 内部
-    ///   重定向 fallback；`@name` M4 不支持 → warn + None
-    /// - 全 miss 且末位为 stat 形式（nginx 亦 stat 末位 $uri 形式）→
-    ///   None（正常流程 → 404）
-    fn try_files_precheck(
-        &self,
-        tf: &[String],
-        loc: &crate::config::LocationConfig,
-        normalized: &[u8],
-        root: &Path,
-        index: &[String],
-        sreq: &static_mod::StaticRequest,
-    ) -> Option<HttpResponse> {
-        // uri → fs 路径映射（root 或 alias，对照 map_uri_to_path 双路径）
-        let map = |uri: &[u8]| -> Option<PathBuf> {
-            match &loc.alias {
-                Some(a) => Some(static_mod::map_alias_path(a, uri, loc.prefix.len())),
-                None => static_mod::map_uri_to_path(root, uri),
-            }
-        };
-
-        let last_idx = tf.len().saturating_sub(1);
-        for (i, item) in tf.iter().enumerate() {
-            let last = i == last_idx;
-
-            // 末位参数特判（对照 handler 的 fallback 分支：恒不 stat）
-            if last {
-                if let Some(code) = item.strip_prefix('=') {
-                    // 配置期已校验数字形式
-                    let status: u16 = code.parse().unwrap_or(500);
-                    return Some(error_page(sreq.version, status, sreq.keep_alive));
-                }
-                if item.starts_with('@') {
-                    // M4：命名 location 不支持
-                    ngx_core::ngx_warn!("try_files: named location '{}' unsupported (M4)", item);
-                    return None;
-                }
-                if item.starts_with('/') {
-                    return Some(self.try_files_fallback(item, root, index, sreq));
-                }
-                // 末位 $uri/$uri/ 形式：落入下方 stat（对照 nginx 亦 stat）
-            }
-
-            // stat 目标判定
-            let (cand_uri, test_dir) = match item.as_str() {
-                "$uri" => (normalized.to_vec(), false),
-                "$uri/" => {
-                    let mut v = normalized.to_vec();
-                    // 尾斜杠已存在则不重复追加（对照 merge_slashes 语义，
-                    // 避免 "//" 映射逃逸）
-                    if !v.ends_with(b"/") {
-                        v.push(b'/');
-                    }
-                    (v, true)
-                }
-                other => {
-                    // 字面相对路径（配置期已校验形式）：尾斜杠 → 目录测试
-                    let test_dir = other.ends_with('/');
-                    let mut v: Vec<u8> = Vec::new();
-                    if !other.starts_with('/') {
-                        v.push(b'/');
-                    }
-                    let trimmed = if test_dir {
-                        &other[..other.len() - 1]
-                    } else {
-                        other
-                    };
-                    v.extend_from_slice(trimmed.as_bytes());
-                    (v, test_dir)
-                }
-            };
-
-            let cand = match map(&cand_uri) {
-                Some(p) => p,
-                None => continue, // 映射拒绝（.. 防御）→ 视为 miss
-            };
-            let hit = if test_dir {
-                cand.is_dir()
-            } else {
-                cand.is_file()
-            };
-            if !hit {
-                continue;
-            }
-
-            // 命中：对照 handler 的 r->uri 设定 + NGX_DECLINED 后续阶段
-            return match item.as_str() {
-                "$uri" => None, // uri 不变 → 正常流程服务同一文件
-                "$uri/" => Some(static_mod::serve_path(&cand, &cand_uri, index, sreq)),
-                _ => Some(static_mod::serve_path(&cand, &cand_uri, index, sreq)),
-            };
-        }
-        None
-    }
-
-    /// try_files 末位 `/uri` fallback：内部重定向（对照
-    /// ngx_http_internal_redirect；M4 简化：当前 root 直接服务、
-    /// 不重匹配 location、无 try_files 递归——对照 uri_changes
-    /// 上限与 recursive 防护的近似）。
-    fn try_files_fallback(
-        &self,
-        target: &str,
-        root: &Path,
-        index: &[String],
-        sreq: &static_mod::StaticRequest,
-    ) -> HttpResponse {
-        // ?args 分割（对照 split_args；M4：静态服务不消费 args）
-        let path_part = target.split('?').next().unwrap_or(target);
-        let flags = UriFlags {
-            complex: path_part.contains('.') || path_part.contains('#'),
-            quoted: path_part.contains('%'),
-            plus: path_part.contains('+'),
-        };
-        let normalized = match normalize(path_part.as_bytes(), flags) {
-            Ok(n) => n,
-            Err(_) => return error_page(sreq.version, 404, sreq.keep_alive),
-        };
-        static_mod::serve(root, index, &normalized, sreq)
     }
 
     /// 解析错误 → 状态码映射（对照 research 文档第 3 节；
@@ -2995,6 +2809,7 @@ mod tests {
             client_max_body_size: crate::config::DEFAULT_CLIENT_MAX_BODY_SIZE,
             gzip: crate::gzip::GzipConfig::default(),
             upstreams: vec![],
+            module_kv: Vec::new(),
         })
     }
 
@@ -3625,6 +3440,7 @@ mod tests {
             client_max_body_size: crate::config::DEFAULT_CLIENT_MAX_BODY_SIZE,
             gzip: crate::gzip::GzipConfig::default(),
             upstreams: vec![],
+            module_kv: Vec::new(),
         })
     }
 
@@ -3799,6 +3615,7 @@ mod tests {
             client_max_body_size: max_body.unwrap_or(crate::config::DEFAULT_CLIENT_MAX_BODY_SIZE),
             gzip: crate::gzip::GzipConfig::default(),
             upstreams: vec![],
+            module_kv: Vec::new(),
         })
     }
 
@@ -3934,6 +3751,7 @@ mod tests {
             client_max_body_size: crate::config::DEFAULT_CLIENT_MAX_BODY_SIZE,
             gzip: crate::gzip::GzipConfig::default(),
             upstreams: vec![],
+            module_kv: Vec::new(),
         });
         let (jh, handle, addr) = spawn_config(config);
 
@@ -4037,6 +3855,7 @@ mod tests {
             client_max_body_size: crate::config::DEFAULT_CLIENT_MAX_BODY_SIZE,
             gzip: crate::gzip::GzipConfig::default(),
             upstreams: vec![],
+            module_kv: Vec::new(),
         });
         let (jh, handle, addr) = spawn_config(config);
 
@@ -4143,6 +3962,7 @@ mod tests {
             client_max_body_size: crate::config::DEFAULT_CLIENT_MAX_BODY_SIZE,
             gzip: crate::gzip::GzipConfig::default(),
             upstreams: vec![],
+            module_kv: Vec::new(),
         });
         let (jh, handle, addr) = spawn_config(config);
 
@@ -4281,6 +4101,7 @@ mod tests {
             client_max_body_size: crate::config::DEFAULT_CLIENT_MAX_BODY_SIZE,
             gzip: crate::gzip::GzipConfig::default(),
             upstreams: vec![],
+            module_kv: Vec::new(),
         })
     }
 
@@ -4389,6 +4210,7 @@ mod tests {
             client_max_body_size: crate::config::DEFAULT_CLIENT_MAX_BODY_SIZE,
             gzip: crate::gzip::GzipConfig::default(),
             upstreams: vec![],
+            module_kv: Vec::new(),
         });
         let (jh, handle, addr) = spawn_config(config);
 
@@ -4598,6 +4420,7 @@ mod tests {
             client_max_body_size: crate::config::DEFAULT_CLIENT_MAX_BODY_SIZE,
             gzip: crate::gzip::GzipConfig::default(),
             upstreams,
+            module_kv: Vec::new(),
         })
     }
 
@@ -4978,6 +4801,7 @@ mod tests {
             client_max_body_size: crate::config::DEFAULT_CLIENT_MAX_BODY_SIZE,
             gzip: crate::gzip::GzipConfig::default(),
             upstreams: vec![],
+            module_kv: Vec::new(),
         });
         let (jh, handle, addr) = spawn_config(config);
         let mut s = connect(addr);
@@ -5027,6 +4851,7 @@ mod tests {
             client_max_body_size: crate::config::DEFAULT_CLIENT_MAX_BODY_SIZE,
             gzip: crate::gzip::GzipConfig::default(),
             upstreams: vec![],
+            module_kv: Vec::new(),
         });
         let (jh, handle, addr) = spawn_config(config);
         let mut s = connect(addr);
@@ -5164,6 +4989,7 @@ mod tests {
             client_max_body_size: crate::config::DEFAULT_CLIENT_MAX_BODY_SIZE,
             gzip: crate::gzip::GzipConfig::default(),
             upstreams: vec![],
+            module_kv: Vec::new(),
         });
         spawn_config(config)
     }

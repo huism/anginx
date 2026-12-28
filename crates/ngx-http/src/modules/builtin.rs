@@ -1,0 +1,795 @@
+//! 内置模块（对照 nginx src/http/modules/ 各模块一一对应）。
+//!
+//! 注册顺序即组装顺序（对照 ngx_modules[]）：core → ssl → access_log
+//! → gzip → try_files → proxy → static。CONTENT 阶段 proxy 先于
+//! static（static 兜底）；同阶段处理器按注册表顺序执行。
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use ngx_conf::Directive;
+
+use super::{
+    static_request_of, CmdContext, CommandDef, FilterCtx, HttpModule, LogCtx, ModuleRegistry,
+    Phase, PhaseCtx, PhaseHandlers, PhaseOutcome, ProxyPlan, ScopeMut,
+};
+use crate::config::{
+    self, parse_access_log, parse_bool_flag, parse_error_page, parse_listen, parse_proxy_pass,
+    parse_size, parse_try_files, parse_upstream, ConfigError, ServerConfig,
+};
+use crate::parse::Method;
+use crate::response::{error_page, HttpResponse};
+
+// ---------------------------------------------------------------------------
+// core（对照 ngx_http_core_module.c）
+// ---------------------------------------------------------------------------
+
+/// 核心模块：结构性指令（server/location 块）+ 通用指令
+/// （listen/root/index/etag/autoindex/error_page/client_max_body_size/
+/// alias/server_name）。对照 ngx_http_core_module 的 ngx_http_commands[]。
+pub struct CoreModule;
+
+const CORE_COMMANDS: &[CommandDef] = &[
+    CommandDef {
+        name: "server",
+        contexts: &[CmdContext::Http],
+    },
+    CommandDef {
+        name: "location",
+        contexts: &[CmdContext::Server],
+    },
+    CommandDef {
+        name: "listen",
+        contexts: &[CmdContext::Server],
+    },
+    CommandDef {
+        name: "server_name",
+        contexts: &[CmdContext::Server],
+    },
+    CommandDef {
+        name: "root",
+        contexts: &[CmdContext::Server, CmdContext::Location],
+    },
+    CommandDef {
+        name: "index",
+        contexts: &[CmdContext::Server, CmdContext::Location],
+    },
+    CommandDef {
+        name: "etag",
+        contexts: &[CmdContext::Server, CmdContext::Location],
+    },
+    CommandDef {
+        name: "autoindex",
+        contexts: &[CmdContext::Server, CmdContext::Location],
+    },
+    CommandDef {
+        name: "alias",
+        contexts: &[CmdContext::Location],
+    },
+    CommandDef {
+        name: "error_page",
+        contexts: &[CmdContext::Http, CmdContext::Server, CmdContext::Location],
+    },
+    CommandDef {
+        name: "client_max_body_size",
+        contexts: &[CmdContext::Http, CmdContext::Server, CmdContext::Location],
+    },
+    // keepalive_timeout：注册以消除未知指令误报（§4 示例配置使用）；
+    // 值解析校验但不强制执行（空闲 keepalive 超时强制留后续——同
+    // worker_connections 先例；对照 ngx_http_core_module 指令归属）
+    CommandDef {
+        name: "keepalive_timeout",
+        contexts: &[CmdContext::Http, CmdContext::Server, CmdContext::Location],
+    },
+];
+
+impl HttpModule for CoreModule {
+    fn name(&self) -> &'static str {
+        "core"
+    }
+
+    fn commands(&self) -> &'static [CommandDef] {
+        CORE_COMMANDS
+    }
+
+    fn apply_command(
+        &self,
+        d: &Directive,
+        scope: &mut ScopeMut<'_>,
+        reg: &ModuleRegistry,
+    ) -> Result<(), ConfigError> {
+        match d.name.as_str() {
+            // 结构块：递归解析（对照 ngx_conf 块分派 + parse_server）
+            "server" => {
+                let dirs = d.block.as_ref().ok_or(ConfigError::ServerNoBlock)?;
+                let srv = config::parse_server_with(dirs, reg)?;
+                scope
+                    .http
+                    .as_mut()
+                    .expect("server 指令仅 http 上下文")
+                    .servers
+                    .push(srv);
+                Ok(())
+            }
+            "location" => {
+                let loc = config::parse_location_with(d, reg)?;
+                scope
+                    .server
+                    .as_mut()
+                    .expect("location 指令仅 server 上下文")
+                    .locations
+                    .push(loc);
+                Ok(())
+            }
+            "listen" => {
+                let s = scope.server.as_mut().expect("listen 仅 server 上下文");
+                *s.listen = Some(parse_listen(d)?);
+                Ok(())
+            }
+            "server_name" => {
+                let s = scope.server.as_mut().expect("server_name 仅 server 上下文");
+                *s.server_name = d.args.clone();
+                Ok(())
+            }
+            "root" => {
+                let p = PathBuf::from(config::first_arg(d, "root")?);
+                if let Some(s) = scope.server.as_mut() {
+                    *s.root = Some(p);
+                } else if let Some(l) = scope.location.as_mut() {
+                    *l.root = Some(p);
+                }
+                Ok(())
+            }
+            "index" => {
+                // server 级：空参数报错（对照现状）；location 级：空忽略
+                if let Some(s) = scope.server.as_mut() {
+                    if d.args.is_empty() {
+                        return Err(ConfigError::LocationNoBlockArg("index".into()));
+                    }
+                    *s.index = Some(d.args.clone());
+                } else if let Some(l) = scope.location.as_mut() {
+                    if !d.args.is_empty() {
+                        *l.index = Some(d.args.clone());
+                    }
+                }
+                Ok(())
+            }
+            "etag" => {
+                let v = parse_bool_flag(d, "etag")?;
+                if let Some(s) = scope.server.as_mut() {
+                    *s.etag = v;
+                } else if let Some(l) = scope.location.as_mut() {
+                    *l.etag = Some(v);
+                }
+                Ok(())
+            }
+            "autoindex" => {
+                let v = parse_bool_flag(d, "autoindex")?;
+                if let Some(s) = scope.server.as_mut() {
+                    *s.autoindex = v;
+                } else if let Some(l) = scope.location.as_mut() {
+                    *l.autoindex = Some(v);
+                }
+                Ok(())
+            }
+            "alias" => {
+                let l = scope.location.as_mut().expect("alias 仅 location 上下文");
+                *l.alias = Some(PathBuf::from(config::first_arg(d, "alias")?));
+                Ok(())
+            }
+            "error_page" => {
+                // 多条累积（对照 error_pages 数组 append）
+                let ep = parse_error_page(d)?;
+                if let Some(h) = scope.http.as_mut() {
+                    h.error_pages.push(ep);
+                } else if let Some(s) = scope.server.as_mut() {
+                    s.error_pages.get_or_insert_with(Vec::new).push(ep);
+                } else if let Some(l) = scope.location.as_mut() {
+                    l.error_pages
+                        .get_or_insert_with(Vec::new)
+                        .push(parse_error_page(d)?);
+                }
+                Ok(())
+            }
+            "client_max_body_size" => {
+                let v = parse_size(d, "client_max_body_size")?;
+                if let Some(h) = scope.http.as_mut() {
+                    *h.client_max_body_size = v;
+                } else if let Some(s) = scope.server.as_mut() {
+                    *s.client_max_body_size = Some(v);
+                } else if let Some(l) = scope.location.as_mut() {
+                    *l.client_max_body_size = Some(v);
+                }
+                Ok(())
+            }
+            // keepalive_timeout：语法校验（时间值），值不存储——
+            // 超时强制留后续（见 CORE_COMMANDS 注释）
+            "keepalive_timeout" => {
+                let v = config::first_arg(d, "keepalive_timeout")?;
+                config::parse_time_value(&v, "keepalive_timeout")?;
+                Ok(())
+            }
+            other => Err(ConfigError::LocationInvalid(format!(
+                "core: unhandled directive '{}'",
+                other
+            ))),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ssl（对照 ngx_http_ssl_module.c）
+// ---------------------------------------------------------------------------
+
+/// TLS 模块：证书指令（listen 的 ssl 标志由 core 的 listen 解析——
+/// 对照 nginx listen handler 与 ssl 模块的协作）。
+pub struct SslModule;
+
+const SSL_COMMANDS: &[CommandDef] = &[
+    CommandDef {
+        name: "ssl_certificate",
+        contexts: &[CmdContext::Server],
+    },
+    CommandDef {
+        name: "ssl_certificate_key",
+        contexts: &[CmdContext::Server],
+    },
+];
+
+impl HttpModule for SslModule {
+    fn name(&self) -> &'static str {
+        "ssl"
+    }
+    fn commands(&self) -> &'static [CommandDef] {
+        SSL_COMMANDS
+    }
+    fn apply_command(
+        &self,
+        d: &Directive,
+        scope: &mut ScopeMut<'_>,
+        _reg: &ModuleRegistry,
+    ) -> Result<(), ConfigError> {
+        let s = scope.server.as_mut().expect("ssl 指令仅 server 上下文");
+        match d.name.as_str() {
+            "ssl_certificate" => {
+                *s.ssl_certificate = Some(PathBuf::from(config::first_arg(d, "ssl_certificate")?));
+            }
+            "ssl_certificate_key" => {
+                *s.ssl_certificate_key =
+                    Some(PathBuf::from(config::first_arg(d, "ssl_certificate_key")?));
+            }
+            other => {
+                return Err(ConfigError::LocationInvalid(format!(
+                    "ssl: unhandled directive '{}'",
+                    other
+                )))
+            }
+        }
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// access_log（对照 ngx_http_log_module.c）
+// ---------------------------------------------------------------------------
+
+/// 访问日志模块：`access_log` 指令（http 级）+ LOG 阶段处理器。
+/// 文件打开/重开/缓冲属传输层职责（http_server 管理日志文件生命周期）；
+/// 模块决定"记什么"（行内容），http_server 决定"写到哪"。
+pub struct AccessLogModule;
+
+const ACCESS_LOG_COMMANDS: &[CommandDef] = &[CommandDef {
+    name: "access_log",
+    contexts: &[CmdContext::Http],
+}];
+
+impl HttpModule for AccessLogModule {
+    fn name(&self) -> &'static str {
+        "access_log"
+    }
+    fn commands(&self) -> &'static [CommandDef] {
+        ACCESS_LOG_COMMANDS
+    }
+    fn phase_handlers(&self) -> &'static PhaseHandlers {
+        static HANDLERS: PhaseHandlers = PhaseHandlers {
+            request: &[],
+            filter: &[],
+            log: &[log_handler],
+        };
+        &HANDLERS
+    }
+    fn apply_command(
+        &self,
+        d: &Directive,
+        scope: &mut ScopeMut<'_>,
+        _reg: &ModuleRegistry,
+    ) -> Result<(), ConfigError> {
+        let h = scope.http.as_mut().expect("access_log 仅 http 上下文");
+        *h.access_log = parse_access_log(d)?;
+        Ok(())
+    }
+}
+
+/// LOG 阶段处理器（对照 ngx_http_log_request 的 combined 布局；
+/// `$request` 由解析结果重组，0.9 无版本段）。
+fn log_handler(ctx: &LogCtx<'_>) -> Option<String> {
+    let _cfg = ctx.http.access_log.as_ref()?;
+    let uri = String::from_utf8_lossy(&ctx.req.line.uri);
+    let request = if ctx.req.line.version.is_09() {
+        format!("{} {}", ctx.req.line.method.as_str(), uri)
+    } else {
+        format!(
+            "{} {} HTTP/{}.{}",
+            ctx.req.line.method.as_str(),
+            uri,
+            ctx.req.line.version.major,
+            ctx.req.line.version.minor
+        )
+    };
+    let referer = ctx
+        .req
+        .header("referer")
+        .map(|v| String::from_utf8_lossy(v).into_owned());
+    let user_agent = ctx
+        .req
+        .header("user-agent")
+        .map(|v| String::from_utf8_lossy(v).into_owned());
+    Some(crate::access_log::format_combined(
+        &crate::access_log::LogFields {
+            remote_addr: ctx.remote_addr,
+            time_secs: ctx.now_secs,
+            request: &request,
+            status: ctx.resp.status,
+            body_bytes_sent: ctx.resp.body.len(),
+            referer: referer.as_deref(),
+            user_agent: user_agent.as_deref(),
+        },
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// gzip（对照 ngx_http_gzip_module.c）
+// ---------------------------------------------------------------------------
+
+/// gzip 模块：指令组（三级）+ 响应过滤器（对照 output filter 链——
+/// 仅 200 + GET + 类型命中 + Accept-Encoding 有效 gzip + 长度阈值；
+/// HEAD 不压缩——无 body 语义）。
+pub struct GzipModule;
+
+const GZIP_COMMANDS: &[CommandDef] = &[
+    CommandDef {
+        name: "gzip",
+        contexts: &[CmdContext::Http, CmdContext::Server, CmdContext::Location],
+    },
+    CommandDef {
+        name: "gzip_types",
+        contexts: &[CmdContext::Http, CmdContext::Server, CmdContext::Location],
+    },
+    CommandDef {
+        name: "gzip_min_length",
+        contexts: &[CmdContext::Http, CmdContext::Server, CmdContext::Location],
+    },
+    CommandDef {
+        name: "gzip_comp_level",
+        contexts: &[CmdContext::Http, CmdContext::Server, CmdContext::Location],
+    },
+];
+
+impl HttpModule for GzipModule {
+    fn name(&self) -> &'static str {
+        "gzip"
+    }
+    fn commands(&self) -> &'static [CommandDef] {
+        GZIP_COMMANDS
+    }
+    fn phase_handlers(&self) -> &'static PhaseHandlers {
+        static HANDLERS: PhaseHandlers = PhaseHandlers {
+            request: &[],
+            filter: &[gzip_filter],
+            log: &[],
+        };
+        &HANDLERS
+    }
+    fn apply_command(
+        &self,
+        d: &Directive,
+        scope: &mut ScopeMut<'_>,
+        _reg: &ModuleRegistry,
+    ) -> Result<(), ConfigError> {
+        // 层级部分覆盖累积（http 基值 + server/location 覆盖，对照
+        // ngx_conf_merge 逐指令合并）
+        if let Some(h) = scope.http.as_mut() {
+            config::apply_gzip_directive(d, h.gzip_over)?;
+        } else if let Some(s) = scope.server.as_mut() {
+            config::apply_gzip_directive(d, s.gzip_over)?;
+        } else if let Some(l) = scope.location.as_mut() {
+            config::apply_gzip_directive(d, l.gzip_over)?;
+        }
+        Ok(())
+    }
+}
+
+/// gzip 响应过滤器（对照 ngx_http_gzip_module 的 handler 决策链）。
+fn gzip_filter(ctx: &FilterCtx<'_>, resp: &mut HttpResponse) {
+    if resp.status != 200 || ctx.req.line.method != Method::Get {
+        return;
+    }
+    if resp
+        .headers
+        .iter()
+        .any(|(n, _)| n.eq_ignore_ascii_case("Content-Encoding"))
+    {
+        return;
+    }
+    let gz = ctx.http.effective_gzip(ctx.server, ctx.loc);
+    let ct = resp
+        .headers
+        .iter()
+        .find(|(n, _)| n.eq_ignore_ascii_case("Content-Type"))
+        .map(|(_, v)| v.as_str());
+    if crate::gzip::should_compress(&gz, ct, resp.body.len(), ctx.req.header("accept-encoding")) {
+        match crate::gzip::compress(&resp.body, gz.comp_level) {
+            Ok(compressed) => {
+                resp.body = compressed;
+                resp.headers
+                    .push(("Content-Encoding".into(), "gzip".into()));
+                // Content-Length 由 serialize 按压缩后 body 长度自动补
+                //（对照 gzip 链替换 content_length）
+            }
+            Err(e) => ngx_core::ngx_warn!("gzip failed: {}", e),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// try_files（对照 ngx_http_try_files_module.c）
+// ---------------------------------------------------------------------------
+
+/// try_files 模块：PREACCESS 阶段处理器（对照 ngx_http_try_files_module
+/// 注册于 NGX_HTTP_PREACCESS_PHASE）。
+pub struct TryFilesModule;
+
+const TRY_FILES_COMMANDS: &[CommandDef] = &[CommandDef {
+    name: "try_files",
+    contexts: &[CmdContext::Location],
+}];
+
+impl HttpModule for TryFilesModule {
+    fn name(&self) -> &'static str {
+        "try_files"
+    }
+    fn commands(&self) -> &'static [CommandDef] {
+        TRY_FILES_COMMANDS
+    }
+    fn phase_handlers(&self) -> &'static PhaseHandlers {
+        static HANDLERS: PhaseHandlers = PhaseHandlers {
+            request: &[(Phase::PreAccess, try_files_handler)],
+            filter: &[],
+            log: &[],
+        };
+        &HANDLERS
+    }
+    fn apply_command(
+        &self,
+        d: &Directive,
+        scope: &mut ScopeMut<'_>,
+        _reg: &ModuleRegistry,
+    ) -> Result<(), ConfigError> {
+        let l = scope
+            .location
+            .as_mut()
+            .expect("try_files 仅 location 上下文");
+        *l.try_files = Some(parse_try_files(d)?);
+        Ok(())
+    }
+}
+
+/// PREACCESS 处理器（对照 ngx_http_try_files_handler 移植）：
+/// 按序探测（末位不探测：`=CODE` → 错误响应；`/uri` → 内部重定向
+/// fallback；`@name` 不支持——warn 后放行）；`$uri` 命中 → Next
+/// （正常流程服务同一文件）；其余命中/`$uri/` → 直接服务该路径。
+fn try_files_handler(ctx: &PhaseCtx<'_>) -> PhaseOutcome {
+    let Some(loc) = ctx.loc else {
+        return PhaseOutcome::Next;
+    };
+    let Some(tf) = loc.try_files.as_ref() else {
+        return PhaseOutcome::Next;
+    };
+    let version = ctx.req.line.version;
+    let sreq = static_request_of(ctx, version);
+
+    let last_idx = tf.len().saturating_sub(1);
+    for (i, item) in tf.iter().enumerate() {
+        let last = i == last_idx;
+
+        // 末位参数特判（对照 handler 的 fallback 分支：恒不 stat）
+        if last {
+            if let Some(code) = item.strip_prefix('=') {
+                // 配置期已校验数字形式
+                let status: u16 = code.parse().unwrap_or(500);
+                return PhaseOutcome::Response(error_page(version, status, ctx.keep_alive));
+            }
+            if item.starts_with('@') {
+                // M4：命名 location 不支持
+                ngx_core::ngx_warn!("try_files: named location '{}' unsupported (M4)", item);
+                return PhaseOutcome::Next;
+            }
+            if item.starts_with('/') {
+                return PhaseOutcome::Response(try_files_fallback(
+                    item, &ctx.root, &ctx.index, &sreq,
+                ));
+            }
+            // 末位 $uri/$uri/ 形式：落入下方 stat（对照 nginx 亦 stat）
+        }
+
+        // stat 目标判定
+        let (cand_uri, test_dir) = match item.as_str() {
+            "$uri" => (ctx.normalized.to_vec(), false),
+            "$uri/" => {
+                let mut v = ctx.normalized.to_vec();
+                // 尾斜杠已存在则不重复追加（对照 merge_slashes 语义，
+                // 避免 "//" 映射逃逸）
+                if !v.ends_with(b"/") {
+                    v.push(b'/');
+                }
+                (v, true)
+            }
+            other => {
+                // 字面相对路径（配置期已校验形式）：尾斜杠 → 目录测试
+                let test_dir = other.ends_with('/');
+                let mut v: Vec<u8> = Vec::new();
+                if !other.starts_with('/') {
+                    v.push(b'/');
+                }
+                let trimmed = if test_dir {
+                    &other[..other.len() - 1]
+                } else {
+                    other
+                };
+                v.extend_from_slice(trimmed.as_bytes());
+                (v, test_dir)
+            }
+        };
+
+        let cand = match super::map_uri_path(Some(loc), &ctx.root, &cand_uri) {
+            Some(p) => p,
+            None => continue, // 映射拒绝（.. 防御）→ 视为 miss
+        };
+        let hit = if test_dir {
+            cand.is_dir()
+        } else {
+            cand.is_file()
+        };
+        if !hit {
+            continue;
+        }
+
+        // 命中：对照 handler 的 r->uri 设定 + NGX_DECLINED 后续阶段
+        return match item.as_str() {
+            "$uri" => PhaseOutcome::Next, // uri 不变 → 正常流程服务同一文件
+            _ => PhaseOutcome::Response(crate::static_mod::serve_path(
+                &cand, &cand_uri, &ctx.index, &sreq,
+            )),
+        };
+    }
+    PhaseOutcome::Next
+}
+
+/// try_files 末位 `/uri` fallback：内部重定向（对照
+/// ngx_http_internal_redirect；M4 简化：当前 root 直接服务、不重匹配
+/// location、无 try_files 递归）。
+fn try_files_fallback(
+    target: &str,
+    root: &std::path::Path,
+    index: &[String],
+    sreq: &crate::static_mod::StaticRequest<'_>,
+) -> HttpResponse {
+    // ?args 分割（对照 split_args；M4：静态服务不消费 args）
+    let path_part = target.split('?').next().unwrap_or(target);
+    let flags = crate::parse::UriFlags {
+        complex: path_part.contains('.') || path_part.contains('#'),
+        quoted: path_part.contains('%'),
+        plus: path_part.contains('+'),
+    };
+    match crate::uri::normalize(path_part.as_bytes(), flags) {
+        Ok(normalized) => crate::static_mod::serve(root, index, &normalized, sreq),
+        Err(_) => error_page(sreq.version, 404, sreq.keep_alive),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// proxy（对照 ngx_http_proxy_module.c；upstream 组解析并入——偏差记录：
+// nginx 为独立 ngx_http_upstream_module）
+// ---------------------------------------------------------------------------
+
+/// 反向代理模块：proxy_pass/proxy_*_timeout 指令 + upstream 块 +
+/// CONTENT 阶段处理器（产出 ProxyPlan；io_uring 上游管线由
+/// http_server 执行——对照决策/执行分层）。
+pub struct ProxyModule;
+
+const PROXY_COMMANDS: &[CommandDef] = &[
+    CommandDef {
+        name: "proxy_pass",
+        contexts: &[CmdContext::Server, CmdContext::Location],
+    },
+    CommandDef {
+        name: "proxy_connect_timeout",
+        contexts: &[CmdContext::Server, CmdContext::Location],
+    },
+    CommandDef {
+        name: "proxy_read_timeout",
+        contexts: &[CmdContext::Server, CmdContext::Location],
+    },
+    CommandDef {
+        name: "proxy_send_timeout",
+        contexts: &[CmdContext::Server, CmdContext::Location],
+    },
+    CommandDef {
+        name: "upstream",
+        contexts: &[CmdContext::Http],
+    },
+];
+
+impl HttpModule for ProxyModule {
+    fn name(&self) -> &'static str {
+        "proxy"
+    }
+    fn commands(&self) -> &'static [CommandDef] {
+        PROXY_COMMANDS
+    }
+    fn phase_handlers(&self) -> &'static PhaseHandlers {
+        static HANDLERS: PhaseHandlers = PhaseHandlers {
+            request: &[(Phase::Content, proxy_content_handler)],
+            filter: &[],
+            log: &[],
+        };
+        &HANDLERS
+    }
+    fn apply_command(
+        &self,
+        d: &Directive,
+        scope: &mut ScopeMut<'_>,
+        _reg: &ModuleRegistry,
+    ) -> Result<(), ConfigError> {
+        match d.name.as_str() {
+            "proxy_pass" => {
+                let pp = parse_proxy_pass(d)?;
+                if let Some(s) = scope.server.as_mut() {
+                    *s.proxy_pass = Some(pp);
+                } else if let Some(l) = scope.location.as_mut() {
+                    *l.proxy_pass = Some(pp);
+                }
+                Ok(())
+            }
+            "proxy_connect_timeout" | "proxy_read_timeout" | "proxy_send_timeout" => {
+                if let Some(s) = scope.server.as_mut() {
+                    config::apply_proxy_timeout(d, s.proxy_timeout)?;
+                } else if let Some(l) = scope.location.as_mut() {
+                    config::apply_proxy_timeout(d, l.proxy_timeout)?;
+                }
+                Ok(())
+            }
+            "upstream" => {
+                let name = config::first_arg(d, "upstream")?;
+                let block = d.block.as_ref().ok_or(ConfigError::UpstreamNoBlock)?;
+                let u = parse_upstream(&name, block)?;
+                scope
+                    .http
+                    .as_mut()
+                    .expect("upstream 仅 http 上下文")
+                    .upstreams
+                    .push(u);
+                Ok(())
+            }
+            other => Err(ConfigError::LocationInvalid(format!(
+                "proxy: unhandled directive '{}'",
+                other
+            ))),
+        }
+    }
+
+    /// proxy 接受任意方法（对照 handler 分派期：proxy_pass 命中时
+    /// 方法不做 GET/HEAD 限制）
+    fn accepts_any_method_for(
+        &self,
+        server: &ServerConfig,
+        loc: Option<&crate::config::LocationConfig>,
+    ) -> bool {
+        server.effective_proxy_pass(loc).is_some()
+    }
+}
+
+/// CONTENT 处理器（对照 ngx_http_proxy_handler 的分派时机与
+/// plcf->location 前缀替换语义——上游 URI 构造）：未配置
+/// proxy_pass → Next（后续处理器/static 兜底）。
+fn proxy_content_handler(ctx: &PhaseCtx<'_>) -> PhaseOutcome {
+    let Some(pp) = ctx.server.effective_proxy_pass(ctx.loc) else {
+        return PhaseOutcome::Next;
+    };
+    let upstream_uri = match (pp.uri.as_ref(), ctx.loc) {
+        (Some(u), Some(l)) => {
+            let mut v = u.as_bytes().to_vec();
+            v.extend_from_slice(ctx.normalized.get(l.prefix.len()..).unwrap_or(b""));
+            v
+        }
+        (Some(u), None) => u.as_bytes().to_vec(),
+        (None, _) => ctx.normalized.to_vec(),
+    };
+    let timeouts = ctx.server.effective_proxy_timeouts(ctx.loc);
+    PhaseOutcome::Proxy(ProxyPlan {
+        pass: pp.clone(),
+        upstream_uri,
+        timeouts,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// static（对照 ngx_http_static_module.c）
+// ---------------------------------------------------------------------------
+
+/// 静态文件模块：CONTENT 阶段兜底处理器（root/alias 双路径映射 +
+/// 条件请求/Range/autoindex 在 static_mod 内处理）。
+pub struct StaticModule;
+
+impl HttpModule for StaticModule {
+    fn name(&self) -> &'static str {
+        "static"
+    }
+    fn phase_handlers(&self) -> &'static PhaseHandlers {
+        static HANDLERS: PhaseHandlers = PhaseHandlers {
+            request: &[(Phase::Content, static_content_handler)],
+            filter: &[],
+            log: &[],
+        };
+        &HANDLERS
+    }
+    fn apply_command(
+        &self,
+        _d: &Directive,
+        _scope: &mut ScopeMut<'_>,
+        _reg: &ModuleRegistry,
+    ) -> Result<(), ConfigError> {
+        Ok(()) // 无指令（root/index/etag/autoindex/alias 属 core）
+    }
+}
+
+/// CONTENT 处理器（对照 ngx_http_static_handler）。
+fn static_content_handler(ctx: &PhaseCtx<'_>) -> PhaseOutcome {
+    let sreq = static_request_of(ctx, ctx.req.line.version);
+    let resp = match ctx.loc {
+        Some(l) if l.alias.is_some() => {
+            let fs = crate::static_mod::map_alias_path(
+                l.alias.as_ref().expect("已判 is_some"),
+                ctx.normalized,
+                l.prefix.len(),
+            );
+            crate::static_mod::serve_path(&fs, ctx.normalized, &ctx.index, &sreq)
+        }
+        _ => crate::static_mod::serve(&ctx.root, &ctx.index, ctx.normalized, &sreq),
+    };
+    PhaseOutcome::Response(resp)
+}
+
+// ---------------------------------------------------------------------------
+// 组装（对照 auto/modules 生成 ngx_modules[]）
+// ---------------------------------------------------------------------------
+
+/// 默认模块组装（对照 nginx 构建系统 auto/modules 生成的 ngx_modules[]
+/// 顺序）。自定义组装：构造 `Vec<Arc<dyn HttpModule>>` 传入
+/// [`ModuleRegistry::new`]——增删即改变可用指令与阶段行为。
+pub fn default_modules() -> Vec<Arc<dyn HttpModule>> {
+    vec![
+        Arc::new(CoreModule),
+        Arc::new(SslModule),
+        Arc::new(AccessLogModule),
+        Arc::new(GzipModule),
+        Arc::new(TryFilesModule),
+        Arc::new(ProxyModule), // CONTENT 先于 static（兜底顺序契约）
+        Arc::new(StaticModule),
+    ]
+}
+
+/// 默认注册表实例（HttpServer 缺省组装；对照 ngx_modules 全局数组）。
+pub fn default_registry() -> ModuleRegistry {
+    ModuleRegistry::new(default_modules())
+}
