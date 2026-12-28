@@ -457,7 +457,8 @@ mod e2e {
     /// USR2/WINCH：deferred（M8 偏差——仅告警），master 不退出、服务
     /// 持续、worker 数不变。
     #[test]
-    fn usr2_winch_deferred_no_restart() {
+    fn usr2_deferred_winch_noaccept() {
+        use std::io::{Read, Write};
         let mut env = setup("usr2winch", "1", false);
         wait_ready(&env);
         signal_master(&env, "USR2");
@@ -466,20 +467,46 @@ mod e2e {
             env.child.try_wait().ok().flatten().is_none(),
             "USR2 不应终止 master"
         );
+        assert_eq!(worker_count(env.master_pid()), 1);
+
+        // WINCH → worker noaccept（对照 ngx_noaccepting：停止接受，
+        // master/worker 均不退出）
         signal_master(&env, "WINCH");
-        std::thread::sleep(Duration::from_millis(200));
+        std::thread::sleep(Duration::from_millis(300));
         assert!(
             env.child.try_wait().ok().flatten().is_none(),
             "WINCH 不应终止 master"
         );
-        assert!(curl_get(env.port, "/hello.txt").contains("hello"));
         assert_eq!(worker_count(env.master_pid()), 1);
+        // 新连接不被受理（backlog 挂起——无响应）
+        let mut c = TcpStream::connect(("127.0.0.1", env.port)).unwrap();
+        c.set_read_timeout(Some(Duration::from_millis(800)))
+            .unwrap();
+        c.write_all(b"GET /hello.txt HTTP/1.1\r\nHost: t\r\n\r\n")
+            .unwrap();
+        let mut buf = [0u8; 64];
+        // 两种拒绝形态均可：已提交 accept SQE 完成 → 立即关闭（RST/EOF）；
+        // 无待决 SQE → backlog 挂起（读超时 WouldBlock）
+        let r = c.read(&mut buf);
+        assert!(
+            matches!(&r, Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::ConnectionReset)
+                || matches!(r, Ok(0)),
+            "noaccept 后新连接不应有响应: {:?}",
+            r
+        );
+        drop(c);
+
+        // HUP reload：新一代 fork（同 listen fd）恢复接受——对照
+        // USR2→WINCH→HUP 升级流程的旧代让位语义
+        signal_master(&env, "HUP");
+        assert!(curl_get(env.port, "/hello.txt").contains("hello"));
 
         signal_master(&env, "QUIT");
         env.wait_exit(Duration::from_secs(5));
         let err = env.stderr_tail();
         assert!(err.contains("SIGUSR2"), "stderr 缺 USR2 告警: {}", err);
-        assert!(err.contains("SIGWINCH"), "stderr 缺 WINCH 告警: {}", err);
         env.cleanup();
     }
 

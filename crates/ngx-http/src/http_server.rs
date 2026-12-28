@@ -73,10 +73,16 @@ const PERSISTENT_TASKS: usize = 3;
 
 /// M3 停止信号集（对照 ngx_signal.c：单进程即 worker 角色子集）。
 /// worker 信号集（对照 ngx_worker_process_init：QUIT 优雅停止、
-/// TERM/INT 立即终止、USR1 重开日志；M8 master/worker 模型）。
-/// master.rs fork 子进程前以此重置继承掩码（ngx-event mask_only）。
-pub const WORKER_SIGNAL_SET: [libc::c_int; 4] =
-    [libc::SIGINT, libc::SIGTERM, libc::SIGQUIT, libc::SIGUSR1];
+/// TERM/INT 立即终止、USR1 重开日志、WINCH noaccept——ngx_noaccept；
+/// M8 master/worker 模型）。master.rs fork 子进程前以此重置继承掩码
+/// （ngx-event mask_only）。
+pub const WORKER_SIGNAL_SET: [libc::c_int; 5] = [
+    libc::SIGINT,
+    libc::SIGTERM,
+    libc::SIGQUIT,
+    libc::SIGUSR1,
+    libc::SIGWINCH,
+];
 
 // ---- slab 任务 ----
 
@@ -516,6 +522,9 @@ pub struct HttpServer {
     /// QUIT 优雅排空（对照 ngx_exiting：停止接受 + 关闭空闲
     /// keepalive 连接 + 等待在途连接完成后退出的中间态）
     draining: bool,
+    /// WINCH noaccept（对照 ngx_noaccepting：停止接受新连接，
+    /// 在途连接照常服务——USR2 升级流程中旧 worker 让位新代）
+    noaccept: bool,
     /// 每 worker 连接上限（worker_connections 指令；对照
     /// ngx_cycle->connection_n。0 = 不限制——测试默认）
     max_connections: usize,
@@ -668,6 +677,7 @@ impl HttpServer {
             stop: Arc::new(AtomicBool::new(false)),
             running: false,
             draining: false,
+            noaccept: false,
             max_connections: 0,
             accept_cookie,
             heartbeat_cookie,
@@ -1053,9 +1063,9 @@ impl HttpServer {
         }
 
         let fd = res;
-        // 排空期不再接受（对照 ngx_close_listening_sockets 停止接受；
-        // 已提交 SQE 仍会完成 → 新连接直接关闭）
-        if self.draining {
+        // 排空期/noaccept 不再接受（对照 ngx_close_listening_sockets
+        // 停止接受；已提交 SQE 仍会完成 → 新连接直接关闭）
+        if self.draining || self.noaccept {
             unsafe {
                 libc::close(fd);
             }
@@ -1185,6 +1195,14 @@ impl HttpServer {
                     std::process::exit(0);
                 }
                 libc::SIGUSR1 => self.reopen_logs(),
+                libc::SIGWINCH => {
+                    // noaccept（对照 ngx_worker_process_cycle 的
+                    // ngx_noaccept 分支：ngx_noaccepting = 1 +
+                    // ngx_close_listening_sockets——停止接受，
+                    // 在途连接照常服务）
+                    ngx_core::ngx_notice!("noaccept");
+                    self.noaccept = true;
+                }
                 _ => {}
             }
             // 读循环：重插入并注册下一个 Read（旧 cookie 世代+1 失效）

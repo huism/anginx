@@ -13,7 +13,8 @@
 //!
 //! M8 偏差记录：
 //! - 前台运行（无 daemonize/setsid——对照 ngx_daemon；-d/-g 选项留后续）
-//! - USR2 二进制升级、WINCH noaccept：留后续（仅告警）
+//! - USR2 二进制升级：留后续（仅告警）；WINCH noaccept 已实现
+//!   （master 广播 → worker 停止接受、在途照常服务）
 //! - terminate 无 SIGALRM 50ms escalation/KILL（本实现 worker 对 TERM
 //!   即时响应，无需重发）
 //! - QUIT 优雅（worker 侧已实现排空：停止接受 + 关闭空闲
@@ -206,7 +207,11 @@ pub fn run(params: MasterParams) -> Result<i32, String> {
                 ngx_core::ngx_warn!("SIGUSR2 (changing binary): deferred (M8 deviation)");
             }
             libc::SIGWINCH => {
-                ngx_core::ngx_warn!("SIGWINCH (noaccept): deferred (M8 deviation)");
+                // noaccept 广播（对照 ngx_signal_worker_processes：
+                // worker 停止接受、在途照常服务——USR2 升级流程旧代
+                // 让位；本项目直接广播，不等 reconfigure 时序）
+                ngx_core::ngx_notice!("SIGWINCH (noaccept): broadcasting to workers");
+                broadcast(&state, libc::SIGWINCH);
             }
             other => {
                 ngx_core::ngx_debug!("master signal: {}", signal::signal_name(other));

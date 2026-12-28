@@ -174,7 +174,7 @@ ngx_http_core_location：`location = /x` 与 `location =/x` 等价；
 | `HUP` / `reload` | 平滑重启：重读配置（失败保留旧 worker 并报错）→ fork 新一代 → 100ms → 旧代 QUIT；listen 地址不变复用 fd、变化重绑；pid 路径变化创新删旧 |
 | `USR1` / `reopen` | 重开日志：access/error log 按路径 close+open（轮转场景旧内容留存改名文件） |
 | `USR2` | 二进制升级：**未实现**（告警忽略——§8） |
-| `WINCH` | noaccept：**未实现**（告警忽略——§8） |
+| `WINCH` | noaccept：master 广播 → worker 停止接受新连接、在途照常服务（对照 ngx_noaccepting；USR2→WINCH→HUP 升级让位语义） |
 
 - **运行形态**：默认前台运行（容器/systemd 托管友好）；`-d` 提供
   daemon 模式（对照 ngx_daemon）。偏差：nginx 在 daemonize 前已绑定
@@ -217,7 +217,7 @@ PING 回显、WINDOW_UPDATE 消费回补、RST/GOAWAY 错误路径。
 | SNI 多证书 | 已实现 | 精确 + 首段通配 `*.name` + default 回退（对照 ngx_http_ssl_module）；偏差：正则 server_name / 最长后缀优先未实现 |
 | close_notify 送达 | best-effort | 连接销毁前发 alert；非阻塞 fd EAGAIN/短写容忍（对照 nginx 亦不保证送达） |
 | daemon 模式 | 已实现（-d） | 对照 ngx_daemon 双 fork/setsid/stdio 重定向；bind 错误在 daemon 内静默退出（偏差） |
-| USR2 / WINCH | 未实现 | 告警忽略 |
+| USR2 | 未实现 | 告警忽略（二进制升级链留后续）；WINCH 已实现（noaccept） |
 | QUIT 排空 | 已实现 | h2 空闲连接不单独回收（对照 v2 stream 级 idle 判定） |
 | worker_connections | 已强制 | 缺省 1024（nginx 512/768/1024 随构建——偏差）；accept_mutex 不需要（共享 listen fd + 内核分发） |
 | pipelining | 已实现 | CL 与 chunked 终止块后的超出字节均留存重喂（对照 keepalive handler） |
