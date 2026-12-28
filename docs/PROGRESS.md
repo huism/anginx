@@ -4,29 +4,26 @@
 
 ## 当前状态
 
-- **里程碑**：M0 ✅ M1 ✅ M2 ✅ M3 ✅ M4 ✅ M5 ✅ M6 ✅（TLS）
-  M7 ✅（HTTP/2：h2c + TLS ALPN h2；自研 HPACK），**M8 ✅**
-  （master/worker 进程模型：fork/信号控制/pid/reload/reopen，VM e2e
-  验证），**M9（质量与性能）待启动**
+- **里程碑**：**M0–M8 全部 ✅**；**M9 ✅**（质量与性能：CI 完善/
+  基准测试/用户手册 + 附加功能 close_notify、location 精确/^~/正则
+  匹配、HTTP/1.1 pipelining）。架构性遗留项（流式三件套、h2
+  proxy_pass 等）移入长期 backlog——依据见基准报告（缓冲架构无
+  功能缺口，吞吐达 nginx 84%–98%）
 - **最后更新**：2026-12-27（会话 4 续）
-- **测试基线**：VM 内 **326 测试全过**（bin 34 + conf 21 + core 18 +
-  event 23 + http 230）；宿主机 h2 纯逻辑 23 跨平台可测；clippy
+- **测试基线**：VM 内 **336 测试全过**（bin 34 + conf 21 + core 18 +
+  event 23 + http 240）；宿主机纯逻辑 179 跨平台；clippy
   --all-targets -D warnings 零警告；cargo fmt 通过
 
-## 下一步（按顺序，M9 质量与性能）
+## 下一步（里程碑已全部完成——长期 backlog，不承诺时间）
 
-1. **流式架构三件套**（M5 移入）：io_uring 异步文件读/写（静态大文件
-   分片 sendfile/read）、流式 proxy 回传（边收边上）、chunked 响应
-   发送（对照 ngx_http_chunked_filter）
-2. **h2 下 proxy_pass**（M7 偏差）：上游状态机按连接组织与多路复用
-   冲突——每流独立上游请求设计
-3. **基准测试**：与 nginx 1.27.4 对比（wrk/wrk2，VM 内），记录报告
-   （docs/benchmarks/）
-4. **用户手册**：配置指令参考（对照 nginx 文档结构）、开发者文档
-   完善；CI 本地化维持（scripts/ci.sh；GitHub workflow 待 remote）
-5. 遗留偏差清理：SNI 多证书、close_notify、daemon 模式（-d/-g）、
-   USR2 二进制升级、WINCH noaccept、QUIT 在途连接排空、
-   worker_connections 强制、pipelining、location 完整匹配
+1. **流式架构三件套**：io_uring 异步文件读/写、流式 proxy 回传、
+   chunked 响应发送（基准：大文件 84% nginx——sendfile 缺位）
+2. **h2 下 proxy_pass**：每流独立上游状态机设计（M7 偏差 501）
+3. 小项清理：SNI 多证书、daemon 模式、USR2/WINCH、QUIT 在途排空、
+   chunked pipelining 超出字节、upstream 加权轮询、异步 DNS、
+   h2 发送侧流控/PRIORITY、worker_connections 强制
+4. CI remote 化（GitHub Actions 生效）；基准换 wrk/wrk2（外部仓库
+   构建受安全策略限制时维持 ab）
 
 ## M5 完成记录（2026-12-27，会话 4）
 
@@ -133,6 +130,39 @@
 - 测试：e2e x5（fork 计数 pgrep/QUIT/TERM/`-s stop`/HUP reload 新
   配置生效/USR1 日志轮转）+ pid x5 + cli/config/log reopen 单元 +
   signal 映射 x2——VM 全量 326 通过
+
+## M9 完成记录（2026-12-27，会话 4 续）
+
+- **基准测试**（a3fbea6）：scripts/bench-m9.sh（VM 内一键：origin
+  8081 + 双被测 8082/8083 同构）；ab 2.3 压测（wrk/wrk2 路线因
+  外部克隆仓库构建被安全策略阻止——Ubuntu 官方 apache2-utils
+  替代，安装记录追加宿主机 Desktop/README.md）；nginx 1.27.4 VM 内
+  构建对照。**结果：A 静态小文件无 keep-alive 98.3% / B keep-alive
+  86.1% / C 1MB 大文件 83.9% / D 代理 95.5%**（0 失败）；报告
+  docs/benchmarks/m9-report.md（差距归因：sendfile 缺位、热连接
+  常数开销；局限：单线程压测器、单次运行）
+- **用户手册**（5cae1bf）：docs/user-guide.md——构建/命令行/配置
+  结构/全指令参考（四级上下文，语法/缺省/nginx 对照）/error_page
+  语义/进程模型与信号表/协议功能范围/偏差限制表/测试入口；示例
+  配置经 -t 冒烟验证
+- **CI 完善**（77054d2）：scripts/ci.sh 五步（build/test/clippy/
+  fmt/release 构建产物）+ workflow 镜像
+- **附加功能**：
+  - TLS close_notify（5318676）：HttpConn Drop 前 send_close_notify
+    + best-effort 写（对照 ngx_ssl_shutdown）；rustls 客户端
+    IoState::peer_has_closed 粘性标志断言
+  - location 匹配增强（39467bd）：`=精确 / ^~ / ~正则 / ~*不敏感`
+    （regex crate——PCRE 等价）；find_location 对照
+    ngx_http_core_find_location 算法（精确 > ^~ > 声明序首个正则 >
+    最长前缀）；nginx 对照配置期校验（正则 location 禁 proxy_pass
+    URI——ngx_http_proxy_module 4427-4446 EMERG 语义；alias 捕获
+    变量不支持报错；非法正则解析期报错）——单元 x5 + e2e x2
+  - HTTP/1.1 pipelining（8044c36）：同段批量请求尾字节留存
+    pipeline_buf（无 body/CL 超出/body 阶段续读三存储点；proxy
+    body_buf 截断至 CL 防污染）→ keepalive 转换重喂（对照
+    ngx_http_keepalive_handler）；e2e x2（同段双 GET、POST(CL)+GET
+    上游 body 纯净断言）；偏差：chunked 终止块后超出字节仍丢弃
+- 测试增长：VM 326 → 336（http 230 → 240）；宿主机纯逻辑 179
 
 ## 会话 4 日志（2026-12-27）
 
@@ -308,4 +338,9 @@
 - M8（`ef00128`）：master/worker fork 模型 + 信号控制（QUIT/TERM/
   HUP reload/USR1 reopen）+ pid 文件 + `-s` 选项；worker 信号语义
   分流；e2e x5（pgrep 计数/reload 生效/日志轮转）
-- 测试增长：VM 309 → 326；下一步 = M9（流式三件套/基准/手册）
+- 测试增长：VM 309 → 326
+- M9（`a3fbea6`/`5cae1bf`/`77054d2`/`5318676`/`39467bd`/`8044c36`）：
+  基准测试（ab vs nginx 1.27.4：84%–98%）、用户手册、CI 完善
+  （release 产物步骤）、close_notify、location =/~/~*/^~ 匹配、
+  pipelining——**里程碑 M0–M9 全部完成**；架构性遗留移长期 backlog
+- 测试增长：VM 326 → 336（http 240）；宿主机纯逻辑 179

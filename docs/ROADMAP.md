@@ -136,14 +136,31 @@
       不需要（single-shot 链式 accept + 多 worker 共享同一 listen
       fd，内核 io_uring 唤醒自然分发，无惊群语义）
 
-## M9 质量与性能
+## M9 质量与性能 ✅
 
-- [ ] CI 完善：lint、测试、构建产物
-- [ ] 基准测试：与 nginx 1.27.4 对比（wrk/wrk2），记录报告
-- [ ] 文档完善：用户手册（配置指令参考）、开发者文档
+- [x] CI 完善：lint（clippy -D warnings）、测试、构建产物（release
+      步骤——scripts/ci.sh 五步 + workflow 镜像；77054d2）
+- [x] 基准测试：与 nginx 1.27.4 对比——ab 压测（wrk/wrk2 因外部
+      仓库构建安全策略受阻，官方仓库 ab 替代并记录）；同机回环
+      84%–98% 吞吐；报告 docs/benchmarks/m9-report.md（a3fbea6）
+- [x] 文档完善：用户手册 docs/user-guide.md（指令参考/运维/偏差
+      表；5cae1bf）；开发者文档 = architecture.md/PROGRESS 同步
+- [x] 附加功能：TLS close_notify（5318676）、location 精确/^~/正则
+      匹配（39467bd）、HTTP/1.1 pipelining（8044c36）
+- [ ] 移入长期 backlog：流式架构三件套、h2 proxy_pass、SNI、
+      daemon、USR2/WINCH、QUIT 排空、加权轮询、异步 DNS、h2 流控
+      ——全部记录于 user-guide §8 偏差表
 
 ## 远期 backlog（不承诺时间）
 
+- **流式架构三件套**（M5 移入、M9 再移入）：io_uring 异步文件
+  读/写、流式 proxy 回传、chunked 发送——基准量化差距（大文件
+  84% nginx）；缓冲架构无功能缺口
+- **h2 下 proxy_pass**：每流独立上游状态机设计（M7 偏差 501）
+- SNI 多证书、daemon 模式（-d/-g）、USR2 二进制升级、WINCH
+  noaccept、QUIT 在途连接排空、chunked pipelining 超出字节
+- upstream 加权轮询、异步 DNS resolve、h2 发送侧流控/PRIORITY、
+  worker_connections 强制、多 listener/多 server 路由
 - HTTP/3（quiche）
 - sub_filter、concat 等第三方模块等价物
 - 动态模块加载
