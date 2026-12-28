@@ -284,7 +284,8 @@ implemented** (scoped — §8 deviation row).
 cargo test --workspace         # full Linux test suite (current baseline 480)
 scripts/ci.sh                  # local CI: build/test/clippy -D warnings/fmt/release
 bash scripts/bench-m9.sh       # benchmark (Linux; nginx comparison report:
-                               # docs/benchmarks/m9-report.md)
+                               # docs/benchmarks/m9-report.md); multi-round
+                               # medians + order hedging (ROUNDS=n, default 3)
 cargo llvm-cov --workspace     # coverage (cargo-llvm-cov)
 ```
 

@@ -16,11 +16,14 @@
 #       C 静态大文件 1MB / D 代理小文件（keep-alive）/
 #       E concat 合并交付（会话 9 特性——vendor 快照无 concat 模块，
 #       仅被测侧绝对值）/ F sub_filter 替换（会话 9 特性，两侧对比）
-# 公平性说明：同机回环、同压测器、同 worker 数；顺序执行（先 nginx 后
-#       被测），未做温度/调度对冲——报告注明。
+# 公平性说明（方法学）：同机回环、同压测器、同 worker 数；
+#       **多轮取中位**（ROUNDS 轮，默认 3——中位数剔除单轮离群）+
+#       **调度对冲**（奇数轮 nginx 先、偶数轮被测先——顺序偏置对称
+#       化）；轮间无冷却（回环负载轻，热漂移可忽略）。
 #
 # 用法（Linux）：
-#   bash scripts/bench-m9.sh
+#   bash scripts/bench-m9.sh          # 默认 3 轮
+#   ROUNDS=5 bash scripts/bench-m9.sh # 自定义轮数
 set -eu
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -132,39 +135,91 @@ while [ $i -lt 100 ]; do
 done
 [ $i -lt 100 ] || { echo "服务未就绪"; cat "$BENCH/our-stdout.log"; exit 1; }
 
-# ---- 场景执行 ----
+# ---- 场景执行（多轮 + 调度对冲） ----
+
+# 轮数（中位数样本量；奇偶轮交换先后顺序对冲调度偏置）
+ROUNDS=${ROUNDS:-3}
 
 run_ab() {
     name=$1; url=$2; shift 2
-    ab "$@" "$url" > "$RESULTS/$name.txt" 2>&1
-    echo "  完成: $name"
+    ab "$@" "$url" > "$RESULTS/${name}-r${ROUND}.txt" 2>&1
+    echo "  round ${ROUND}/${ROUNDS}: ${name}"
 }
 
-echo "== 场景执行 =="
-run_ab A-nginx-small-nokeep http://127.0.0.1:8082/hello.txt -n 50000 -c 50
-run_ab A-our-small-nokeep   http://127.0.0.1:8083/hello.txt -n 50000 -c 50
-run_ab B-nginx-small-keep   http://127.0.0.1:8082/hello.txt -k -n 50000 -c 50
-run_ab B-our-small-keep     http://127.0.0.1:8083/hello.txt -k -n 50000 -c 50
-run_ab C-nginx-big          http://127.0.0.1:8082/big.bin   -n 2000  -c 20
-run_ab C-our-big            http://127.0.0.1:8083/big.bin   -n 2000  -c 20
-run_ab D-nginx-proxy-keep   http://127.0.0.1:8082/p/hello.txt -k -n 20000 -c 50
-run_ab D-our-proxy-keep     http://127.0.0.1:8083/p/hello.txt -k -n 20000 -c 50
-run_ab E-our-concat         http://127.0.0.1:8083/c/merged.txt -n 30000 -c 50
-run_ab F-nginx-subfilter    http://127.0.0.1:8082/s/page.html -n 50000 -c 50
-run_ab F-our-subfilter      http://127.0.0.1:8083/s/page.html -n 50000 -c 50
+# 场景表：id | nginx URL | 被测 URL | ab 参数（E 场景 vendor 无
+# concat 模块——仅被测侧绝对值，nginx URL 占位 "-"）
+SCENARIOS="
+A|http://127.0.0.1:8082/hello.txt|http://127.0.0.1:8083/hello.txt|-n 50000 -c 50
+B|http://127.0.0.1:8082/hello.txt|http://127.0.0.1:8083/hello.txt|-k -n 50000 -c 50
+C|http://127.0.0.1:8082/big.bin|http://127.0.0.1:8083/big.bin|-n 2000 -c 20
+D|http://127.0.0.1:8082/p/hello.txt|http://127.0.0.1:8083/p/hello.txt|-k -n 20000 -c 50
+E|-|http://127.0.0.1:8083/c/merged.txt|-n 30000 -c 50
+F|http://127.0.0.1:8082/s/page.html|http://127.0.0.1:8083/s/page.html|-n 50000 -c 50
+"
 
-# ---- 汇总 ----
+echo "== 场景执行（${ROUNDS} 轮，奇偶轮顺序对冲） =="
+r=1
+while [ $r -le "$ROUNDS" ]; do
+    ROUND=$r
+    # 调度对冲：奇数轮 nginx 先 / 偶数轮被测先（顺序偏置对称化）
+    echo "$SCENARIOS" | while IFS='|' read -r sid nurl oururl args; do
+        [ -n "$sid" ] || continue
+        if [ $((ROUND % 2)) -eq 1 ]; then
+            if [ "$nurl" != "-" ]; then run_ab "${sid}-nginx" "$nurl" $args; fi
+            run_ab "${sid}-our" "$oururl" $args
+        else
+            run_ab "${sid}-our" "$oururl" $args
+            if [ "$nurl" != "-" ]; then run_ab "${sid}-nginx" "$nurl" $args; fi
+        fi
+        # 场景间静默（上一场景负载余波落定——轻量冷却）
+        sleep 1
+    done
+    r=$((r + 1))
+done
+
+# ---- 汇总（多轮中位数——sort 后取中间样本） ----
+
+# median <vals...>：数值中位数（奇数样本取中间；偶数取中间两均值——
+# awk 实现）
+median() {
+    printf '%s\n' "$@" | sort -n | awk '
+        $1 != "-" { v[++n] = $1 }
+        END {
+            if (n == 0) { print "-"; exit }
+            if (n % 2 == 1) printf "%g", v[(n + 1) / 2]
+            else printf "%g", (v[n / 2] + v[n / 2 + 1]) / 2
+        }'
+}
+
+# 提取单文件指标（缺失 → "-"）
+metric() {
+    f=$1; field=$2; pat=$3
+    [ -f "$f" ] || { echo "-"; return; }
+    val=$(grep "$pat" "$f" | head -1 | awk -v n="$field" '{print $n}')
+    echo "${val:--}"
+}
 
 echo
-echo "== 汇总（ab 输出提取） =="
-printf '%-22s %14s %14s %16s %8s\n' "场景" "RPS" "时延ms(均)" "吞吐KB/s" "失败"
-for f in "$RESULTS"/*.txt; do
-    name=$(basename "$f" .txt)
-    rps=$(grep "Requests per second" "$f" | awk '{print $4}')
-    lat=$(grep "Time per request" "$f" | head -1 | awk '{print $4}')
-    thr=$(grep "Transfer rate" "$f" | awk '{print $3}')
-    fail=$(grep "Failed requests" "$f" | awk '{print $3}')
-    printf '%-22s %14s %14s %16s %8s\n' "$name" "$rps" "$lat" "$thr" "$fail"
+echo "== 汇总（${ROUNDS} 轮中位数：RPS / 时延ms / 吞吐KB/s / 失败） =="
+printf '%-4s %-8s %14s %14s %16s %8s\n' "场景" "侧" "RPS(中位)" "时延ms(中位)" "吞吐KB/s(中位)" "失败(中位)"
+echo "$SCENARIOS" | while IFS='|' read -r sid nurl oururl args; do
+    [ -n "$sid" ] || continue
+    for side in nginx our; do
+        if [ "$side" = nginx ] && [ "$nurl" = "-" ]; then continue; fi
+        rps_vals=""; lat_vals=""; thr_vals=""; fail_vals=""
+        r=1
+        while [ $r -le "$ROUNDS" ]; do
+            f="$RESULTS/${sid}-${side}-r${r}.txt"
+            rps_vals="$rps_vals $(metric "$f" 4 "Requests per second")"
+            lat_vals="$lat_vals $(metric "$f" 4 "Time per request")"
+            thr_vals="$thr_vals $(metric "$f" 3 "Transfer rate")"
+            fail_vals="$fail_vals $(metric "$f" 3 "Failed requests")"
+            r=$((r + 1))
+        done
+        printf '%-4s %-8s %14s %14s %16s %8s\n' \
+            "$sid" "$side" "$(median $rps_vals)" "$(median $lat_vals)" \
+            "$(median $thr_vals)" "$(median $fail_vals)"
+    done
 done
 echo
-echo "原始输出: $RESULTS/"
+echo "原始输出: $RESULTS/（每场景每轮一份）"
