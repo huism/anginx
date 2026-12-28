@@ -10,12 +10,12 @@
   proxy_pass 等）移入长期 backlog——依据见基准报告（缓冲架构无
   功能缺口，吞吐达 nginx 84%–98%）
 - **最后更新**：2026-12-28（会话 7：backlog 收尾——chunked 响应
-  发送、h2c proxy_pass（独立流任务架构））
+  发送、h2c proxy_pass（独立流任务架构）、USR2 二进制升级）
 - **crate 命名**：内部 crate 统一 `ngx-*` 功能域命名——
   原 `crates/ioring-nginx` 已更名 `crates/ngx-main`；产物二进制名即
   产品名 **`iouring-nginx`**（2026-12-27 用户要求全局更名；版本横幅 /
   Server 头 / 文档一致；仓库目录名不变）
-- **测试基线**：VM 内 **431 测试全过**（conf 24+5fuzz、core 18、
+- **测试基线**：VM 内 **432 测试全过**（conf 24+5fuzz、core 18、
   event 26、http 单元+fuzz+组装集成、main e2e 等）；
   宿主机纯逻辑子集跨平台；clippy --all-targets -D warnings 双侧
   零警告；cargo fmt 通过；**行覆盖率 92.93%（会话 6 backlog 批次
@@ -33,8 +33,9 @@
 3. ~~小项清理~~ **已完成（会话 6 backlog 批次）**：SNI 多证书、
    daemon 模式、WINCH noaccept、QUIT 在途排空、chunked
    pipelining 超出字节、upstream 加权轮询、异步 DNS、h2 发送侧
-   流控、worker_connections 强制。余留：USR2 二进制升级（告警
-   忽略）、h2 PRIORITY 调度（无队列——受理不调度）
+   流控、worker_connections 强制；USR2 二进制升级（会话 7——
+   execv + listen fd 继承 + .oldbin 让位）。余留：h2 PRIORITY
+   调度（无队列——受理不调度）
 4. CI remote 化（GitHub Actions 生效）；基准换 wrk/wrk2（外部仓库
    构建受安全策略限制时维持 ab）
 
@@ -212,8 +213,24 @@
   - 测试：h2c_proxy_pass、h2c_proxy_queued_streams；
     rst_stream_closes_stream 适配 StreamReset 事件；基线 429 →
     **431** 全过；clippy/fmt 零警告
-- 余留 backlog：USR2 二进制升级、h2 PRIORITY 调度、CI remote 化、
-  wrk 基准（安全策略限制维持 ab）
+- **USR2 二进制升级**（M8 偏差修复——对照 ngx_exec_new_binary +
+  ngx_add_inherited_sockets）：
+  - master USR2 → pid 文件改名 `.oldbin` → fork → 子进程置
+    `NGINX=<fd>;` 环境 → exec 自身（完整 argv）；新 master 检测
+    NGINX 环境 → 继承 listen fd（不重绑，新旧代共享同一 open
+    file description——内核分发 accept）→ 自 fork worker + 重写
+    pid 文件
+  - 收割：新二进制提前退出 → `.oldbin` 改名回滚（对照
+    ngx_reap_children 收割分支）；旧代退出 → `.oldbin` 清理
+  - 升级链 e2e：USR2 → 新 pid 接管 → 服务持续 → 旧代 WINCH+QUIT
+    → `.oldbin` 清理 → 新代继续服务（usr2_binary_upgrade_handoff）
+  - 排障记录：execv EFAULT——argv[0] 的 OsStr::as_bytes 无 NUL
+    终止符（内核越界读）；改 std Command::exec（argv/env 构造
+    由 std 承担）
+  - 偏差（user-guide §8）：单 listener；无 upgrade lock；argv[0]
+    不解析 PATH
+- 余留 backlog：h2 PRIORITY 调度、CI remote 化、wrk 基准
+  （安全策略限制维持 ab）
 
 ## 会话 6 记录（2026-12-27）
 
