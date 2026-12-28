@@ -16,12 +16,12 @@
 //!   宽容丢弃（对照 RFC 7540 §8.1.2.2 应为 stream error）
 //! - 伪头必需性：:method/:path 必需；:scheme/:authority 宽容
 //!   （对照 RFC 应为必需——留严格化）
-//! - HPACK：hpack 0.1 crate（静态表 + 动态表 + Huffman；升级路径
-//!   hpax 留后续）
+//! - HPACK：自研 [super::hpack]（RFC 7541 合规静态/动态表 + Huffman
+//!   经 hpack crate 解码器；crate 编码器不可互通——记录于 hpack.rs）
 
 use std::collections::HashMap;
 
-use hpack::{Decoder, Encoder};
+use super::hpack::{encode as hpack_encode, HpackDecoder};
 
 use crate::parse::{Method, ParsedHeader};
 
@@ -59,11 +59,17 @@ pub enum H2Event {
     ProtocolError(&'static str),
 }
 
+/// preface 不匹配错误（对照 ngx_http_v2_state_preface：连接级错误）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InvalidPreface;
+
 /// h2 连接状态机。
 pub struct H2Conn {
-    decoder: Decoder<'static>,
-    encoder: Encoder<'static>,
+    decoder: HpackDecoder,
     preface_seen: bool,
+    /// 本端 SETTINGS 已发出（对照 RFC 7540 §6.5：SETTINGS 应为
+    /// 连接首帧）
+    settings_sent: bool,
     streams: HashMap<u32, Stream>,
     /// 待回 WINDOW_UPDATE 的已消费字节（连接级批量）
     pending_window: u32,
@@ -80,9 +86,9 @@ impl Default for H2Conn {
 impl H2Conn {
     pub fn new() -> Self {
         H2Conn {
-            decoder: Decoder::new(),
-            encoder: Encoder::new(),
+            decoder: HpackDecoder::new(),
             preface_seen: false,
+            settings_sent: false,
             streams: HashMap::new(),
             pending_window: 0,
             settings_acked: false,
@@ -101,12 +107,12 @@ impl H2Conn {
     /// preface 校验（对照 ngx_http_v2_state_preface：前 24 字节必须
     /// 等于常量）。buf 不足 24 → Ok(false)（等更多）；不匹配 → Err。
     /// 匹配则置位并返回 Ok(true)（调用方剥离 24 字节后续喂 feed）。
-    pub fn consume_preface(&mut self, buf: &[u8]) -> Result<bool, ()> {
+    pub fn consume_preface(&mut self, buf: &[u8]) -> Result<bool, InvalidPreface> {
         if buf.len() < PREFACE.len() {
             return Ok(false);
         }
         if !buf.starts_with(PREFACE) {
-            return Err(());
+            return Err(InvalidPreface);
         }
         self.preface_seen = true;
         Ok(true)
@@ -116,6 +122,11 @@ impl H2Conn {
     pub fn feed(&mut self, data: &[u8], out: &mut Vec<u8>) -> Vec<H2Event> {
         let mut events = Vec::new();
         let mut buf = data;
+        // 本端 SETTINGS 首帧（对照 RFC 7540 §6.5 / ngx_http_v2 初始化）
+        if !self.settings_sent {
+            self.settings_sent = true;
+            write_frame(FrameType::Settings, 0, 0, &[], out);
+        }
         while !buf.is_empty() && !self.closed {
             if buf.len() < super::frame::FRAME_HEADER_LEN {
                 break;
@@ -197,7 +208,7 @@ impl H2Conn {
             self.send_goaway(out);
             return;
         }
-        let mut s = Stream {
+        let s = Stream {
             id: frame.stream_id,
             header_block: frame.payload.clone(),
             body: Vec::new(),
@@ -269,7 +280,7 @@ impl H2Conn {
         };
         let decoded = match self.decoder.decode(&s.header_block) {
             Ok(h) => h,
-            Err(_) => {
+            Err(_e) => {
                 events.push(H2Event::ProtocolError("hpack decode error"));
                 return;
             }
@@ -344,20 +355,24 @@ impl H2Conn {
         headers: &[(String, String)],
         body: &[u8],
     ) -> Vec<u8> {
-        let status_text = status.to_string();
-        let mut hdrs: Vec<(&[u8], &[u8])> = Vec::with_capacity(headers.len() + 1);
-        hdrs.push((b":status", status_text.as_bytes()));
-        for (n, v) in headers {
-            let lower = n.to_lowercase();
-            if matches!(
-                lower.as_str(),
-                "connection" | "keep-alive" | "transfer-encoding" | "upgrade" | "proxy-connection"
-            ) {
-                continue;
-            }
-            hdrs.push((n.as_bytes(), v.as_bytes()));
-        }
-        let block = self.encoder.encode(hdrs);
+        // 小写化名字持有区（h2 线路要求头名小写——RFC 7540 §8.1.2；
+        // 先收集再引用——String 堆地址稳定，借用寿命超出 encode）
+        let kept: Vec<(String, &[u8])> = headers
+            .iter()
+            .filter(|(n, _)| {
+                !matches!(
+                    n.to_lowercase().as_str(),
+                    "connection"
+                        | "keep-alive"
+                        | "transfer-encoding"
+                        | "upgrade"
+                        | "proxy-connection"
+                )
+            })
+            .map(|(n, v)| (n.to_lowercase(), v.as_bytes()))
+            .collect();
+        let hdrs: Vec<(&[u8], &[u8])> = kept.iter().map(|(n, v)| (n.as_bytes(), *v)).collect();
+        let block = hpack_encode(status, &hdrs);
         let mut out = Vec::with_capacity(block.len() + body.len() + 16);
         if body.is_empty() {
             write_frame(
@@ -399,8 +414,17 @@ mod tests {
         v
     }
 
+    /// 测试用请求块构造：新名形式字面量（0x00 + name + value 原始字节）。
     fn hpack_encode(headers: &[(&[u8], &[u8])]) -> Vec<u8> {
-        Encoder::new().encode(headers.to_vec())
+        let mut out = Vec::new();
+        for (n, v) in headers {
+            out.push(0x00);
+            out.push(n.len() as u8);
+            out.extend_from_slice(n);
+            out.push(v.len() as u8);
+            out.extend_from_slice(v);
+        }
+        out
     }
 
     fn request_frames(stream_id: u32, method: &[u8], path: &[u8], body: Option<&[u8]>) -> Vec<u8> {
@@ -440,7 +464,7 @@ mod tests {
     fn preface_validation() {
         let mut c = H2Conn::new();
         // 不足 24 字节 → 等待
-        assert_eq!(c.consume_preface(b"PRI * HT").unwrap(), false);
+        assert!(!c.consume_preface(b"PRI * HT").unwrap());
         // 错误前言
         assert!(c.consume_preface(b"GET / HTTP/1.1\r\nHost: x\r").is_err());
         // 正确
@@ -461,12 +485,28 @@ mod tests {
         write_frame(FrameType::Ping, 0, 0, &ping, &mut data);
         let events = c.feed(&data, &mut out);
         assert!(events.is_empty());
-        // 输出：SETTINGS ACK + PING ACK（回显反转）
+        // 输出：自家 SETTINGS + SETTINGS ACK + PING ACK（回显反转）
+        // （RFC 7540 §6.5：服务器首个帧必须是SETTINGS——feed 最先行产出）
         assert!(out.len() > 9);
-        // 解析回验：第一帧 SETTINGS ACK
-        let f = super::super::frame::parse_frame(&out).unwrap().unwrap();
-        assert_eq!(f.kind, FrameType::Settings);
-        assert_eq!(f.flags & flags::ACK, flags::ACK);
+        // 第一帧：自家 SETTINGS（flags = 0）
+        let f1 = super::super::frame::parse_frame(&out).unwrap().unwrap();
+        assert_eq!(f1.kind, FrameType::Settings);
+        assert_eq!(f1.flags, 0);
+        // 第二帧：SETTINGS ACK
+        let off = super::super::frame::FRAME_HEADER_LEN + f1.payload.len();
+        let f2 = super::super::frame::parse_frame(&out[off..])
+            .unwrap()
+            .unwrap();
+        assert_eq!(f2.kind, FrameType::Settings);
+        assert_eq!(f2.flags & flags::ACK, flags::ACK);
+        // 第三帧：PING ACK（payload 反转回显）
+        let off2 = off + super::super::frame::FRAME_HEADER_LEN + f2.payload.len();
+        let f3 = super::super::frame::parse_frame(&out[off2..])
+            .unwrap()
+            .unwrap();
+        assert_eq!(f3.kind, FrameType::Ping);
+        assert_eq!(f3.flags & flags::ACK, flags::ACK);
+        assert_eq!(f3.payload, vec![8, 7, 6, 5, 4, 3, 2, 1]);
     }
 
     #[test]
@@ -620,10 +660,8 @@ mod tests {
         assert_eq!(f1.stream_id, 1);
         assert!(f1.has_end_headers());
         assert!(!f1.has_end_stream());
-        let rest = &out[super::super::frame::FRAME_HEADER_LEN + {
-            let l = ((out[0] as usize) << 16) | ((out[1] as usize) << 8) | out[2] as usize;
-            l
-        }..];
+        let hdr_len = ((out[0] as usize) << 16) | ((out[1] as usize) << 8) | out[2] as usize;
+        let rest = &out[super::super::frame::FRAME_HEADER_LEN + hdr_len..];
         let f2 = super::super::frame::parse_frame(rest).unwrap().unwrap();
         assert_eq!(f2.kind, FrameType::Data);
         assert_eq!(f2.payload, b"hello");

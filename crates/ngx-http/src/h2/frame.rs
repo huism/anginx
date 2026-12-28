@@ -203,7 +203,7 @@ mod tests {
 
     #[test]
     fn parse_unknown_type_error() {
-        let mut buf = vec![0, 0, 0, 0x63, 0, 0, 0, 0, 1]; // type 0x63 未知
+        let buf = vec![0, 0, 0, 0x63, 0, 0, 0, 0, 1]; // type 0x63 未知
         assert_eq!(parse_frame(&buf), Err(FrameError::UnknownType));
     }
 
@@ -224,7 +224,7 @@ mod tests {
 
     #[test]
     fn reserved_bit_error() {
-        let mut buf = vec![0, 0, 0, 0, 0, 0, 0, 0, 0x81]; // R bit 置位
+        let buf = vec![0, 0, 0, 0, 0, 0, 0, 0, 0x81]; // R bit 置位
         assert_eq!(parse_frame(&buf), Err(FrameError::ReservedBit));
     }
 

@@ -5,6 +5,8 @@
 
 pub mod conn;
 pub mod frame;
+pub mod hpack;
 
-pub use conn::{H2Conn, H2Event};
+pub use conn::{H2Conn, H2Event, InvalidPreface};
 pub use frame::{Frame, FrameType, PREFACE};
+pub use hpack::{DecodedHeaders, HpackDecoder, HpackError};

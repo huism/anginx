@@ -45,10 +45,11 @@ use ngx_event::timer::{one_shot, timespec};
 
 use crate::chunked::{decode_chunked, ChunkedError};
 use crate::config::{ErrorPageConfig, HttpConfig, ProxyPassConfig, ProxyTimeouts, ServerConfig};
+use crate::h2::{H2Conn, H2Event, PREFACE};
 use crate::parse::status_line::{parse_status_line, ParsedStatusLine};
 use crate::parse::{
     HeaderError, HeadersFeed, HeadersParser, HttpVersion, Method, ParseError, ParsedHeader,
-    ParsedRequest, RequestError, RequestFeed, RequestParser, UriFlags,
+    ParsedRequest, RequestError, RequestFeed, RequestLine, RequestParser, UriFlags,
 };
 use crate::proxy::{self, BodyFraming};
 use crate::response::{error_page, HttpResponse};
@@ -347,6 +348,13 @@ struct HttpConn {
     /// TLS 会话（Some = listen ssl 连接；对照 ngx_http_ssl_module 的
     /// ssl 字段。握手完成后明文管线复用 Reading/Writing 状态）
     tls: Option<TlsSession>,
+    /// HTTP/2 连接状态机（Some = h2 模式：h2c prior-knowledge 或
+    /// TLS ALPN h2；对照 ngx_http_v2_connection_t）
+    h2: Option<H2Conn>,
+    /// h2c 检测：首块已判定（对照 preface 校验时机）
+    h2_checked: bool,
+    /// h2c preface 部分累积（<24 字节前缀等待）
+    h2_pre: Vec<u8>,
 }
 
 impl HttpConn {
@@ -369,6 +377,9 @@ impl HttpConn {
             body_limit: 0,
             proxy: None,
             tls: None,
+            h2: None,
+            h2_checked: false,
+            h2_pre: Vec::new(),
         }
     }
 
@@ -1023,12 +1034,27 @@ impl HttpServer {
             // 明文——立即排空进管线（否则请求滞留至下一次读，客户端
             // 空闲即死锁）
             conn.state = ConnState::Reading;
+            // ALPN h2 → h2 模式（对照 ngx_http_v2 握手后初始化）
+            let alpn_h2 = conn
+                .tls
+                .as_ref()
+                .and_then(|t| t.inner.alpn_protocol())
+                .map(|a| a == b"h2")
+                .unwrap_or(false);
+            if alpn_h2 {
+                conn.h2 = Some(H2Conn::new());
+                conn.h2_checked = true;
+            }
             let mut plain = Vec::new();
             if let Some(tls) = conn.tls.as_mut() {
                 let _ = tls.read_plain(&mut plain);
             }
             if !plain.is_empty() {
-                self.feed_read_data(conn, &plain);
+                if conn.h2.is_some() {
+                    self.feed_h2_tls(conn, &plain);
+                } else {
+                    self.feed_read_data(conn, &plain);
+                }
                 return;
             }
         }
@@ -1071,6 +1097,55 @@ impl HttpServer {
                 raw
             };
 
+            // h2c prior-knowledge 检测（对照 ngx_http_v2 的 preface
+            // 校验；明文连接首块判定）
+            if conn.tls.is_none() && conn.h2.is_none() {
+                if !conn.h2_checked {
+                    conn.h2_checked = true;
+                    if data.len() >= PREFACE.len() {
+                        if data.starts_with(PREFACE) {
+                            conn.h2 = Some(H2Conn::new());
+                            let rest = data[PREFACE.len()..].to_vec();
+                            self.feed_h2(conn, &rest);
+                            return;
+                        }
+                    } else if PREFACE.starts_with(data) {
+                        // 可能 preface 前缀：挂起等更多字节
+                        conn.h2_pre = data.to_vec();
+                        let nc = self.slab.insert(Task::Conn(conn));
+                        self.register_read(nc);
+                        return;
+                    }
+                }
+                if !conn.h2_pre.is_empty() {
+                    let mut buf = mem::take(&mut conn.h2_pre);
+                    buf.extend_from_slice(data);
+                    if buf.len() >= PREFACE.len() {
+                        if buf.starts_with(PREFACE) {
+                            conn.h2 = Some(H2Conn::new());
+                            let rest = buf[PREFACE.len()..].to_vec();
+                            self.feed_h2(conn, &rest);
+                            return;
+                        }
+                        // HTTP/1 请求：累积缓冲即完整数据
+                        self.feed_read_data(conn, &buf);
+                        return;
+                    }
+                    // 仍不足：继续等待
+                    conn.h2_pre = buf;
+                    let nc = self.slab.insert(Task::Conn(conn));
+                    self.register_read(nc);
+                    return;
+                }
+            }
+            if conn.h2.is_some() {
+                if conn.tls.is_some() {
+                    self.feed_h2_tls(conn, data);
+                } else {
+                    self.feed_h2(conn, data);
+                }
+                return;
+            }
             self.feed_read_data(conn, data);
         } else if res == 0 {
             // 对端关闭（FIN）：对照 ngx_event_closed；conn drop 关 fd
@@ -1298,6 +1373,208 @@ impl HttpServer {
                 self.apply_response(conn, &resp, false, None);
             }
         }
+    }
+
+    // ---- HTTP/2（对照 src/http/v2/ngx_http_v2.c 子集，M7） ----
+
+    /// h2 帧数据分发：feed → 事件处理 → 响应帧构造 → 写出。
+    ///
+    /// TLS h2 读分发：ALPN 协商 h2 后 preface 仍须校验——且可能跨 TLS
+    /// 记录分片，累积满 24 字节比对后剥离再喂 feed（对照明文 h2c 检测
+    /// 路径；preface_seen 置位后后续读直入 feed_h2）。不匹配 → 关连接。
+    fn feed_h2_tls(&mut self, mut conn: HttpConn, data: &[u8]) {
+        let preface_done = conn.h2.as_ref().map(|h| h.preface_seen()).unwrap_or(false);
+        if preface_done {
+            self.feed_h2(conn, data);
+            return;
+        }
+        let mut buf = mem::take(&mut conn.h2_pre);
+        buf.extend_from_slice(data);
+        match conn.h2.as_mut().expect("h2 状态机").consume_preface(&buf) {
+            Ok(true) => {
+                let rest = buf[PREFACE.len()..].to_vec();
+                self.feed_h2(conn, &rest);
+            }
+            Ok(false) => {
+                if PREFACE.starts_with(&buf) {
+                    // 不足 24 字节且仍是前缀：等更多字节
+                    conn.h2_pre = buf;
+                    let nc = self.slab.insert(Task::Conn(conn));
+                    self.register_read(nc);
+                } else {
+                    ngx_core::ngx_warn!("tls h2: invalid preface");
+                    // drop conn → 关 fd
+                }
+            }
+            Err(_) => {
+                ngx_core::ngx_warn!("tls h2: invalid preface");
+                // drop conn → 关 fd
+            }
+        }
+    }
+
+    /// M7 语义：单连接多流串行处理（feed 批次内顺序完成）；GOAWAY/
+    /// 协议错误 → 帧刷出后关连接。
+    fn feed_h2(&mut self, mut conn: HttpConn, data: &[u8]) {
+        let (events, mut frames) = {
+            let h2 = conn.h2.as_mut().expect("h2 状态机");
+            let mut out = Vec::new();
+            let evs = h2.feed(data, &mut out);
+            (evs, out)
+        };
+        for ev in events {
+            match ev {
+                H2Event::RequestComplete {
+                    stream_id,
+                    method,
+                    path,
+                    authority,
+                    headers,
+                    body,
+                } => {
+                    let (resp, req) = self.serve_h2_request(
+                        &conn,
+                        method,
+                        &path,
+                        authority.as_deref(),
+                        headers,
+                        &body,
+                    );
+                    // access log（M7 偏差：响应构造即记录——对照
+                    // HTTP/1 路径写完成后记录）
+                    if self.config.access_log.is_some() {
+                        let line = self.format_log_line(&conn, &req, &resp);
+                        self.log_line_to_buf(&line);
+                    }
+                    let f = {
+                        let h2 = conn.h2.as_mut().expect("h2 状态机");
+                        h2.response_frames(stream_id, resp.status, &resp.headers, &resp.body)
+                    };
+                    frames.extend_from_slice(&f);
+                }
+                H2Event::ProtocolError(e) => {
+                    ngx_core::ngx_warn!("h2 protocol error: {}", e);
+                    // GOAWAY 已入 frames（feed 内产出）
+                }
+            }
+        }
+        let closed = conn.h2.as_ref().map(|h| h.is_closed()).unwrap_or(false);
+        if frames.is_empty() {
+            if closed {
+                return; // 关连接（drop）
+            }
+            let nc = self.slab.insert(Task::Conn(conn));
+            self.register_read(nc);
+            return;
+        }
+        self.write_h2_frames(conn, frames, !closed);
+    }
+
+    /// h2 请求服务（对照 ngx_http_v2 的 stream → request 处理：伪头
+    /// 已分解为请求要素）。复用 HTTP/1 校验/静态管线。
+    ///
+    /// M7 偏差：proxy_pass 命中 → 501（上游状态机按连接组织——与
+    /// h2 多路复用冲突，留后续）；access log 即时记录。
+    fn serve_h2_request(
+        &self,
+        _conn: &HttpConn,
+        method: Method,
+        path: &[u8],
+        authority: Option<&[u8]>,
+        headers: Vec<ParsedHeader>,
+        _body: &[u8],
+    ) -> (HttpResponse, ParsedRequest) {
+        let version = HttpVersion { major: 2, minor: 0 };
+        // ?args 切分（对照请求行 args 语义）
+        let (uri_part, args) = match path.iter().position(|&b| b == b'?') {
+            Some(p) => (&path[..p], Some(path[p + 1..].to_vec())),
+            None => (path, None),
+        };
+        let flags = UriFlags {
+            complex: uri_part.contains(&b'.') || uri_part.contains(&b'#'),
+            quoted: uri_part.contains(&b'%'),
+            plus: uri_part.contains(&b'+'),
+        };
+        // :authority → Host 头（对照 ngx_http_v2 的 authority 处理）
+        let mut hdrs = headers;
+        if let Some(auth) = authority {
+            hdrs.push(ParsedHeader {
+                name: b"host".to_vec(),
+                value: auth.to_vec(),
+                invalid: false,
+            });
+        }
+        let req = ParsedRequest {
+            line: RequestLine {
+                method,
+                uri: path.to_vec(),
+                args,
+                version,
+                uri_flags: flags,
+            },
+            headers: hdrs,
+        };
+        let err_resp = |status| -> HttpResponse {
+            let mut resp = error_page(version, status, false);
+            if !self.config.error_pages.is_empty() {
+                let server = &self.config.servers[0];
+                resp = self.apply_error_page(&self.config.error_pages, resp, version, server);
+            }
+            resp
+        };
+
+        // URI 归一化（对照 process_request_uri）
+        let normalized = match normalize(uri_part, flags) {
+            Ok(n) => n,
+            Err(_) => return (err_resp(400), req),
+        };
+        let path_str = String::from_utf8_lossy(&normalized).into_owned();
+        let host = req
+            .header("host")
+            .map(|v| String::from_utf8_lossy(v).into_owned());
+        let server = self.config.find_server(host.as_deref());
+        let loc = self.config.find_location(server, &path_str);
+
+        // 语义校验（对照 HTTP/1 路径时序）
+        if let Err(resp) = self.validate_request(&req, server, loc) {
+            return (err_resp(resp.status), req);
+        }
+        // M7 偏差：proxy_pass 不支持（上游状态机按连接组织）
+        if server.effective_proxy_pass(loc).is_some() {
+            return (err_resp(501), req);
+        }
+        let resp = self.serve_response(&req);
+        (resp, req)
+    }
+
+    /// h2 帧写出（TLS 连接经加密层；对照 ngx_http_v2 的发送路径）。
+    /// `keep`：h2 连接持续（写完成后回读——对照多路复用长连接）。
+    fn write_h2_frames(&mut self, mut conn: HttpConn, frames: Vec<u8>, keep: bool) {
+        conn.write_buf = frames;
+        conn.write_off = 0;
+        // TLS：帧明文入 rustls 发送队列 → write_tls 加密（对照
+        // apply_response 的 TLS 分支——复用同型逻辑）
+        if let Some(tls) = conn.tls.as_mut() {
+            {
+                let mut w = tls.inner.writer();
+                let _ = std::io::Write::write_all(&mut w, &conn.write_buf);
+            }
+            tls.out_buf.clear();
+            tls.write_off = 0;
+            match tls.inner.write_tls(&mut tls.out_buf) {
+                Ok(_) => {
+                    conn.write_buf = std::mem::take(&mut tls.out_buf);
+                }
+                Err(e) => {
+                    ngx_core::ngx_warn!("tls write error: {}", e);
+                    conn.write_buf.clear();
+                }
+            }
+        }
+        conn.keep_alive = keep;
+        conn.state = ConnState::Writing;
+        let nc = self.slab.insert(Task::Conn(conn));
+        self.register_write(nc);
     }
 
     fn on_write(&mut self, res: i32, cookie: Cookie) {
@@ -2513,7 +2790,7 @@ fn load_tls_config(cert_path: &Path, key_path: &Path) -> io::Result<Arc<rustls::
     // ring provider 无 post-quantum 支持（rustls 0.23.48+ 弃用标注）；
     // PQ 套件需 aws-lc-rs（cmake 依赖）——M6 偏差记录，留后续切换
     #[allow(deprecated)]
-    let cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
+    let mut cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
         rustls::crypto::ring::default_provider(),
     ))
     .with_safe_default_protocol_versions()
@@ -2521,6 +2798,8 @@ fn load_tls_config(cert_path: &Path, key_path: &Path) -> io::Result<Arc<rustls::
     .with_no_client_auth()
     .with_single_cert(certs, key)
     .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    // ALPN h2（对照 ngx_http_v2 的 ALPN 协商；M7：TLS 仅 h2）
+    cfg.alpn_protocols = vec![b"h2".to_vec()];
     Ok(Arc::new(cfg))
 }
 
@@ -4648,5 +4927,92 @@ mod tests {
         handle.stop();
         jh.join().unwrap();
         let _ = fs::remove_dir_all(std::env::temp_dir().join("ioring-http-test-tlska"));
+    }
+
+    // ---- M7 HTTP/2 e2e（curl --http2 驱动；VM 内 curl 8.5 + nghttp2） ----
+
+    fn curl_h2(args: &[&str], url: &str) -> String {
+        let out = std::process::Command::new("curl")
+            .arg("-s")
+            .args(["--max-time", "10"])
+            .args(args)
+            .arg(url)
+            .output()
+            .expect("curl 不可用（VM 内运行）");
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    #[test]
+    fn h2c_prior_knowledge_get() {
+        let root = test_root("h2c");
+        let (jh, handle, addr) = spawn(&root);
+        let url = format!("http://{}/hello.txt", addr);
+        let body = curl_h2(&["--http2-prior-knowledge"], &url);
+        assert!(body.contains("hello world"), "h2c 响应异常: {:?}", body);
+        handle.stop();
+        jh.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn h2c_multiplexed_requests() {
+        // 单连接双请求（多路复用）
+        let root = test_root("h2mux");
+        let (jh, handle, addr) = spawn(&root);
+        let url1 = format!("http://{}/hello.txt", addr);
+        let url2 = format!("http://{}/index.html", addr);
+        let out = std::process::Command::new("curl")
+            .args(["-s", "--max-time", "10", "--http2-prior-knowledge"])
+            .arg(&url1)
+            .arg(&url2)
+            .output()
+            .unwrap();
+        let body = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert!(body.contains("hello world"), "{:?}", body);
+        assert!(body.contains("<h1>index</h1>"), "{:?}", body);
+        handle.stop();
+        jh.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn h2c_post_body() {
+        // POST + body（proxy 缺位下 static 405——验证请求完整到达且
+        // body 不破坏流）
+        let root = test_root("h2post");
+        let (jh, handle, addr) = spawn(&root);
+        let url = format!("http://{}/hello.txt", addr);
+        let out = std::process::Command::new("curl")
+            .args([
+                "-s",
+                "--max-time",
+                "10",
+                "--http2-prior-knowledge",
+                "-X",
+                "POST",
+                "-d",
+                "payload",
+            ])
+            .arg(&url)
+            .output()
+            .unwrap();
+        let body = String::from_utf8_lossy(&out.stdout).into_owned();
+        // static + POST → 405 内置页
+        assert!(body.contains("405"), "{:?}", body);
+        handle.stop();
+        jh.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn tls_alpn_h2_get() {
+        // TLS ALPN 协商 h2
+        let (jh, handle, addr) = tls_test_server("tlsalpn");
+        let url = format!("https://{}/hello.txt", addr);
+        let body = curl_h2(&["--insecure", "--http2"], &url);
+        assert!(body.contains("hello world"), "TLS h2 响应异常: {:?}", body);
+        handle.stop();
+        jh.join().unwrap();
+        let _ = fs::remove_dir_all(std::env::temp_dir().join("ioring-http-test-tlsalpn"));
     }
 }
