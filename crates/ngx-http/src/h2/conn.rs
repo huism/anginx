@@ -28,9 +28,11 @@
 //!   rank/rel_weight computation (mirrors the set_dependency formula
 //!   and the waiting_queue comparison key); http_server's serial
 //!   queue orders by dependency satisfaction + (rank ascending,
-//!   rel_weight descending) (deviation: no concurrent bandwidth
-//!   allocation — single active-stream context; no priority_limit
-//!   throttling); ENABLE_PUSH ignored (no server push)
+//!   rel_weight descending) — which is exactly nginx 1.27's
+//!   semantics (vendor has no byte-level bandwidth allocation;
+//!   weight/rel_weight only key the waiting queue); priority_limit
+//!   DoS throttle implemented (ENHANCE_YOUR_CALM); ENABLE_PUSH
+//!   ignored (no server push)
 //! - Connection-specific headers (Connection/Keep-Alive/
 //!   Transfer-Encoding/Upgrade) are leniently dropped (RFC 7540
 //!   §8.1.2.2 says stream error)
@@ -54,6 +56,15 @@ use super::frame::{
 
 /// 连接级默认窗口（RFC 7540 §6.9.2 缺省 65535）
 const DEFAULT_WINDOW: i32 = 65535;
+
+/// concurrent_streams 缺省（对照 ngx_http_v2_module 的
+/// http2_max_concurrent_streams 缺省——配置指令未实现）。
+const V2_CONCURRENT_STREAMS: i64 = 128;
+/// priority_limit 初值（对照 `ngx_max(h2scf->concurrent_streams,
+/// 100)`——250 行）。
+const PRIORITY_BUDGET_INIT: i64 = 128; // max(128, 100)
+/// ENHANCE_YOUR_CALM 错误码（RFC 7540 §7.2）。
+const GOAWAY_ENHANCE_YOUR_CALM: u32 = 0x0b;
 /// 窗口上限（RFC：2^31-1）
 const MAX_WINDOW: i32 = 0x7FFF_FFFF;
 /// 缺省最大帧长（RFC §6.5.2：MAX_FRAME_SIZE 只可上调——按 16384
@@ -183,9 +194,13 @@ pub struct H2Conn {
     /// ngx_http_v2 的 stream window size 缺省——RFC §6.9.2 65535）
     initial_window: i32,
     /// 流优先级表（PRIORITY 帧解析产物——对照 ngx_http_v2_node_t
-    /// weight/dependency；http_server 队列调度输入。偏差：无
-    /// priority_limit 限速（对照 ENHANCE_YOUR_CALM 门槛））
+    /// weight/dependency；http_server 队列调度输入）
     priorities: HashMap<u32, StreamPriority>,
+    /// PRIORITY 帧预算（对照 ngx_http_v2_connection_t.priority_limit
+    /// DoS 门槛：初值 = max(concurrent_streams, 100)；每 PRIORITY 帧
+    /// 递减 → 0 → ENHANCE_YOUR_CALM 连接错误；流打开 +=
+    /// concurrent_streams——对照 250/1990/3099 行）
+    priority_budget: i64,
     /// 超窗待发的 DATA（(stream_id, 余量)；END_STREAM 随末块——
     /// WINDOW_UPDATE 后续发，对照 ngx_http_v2_send_chain 窗口判定）
     pending_data: Vec<(u32, Vec<u8>)>,
@@ -212,6 +227,7 @@ impl H2Conn {
             send_windows: HashMap::new(),
             initial_window: DEFAULT_WINDOW,
             priorities: HashMap::new(),
+            priority_budget: PRIORITY_BUDGET_INIT,
             pending_data: Vec::new(),
             settings_acked: false,
             closed: false,
@@ -455,6 +471,14 @@ impl H2Conn {
             self.send_goaway(out);
             return;
         }
+        // priority_limit 递减（对照 1990 行：--priority_limit == 0 →
+        // ENHANCE_YOUR_CALM）
+        self.priority_budget -= 1;
+        if self.priority_budget == 0 {
+            events.push(H2Event::ProtocolError("too many PRIORITY frames"));
+            self.send_goaway_code(GOAWAY_ENHANCE_YOUR_CALM, out);
+            return;
+        }
         self.priorities.insert(
             frame.stream_id,
             StreamPriority {
@@ -519,6 +543,8 @@ impl H2Conn {
         let id = s.id;
         let done = s.headers_done && s.end_stream_seen;
         self.streams.insert(id, s);
+        // priority_limit 回补（对照 3099 行：流创建 += concurrent_streams）
+        self.priority_budget += V2_CONCURRENT_STREAMS;
         if done {
             self.maybe_complete(id, events);
         }
@@ -660,13 +686,19 @@ impl H2Conn {
 
     /// GOAWAY（对照 ngx_http_v2 的 goaway；last_stream=0 简化）。
     fn send_goaway(&mut self, out: &mut Vec<u8>) {
+        self.send_goaway_code(0, out);
+    }
+
+    /// GOAWAY（指定错误码——对照 ngx_http_v2_connection_error 的
+    /// error 参数；last_stream_id = 0——对照无流上下文的连接级错误）。
+    fn send_goaway_code(&mut self, code: u32, out: &mut Vec<u8>) {
         if self.closed {
             return;
         }
         self.closed = true;
         let mut p = Vec::with_capacity(8);
         p.extend_from_slice(&0u32.to_be_bytes());
-        p.extend_from_slice(&0u32.to_be_bytes()); // NO_ERROR
+        p.extend_from_slice(&code.to_be_bytes());
         write_frame(FrameType::GoAway, 0, 0, &p, out);
     }
 
@@ -1231,6 +1263,101 @@ mod tests {
     /// PRIORITY 帧解析（对照 ngx_http_v2_state_priority 字节布局：
     /// dependency bit31 = exclusive；weight = payload[4] + 1）+
     /// 校验错误路径。
+    #[test]
+    fn priority_limit_dos_throttle() {
+        // 对照 ngx_http_v2 priority_limit：初值 128（max(concurrent,
+        // 100)）；每 PRIORITY 帧递减；耗尽 → GOAWAY
+        // ENHANCE_YOUR_CALM (0x0b)
+        let mut c = H2Conn::new();
+        assert!(c.consume_preface(PREFACE).unwrap());
+        let mut out = Vec::new();
+        let mut sid = 3u32;
+        let mut exhausted_at = 0u32;
+        for i in 1..=PRIORITY_BUDGET_INIT as u32 {
+            let mut d = Vec::new();
+            write_frame(FrameType::Priority, 0, sid, &[0u8; 8], &mut d);
+            c.feed(&d, &mut out);
+            if c.is_closed() {
+                exhausted_at = i;
+                break;
+            }
+            sid = sid.wrapping_add(2);
+        }
+        assert_eq!(exhausted_at, PRIORITY_BUDGET_INIT as u32, "耗尽时机异常");
+        // 解析输出中的 GOAWAY（type 7）错误码
+        let mut p: &[u8] = &out;
+        let mut goaway_code = None;
+        while p.len() >= 9 {
+            let len = ((p[0] as usize) << 16) | ((p[1] as usize) << 8) | p[2] as usize;
+            let ty = p[3];
+            if p.len() < 9 + len {
+                break;
+            }
+            if ty == 7 && len >= 8 {
+                goaway_code = Some(u32::from_be_bytes([p[13], p[14], p[15], p[16]]));
+            }
+            p = &p[9 + len..];
+        }
+        assert_eq!(goaway_code, Some(0x0b), "GOAWAY 错误码非 ENHANCE_YOUR_CALM");
+
+        // 流创建回补（对照 3099 行 += concurrent_streams）：开流后
+        // 预算恢复，可再承受 128 帧
+        let mut c2 = H2Conn::new();
+        assert!(c2.consume_preface(PREFACE).unwrap());
+        // 消耗 127 帧（余 1）
+        let mut sid = 3u32;
+        for _ in 0..(PRIORITY_BUDGET_INIT as u32 - 1) {
+            let mut d = Vec::new();
+            write_frame(FrameType::Priority, 0, sid, &[0u8; 8], &mut d);
+            c2.feed(&d, &mut Vec::new());
+            sid = sid.wrapping_add(2);
+        }
+        assert!(!c2.is_closed());
+        // 开一个流（HEADERS END_STREAM）→ 回补 128
+        let mut d = Vec::new();
+        // 最小 HEADERS：HPACK 字面字面量 :status 200 ——用现有测试
+        // 辅助？直接构造受限——改用空 payload 会 HPACK 错误。
+        // 以 :method/:path/:scheme/:status/:authority 完整头帧构造：
+        {
+            // 客户端请求头块（编码侧仅编码器自用——手工字面量编码：
+            // :method GET / :path / / :scheme http / :authority t /
+            // :status 200 非必需——on_headers 仅要求可解码块；用
+            // 解码器可吞的空块最简：0 长度 payload）
+            write_frame(
+                FrameType::Headers,
+                crate::h2::frame::flags::END_STREAM,
+                1,
+                &[],
+                &mut d,
+            );
+        }
+        c2.feed(&d, &mut Vec::new());
+        assert!(!c2.is_closed(), "开流误判关闭");
+        // 回补为**加算**（对照 3099 行 += ）：余 1 + 128 = 129，
+        // 第 129 帧耗尽
+        let mut closed_at = 0u32;
+        for i in 1..=(PRIORITY_BUDGET_INIT as u32 + 1) {
+            let mut d = Vec::new();
+            write_frame(
+                FrameType::Priority,
+                0,
+                sid.wrapping_add(i * 2),
+                &[0u8; 8],
+                &mut d,
+            );
+            c2.feed(&d, &mut Vec::new());
+            if c2.is_closed() {
+                closed_at = i;
+                break;
+            }
+        }
+        assert_eq!(
+            closed_at,
+            (PRIORITY_BUDGET_INIT as u32 + 1),
+            "回补后耗尽时机异常"
+        );
+    }
+
     #[test]
     fn priority_frame_parsing() {
         let mut c = H2Conn::new();

@@ -231,6 +231,11 @@ ALPN（h2）。
 TLS ALPN h2（`curl --http2`）；多路复用；自研 HPACK（静态表对照
 ngx_http_v2_table.c；Huffman 解码复用 hpack crate）；SETTINGS 首帧、
 PING 回显、WINDOW_UPDATE 消费回补、RST/GOAWAY 错误路径；
+PRIORITY 优先级树排序（rank/rel_weight——对照 ngx_http_v2_
+waiting_queue 比较键；nginx 1.27 无字节级带宽分配，排序即
+vendor 全语义）与 `priority_limit` DoS 限速（PRIORITY 帧预算，
+concurrent_streams 缺省 128，耗尽 → GOAWAY ENHANCE_YOUR_CALM
+——对照 ngx_http_v2.c:250/1990/3099）；
 **proxy_pass 已在 h2c 与 TLS-h2 实现**（scoped——§8 偏差行；
 TLS-h2 与流任务共享 rustls 会话——对照 ssl 会话随连接模型）。
 

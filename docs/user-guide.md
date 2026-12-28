@@ -252,7 +252,13 @@ handshake; ALPN (h2).
 TLS ALPN h2 (`curl --http2`); multiplexing; self-contained HPACK
 (static table mirrors ngx_http_v2_table.c; Huffman decoding reuses
 the hpack crate); SETTINGS first frame, PING echo, WINDOW_UPDATE
-consumption credit, RST/GOAWAY error paths; **proxy_pass implemented
+consumption credit, RST/GOAWAY error paths; PRIORITY priority-tree
+ordering (rank/rel_weight — mirrors the ngx_http_v2_waiting_queue
+key; nginx 1.27 has no byte-level bandwidth allocation, so ordering
+is the full vendor semantics) and the `priority_limit` DoS throttle
+(PRIORITY-frame budget, `concurrent_streams` default 128, exhausted
+→ GOAWAY ENHANCE_YOUR_CALM — mirrors ngx_http_v2.c:250/1990/3099);
+**proxy_pass implemented
 over h2c and TLS-h2** (scoped — §8 deviation row; TLS-h2 shares the
 rustls session with the stream task, mirroring the ssl-session-per-
 connection model).
