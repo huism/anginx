@@ -100,6 +100,16 @@ impl RequestParser {
                 match res {
                     FeedResult::NeedMore => RequestFeed::NeedMore,
                     FeedResult::Complete(line) => {
+                        // HTTP/0.9：无 header 阶段，请求行完成即请求完成
+                        // （对照 nginx process_request_line 的 0.9 分支：
+                        // 直接进 read handler，不解析 header）
+                        if line.version.is_09() {
+                            self.phase = Phase::Finished;
+                            return RequestFeed::Done(ParsedRequest {
+                                line,
+                                headers: Vec::new(),
+                            });
+                        }
                         self.line = Some(line);
                         self.phase = Phase::Headers;
                         // 同一 chunk 的剩余字节交 header 解析
@@ -223,6 +233,23 @@ mod tests {
         assert_eq!(
             p.feed(b"GET / HTTP/1.1\r\nA\x01B: v\r\n"),
             RequestFeed::Err(RequestError::Header(HeaderError::InvalidHeader))
+        );
+    }
+
+    #[test]
+    fn http09_no_header_phase() {
+        // HTTP/0.9：请求行完成即请求完成（无 header 阶段）
+        let req = parse_all(b"GET /index.html\r\n");
+        assert_eq!(req.line.method, Method::Get);
+        assert_eq!(req.line.uri, b"/index.html");
+        assert_eq!(req.line.version, HttpVersion::HTTP_0_9);
+        assert!(req.headers.is_empty());
+
+        // 0.9 非 GET → InvalidMethod（对照 done_09 的 400 语义）
+        let mut p = RequestParser::new();
+        assert_eq!(
+            p.feed(b"POST /x\r\n"),
+            RequestFeed::Err(RequestError::Line(ParseError::InvalidMethod))
         );
     }
 
