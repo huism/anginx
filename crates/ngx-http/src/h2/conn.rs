@@ -8,10 +8,14 @@
 //! 流完成条件：`headers_done && end_stream_seen`（h2 请求 body 以
 //! END_STREAM 定界——对照 RFC 7540 §8.1）。
 //!
-//! M7 简化决策（记录于 docs/PROGRESS.md）：
-//! - 流控：接收侧按消费批量回 WINDOW_UPDATE（连接级）；发送侧不做
-//!   窗口约束（对照 ngx_http_v2 严格 send window——留后续）
-//! - PRIORITY 忽略；ENABLE_PUSH 忽略（无 server push）
+//! M7 简化决策（记录于 docs/PROGRESS.md；流控后续已实现）：
+//! - 流控：连接级双向窗口（对照 ngx_http_v2 send/recv window）——
+//!   发送侧 DATA 受 send_window 约束，超窗 body 挂起待 WINDOW_UPDATE
+//!   续发（END_STREAM 随末块）；接收侧按消费批量回 WINDOW_UPDATE 并
+//!   强制对端守窗（超窗 → CONNECTION_FLOW_CONTROL_ERROR + GOAWAY）。
+//!   偏差：无流级窗口跟踪（仅连接级）
+//! - PRIORITY：帧受理但调度不生效（无请求队列——即时处理；偏差记录）；
+//!   ENABLE_PUSH 忽略（无 server push）
 //! - 连接特定头（Connection/Keep-Alive/Transfer-Encoding/Upgrade）
 //!   宽容丢弃（对照 RFC 7540 §8.1.2.2 应为 stream error）
 //! - 伪头必需性：:method/:path 必需；:scheme/:authority 宽容
@@ -29,6 +33,14 @@ use super::frame::{
     flags, parse_frame, parse_settings, parse_window_update, setting, write_frame, Frame,
     FrameType, PREFACE,
 };
+
+/// 连接级默认窗口（RFC 7540 §6.9.2 缺省 65535）
+const DEFAULT_WINDOW: i32 = 65535;
+/// 窗口上限（RFC：2^31-1）
+const MAX_WINDOW: i32 = 0x7FFF_FFFF;
+/// 缺省最大帧长（RFC §6.5.2：MAX_FRAME_SIZE 只可上调——按 16384
+/// 切块恒合法）
+const MAX_FRAME: usize = 16384;
 
 /// 请求组装中间态。
 struct Stream {
@@ -73,6 +85,13 @@ pub struct H2Conn {
     streams: HashMap<u32, Stream>,
     /// 待回 WINDOW_UPDATE 的已消费字节（连接级批量）
     pending_window: u32,
+    /// 连接级发送窗口（对照 ngx_http_v2 send window；DATA 受约束）
+    send_window: i32,
+    /// 连接级接收窗口（对端守窗强制；负值 → FLOW_CONTROL_ERROR）
+    recv_window: i32,
+    /// 超窗待发的 DATA（(stream_id, 余量)；END_STREAM 随末块——
+    /// WINDOW_UPDATE 后续发，对照 ngx_http_v2_send_chain 窗口判定）
+    pending_data: Vec<(u32, Vec<u8>)>,
     settings_acked: bool,
     closed: bool,
 }
@@ -91,6 +110,9 @@ impl H2Conn {
             settings_sent: false,
             streams: HashMap::new(),
             pending_window: 0,
+            send_window: DEFAULT_WINDOW,
+            recv_window: DEFAULT_WINDOW,
+            pending_data: Vec::new(),
             settings_acked: false,
             closed: false,
         }
@@ -159,13 +181,33 @@ impl H2Conn {
                 }
                 FrameType::Headers => self.on_headers(&frame, &mut events, out),
                 FrameType::Continuation => self.on_continuation(&frame, &mut events, out),
-                FrameType::Data => self.on_data(&frame, &mut events),
+                FrameType::Data => {
+                    // 帧长上限（RFC §6.5.2：超 MAX_FRAME_SIZE →
+                    // FRAME_SIZE_ERROR 连接错误）
+                    if wire_len > MAX_FRAME {
+                        events.push(H2Event::ProtocolError("frame size error"));
+                        self.send_goaway(out);
+                        return events;
+                    }
+                    self.on_data(&frame, &mut events, out);
+                }
                 FrameType::WindowUpdate => {
-                    // M7：发送侧窗口不约束——忽略（记录偏差）
-                    let _ = parse_window_update(&frame.payload);
+                    // 连接级窗口回补 → 续发挂起 DATA（对照
+                    // ngx_http_v2 的 send window 更新路径）；流级
+                    // WINDOW_UPDATE 无流级窗口跟踪（偏差）——受理即弃
+                    if let Some(inc) = parse_window_update(&frame.payload) {
+                        if frame.stream_id == 0 {
+                            self.send_window = (self.send_window as i64 + inc as i64)
+                                .min(MAX_WINDOW as i64)
+                                as i32;
+                            self.flush_pending(out);
+                        }
+                    }
                 }
                 FrameType::RstStream => {
                     self.streams.remove(&frame.stream_id);
+                    // 挂起 DATA 随流重置丢弃
+                    self.pending_data.retain(|(sid, _)| *sid != frame.stream_id);
                 }
                 FrameType::GoAway => {
                     self.closed = true;
@@ -173,14 +215,45 @@ impl H2Conn {
                 FrameType::Priority | FrameType::PushPromise => {}
             }
         }
-        // 批量 WINDOW_UPDATE（连接级消费回补）
+        // 批量 WINDOW_UPDATE（连接级消费回补；接收窗口同步回补）
         if self.pending_window > 0 && !self.closed {
             let inc = std::mem::take(&mut self.pending_window);
+            self.recv_window = (self.recv_window as i64 + inc as i64).min(MAX_WINDOW as i64) as i32;
             let mut p = Vec::with_capacity(4);
             p.extend_from_slice(&inc.to_be_bytes());
             write_frame(FrameType::WindowUpdate, 0, 0, &p, out);
         }
+        // 挂起 DATA 续发（窗口余量内）
+        if !self.closed {
+            self.flush_pending(out);
+        }
         events
+    }
+
+    /// 挂起 DATA 续发（对照 ngx_http_v2_send_chain 的窗口检查）：
+    /// 按 send_window 与 MAX_FRAME 切块；末块带 END_STREAM。
+    fn flush_pending(&mut self, out: &mut Vec<u8>) {
+        while self.send_window > 0 {
+            let pos = match self.pending_data.iter().position(|(_, d)| !d.is_empty()) {
+                Some(p) => p,
+                None => break,
+            };
+            let n = (self.send_window as usize)
+                .min(MAX_FRAME)
+                .min(self.pending_data[pos].1.len());
+            let chunk = self.pending_data[pos].1[..n].to_vec();
+            self.pending_data[pos].1.drain(..n);
+            self.send_window -= n as i32;
+            let last = self.pending_data[pos].1.is_empty();
+            write_frame(
+                FrameType::Data,
+                if last { flags::END_STREAM } else { 0 },
+                self.pending_data[pos].0,
+                &chunk,
+                out,
+            );
+        }
+        self.pending_data.retain(|(_, d)| !d.is_empty());
     }
 
     fn on_settings(&mut self, frame: &Frame, out: &mut Vec<u8>) {
@@ -245,7 +318,15 @@ impl H2Conn {
         }
     }
 
-    fn on_data(&mut self, frame: &Frame, events: &mut Vec<H2Event>) {
+    fn on_data(&mut self, frame: &Frame, events: &mut Vec<H2Event>, out: &mut Vec<u8>) {
+        // 对端守窗强制（对照 ngx_http_v2 的 recv window 检查：
+        // CONNECTION_FLOW_CONTROL_ERROR——RFC §6.9.1 超窗即连接错误）
+        self.recv_window = self.recv_window.saturating_sub(frame.payload.len() as i32);
+        if self.recv_window < 0 {
+            events.push(H2Event::ProtocolError("connection flow control error"));
+            self.send_goaway(out);
+            return;
+        }
         let (id, done) = {
             match self.streams.get_mut(&frame.stream_id) {
                 Some(s) => {
@@ -390,13 +471,27 @@ impl H2Conn {
                 &block,
                 &mut out,
             );
-            write_frame(
-                FrameType::Data,
-                flags::END_STREAM,
-                stream_id,
-                body,
-                &mut out,
-            );
+            // 发送窗口约束（对照 ngx_http_v2_send_chain）：首块受
+            // send_window 与 MAX_FRAME 限；超窗余量挂起（WINDOW_UPDATE
+            // 后续发，END_STREAM 随末块）
+            let n = (self.send_window as usize).min(MAX_FRAME).min(body.len());
+            if n > 0 {
+                write_frame(
+                    FrameType::Data,
+                    if n == body.len() {
+                        flags::END_STREAM
+                    } else {
+                        0
+                    },
+                    stream_id,
+                    &body[..n],
+                    &mut out,
+                );
+                self.send_window -= n as i32;
+            }
+            if n < body.len() {
+                self.pending_data.push((stream_id, body[n..].to_vec()));
+            }
         }
         out
     }
@@ -676,6 +771,93 @@ mod tests {
         assert_eq!(f.kind, FrameType::Headers);
         assert!(f.has_end_stream());
         assert!(f.has_end_headers());
+    }
+
+    /// 发送侧流控（对照 ngx_http_v2_send_chain 窗口检查）：超窗
+    /// body 按 MAX_FRAME/窗口切块，余量挂起，WINDOW_UPDATE 后续发，
+    /// END_STREAM 随末块。
+    #[test]
+    fn send_window_splits_large_body() {
+        let mut c = H2Conn::new();
+        let body = vec![b'x'; 70_000];
+        let out = c.response_frames(1, 200, &[], &body);
+        // 首块：HEADERS + DATA(16384，无 END_STREAM——余量挂起)
+        let mut f = super::super::frame::parse_frame(&out).unwrap().unwrap();
+        assert_eq!(f.kind, FrameType::Headers);
+        let hl = ((out[0] as usize) << 16) | ((out[1] as usize) << 8) | out[2] as usize;
+        let rest = &out[super::super::frame::FRAME_HEADER_LEN + hl..];
+        f = super::super::frame::parse_frame(rest).unwrap().unwrap();
+        assert_eq!(f.kind, FrameType::Data);
+        assert_eq!(f.payload.len(), 16384);
+        assert!(!f.has_end_stream());
+        assert!(c.pending_data.len() == 1 && c.pending_data[0].1.len() == 70_000 - 16_384);
+
+        // WINDOW_UPDATE(16384) → 续发直至发尽（末块 END_STREAM）
+        let mut data = Vec::new();
+        let mut wu = Vec::new();
+        wu.extend_from_slice(&16_384u32.to_be_bytes());
+        write_frame(FrameType::WindowUpdate, 0, 0, &wu, &mut data);
+        let mut out2 = Vec::new();
+        c.settings_sent = true; // 跳过 feed 首帧 SETTINGS（聚焦 DATA 续发）
+        c.feed(&data, &mut out2);
+        let mut total = 16_384usize;
+        let mut last_end = false;
+        let mut buf = &out2[..];
+        while let Ok(Some(fr)) = super::super::frame::parse_frame(buf) {
+            assert_eq!(fr.kind, FrameType::Data);
+            total += fr.payload.len();
+            if fr.has_end_stream() {
+                last_end = true;
+            }
+            let l = ((buf[0] as usize) << 16) | ((buf[1] as usize) << 8) | buf[2] as usize;
+            buf = &buf[super::super::frame::FRAME_HEADER_LEN + l..];
+        }
+        assert_eq!(total, 70_000, "总 DATA 字节数");
+        assert!(last_end, "末块应带 END_STREAM");
+        assert!(c.pending_data.is_empty());
+    }
+
+    /// 接收侧守窗强制（对照 ngx_http_v2 recv window：对端超窗 →
+    /// CONNECTION_FLOW_CONTROL_ERROR + GOAWAY）。
+    #[test]
+    fn recv_window_enforcement() {
+        let mut c = H2Conn::new();
+        c.preface_seen = true;
+        let mut out = Vec::new();
+        let mut data = Vec::new();
+        // 头（END_STREAM 前）+ 超窗 DATA：70000 > 65535
+        let hdrs: Vec<(&[u8], &[u8])> = vec![(b":method", b"POST"), (b":path", b"/up")];
+        let block = hpack_encode(&hdrs);
+        write_frame(FrameType::Headers, flags::END_HEADERS, 1, &block, &mut data);
+        let mut sent = 0usize;
+        while sent < 70_000 {
+            let n = 16_384.min(70_000 - sent);
+            write_frame(FrameType::Data, 0, 1, &vec![b'y'; n], &mut data);
+            sent += n;
+        }
+        let events = c.feed(&data, &mut out);
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, H2Event::ProtocolError(_))),
+            "超窗应报错: {:?}",
+            events
+        );
+        assert!(c.is_closed(), "超窗后连接应关闭");
+    }
+
+    /// RST_STREAM 丢弃该流挂起 DATA（对照流重置语义）。
+    #[test]
+    fn rst_drops_pending_data() {
+        let mut c = H2Conn::new();
+        let body = vec![b'z'; 40_000];
+        let _ = c.response_frames(3, 200, &[], &body);
+        assert_eq!(c.pending_data.len(), 1);
+        let mut data = Vec::new();
+        write_frame(FrameType::RstStream, 0, 3, &0u32.to_be_bytes(), &mut data);
+        let mut out = Vec::new();
+        c.feed(&data, &mut out);
+        assert!(c.pending_data.is_empty(), "RST 后挂起 DATA 应清空");
     }
 
     #[test]
