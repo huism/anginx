@@ -962,6 +962,131 @@ fn static_content_handler(ctx: &PhaseCtx<'_>) -> PhaseOutcome {
 }
 
 // ---------------------------------------------------------------------------
+// concat（对照 ngx_http_concat_module.c）
+// ---------------------------------------------------------------------------
+
+/// concat 模块：CONTENT 阶段处理器（对照 ngx_http_concat_module 注册于
+/// NGX_HTTP_CONTENT_PHASE）。偏差：nginx 以子请求链合并各文件输出；
+/// 本项目物化合并（同步读拼接为单 body——流式分片留后续）。
+pub struct ConcatModule;
+
+const CONCAT_COMMANDS: &[CommandDef] = &[
+    CommandDef {
+        name: "concat",
+        contexts: &[CmdContext::Location],
+    },
+    CommandDef {
+        name: "concat_files",
+        contexts: &[CmdContext::Location],
+    },
+    CommandDef {
+        name: "concat_unique",
+        contexts: &[CmdContext::Location],
+    },
+    CommandDef {
+        name: "concat_delimiter",
+        contexts: &[CmdContext::Location],
+    },
+];
+
+impl HttpModule for ConcatModule {
+    fn name(&self) -> &'static str {
+        "concat"
+    }
+    fn commands(&self) -> &'static [CommandDef] {
+        CONCAT_COMMANDS
+    }
+    fn phase_handlers(&self) -> &'static PhaseHandlers {
+        static HANDLERS: PhaseHandlers = PhaseHandlers {
+            request: &[(Phase::Content, concat_handler)],
+            filter: &[],
+            log: &[],
+        };
+        &HANDLERS
+    }
+    fn apply_command(
+        &self,
+        d: &Directive,
+        scope: &mut ScopeMut<'_>,
+        _reg: &ModuleRegistry,
+    ) -> Result<(), ConfigError> {
+        let l = scope.location.as_mut().expect("concat 仅 location 上下文");
+        config::apply_concat_directive(d, l.concat_over)?;
+        Ok(())
+    }
+}
+
+/// CONTENT 处理器（对照 ngx_http_concat_handler 移植）：按
+/// concat_files 列表（unique 去重——对照 concat_unique 缺省 on）逐
+/// 文件读取拼接（间隔 concat_delimiter——对照缺省空）；任一文件缺失
+/// → 404（对照子请求失败整体失败）。Content-Type 取首文件、
+/// Last-Modified 取最新 mtime；ETag 不生成（偏差——nginx 子请求各
+/// 自生成，合并输出无统一 ETag 语义）。
+fn concat_handler(ctx: &PhaseCtx<'_>) -> PhaseOutcome {
+    let Some(loc) = ctx.loc else {
+        return PhaseOutcome::Next;
+    };
+    let ov = loc.concat.effective();
+    if !ov.enabled || ov.files.is_empty() {
+        return PhaseOutcome::Next;
+    }
+    let version = ctx.req.line.version;
+    let mut body: Vec<u8> = Vec::new();
+    let mut first = true;
+    let mut ctype: Option<&'static str> = None;
+    let mut last_modified: u64 = 0;
+    let mut seen: Vec<&str> = Vec::new();
+    for f in &ov.files {
+        // unique 去重（对照 concat_unique：同路径仅合并一次）
+        if ov.unique && seen.contains(&f.as_str()) {
+            continue;
+        }
+        seen.push(f);
+        // root 相对（对照 nginx root+file 字面拼接——前导 `/` 是
+        // root 内路径而非文件系统绝对路径；Path::join 会替换整路径）
+        let path = ctx.root.join(f.trim_start_matches('/'));
+        let data = match std::fs::read(&path) {
+            Ok(d) => d,
+            Err(_) => {
+                // 对照子请求失败 → 整体 404（error_page 后处理参与）
+                return PhaseOutcome::Response(error_page(version, 404, ctx.keep_alive));
+            }
+        };
+        if ctype.is_none() {
+            ctype = Some(crate::static_mod::content_type(&path));
+        }
+        if let Ok(meta) = std::fs::metadata(&path) {
+            if let Ok(t) = meta.modified() {
+                let secs = t
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                last_modified = last_modified.max(secs);
+            }
+        }
+        // 间隔符（对照 delimiter：文件间插入——首文件前不插）
+        if !first {
+            body.extend_from_slice(ov.delimiter.as_bytes());
+        }
+        first = false;
+        body.extend_from_slice(&data);
+    }
+    let mut resp = HttpResponse::new(version, 200);
+    resp.keep_alive = ctx.keep_alive;
+    if let Some(ct) = ctype {
+        resp.headers.push(("Content-Type".into(), ct.to_string()));
+    }
+    if last_modified > 0 {
+        resp.headers.push((
+            "Last-Modified".into(),
+            crate::response::format_http_date(last_modified),
+        ));
+    }
+    resp.body = body;
+    PhaseOutcome::Response(resp)
+}
+
+// ---------------------------------------------------------------------------
 // 组装（对照 auto/modules 生成 ngx_modules[]）
 // ---------------------------------------------------------------------------
 
@@ -976,7 +1101,8 @@ pub fn default_modules() -> Vec<Arc<dyn HttpModule>> {
         Arc::new(SubFilterModule), // filter 序先于 gzip（替换作用于未压缩体）
         Arc::new(GzipModule),
         Arc::new(TryFilesModule),
-        Arc::new(ProxyModule), // CONTENT 先于 static（兜底顺序契约）
+        Arc::new(ProxyModule),  // CONTENT 先于 static（兜底顺序契约）
+        Arc::new(ConcatModule), // CONTENT 先于 static（concat 命中即合并交付）
         Arc::new(StaticModule),
     ]
 }

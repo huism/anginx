@@ -99,6 +99,43 @@ pub struct SubFilterEffective {
     pub once: bool,
 }
 
+/// concat 指令组（对照 ngx_http_concat_module；仅 location 级——
+/// 偏差：nginx 的 concat_unique/concat_delimiter 允许 http/server
+/// 上下文，本项目收敛至 location）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ConcatOverride {
+    /// `concat on|off`（缺省 off）
+    pub enabled: Option<bool>,
+    /// `concat_files file...`（root 相对路径列表）
+    pub files: Option<Vec<String>>,
+    /// `concat_unique on|off`（缺省 on——重复文件仅合并一次）
+    pub unique: Option<bool>,
+    /// `concat_delimiter string`（缺省空）
+    pub delimiter: Option<String>,
+}
+
+/// concat 生效配置（effective 解析产物；缺省 unique = true、
+/// delimiter 空——对照 ngx_http_concat_module 缺省）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConcatEffective {
+    pub enabled: bool,
+    pub files: Vec<String>,
+    pub unique: bool,
+    pub delimiter: String,
+}
+
+impl ConcatOverride {
+    /// 生效值解析（None → 缺省）。
+    pub fn effective(&self) -> ConcatEffective {
+        ConcatEffective {
+            enabled: self.enabled.unwrap_or(false),
+            files: self.files.clone().unwrap_or_default(),
+            unique: self.unique.unwrap_or(true),
+            delimiter: self.delimiter.clone().unwrap_or_default(),
+        }
+    }
+}
+
 /// gzip 指令的层级部分覆盖（None = 继承上级；对照 ngx_conf_merge
 /// 的逐指令合并语义）。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -365,6 +402,9 @@ pub struct LocationConfig {
     pub keepalive_timeout: Option<Duration>,
     /// location 级 sub_filter 覆盖（对照 ngx_http_sub_filter_module）
     pub sub_filter: SubFilterOverride,
+    /// location 级 concat 指令组（对照 ngx_http_concat_module；仅
+    /// location 级——偏差见 ConcatOverride）
+    pub concat: ConcatOverride,
 }
 
 impl ServerConfig {
@@ -822,6 +862,30 @@ pub(crate) fn apply_sub_filter_directive(
     Ok(())
 }
 
+/// concat 指令组解析（对照 ngx_http_concat_module：`concat on|off;` /
+/// `concat_files file...;` / `concat_unique on|off;` /
+/// `concat_delimiter string;`）。
+pub(crate) fn apply_concat_directive(
+    d: &Directive,
+    over: &mut ConcatOverride,
+) -> Result<(), ConfigError> {
+    match d.name.as_str() {
+        "concat" => over.enabled = Some(parse_bool_flag(d, "concat")?),
+        "concat_files" => {
+            if d.args.is_empty() {
+                return Err(ConfigError::LocationNoBlockArg("concat_files".into()));
+            }
+            over.files = Some(d.args.clone());
+        }
+        "concat_unique" => over.unique = Some(parse_bool_flag(d, "concat_unique")?),
+        "concat_delimiter" => {
+            over.delimiter = Some(first_arg(d, "concat_delimiter")?);
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 /// size 指令解析（对照 ngx_parse_size 子集）：十进制字节数 +
 /// 可选 `k`/`K`/`m`/`M` 后缀（1024 进制）。
 pub(crate) fn parse_size(d: &Directive, what: &str) -> Result<u64, ConfigError> {
@@ -1230,6 +1294,7 @@ pub(crate) fn parse_location_with(
     let mut try_files: Option<Vec<String>> = None;
     let mut gzip_over = GzipOverride::default();
     let mut sub_filter_over = SubFilterOverride::default();
+    let mut concat_over = ConcatOverride::default();
     let mut proxy_pass: Option<ProxyPassConfig> = None;
     let mut proxy_timeout_over = ProxyTimeoutOverride::default();
     let mut keepalive_timeout: Option<Duration> = None;
@@ -1253,6 +1318,7 @@ pub(crate) fn parse_location_with(
                 try_files: &mut try_files,
                 gzip_over: &mut gzip_over,
                 sub_filter_over: &mut sub_filter_over,
+                concat_over: &mut concat_over,
                 proxy_pass: &mut proxy_pass,
                 proxy_timeout: &mut proxy_timeout_over,
                 keepalive_timeout: &mut keepalive_timeout,
@@ -1288,6 +1354,7 @@ pub(crate) fn parse_location_with(
         try_files,
         gzip: gzip_over,
         sub_filter: sub_filter_over,
+        concat: concat_over,
         proxy_pass,
         proxy_timeout: proxy_timeout_over,
         keepalive_timeout,
@@ -1866,6 +1933,68 @@ mod tests {
         assert!(parse_http(&http_block("sub_filter foo; server { listen 80; }")).is_err());
         assert!(parse_http(&http_block("sub_filter_types; server { listen 80; }")).is_err());
         assert!(parse_http(&http_block("sub_filter_once yes2; server { listen 80; }")).is_err());
+    }
+
+    #[test]
+    fn concat_directives() {
+        // 缺省：全关 + unique on + delimiter 空（effective 解析）
+        let ov = ConcatOverride::default();
+        let eff = ov.effective();
+        assert!(!eff.enabled);
+        assert!(eff.files.is_empty());
+        assert!(eff.unique, "concat_unique 缺省 on");
+        assert_eq!(eff.delimiter, "");
+
+        // location 级全指令
+        let block = http_block(
+            r#"
+            server {
+                listen 80;
+                location /c {
+                    concat on;
+                    concat_files /a.css /b.css /a.css;
+                    concat_delimiter ====;
+                }
+            }
+        "#,
+        );
+        let cfg = parse_http(&block).unwrap();
+        let loc = cfg.find_location(&cfg.servers[0], "/c/x").unwrap();
+        let eff = loc.concat.effective();
+        assert!(eff.enabled);
+        assert_eq!(eff.files, vec!["/a.css", "/b.css", "/a.css"]);
+        assert_eq!(eff.delimiter, "====");
+        assert!(eff.unique);
+
+        // concat_unique off → 不去重
+        let block = http_block(
+            r#"
+            server {
+                listen 80;
+                location /c {
+                    concat on;
+                    concat_files /a.css /a.css;
+                    concat_unique off;
+                }
+            }
+        "#,
+        );
+        let cfg = parse_http(&block).unwrap();
+        let loc = cfg.find_location(&cfg.servers[0], "/c/x").unwrap();
+        assert_eq!(loc.concat.effective().files.len(), 2);
+
+        // 非法形式：on/off 非布尔 / concat_files 无参数
+        assert!(parse_http(&http_block(
+            "server { listen 80; location /c { concat maybe; } }"
+        ))
+        .is_err());
+        assert!(parse_http(&http_block(
+            "server { listen 80; location /c { concat_files; } }"
+        ))
+        .is_err());
+
+        // http/server 上下文不接受（仅 location——偏差记录）
+        assert!(parse_http(&http_block("concat on; server { listen 80; }")).is_err());
     }
 
     #[test]

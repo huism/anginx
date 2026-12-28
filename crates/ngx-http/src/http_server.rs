@@ -6502,6 +6502,7 @@ mod tests {
                 root: root.to_path_buf(),
                 index: vec!["index.html".into()],
                 locations: vec![LocationConfig {
+                    concat: Default::default(),
                     sub_filter: Default::default(),
                     kind: LocationKind::Prefix,
                     regex: None,
@@ -6592,6 +6593,7 @@ mod tests {
                 root: root.to_path_buf(),
                 index: vec!["index.html".into()],
                 locations: vec![LocationConfig {
+                    concat: Default::default(),
                     sub_filter: Default::default(),
                     kind: LocationKind::Regex,
                     regex: Some(crate::config::compile_regex(r"^/img/(.+)$", false).unwrap()),
@@ -6673,6 +6675,7 @@ mod tests {
                       rx: Option<crate::config::CompiledRegex>,
                       rt: Option<PathBuf>| {
             LocationConfig {
+                concat: Default::default(),
                 sub_filter: Default::default(),
                 kind,
                 regex: rx,
@@ -6788,6 +6791,7 @@ mod tests {
                 index: vec!["index.html".into()],
                 locations: vec![
                     LocationConfig {
+                        concat: Default::default(),
                         sub_filter: Default::default(),
                         kind: LocationKind::Regex,
                         regex: Some(crate::config::compile_regex(r"\.txt$", false).unwrap()),
@@ -6806,6 +6810,7 @@ mod tests {
                         keepalive_timeout: None,
                     },
                     LocationConfig {
+                        concat: Default::default(),
                         sub_filter: Default::default(),
                         kind: LocationKind::PreferPrefix,
                         regex: None,
@@ -6977,6 +6982,7 @@ mod tests {
                 root: root.to_path_buf(),
                 index: vec!["index.html".into()],
                 locations: vec![LocationConfig {
+                    concat: Default::default(),
                     sub_filter: Default::default(),
                     kind: LocationKind::Prefix,
                     regex: None,
@@ -7102,6 +7108,7 @@ mod tests {
                    prefix: &str,
                    root: Option<&Path>,
                    try_files: Option<Vec<String>>| LocationConfig {
+            concat: Default::default(),
             sub_filter: Default::default(),
             kind,
             regex: None,
@@ -7471,6 +7478,169 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    /// concat e2e（对照 ngx_http_concat_module）：多文件合并交付
+    /// （delimiter 间隔）、unique 去重、缺失文件 404、concat off 时
+    /// 回落静态服务（404）。
+    #[test]
+    fn concat_end_to_end() {
+        let root = test_root("concat");
+        fs::write(root.join("a.css"), b"body{color:red}").unwrap();
+        fs::write(root.join("b.css"), b"body{margin:0}").unwrap();
+
+        fn concat_config(root: &Path, concat: crate::config::ConcatOverride) -> Arc<HttpConfig> {
+            Arc::new(HttpConfig {
+                sub_filter: Default::default(),
+                servers: vec![ServerConfig {
+                    sub_filter: Default::default(),
+                    listen: "127.0.0.1:0".parse().unwrap(),
+                    server_name: vec![],
+                    root: root.to_path_buf(),
+                    index: vec!["index.html".into()],
+                    locations: vec![LocationConfig {
+                        concat,
+                        sub_filter: Default::default(),
+                        kind: LocationKind::Prefix,
+                        regex: None,
+                        prefix: "/c".into(),
+                        root: None,
+                        index: None,
+                        etag: None,
+                        autoindex: None,
+                        error_pages: None,
+                        client_max_body_size: None,
+                        alias: None,
+                        try_files: None,
+                        gzip: crate::config::GzipOverride::default(),
+                        proxy_pass: None,
+                        proxy_timeout: Default::default(),
+                        keepalive_timeout: None,
+                    }],
+                    etag: false,
+                    autoindex: false,
+                    error_pages: None,
+                    client_max_body_size: None,
+                    gzip: crate::config::GzipOverride::default(),
+                    proxy_pass: None,
+                    proxy_timeout: Default::default(),
+                    ssl: false,
+                    ssl_certificate: None,
+                    ssl_certificate_key: None,
+                    keepalive_timeout: None,
+                }],
+                access_log: None,
+                error_pages: vec![],
+                client_max_body_size: crate::config::DEFAULT_CLIENT_MAX_BODY_SIZE,
+                gzip: crate::gzip::GzipConfig::default(),
+                upstreams: vec![],
+                module_kv: Vec::new(),
+                keepalive_timeout: None,
+            })
+        }
+        let fetch = |addr: SocketAddr, req: &[u8]| -> Resp {
+            let mut s = connect(addr);
+            s.write_all(req).unwrap();
+            let mut r = BufReader::new(s);
+            read_message(&mut r)
+        };
+
+        // A：合并交付（delimiter 间隔 + Content-Type 取首文件）
+        let (jh, handle, addr) = spawn_config(concat_config(
+            &root,
+            crate::config::ConcatOverride {
+                enabled: Some(true),
+                files: Some(vec!["/a.css".into(), "/b.css".into()]),
+                unique: None,
+                delimiter: Some("--".into()),
+            },
+        ));
+        let resp = fetch(
+            addr,
+            b"GET /c/anything HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
+        );
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body, b"body{color:red}--body{margin:0}");
+        assert_eq!(resp.header("Content-Type"), Some("text/css"));
+        assert_eq!(resp.header("Content-Length"), Some("31"), "15 + 2 + 14");
+        // Last-Modified 存在（最新 mtime）
+        assert!(resp.header("Last-Modified").is_some());
+        handle.stop();
+        jh.join().unwrap();
+
+        // B：unique 去重（同文件仅合并一次）
+        let (jh, handle, addr) = spawn_config(concat_config(
+            &root,
+            crate::config::ConcatOverride {
+                enabled: Some(true),
+                files: Some(vec!["/a.css".into(), "/a.css".into()]),
+                unique: Some(true),
+                delimiter: None,
+            },
+        ));
+        let resp = fetch(
+            addr,
+            b"GET /c/x HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
+        );
+        assert_eq!(resp.body, b"body{color:red}");
+        handle.stop();
+        jh.join().unwrap();
+
+        // C：unique off → 不去重
+        let (jh, handle, addr) = spawn_config(concat_config(
+            &root,
+            crate::config::ConcatOverride {
+                enabled: Some(true),
+                files: Some(vec!["/a.css".into(), "/a.css".into()]),
+                unique: Some(false),
+                delimiter: None,
+            },
+        ));
+        let resp = fetch(
+            addr,
+            b"GET /c/x HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
+        );
+        assert_eq!(resp.body, b"body{color:red}body{color:red}");
+        handle.stop();
+        jh.join().unwrap();
+
+        // D：缺失文件 → 404（对照子请求失败整体失败）
+        let (jh, handle, addr) = spawn_config(concat_config(
+            &root,
+            crate::config::ConcatOverride {
+                enabled: Some(true),
+                files: Some(vec!["/a.css".into(), "/missing.css".into()]),
+                unique: None,
+                delimiter: None,
+            },
+        ));
+        let resp = fetch(
+            addr,
+            b"GET /c/x HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
+        );
+        assert_eq!(resp.status, 404);
+        handle.stop();
+        jh.join().unwrap();
+
+        // E：concat off → 回落静态服务（/c/anything 无实体文件 → 404）
+        let (jh, handle, addr) = spawn_config(concat_config(
+            &root,
+            crate::config::ConcatOverride {
+                enabled: None,
+                files: Some(vec!["/a.css".into(), "/b.css".into()]),
+                unique: None,
+                delimiter: None,
+            },
+        ));
+        let resp = fetch(
+            addr,
+            b"GET /c/anything HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
+        );
+        assert_eq!(resp.status, 404);
+        handle.stop();
+        jh.join().unwrap();
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
     // ---- M5.1 proxy_pass e2e ----
 
     /// 一次性上游后端：accept 一个连接 → 读请求（含 CL body）→
@@ -7619,6 +7789,7 @@ mod tests {
                 locations: locs
                     .into_iter()
                     .map(|(prefix, pp)| LocationConfig {
+                        concat: Default::default(),
                         sub_filter: Default::default(),
                         kind: LocationKind::Prefix,
                         regex: None,

@@ -28,8 +28,8 @@ use std::sync::Arc;
 use ngx_conf::Directive;
 
 use crate::config::{
-    AccessLogConfig, CompiledRegex, ConfigError, ErrorPageConfig, GzipOverride, HttpConfig,
-    LocationConfig, LocationKind, ProxyPassConfig, ProxyTimeoutOverride, ProxyTimeouts,
+    AccessLogConfig, CompiledRegex, ConcatOverride, ConfigError, ErrorPageConfig, GzipOverride,
+    HttpConfig, LocationConfig, LocationKind, ProxyPassConfig, ProxyTimeoutOverride, ProxyTimeouts,
     ServerConfig, SubFilterOverride, UpstreamConfig,
 };
 use crate::parse::ParsedRequest;
@@ -249,6 +249,8 @@ pub struct LocationScope<'a> {
     pub keepalive_timeout: &'a mut Option<std::time::Duration>,
     /// sub_filter 覆盖（location 级）
     pub sub_filter_over: &'a mut SubFilterOverride,
+    /// concat 指令组（location 级——对照 ngx_http_concat_module）
+    pub concat_over: &'a mut ConcatOverride,
 }
 
 /// 指令作用域句柄（apply_command 参数：按上下文恰有一级为 Some）。
@@ -572,10 +574,25 @@ mod tests {
         let pre = reg.request_handlers(Phase::PreAccess);
         assert_eq!(pre.len(), 1);
         assert_eq!(pre[0].name(), "try_files");
-        // CONTENT：proxy + static（注册表顺序）
+        // CONTENT：proxy + concat + static（注册表顺序——concat 命中
+        // 即合并交付，static 兜底）
         let content = reg.request_handlers(Phase::Content);
         let cnames: Vec<&str> = content.iter().map(|m| m.name()).collect();
-        assert_eq!(cnames, vec!["proxy", "static"]);
+        assert_eq!(cnames, vec!["proxy", "concat", "static"]);
+        // concat 指令组：仅 location
+        for cmd in [
+            "concat",
+            "concat_files",
+            "concat_unique",
+            "concat_delimiter",
+        ] {
+            assert!(
+                reg.find_command(cmd, CmdContext::Location).is_some(),
+                "{cmd}"
+            );
+            assert!(reg.find_command(cmd, CmdContext::Http).is_none(), "{cmd}");
+            assert!(reg.find_command(cmd, CmdContext::Server).is_none(), "{cmd}");
+        }
         // 过滤器：sub_filter → gzip（注册序：替换作用于未压缩体）
         assert_eq!(reg.filter_chain().len(), 2);
         assert_eq!(
@@ -591,7 +608,7 @@ mod tests {
     }
 
     /// 增删语义：无 proxy 模块的注册表 → proxy_pass 未知指令 +
-    /// CONTENT 阶段只剩 static + 方法接受聚合变化。
+    /// CONTENT 阶段只剩 concat + static + 方法接受聚合变化。
     #[test]
     fn registry_without_proxy_module() {
         let modules: Vec<Arc<dyn HttpModule>> = default_modules()
@@ -605,7 +622,11 @@ mod tests {
         assert!(reg.find_command("upstream", CmdContext::Http).is_none());
         let content = reg.request_handlers(Phase::Content);
         let cnames: Vec<&str> = content.iter().map(|m| m.name()).collect();
-        assert_eq!(cnames, vec!["static"], "proxy 移除后 CONTENT 只剩 static");
+        assert_eq!(
+            cnames,
+            vec!["concat", "static"],
+            "proxy 移除后 CONTENT 剩 concat + static"
+        );
         // 方法接受聚合：无 proxy → false（405 判定恢复 GET/HEAD only）
         assert!(!reg.accepts_any_method_for(&test_server(None), None));
     }
