@@ -44,7 +44,7 @@ use ngx_event::ring::EventLoop;
 use ngx_event::signal::SignalWatcher;
 use ngx_event::timer::{one_shot, timespec};
 
-use crate::chunked::{decode_chunked, ChunkedError};
+use crate::chunked::{decode_chunked, ChunkDecoder, ChunkedError};
 use crate::config::{
     ErrorPageConfig, HttpConfig, ProxyPassConfig, ProxyTimeouts, ServerConfig, UpstreamServer,
 };
@@ -228,13 +228,40 @@ impl TlsSession {
 ///
 /// fd 生命周期：start_proxy 创建；随会话 Drop 关闭（正常完成/错误/
 /// 服务器停止路径均经 Drop——对照 ngx_close_connection）。
-/// 流式转发状态（对照 ngx_http_upstream 的 copy 送达：CL framing
-/// 上游 body 分块直送客户端，不全量缓冲）。
+/// 流式转发的上游帧模式（对照 ngx_http_upstream 的 length/chunked/
+/// close 三态送达）。
+enum StreamFraming {
+    /// 上游 CL：原样透传（客户端 CL 显式 = total）
+    Length { total: usize },
+    /// 上游 chunked：增量解码 → 客户端 chunked 重编码
+    Chunked(ChunkDecoder),
+    /// 上游连接关闭定界：原样转发 → 客户端 chunked（EOF 定界）
+    UntilClose,
+}
+
+impl StreamFraming {
+    /// 客户端侧是否 chunked 编码（对照 nginx：长度未知 → chunked）
+    fn client_chunked(&self) -> bool {
+        matches!(self, StreamFraming::Chunked(_) | StreamFraming::UntilClose)
+    }
+    /// Length 模式的总长
+    fn length(&self) -> Option<usize> {
+        match self {
+            StreamFraming::Length { total } => Some(*total),
+            _ => None,
+        }
+    }
+}
+
+/// 流式转发状态（对照 ngx_http_upstream 的 copy 送达：上游 body
+/// 分块直送客户端，不全量缓冲）。
 struct ProxyStreamState {
-    /// 已转发 body 字节
+    /// 上游帧模式
+    framing: StreamFraming,
+    /// 已转发 body 字节（解码后语义——对照 r->sent 的 body 部分）
     sent: usize,
-    /// body 总长（上游 CL）
-    total: usize,
+    /// 收尾中标记（终止块 "0 CRLF" 在写缓冲；写完成 → 定稿）
+    finishing: bool,
     version: HttpVersion,
     status: u16,
     /// 过滤后响应头（定稿日志用）
@@ -509,6 +536,24 @@ struct DnsWait {
     req_buf: Vec<u8>,
     pool_key: Option<(String, u16, usize)>,
     timeouts: ProxyTimeouts,
+}
+
+/// 流式转发的客户端写缓冲构造（对照 ngx_http_chunked_filter：
+/// chunked 客户端 framing——每块 `len CRLF data CRLF`；收尾
+/// `0 CRLF` + 末 CRLF）。Length 透传：原样。
+fn stream_frame_buf(out: &[u8], client_chunked: bool, finishing: bool) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(out.len() + 32);
+    if client_chunked && !out.is_empty() {
+        buf.extend_from_slice(format!("{:x}\r\n", out.len()).as_bytes());
+        buf.extend_from_slice(out);
+        buf.extend_from_slice(b"\r\n");
+    } else {
+        buf.extend_from_slice(out);
+    }
+    if finishing && client_chunked {
+        buf.extend_from_slice(b"0\r\n\r\n");
+    }
+    buf
 }
 
 /// upstream 加权轮询调度状态（对照 ngx_http_upstream_round_robin_t：
@@ -2496,6 +2541,51 @@ impl HttpServer {
     }
 
     /// 上游读 CQE（对照 ngx_http_upstream_process_upstream）。
+    /// 流式转发推进（对照 ngx_http_upstream 的 length/chunked/close
+    /// 三态送达）：从 resp_buf 按帧模式提取可转字节 → out（未含
+    /// 客户端 framing）。Ok(finishing) / Err(上游 chunked 畸形)。
+    fn stream_advance(sess: &mut ProxySession, out: &mut Vec<u8>) -> Result<bool, ()> {
+        let body_start = sess.hdr_end;
+        let avail = sess.resp_buf.len().saturating_sub(body_start);
+        if avail == 0 {
+            return Ok(sess.stream.as_ref().map(|s| s.finishing).unwrap_or(false));
+        }
+        let st = sess.stream.as_mut().expect("流态");
+        match &mut st.framing {
+            StreamFraming::Length { total } => {
+                let take = avail.min(*total - st.sent);
+                if take == 0 {
+                    return Ok(false);
+                }
+                out.extend_from_slice(&sess.resp_buf[body_start..body_start + take]);
+                sess.resp_buf.drain(..body_start + take);
+                st.sent += take;
+                Ok(false)
+            }
+            StreamFraming::Chunked(dec) => {
+                // 解码器内部缓存不完整块——可用区整体消费
+                let r = dec.feed(&sess.resp_buf[body_start..], out);
+                sess.resp_buf.drain(..body_start + avail);
+                match r {
+                    Ok(d) => {
+                        st.sent += out.len();
+                        if d {
+                            st.finishing = true;
+                        }
+                        Ok(d)
+                    }
+                    Err(_) => Err(()),
+                }
+            }
+            StreamFraming::UntilClose => {
+                out.extend_from_slice(&sess.resp_buf[body_start..]);
+                sess.resp_buf.drain(..);
+                st.sent += out.len();
+                Ok(false)
+            }
+        }
+    }
+
     fn on_proxy_read(&mut self, res: i32, cookie: Cookie) {
         let task = match self.slab.remove(cookie) {
             Some(t) => t,
@@ -2514,39 +2604,62 @@ impl HttpServer {
                 let data: &[u8] =
                     unsafe { std::slice::from_raw_parts(conn.read_buf.get() as *const u8, n) };
                 sess.resp_buf.extend_from_slice(data);
-                let take = match sess.stream.as_ref() {
-                    Some(st) => {
-                        let body_start = sess.hdr_end;
-                        let avail = sess.resp_buf.len().saturating_sub(body_start);
-                        avail.min(n).min(st.total - st.sent)
+                let mut out: Vec<u8> = Vec::new();
+                let advancing = Self::stream_advance(&mut sess, &mut out);
+                match advancing {
+                    Err(_) => {
+                        // 上游 chunked 畸形：头已发无法改写状态码 → 关连接
+                        ngx_core::ngx_warn!("proxy upstream chunked malformed");
+                        drop(sess);
+                        return;
                     }
-                    None => 0,
-                };
-                if take > 0 {
-                    let body_start = sess.hdr_end;
-                    let chunk = sess.resp_buf[body_start..body_start + take].to_vec();
-                    sess.resp_buf.drain(..body_start + take);
-                    if let Some(st) = sess.stream.as_mut() {
-                        st.sent += take;
+                    Ok(finishing) => {
+                        let client_chunked = sess
+                            .stream
+                            .as_ref()
+                            .map(|s| s.framing.client_chunked())
+                            .unwrap_or(false);
+                        let buf = stream_frame_buf(&out, client_chunked, finishing);
+                        if !buf.is_empty() {
+                            conn.write_buf = buf;
+                            conn.write_off = 0;
+                            conn.proxy = Some(sess);
+                            self.encrypt_write_buf(&mut conn);
+                            conn.state = ConnState::ProxyStreaming;
+                            let nc = self.slab.insert(Task::Conn(conn));
+                            self.register_write(nc);
+                            return;
+                        }
                     }
-                    conn.write_buf = chunk;
-                    conn.write_off = 0;
-                    conn.proxy = Some(sess);
-                    self.encrypt_write_buf(&mut conn);
-                    conn.state = ConnState::ProxyStreaming;
-                    let nc = self.slab.insert(Task::Conn(conn));
-                    self.register_write(nc);
-                    return;
                 }
-                // 防御：无可转字节（不应达——写完成才注册读）→ 续读
+                // 防御：无可转字节且未收尾（不应达——写完成才注册读）→ 续读
                 conn.proxy = Some(sess);
                 let nc = self.slab.insert(Task::Conn(conn));
                 self.register_proxy_read(nc);
                 return;
             }
-            // res == 0：上游提前关闭（sent < total 恒真——发尽即收尾
-            // 不注册读）；res < 0：IO/超时错误。头已发出无法改写状态
-            // 码 → 关连接（对照 ngx_http_upstream  prematurely close）
+            // res == 0：UntilClose → 正常终止（终止块入写缓冲）；
+            // 其余（Length 未达/clunked 未终止）→ 上游提前关闭
+            let until_close = sess
+                .stream
+                .as_ref()
+                .map(|s| matches!(s.framing, StreamFraming::UntilClose))
+                .unwrap_or(false);
+            if until_close {
+                if let Some(st) = sess.stream.as_mut() {
+                    st.finishing = true;
+                }
+                conn.write_buf = b"0\r\n\r\n".to_vec();
+                conn.write_off = 0;
+                conn.proxy = Some(sess);
+                self.encrypt_write_buf(&mut conn);
+                conn.state = ConnState::ProxyStreaming;
+                let nc = self.slab.insert(Task::Conn(conn));
+                self.register_write(nc);
+                return;
+            }
+            // res < 0：IO/超时错误。头已发出无法改写状态码 → 关连接
+            // （对照 ngx_http_upstream prematurely closed）
             ngx_core::ngx_warn!("proxy upstream interrupted during stream (res={})", res);
             drop(sess);
             return; // conn drop：关客户端/上游 fd
@@ -2573,11 +2686,15 @@ impl HttpServer {
         match self.try_proxy_parse(&mut sess, res == 0) {
             ProxyParseOutcome::NeedMore => {
                 // 流式快速路径（对照 ngx_http_upstream copy 送达）：
-                // CL framing + status < 300 + 非 0.9 → body 分块直送
-                // 客户端（缓冲转发保留为回退：chunked/UntilClose/
+                // length/chunked/UntilClose + status < 300 + 非 0.9 →
+                // body 分块直送客户端（缓冲转发保留为回退：None/
                 // >=300/0.9/单块齐达）
                 let eligible = sess.hdr_done
-                    && matches!(sess.body_expect, Some(BodyFraming::Length(n)) if n > 0)
+                    && match sess.body_expect {
+                        Some(BodyFraming::Length(n)) => n > 0,
+                        Some(BodyFraming::Chunked) | Some(BodyFraming::UntilClose) => true,
+                        _ => false,
+                    }
                     && sess
                         .status
                         .as_ref()
@@ -2585,10 +2702,13 @@ impl HttpServer {
                         .unwrap_or(false);
                 if eligible {
                     let sl = sess.status.as_ref().expect("状态行已解析");
-                    let total = match sess.body_expect {
-                        Some(BodyFraming::Length(n)) => n,
+                    let framing = match sess.body_expect {
+                        Some(BodyFraming::Length(n)) => StreamFraming::Length { total: n },
+                        Some(BodyFraming::Chunked) => StreamFraming::Chunked(ChunkDecoder::new()),
+                        Some(BodyFraming::UntilClose) => StreamFraming::UntilClose,
                         _ => unreachable!("eligibility 已检"),
                     };
+                    let client_chunked = framing.client_chunked();
                     let keep_alive = conn
                         .pending_request
                         .as_ref()
@@ -2598,33 +2718,58 @@ impl HttpServer {
                     let mut resp = HttpResponse::new(sl.version, sl.status);
                     resp.headers = headers.clone();
                     resp.keep_alive = keep_alive;
-                    if !resp
+                    if client_chunked {
+                        // 客户端 chunked（对照 ngx_http_chunked_filter；
+                        // 上游 TE 头已被过滤保留时不重复）
+                        if !resp
+                            .headers
+                            .iter()
+                            .any(|(n, _)| n.eq_ignore_ascii_case("transfer-encoding"))
+                        {
+                            resp.headers
+                                .push(("Transfer-Encoding".into(), "chunked".into()));
+                        }
+                    } else if !resp
                         .headers
                         .iter()
                         .any(|(n, _)| n.eq_ignore_ascii_case("content-length"))
                     {
-                        resp.headers
-                            .push(("Content-Length".into(), total.to_string()));
+                        if let Some(total) = framing.length() {
+                            resp.headers
+                                .push(("Content-Length".into(), total.to_string()));
+                        }
                     }
                     let now = SystemTime::now()
                         .duration_since(UNIX_EPOCH)
                         .map(|d| d.as_secs())
                         .unwrap_or(0);
-                    let mut buf = resp.serialize(now);
-                    let body_start = sess.hdr_end;
-                    let avail = sess.resp_buf.len().saturating_sub(body_start);
-                    let take = avail.min(total);
-                    buf.extend_from_slice(&sess.resp_buf[body_start..body_start + take]);
-                    sess.resp_buf.clear(); // body 已移入写缓冲
-                    sess.hdr_end = 0; // 流式期 body 区从偏移 0 起
+                    let hdr_bytes = resp.serialize(now);
                     sess.stream = Some(ProxyStreamState {
-                        sent: take,
-                        total,
+                        framing,
+                        sent: 0,
+                        finishing: false,
                         version: sl.version,
                         status: sl.status,
                         headers,
                         keep_alive,
                     });
+                    // 首批转发（已收字节中的 body 区）
+                    let mut out: Vec<u8> = Vec::new();
+                    if Self::stream_advance(&mut sess, &mut out).is_err() {
+                        ngx_core::ngx_warn!("proxy upstream chunked malformed");
+                        drop(sess);
+                        return;
+                    }
+                    sess.resp_buf.clear();
+                    sess.hdr_end = 0; // 流式期 body 区从偏移 0 起
+                    let client_chunked = sess
+                        .stream
+                        .as_ref()
+                        .map(|s| s.framing.client_chunked())
+                        .unwrap_or(false);
+                    let finishing = sess.stream.as_ref().map(|s| s.finishing).unwrap_or(false);
+                    let mut buf = hdr_bytes;
+                    buf.extend_from_slice(&stream_frame_buf(&out, client_chunked, finishing));
                     conn.proxy = Some(sess);
                     conn.write_buf = buf;
                     conn.write_off = 0;
@@ -2694,11 +2839,13 @@ impl HttpServer {
         }
         conn.write_buf.clear();
         conn.write_off = 0;
-        let (sent, total) = {
+        // 完成判定：finishing（chunked 终止块/UntilClose EOF 已排入
+        // 写缓冲）或 Length 发尽
+        let finish = {
             let st = sess.stream.as_ref().expect("流态");
-            (st.sent, st.total)
+            st.finishing || st.framing.length().map(|t| st.sent >= t).unwrap_or(false)
         };
-        if sent < total {
+        if !finish {
             // 续读上游（超时重臂在 register_proxy_read）
             conn.state = ConnState::ProxyReceiving;
             conn.proxy = Some(sess);
@@ -2732,7 +2879,7 @@ impl HttpServer {
                 let mut lr = HttpResponse::new(st.version, st.status);
                 lr.headers = st.headers.clone();
                 lr.keep_alive = st.keep_alive;
-                lr.sent_bytes = Some(st.total);
+                lr.sent_bytes = Some(st.sent);
                 self.run_log_phase(&conn, r, &lr)
             }
             None => None,
@@ -3688,20 +3835,56 @@ mod tests {
     /// 读完整 HTTP 消息（状态行 + 头 + Content-Length body）。
     fn read_message(r: &mut BufReader<TcpStream>) -> Resp {
         let (status, headers) = read_head(r);
-        let cl: usize = headers
+        // chunked 响应解码（对照流式 proxy 的客户端 framing）
+        let chunked = headers
             .iter()
-            .find(|(n, _)| n.eq_ignore_ascii_case("content-length"))
-            .map(|(_, v)| v.parse().unwrap())
-            .unwrap_or(0);
-        let mut body = vec![0u8; cl];
-        if cl > 0 {
-            r.read_exact(&mut body).unwrap();
-        }
+            .any(|(n, v)| n.eq_ignore_ascii_case("transfer-encoding") && v.contains("chunked"));
+        let body = if chunked {
+            read_chunked_body(r)
+        } else {
+            let cl: usize = headers
+                .iter()
+                .find(|(n, _)| n.eq_ignore_ascii_case("content-length"))
+                .map(|(_, v)| v.parse().unwrap())
+                .unwrap_or(0);
+            let mut body = vec![0u8; cl];
+            if cl > 0 {
+                r.read_exact(&mut body).unwrap();
+            }
+            body
+        };
         Resp {
             status,
             headers,
             body,
         }
+    }
+
+    /// chunked body 读取（测试侧解码：size 行 + 数据 + CRLF 至终止块）。
+    fn read_chunked_body(r: &mut BufReader<TcpStream>) -> Vec<u8> {
+        let mut out = Vec::new();
+        loop {
+            let mut line = String::new();
+            let n = r.read_line(&mut line).unwrap();
+            assert!(n > 0, "chunked 读取遇 EOF");
+            let size = usize::from_str_radix(line.trim(), 16).unwrap();
+            if size == 0 {
+                // 终止块（trailer 段读到空行止）
+                loop {
+                    let mut t = String::new();
+                    let n = r.read_line(&mut t).unwrap();
+                    assert!(n > 0);
+                    if t.trim().is_empty() {
+                        break;
+                    }
+                }
+                break;
+            }
+            let mut data = vec![0u8; size + 2]; // +CRLF
+            r.read_exact(&mut data).unwrap();
+            out.extend_from_slice(&data[..size]);
+        }
+        out
     }
 
     /// 读到 EOF（HTTP/0.9 与 Connection: close 场景）。
@@ -5597,6 +5780,78 @@ mod tests {
         assert_eq!(resp.status, 200);
         assert_eq!(resp.body.len(), big.len());
         assert_eq!(resp.body, big, "流式分块内容应完整有序");
+        handle.stop();
+        jh.join().unwrap();
+    }
+
+    /// 流式 chunked 上游（对照 ngx_http_upstream chunked + 客户端
+    /// chunked 重编码）：增量解码 → 分块直送，内容完整。
+    #[test]
+    fn proxy_streamed_chunked_upstream() {
+        // 100KiB 分 16 块的上游 chunked 响应
+        let big: Vec<u8> = (0..100_000).map(|i| (i % 251) as u8).collect();
+        let big2 = big.clone();
+        let (backend_addr, _rx) = spawn_backend(move |_req| {
+            let mut v = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+            for chunk in big2.chunks(6250) {
+                v.extend_from_slice(format!("{:x}\r\n", chunk.len()).as_bytes());
+                v.extend_from_slice(chunk);
+                v.extend_from_slice(b"\r\n");
+            }
+            v.extend_from_slice(b"0\r\n\r\n");
+            v
+        });
+        let cfg = proxy_config(
+            None,
+            vec![(
+                "/".to_string(),
+                Some(pp("127.0.0.1", backend_addr.port(), None)),
+            )],
+        );
+        let (jh, handle, addr) = spawn_config(cfg);
+        let mut s = connect(addr);
+        s.write_all(b"GET /big HTTP/1.1\r\nHost: t\r\n\r\n")
+            .unwrap();
+        let mut r = BufReader::new(s);
+        let resp = read_message(&mut r);
+        assert_eq!(resp.status, 200);
+        assert!(resp
+            .headers
+            .iter()
+            .any(|(n, v)| n.eq_ignore_ascii_case("transfer-encoding") && v.contains("chunked")));
+        assert_eq!(resp.body.len(), big.len());
+        assert_eq!(resp.body, big, "chunked 上游流式重编码内容应完整");
+        handle.stop();
+        jh.join().unwrap();
+    }
+
+    /// 流式 UntilClose 上游（大 body 跨读）：EOF 定界 → 客户端
+    /// chunked（对照 ngx_http_chunked_filter），内容完整。
+    #[test]
+    fn proxy_streamed_until_close_large() {
+        let big: Vec<u8> = (0..100_000).map(|i| (i % 199) as u8).collect();
+        let big2 = big.clone();
+        let (backend_addr, _rx) = spawn_backend(move |_req| {
+            let mut v = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".to_vec();
+            v.extend_from_slice(&big2);
+            v
+        });
+        let cfg = proxy_config(
+            None,
+            vec![(
+                "/".to_string(),
+                Some(pp("127.0.0.1", backend_addr.port(), None)),
+            )],
+        );
+        let (jh, handle, addr) = spawn_config(cfg);
+        let mut s = connect(addr);
+        s.write_all(b"GET /big HTTP/1.1\r\nHost: t\r\n\r\n")
+            .unwrap();
+        let mut r = BufReader::new(s);
+        let resp = read_message(&mut r);
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body.len(), big.len());
+        assert_eq!(resp.body, big, "UntilClose 流式内容应完整");
         handle.stop();
         jh.join().unwrap();
     }

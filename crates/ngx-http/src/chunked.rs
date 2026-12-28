@@ -8,7 +8,8 @@
 //!   data CRLF`，终止 `0 CRLF` + trailer 段（忽略 trailer 内容）+
 //!   末 CRLF（对照 RFC 7230 chunked-body 结构）
 //! - 编码（chunked 发送）：留流式响应阶段（M5 后续）
-//! - 全缓冲式解码（M5.1）；流式增量解码留后续
+//! - 全缓冲式解码（M5.1）+ 流式增量解码（[`ChunkDecoder`]——流式
+//!   proxy 回传的 chunked 上游路径）
 //! - 畸形 chunked → 调用方折算 502（对照 nginx 上游协议错误路径）
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -221,5 +222,202 @@ mod tests {
         msg.extend_from_slice(b"\r\n0\r\n\r\n");
         let (body, _) = decode_chunked(&msg).unwrap();
         assert_eq!(body, payload);
+    }
+}
+
+/// 流式增量 chunked 解码器（对照 ngx_http_upstream 的上游 chunked
+/// 响应流式处理：喂入原始字节 → 产出解码块；跨 feed 边界续解析）。
+///
+/// 状态机：Size（size 行累积）→ Data（n 字节）→ Crlf（块尾分隔）
+/// → Size ...；size 0 → 完成（trailer 段忽略——对照全缓冲版语义，
+/// 偏差记录：trailer 内容不透传客户端）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ChunkPhase {
+    Size,
+    Data,
+    Crlf,
+    Done,
+}
+
+pub struct ChunkDecoder {
+    phase: ChunkPhase,
+    /// Size 相位行缓冲；Data 相位 chunk 数据累积
+    line: Vec<u8>,
+    /// Data 相位目标字节数
+    need: usize,
+    /// Crlf 相位累积（\r\n 可跨 feed 分界）
+    tail: Vec<u8>,
+}
+
+impl ChunkDecoder {
+    pub fn new() -> Self {
+        ChunkDecoder {
+            phase: ChunkPhase::Size,
+            line: Vec::new(),
+            need: 0,
+            tail: Vec::new(),
+        }
+    }
+
+    pub fn done(&self) -> bool {
+        self.phase == ChunkPhase::Done
+    }
+
+    /// 喂入原始字节：解码输出追加 `out`。
+    /// Ok(false) 续（数据不足）；Ok(true) 完成（终止块）；
+    /// Err 畸形（调用方折算——流式期头已发 → 关连接）。
+    pub fn feed(&mut self, data: &[u8], out: &mut Vec<u8>) -> Result<bool, ChunkedError> {
+        let mut i = 0;
+        loop {
+            match self.phase {
+                ChunkPhase::Done => return Ok(true),
+                ChunkPhase::Size => {
+                    match data[i..].iter().position(|&b| b == b'\n') {
+                        None => {
+                            self.line.extend_from_slice(&data[i..]);
+                            return Ok(false);
+                        }
+                        Some(p) => {
+                            self.line.extend_from_slice(&data[i..i + p + 1]);
+                            i += p + 1;
+                            let (size, _) = parse_size_line(&self.line, 0)?;
+                            self.line.clear();
+                            if size == 0 {
+                                // 终止块（trailer 忽略）
+                                self.phase = ChunkPhase::Done;
+                                return Ok(true);
+                            }
+                            if size > usize::MAX as u64 {
+                                return Err(ChunkedError::InvalidSize);
+                            }
+                            self.need = size as usize;
+                            self.phase = ChunkPhase::Data;
+                        }
+                    }
+                }
+                ChunkPhase::Data => {
+                    let avail = data.len() - i;
+                    let want = self.need - self.line.len();
+                    let take = avail.min(want);
+                    self.line.extend_from_slice(&data[i..i + take]);
+                    i += take;
+                    if self.line.len() < self.need {
+                        return Ok(false);
+                    }
+                    self.phase = ChunkPhase::Crlf;
+                }
+                ChunkPhase::Crlf => {
+                    let take = (2 - self.tail.len()).min(data.len() - i);
+                    self.tail.extend_from_slice(&data[i..i + take]);
+                    i += take;
+                    if self.tail.len() < 2 {
+                        return Ok(false);
+                    }
+                    if &self.tail[..] != b"\r\n" {
+                        return Err(ChunkedError::InvalidDelimiter);
+                    }
+                    self.tail.clear();
+                    out.append(&mut self.line);
+                    self.need = 0;
+                    self.phase = ChunkPhase::Size;
+                }
+            }
+        }
+    }
+}
+
+impl Default for ChunkDecoder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
+mod decoder_tests {
+    use super::*;
+
+    fn frames(chunks: &[&[u8]]) -> Vec<u8> {
+        let mut v = Vec::new();
+        for c in chunks {
+            v.extend_from_slice(format!("{:x}\r\n", c.len()).as_bytes());
+            v.extend_from_slice(c);
+            v.extend_from_slice(b"\r\n");
+        }
+        v.extend_from_slice(b"0\r\n\r\n");
+        v
+    }
+
+    #[test]
+    fn incremental_decode_whole() {
+        let data = frames(&[b"hello", b"world"]);
+        let mut d = ChunkDecoder::new();
+        let mut out = Vec::new();
+        let done = d.feed(&data, &mut out).unwrap();
+        assert!(done);
+        assert_eq!(out, b"helloworld");
+    }
+
+    #[test]
+    fn incremental_decode_byte_by_byte() {
+        let data = frames(&[b"abc", b"de"]);
+        let mut d = ChunkDecoder::new();
+        let mut out = Vec::new();
+        let mut done = false;
+        for &b in &data {
+            done = d.feed(&[b], &mut out).unwrap();
+        }
+        assert!(done);
+        assert_eq!(out, b"abcde");
+    }
+
+    #[test]
+    fn incremental_decode_split_feed() {
+        let data = frames(&[b"hello", b"world"]);
+        let mut d = ChunkDecoder::new();
+        let mut out = Vec::new();
+        // 前半（size 行完整、数据不足）
+        let cut = data.iter().position(|&b| b == b'\n').unwrap() + 3;
+        assert!(!d.feed(&data[..cut], &mut out).unwrap());
+        assert!(!d.done());
+        assert!(d.feed(&data[cut..], &mut out).unwrap());
+        assert_eq!(out, b"helloworld");
+    }
+
+    #[test]
+    fn incremental_decode_empty_chunks() {
+        // 空 chunk 序列（合法：0 字节块跳过）
+        let data = frames(&[]);
+        let mut d = ChunkDecoder::new();
+        let mut out = Vec::new();
+        assert!(d.feed(&data, &mut out).unwrap());
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn incremental_decode_malformed() {
+        // size 行非法
+        let mut d = ChunkDecoder::new();
+        let mut out = Vec::new();
+        assert!(d.feed(b"zz\r\n", &mut out).is_err());
+        // 数据后非 CRLF
+        let mut d2 = ChunkDecoder::new();
+        assert!(d2.feed(b"3\r\nabcXX", &mut out).is_err());
+    }
+
+    #[test]
+    fn decoder_matches_full_decode() {
+        // 属性对照：增量解码 == 全缓冲解码
+        let cases: Vec<Vec<u8>> = vec![
+            frames(&[b"a"]),
+            frames(&[b"", b"", b"x"]),
+            frames(&[b"0123456789", b"abc"]),
+        ];
+        for data in &cases {
+            let (full, _) = decode_chunked(data).unwrap();
+            let mut d = ChunkDecoder::new();
+            let mut inc = Vec::new();
+            d.feed(data, &mut inc).unwrap();
+            assert_eq!(full, inc);
+        }
     }
 }
