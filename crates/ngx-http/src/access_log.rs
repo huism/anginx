@@ -4,10 +4,18 @@
 //!
 //! # Simplification decisions
 //!
-//! - Only the built-in `combined` format (a custom `log_format`
-//!   directive is left for later)
-//! - `$time_local` uses UTC + `+0000` (nginx uses local time +
-//!   offset; timezone conversion left for later)
+//! - `log_format` supports a **known-variable subset** (the general
+//!   variable-resolution layer is a separate task): `$remote_addr`,
+//!   `$remote_user`, `$time_local`, `$time_iso8601`, `$request`,
+//!   `$request_method`, `$request_uri`, `$status`,
+//!   `$body_bytes_sent`, `$http_referer`, `$http_user_agent`;
+//!   unknown variables → config error
+//! - `escape=default|json|none`: default/none render our variables
+//!   raw (nginx's default escaping is type-aware — deviation);
+//!   json escapes special characters only (mirrors ngx_escape_json —
+//!   no added quotes; the user's format string places them)
+//! - `$time_local`/`$time_iso8601` use UTC + `+0000`/`+00:00`
+//!   (nginx uses local time — timezone conversion left for later)
 //! - `$remote_user` is always `-` (no auth module)
 //! - `$request` is rebuilt from the parse result (vs. the original
 //!   request line; HTTP/0.9 has no version segment)
@@ -19,6 +27,8 @@
 //!     remote_addr: "127.0.0.1",
 //!     time_secs: 1_798_329_600,
 //!     request: "GET / HTTP/1.1",
+//!     method: "GET",
+//!     uri: "/",
 //!     status: 200,
 //!     body_bytes_sent: 11,
 //!     referer: None,
@@ -30,7 +40,8 @@
 
 use ngx_core::log::civil_from_days;
 
-/// Log format (combined only).
+/// Log format (combined only — legacy slot; custom `log_format`
+/// definitions live in [`LogFormat`] resolved by name).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AccessLogFormat {
     /// `$remote_addr - $remote_user [$time_local] "$request"
@@ -38,6 +49,153 @@ pub enum AccessLogFormat {
     /// (mirrors the nginx default combined format)
     #[default]
     Combined,
+}
+
+/// A known log variable (subset of the ngx_http_log_module variable
+/// table — the general variable layer is a separate task).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogVar {
+    RemoteAddr,
+    RemoteUser,
+    TimeLocal,
+    TimeIso8601,
+    Request,
+    RequestMethod,
+    RequestUri,
+    Status,
+    BodyBytesSent,
+    HttpReferer,
+    HttpUserAgent,
+}
+
+impl LogVar {
+    /// `$name` → variable (unknown → None — config error at parse).
+    pub fn from_name(name: &str) -> Option<LogVar> {
+        Some(match name {
+            "remote_addr" => LogVar::RemoteAddr,
+            "remote_user" => LogVar::RemoteUser,
+            "time_local" => LogVar::TimeLocal,
+            "time_iso8601" => LogVar::TimeIso8601,
+            "request" => LogVar::Request,
+            "request_method" => LogVar::RequestMethod,
+            "request_uri" => LogVar::RequestUri,
+            "status" => LogVar::Status,
+            "body_bytes_sent" => LogVar::BodyBytesSent,
+            "http_referer" => LogVar::HttpReferer,
+            "http_user_agent" => LogVar::HttpUserAgent,
+            _ => return None,
+        })
+    }
+}
+
+/// Value-escaping mode (mirrors the `escape=` parameter of
+/// log_format; deviations recorded in the module docs).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LogEscape {
+    /// `escape=default` — our variables render raw (nginx's default
+    /// escaping is type-aware — deviation)
+    #[default]
+    Default,
+    /// `escape=none` — raw
+    None,
+    /// `escape=json` — variable values JSON-escaped (no added
+    /// quotes — mirrors ngx_escape_json usage in the log module)
+    Json,
+}
+
+/// One compiled log format token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LogToken {
+    /// Literal text
+    Lit(String),
+    /// Variable reference
+    Var(LogVar),
+}
+
+/// A compiled `log_format` definition (tokens + escape mode).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogFormat {
+    pub tokens: Vec<LogToken>,
+    pub escape: LogEscape,
+}
+
+/// Parse `log_format` directive arguments (after the format name):
+/// optional `escape=` parameter, then the format strings — multiple
+/// string arguments concatenate directly (mirrors
+/// ngx_http_log_module's value concatenation). Unknown `$variable`
+/// → `ConfigError::LogFormatInvalid`.
+///
+/// ```
+/// use ngx_http::access_log::parse_log_format;
+///
+/// let f = parse_log_format(&["escape=json".to_string(),
+///                            "$remote_addr \"$request\"".to_string()])
+///     .unwrap();
+/// assert_eq!(f.escape, ngx_http::access_log::LogEscape::Json);
+/// assert_eq!(f.tokens.len(), 4); // var / lit / var / lit
+/// ```
+pub fn parse_log_format(args: &[String]) -> Result<LogFormat, crate::config::ConfigError> {
+    let mut escape = LogEscape::default();
+    let mut strings: Vec<&str> = Vec::new();
+    for a in args {
+        if let Some(v) = a.strip_prefix("escape=") {
+            escape = match v {
+                "default" => LogEscape::Default,
+                "json" => LogEscape::Json,
+                "none" => LogEscape::None,
+                other => {
+                    return Err(crate::config::ConfigError::LogFormatInvalid(format!(
+                        "invalid escape value \"{}\"",
+                        other
+                    )))
+                }
+            };
+        } else {
+            strings.push(a);
+        }
+    }
+    // 多字符串直接拼接（对照 ngx_http_log_module 的 value 连接）
+    let mut joined = String::new();
+    for s in &strings {
+        joined.push_str(s); // 直接拼接（对照 ngx_http_log_module 无分隔符连接）
+    }
+    let mut tokens = Vec::new();
+    let mut lit = String::new();
+    let bytes: Vec<char> = joined.chars().collect();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == '$' {
+            // 变量名：字母数字下划线（对照 ngx_http_log 的变量扫描）
+            let mut name = String::new();
+            let mut j = i + 1;
+            while j < bytes.len() && (bytes[j].is_alphanumeric() || bytes[j] == '_') {
+                name.push(bytes[j]);
+                j += 1;
+            }
+            match LogVar::from_name(&name) {
+                Some(v) => {
+                    if !lit.is_empty() {
+                        tokens.push(LogToken::Lit(std::mem::take(&mut lit)));
+                    }
+                    tokens.push(LogToken::Var(v));
+                }
+                None => {
+                    return Err(crate::config::ConfigError::LogFormatInvalid(format!(
+                        "unknown \"${}\" variable in log format",
+                        name
+                    )))
+                }
+            }
+            i = j;
+        } else {
+            lit.push(bytes[i]);
+            i += 1;
+        }
+    }
+    if !lit.is_empty() {
+        tokens.push(LogToken::Lit(lit));
+    }
+    Ok(LogFormat { tokens, escape })
 }
 
 /// Fields needed for one log line (collected by the http layer while
@@ -49,6 +207,12 @@ pub struct LogFields<'a> {
     pub time_secs: u64,
     /// `$request` (the rebuilt request line).
     pub request: &'a str,
+    /// `$request_method`.
+    pub method: &'a str,
+    /// `$request_uri` (uri + query when present — the parse result
+    /// keeps them separate; concatenation mirrors nginx's
+    /// `$request_uri`).
+    pub uri: &'a str,
     /// `$status`.
     pub status: u16,
     /// `$body_bytes_sent` (0 for HEAD: no body sent).
@@ -86,6 +250,30 @@ pub fn format_time_local(secs: u64) -> String {
     )
 }
 
+/// `$time_iso8601`: `2026-12-27T16:20:00+00:00` (mirrors the
+/// iso8601 script of nginx `ngx_http_log_script`; UTC — deviation
+/// recorded in the module docs).
+///
+/// ```
+/// use ngx_http::access_log::format_time_iso8601;
+///
+/// assert_eq!(format_time_iso8601(0), "1970-01-01T00:00:00+00:00");
+/// ```
+pub fn format_time_iso8601(secs: u64) -> String {
+    let days = (secs / 86_400) as i64;
+    let sod = secs % 86_400;
+    let (y, m, d) = civil_from_days(days);
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}+00:00",
+        y,
+        m,
+        d,
+        sod / 3600,
+        (sod % 3600) / 60,
+        sod % 60
+    )
+}
+
 /// One combined-format line (without trailing newline; output order
 /// per ngx_http_log_request).
 pub fn format_combined(f: &LogFields) -> String {
@@ -99,6 +287,64 @@ pub fn format_combined(f: &LogFields) -> String {
         f.referer.unwrap_or("-"),
         f.user_agent.unwrap_or("-"),
     )
+}
+
+/// Render one line from a compiled [`LogFormat`] (mirrors
+/// ngx_http_log_script's per-token evaluation; escape mode applies
+/// to variable values only).
+pub fn format_custom(f: &LogFormat, lf: &LogFields) -> String {
+    let mut out = String::new();
+    for t in &f.tokens {
+        match t {
+            LogToken::Lit(s) => out.push_str(s),
+            LogToken::Var(v) => {
+                let raw = var_value(*v, lf);
+                match f.escape {
+                    // json：仅转义需转义字符（对照 ngx_escape_json——
+                    // 不加引号；用户格式串自置引号）
+                    LogEscape::Json => json_escape_into(&mut out, &raw),
+                    LogEscape::Default | LogEscape::None => out.push_str(&raw),
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Variable value resolution (missing headers → "-"; mirrors
+/// ngx_http_log's empty-value convention).
+fn var_value(v: LogVar, f: &LogFields) -> String {
+    match v {
+        LogVar::RemoteAddr => f.remote_addr.to_string(),
+        LogVar::RemoteUser => "-".to_string(),
+        LogVar::TimeLocal => format_time_local(f.time_secs),
+        LogVar::TimeIso8601 => format_time_iso8601(f.time_secs),
+        LogVar::Request => f.request.to_string(),
+        LogVar::RequestMethod => f.method.to_string(),
+        LogVar::RequestUri => f.uri.to_string(),
+        LogVar::Status => f.status.to_string(),
+        LogVar::BodyBytesSent => f.body_bytes_sent.to_string(),
+        LogVar::HttpReferer => f.referer.unwrap_or("-").to_string(),
+        LogVar::HttpUserAgent => f.user_agent.unwrap_or("-").to_string(),
+    }
+}
+
+/// JSON string escaping (对照 escape=json 的变量值转义子集：
+/// `"`/`\`/控制字符；nginx 的完整转义表留后续).
+fn json_escape_into(out: &mut String, s: &str) {
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                out.push_str(&format!("\\u{:04x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -125,11 +371,22 @@ mod tests {
     }
 
     #[test]
+    fn iso8601_format() {
+        assert_eq!(format_time_iso8601(0), "1970-01-01T00:00:00+00:00");
+        assert_eq!(
+            format_time_iso8601(1_798_329_600 + 58_800),
+            "2026-12-27T16:20:00+00:00"
+        );
+    }
+
+    #[test]
     fn combined_line_layout() {
         let f = LogFields {
             remote_addr: "127.0.0.1",
             time_secs: 1_798_329_600 + 58_800,
             request: "GET /index.html HTTP/1.1",
+            method: "GET",
+            uri: "/index.html",
             status: 200,
             body_bytes_sent: 13,
             referer: Some("http://example.com"),
@@ -147,6 +404,8 @@ mod tests {
             remote_addr: "::1",
             time_secs: 0,
             request: "GET / HTTP/0.9",
+            method: "GET",
+            uri: "/",
             status: 404,
             body_bytes_sent: 0,
             referer: None,
@@ -157,5 +416,69 @@ mod tests {
         assert!(line.ends_with("\"-\" \"-\""), "缺失头 → -");
         assert!(line.starts_with("::1 - - "));
         assert!(line.contains(" 404 0 "));
+    }
+
+    /// log_format 编译 + 自定义行渲染（对照 ngx_http_log_script
+    /// 的 token 求值；escape=json 变量值转义加引号）。
+    #[test]
+    fn custom_format_rendering() {
+        let f = LogFields {
+            remote_addr: "10.0.0.1",
+            time_secs: 1_798_329_600,
+            request: "GET /a?b=1 HTTP/1.1",
+            method: "GET",
+            uri: "/a",
+            status: 404,
+            body_bytes_sent: 7,
+            referer: None,
+            user_agent: Some("ua \"x\""),
+        };
+
+        // 默认（无 escape）：原始值
+        let fmt = parse_log_format(&[
+            "$remote_addr $time_local \"$request_method $request_uri\" $status $body_bytes_sent \"$http_user_agent\" $http_referer".to_string(),
+        ])
+        .unwrap();
+        let line = format_custom(&fmt, &f);
+        // 缺省（无 escape）：变量值原始输出（UA 内引号不转义）
+        assert_eq!(
+            line,
+            r#"10.0.0.1 27/Dec/2026:00:00:00 +0000 "GET /a" 404 7 "ua "x"" -"#
+        );
+
+        // escape=json：变量值 JSON 转义 + 引号
+        let fmtj = parse_log_format(&[
+            "escape=json".to_string(),
+            "$http_user_agent $status".to_string(),
+        ])
+        .unwrap();
+        let line = format_custom(&fmtj, &f);
+        // json 转义（无引号——对照 ngx_escape_json）：UA 内引号转义
+        assert_eq!(line, r#"ua \"x\" 404"#);
+
+        // iso8601 变量
+        let fmti = parse_log_format(&["$time_iso8601".to_string()]).unwrap();
+        assert_eq!(format_custom(&fmti, &f), "2026-12-27T00:00:00+00:00");
+
+        // 多字符串直接拼接（对照 ngx_http_log_module 无分隔符连接）
+        let fmt2 = parse_log_format(&["$status".to_string(), " $remote_addr".to_string()]).unwrap();
+        assert_eq!(format_custom(&fmt2, &f), "404 10.0.0.1");
+    }
+
+    /// 未知变量 / 非法 escape → 配置期报错。
+    #[test]
+    fn custom_format_errors() {
+        let e = parse_log_format(&["$no_such_var".to_string()]).unwrap_err();
+        assert!(
+            matches!(e, crate::config::ConfigError::LogFormatInvalid(_)),
+            "{:?}",
+            e
+        );
+        let e = parse_log_format(&["escape=yes".to_string(), "$status".to_string()]).unwrap_err();
+        assert!(
+            matches!(e, crate::config::ConfigError::LogFormatInvalid(_)),
+            "{:?}",
+            e
+        );
     }
 }

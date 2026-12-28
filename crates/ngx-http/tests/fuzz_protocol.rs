@@ -632,6 +632,8 @@ fn fuzz_access_log_format() {
                 remote_addr: &addr,
                 time_secs: secs,
                 request: &request,
+                method: "", // format_combined 不使用（ fuzz 仅验 combined 形态）
+                uri: "",
                 status,
                 body_bytes_sent: bytes,
                 referer,

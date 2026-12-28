@@ -65,6 +65,10 @@ pub struct HttpConfig {
     /// (logs/access.log, combined) — this project is opt-in;
     /// aligning the default behavior is deferred.
     pub access_log: Option<AccessLogConfig>,
+    /// `log_format` definitions (mirrors ngx_http_log_module's
+    /// format hash — declaration order; duplicate names rejected;
+    /// "combined" is the built-in fallback when a name is unknown)
+    pub log_formats: Vec<(String, crate::access_log::LogFormat)>,
     /// http-level `error_page` (mirrors ngx_http_core_module's
     /// error_page; server/location inherit this level when unset)
     pub error_pages: Vec<ErrorPageConfig>,
@@ -253,7 +257,10 @@ pub struct ErrorPageConfig {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccessLogConfig {
     pub path: PathBuf,
-    pub format: crate::access_log::AccessLogFormat,
+    /// Format name (mirrors the ngx_http_log_module format slot —
+    /// resolved against `log_formats` at the LOG phase; "combined"
+    /// and unknown names → the built-in combined layout)
+    pub format: String,
 }
 
 /// proxy_pass configuration (subset of the URL parsing in
@@ -1206,6 +1213,9 @@ pub enum ConfigError {
     /// (mirrors ngx_http.c:1305-1317 EMERG "a duplicate default
     /// server for %V")
     DuplicateDefaultServer(String),
+    /// Invalid `log_format` definition (unknown variable / bad
+    /// escape value / duplicate format name)
+    LogFormatInvalid(String),
 }
 
 impl fmt::Display for ConfigError {
@@ -1255,6 +1265,7 @@ impl fmt::Display for ConfigError {
             ConfigError::DuplicateDefaultServer(a) => {
                 write!(f, "a duplicate default server for {}", a)
             }
+            ConfigError::LogFormatInvalid(s) => write!(f, "invalid log format: {}", s),
         }
     }
 }
@@ -1290,6 +1301,7 @@ pub fn parse_http_with(
 ) -> Result<HttpConfig, ConfigError> {
     let mut servers = Vec::new();
     let mut access_log = None;
+    let mut log_formats: Vec<(String, crate::access_log::LogFormat)> = Vec::new();
     let mut error_pages = Vec::new();
     let mut client_max_body_size = DEFAULT_CLIENT_MAX_BODY_SIZE;
     let mut gzip_over = GzipOverride::default();
@@ -1313,6 +1325,7 @@ pub fn parse_http_with(
         let mut scope = ScopeMut::http(HttpScope {
             servers: &mut servers,
             access_log: &mut access_log,
+            log_formats: &mut log_formats,
             error_pages: &mut error_pages,
             client_max_body_size: &mut client_max_body_size,
             gzip_over: &mut gzip_over,
@@ -1348,9 +1361,19 @@ pub fn parse_http_with(
     // http 级 gzip：缺省基值 + 本级覆盖
     let mut gzip = crate::gzip::GzipConfig::default();
     gzip_over.apply(&mut gzip);
+    // log_format 重名检查（对照 ngx_http_log_module 的 duplicate 拒绝）
+    for (i, (name, _)) in log_formats.iter().enumerate() {
+        if log_formats[..i].iter().any(|(n, _)| n == name) {
+            return Err(ConfigError::LogFormatInvalid(format!(
+                "duplicate log format \"{}\"",
+                name
+            )));
+        }
+    }
     Ok(HttpConfig {
         servers,
         access_log,
+        log_formats,
         error_pages,
         client_max_body_size,
         gzip,
@@ -1533,16 +1556,13 @@ pub(crate) fn parse_access_log(d: &Directive) -> Result<Option<AccessLogConfig>,
         None => Err(ConfigError::AccessLogNoPath),
         Some("off") => Ok(None),
         Some(path) => {
-            let format = match d.args.get(1).map(String::as_str) {
-                None | Some("combined") => crate::access_log::AccessLogFormat::Combined,
-                Some(other) => {
-                    ngx_core::ngx_warn!(
-                        "access_log: unknown format '{}' (only 'combined' is supported)",
-                        other
-                    );
-                    crate::access_log::AccessLogFormat::Combined
-                }
-            };
+            // 格式名自由解析（对照 ngx_http_log_module 的 format 槽——
+            // LOG 阶段对 log_formats 解析；未知名回退 combined）
+            let format = d
+                .args
+                .get(1)
+                .cloned()
+                .unwrap_or_else(|| "combined".to_string());
             Ok(Some(AccessLogConfig {
                 path: PathBuf::from(path),
                 format,
@@ -2559,6 +2579,45 @@ mod tests {
         assert!(matches!(e, ConfigError::UpstreamInvalid(_)), "{:?}", e);
     }
 
+    /// log_format 指令（对照 ngx_http_log_module：名称 + escape +
+    /// 格式串；重名 → 报错；access_log 按名引用）。
+    #[test]
+    fn log_format_directive() {
+        let block = http_block(
+            r#"
+            log_format custom '$remote_addr "$request" $status';
+            log_format jsonf escape=json '{"ip": "$remote_addr", "st": $status}';
+            access_log /tmp/x.log custom;
+            server { listen 80; }
+        "#,
+        );
+        let cfg = parse_http(&block).unwrap();
+        assert_eq!(cfg.log_formats.len(), 2);
+        assert_eq!(cfg.log_formats[0].0, "custom");
+        assert_eq!(
+            cfg.log_formats[1].1.escape,
+            crate::access_log::LogEscape::Json
+        );
+        let al = cfg.access_log.as_ref().unwrap();
+        assert_eq!(al.format, "custom", "access_log 按名引用");
+
+        // 重名 → 报错（对照 duplicate 拒绝）
+        let block = http_block(
+            r#"
+            log_format dup '$status';
+            log_format dup '$remote_addr';
+            server { listen 80; }
+        "#,
+        );
+        let e = parse_http(&block).unwrap_err();
+        assert!(matches!(e, ConfigError::LogFormatInvalid(_)), "{:?}", e);
+
+        // 未知变量 → 报错
+        let block = http_block("log_format bad '$no_such'; server { listen 80; }");
+        let e = parse_http(&block).unwrap_err();
+        assert!(matches!(e, ConfigError::LogFormatInvalid(_)), "{:?}", e);
+    }
+
     /// 调度算法方法指令（对照 ngx_http_upstream_*_module：
     /// least_conn/ip_hash/hash/random；重复方法指令 → 报错）。
     #[test]
@@ -3266,7 +3325,7 @@ mod tests {
             cfg.access_log,
             Some(AccessLogConfig {
                 path: PathBuf::from("logs/access.log"),
-                format: crate::access_log::AccessLogFormat::Combined,
+                format: "combined".to_string(),
             })
         );
 

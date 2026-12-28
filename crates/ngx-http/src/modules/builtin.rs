@@ -462,10 +462,16 @@ impl HttpModule for SslModule {
 /// `http_server` decides *where* it is written.
 pub struct AccessLogModule;
 
-const ACCESS_LOG_COMMANDS: &[CommandDef] = &[CommandDef {
-    name: "access_log",
-    contexts: &[CmdContext::Http],
-}];
+const ACCESS_LOG_COMMANDS: &[CommandDef] = &[
+    CommandDef {
+        name: "access_log",
+        contexts: &[CmdContext::Http],
+    },
+    CommandDef {
+        name: "log_format",
+        contexts: &[CmdContext::Http],
+    },
+];
 
 impl HttpModule for AccessLogModule {
     fn name(&self) -> &'static str {
@@ -488,8 +494,21 @@ impl HttpModule for AccessLogModule {
         scope: &mut ScopeMut<'_>,
         _reg: &ModuleRegistry,
     ) -> Result<(), ConfigError> {
-        let h = scope.http.as_mut().expect("access_log 仅 http 上下文");
-        *h.access_log = parse_access_log(d)?;
+        let h = scope
+            .http
+            .as_mut()
+            .expect("access_log/log_format 仅 http 上下文");
+        match d.name.as_str() {
+            "access_log" => *h.access_log = parse_access_log(d)?,
+            // log_format name [escape=...] "fmt"...（对照
+            // ngx_http_log_module 的 log_format 指令）
+            "log_format" => {
+                let name = config::first_arg(d, "log_format")?.to_string();
+                let fmt = crate::access_log::parse_log_format(&d.args[1..])?;
+                h.log_formats.push((name, fmt));
+            }
+            _ => unreachable!(),
+        }
         Ok(())
     }
 }
@@ -518,22 +537,36 @@ fn log_handler(ctx: &LogCtx<'_>) -> Option<String> {
         .req
         .header("user-agent")
         .map(|v| String::from_utf8_lossy(v).into_owned());
-    Some(crate::access_log::format_combined(
-        &crate::access_log::LogFields {
-            remote_addr: ctx.remote_addr,
-            time_secs: ctx.now_secs,
-            request: &request,
-            status: ctx.resp.status,
-            // 已发送字节（对照 r->sent）：流式提示 > 流式文件计划
-            // 长度 > body 长度
-            body_bytes_sent: ctx.resp.sent_bytes.unwrap_or(match &ctx.resp.file {
-                Some(f) => f.len as usize,
-                None => ctx.resp.body.len(),
-            }),
-            referer: referer.as_deref(),
-            user_agent: user_agent.as_deref(),
-        },
-    ))
+    let method = ctx.req.line.method.as_str();
+    let fields = crate::access_log::LogFields {
+        remote_addr: ctx.remote_addr,
+        time_secs: ctx.now_secs,
+        request: &request,
+        method,
+        uri: &uri,
+        status: ctx.resp.status,
+        // 已发送字节（对照 r->sent）：流式提示 > 流式文件计划
+        // 长度 > body 长度
+        body_bytes_sent: ctx.resp.sent_bytes.unwrap_or(match &ctx.resp.file {
+            Some(f) => f.len as usize,
+            None => ctx.resp.body.len(),
+        }),
+        referer: referer.as_deref(),
+        user_agent: user_agent.as_deref(),
+    };
+    // 格式解析（对照 ngx_http_log_module 的 format 槽查询——LOG
+    // 阶段按名解析 log_formats；未知名回退内置 combined）
+    let fmt = ctx.http.access_log.as_ref().and_then(|c| {
+        ctx.http
+            .log_formats
+            .iter()
+            .find(|(n, _)| *n == c.format)
+            .map(|(_, f)| f)
+    });
+    Some(match fmt {
+        Some(f) => crate::access_log::format_custom(f, &fields),
+        None => crate::access_log::format_combined(&fields),
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1357,6 +1390,7 @@ mod tests {
             if_modified_since: Default::default(),
             servers: vec![],
             access_log: None,
+            log_formats: Vec::new(),
             error_pages: vec![],
             client_max_body_size: crate::config::DEFAULT_CLIENT_MAX_BODY_SIZE,
             gzip: crate::gzip::GzipConfig::default(),
@@ -1683,7 +1717,7 @@ mod tests {
         let mut http2 = base_http();
         http2.access_log = Some(AccessLogConfig {
             path: PathBuf::from("/dev/null"),
-            format: crate::access_log::AccessLogFormat::Combined,
+            format: "combined".to_string(),
         });
         let r11 = req(
             Method::Get,

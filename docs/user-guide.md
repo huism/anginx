@@ -106,7 +106,8 @@ support three-level merging).
 
 | Directive | Syntax / default | Description |
 |---|---|---|
-| `access_log` | `path [combined]\|off`, default **off** (nginx defaults to on with logs/access.log combined) | combined format only; unknown format names warn and fall back |
+| `access_log` | `path [format]\|off`, default **off** (nginx defaults to on with logs/access.log combined) | log destination; `format` references a `log_format` name (unknown name / "combined" → the built-in combined layout); 4k buffer + heartbeat flush |
+| `log_format` | `log_format name [escape=default\|json\|none] "fmt"...;` | custom access-log format (mirrors ngx_http_log_module; known-variable subset: `$remote_addr` `$remote_user` `$time_local` `$time_iso8601` `$request` `$request_method` `$request_uri` `$status` `$body_bytes_sent` `$http_referer` `$http_user_agent` — unknown variables → config error; multiple format strings concatenate directly; `escape=json` escapes special characters only (no added quotes); duplicate names rejected; the general variable layer is a separate task) |
 | `error_page` | `codes... target;` (targets below) | global error pages (three-level inheritance) |
 | `client_max_body_size` | `size`, default **1m** | k/m suffixes; over limit → 413 |
 | `gzip` | `on\|off`, default **off** | response compression switch |
@@ -231,7 +232,7 @@ If-Range / If-Unmodified-Since → 304/412), Last-Modified, ETag,
 single-range Range (206/416), 301 for directories without trailing
 slash, autoindex, alias, try_files, error_page, gzip (AE q-value
 decision chain), sub_filter (response body replacement), concat
-(multi-file merge), access log (combined, 4k buffer + heartbeat
+(multi-file merge), access log (combined + custom `log_format`, 4k buffer + heartbeat
 flush), HEAD, HTTP/0.9.
 
 **Reverse proxy**: **streaming pass-through** (CL pass-through /

@@ -5912,6 +5912,7 @@ mod tests {
                 next_upstream_timeout: None,
             }],
             access_log,
+            log_formats: Vec::new(),
             error_pages: vec![],
             client_max_body_size: crate::config::DEFAULT_CLIENT_MAX_BODY_SIZE,
             gzip: crate::gzip::GzipConfig::default(),
@@ -6218,6 +6219,7 @@ mod tests {
                 next_upstream_timeout: None,
             }],
             access_log: None,
+            log_formats: Vec::new(),
             error_pages: vec![],
             client_max_body_size: crate::config::DEFAULT_CLIENT_MAX_BODY_SIZE,
             gzip: crate::gzip::GzipConfig::default(),
@@ -6286,6 +6288,7 @@ mod tests {
                 next_upstream_timeout: None,
             }],
             access_log: None,
+            log_formats: Vec::new(),
             error_pages: vec![],
             client_max_body_size: crate::config::DEFAULT_CLIENT_MAX_BODY_SIZE,
             gzip: crate::gzip::GzipConfig::default(),
@@ -6503,7 +6506,7 @@ mod tests {
             &root,
             Some(AccessLogConfig {
                 path: log_path.clone(),
-                format: crate::access_log::AccessLogFormat::Combined,
+                format: "combined".to_string(),
             }),
         );
         let mut server = HttpServer::bind(config).unwrap();
@@ -6548,6 +6551,50 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    /// log_format 自定义格式（对照 ngx_http_log_module：access_log
+    /// 按名解析 log_formats；未知名回退 combined）。
+    #[test]
+    fn access_log_custom_format() {
+        let root = test_root("accesslog-custom");
+        let log_path = root.join("custom.log");
+        let mut config = test_config_with_log(
+            &root,
+            Some(AccessLogConfig {
+                path: log_path.clone(),
+                format: "custom".to_string(),
+            }),
+        );
+        // 注入 log_format 定义（对照 parse_log_format 编译产物）
+        let cfg = Arc::get_mut(&mut config).unwrap();
+        cfg.log_formats.push((
+            "custom".to_string(),
+            crate::access_log::parse_log_format(&[
+                r#"$remote_addr $request_method $request_uri $status $body_bytes_sent"#.to_string(),
+            ])
+            .unwrap(),
+        ));
+        let mut server = HttpServer::bind(config).unwrap();
+        let addr = server.local_addr();
+        let handle = server.handle();
+        let jh = std::thread::spawn(move || {
+            server.run().expect("server run failed");
+        });
+
+        let mut s = connect(addr);
+        s.write_all(b"GET /hello.txt HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut r = BufReader::new(s.try_clone().unwrap());
+        assert_eq!(read_message(&mut r).status, 200);
+
+        handle.stop();
+        jh.join().unwrap();
+
+        let content = fs::read_to_string(&log_path).unwrap();
+        assert_eq!(content.trim(), "127.0.0.1 GET /hello.txt 200 11");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn access_log_unopenable_disabled() {
         // 日志路径不可打开（目录不存在）→ warn 并禁用，服务器照常服务
@@ -6556,7 +6603,7 @@ mod tests {
             &root,
             Some(AccessLogConfig {
                 path: root.join("no-such-dir").join("access.log"),
-                format: crate::access_log::AccessLogFormat::Combined,
+                format: "combined".to_string(),
             }),
         );
         let mut server = HttpServer::bind(config).unwrap();
@@ -6820,6 +6867,7 @@ mod tests {
                 next_upstream_timeout: None,
             }],
             access_log: None,
+            log_formats: Vec::new(),
             error_pages: http_level,
             client_max_body_size: crate::config::DEFAULT_CLIENT_MAX_BODY_SIZE,
             gzip: crate::gzip::GzipConfig::default(),
@@ -7014,6 +7062,7 @@ mod tests {
                 next_upstream_timeout: None,
             }],
             access_log: None,
+            log_formats: Vec::new(),
             error_pages: vec![],
             client_max_body_size: max_body.unwrap_or(crate::config::DEFAULT_CLIENT_MAX_BODY_SIZE),
             gzip: crate::gzip::GzipConfig::default(),
@@ -7179,6 +7228,7 @@ mod tests {
                 next_upstream_timeout: None,
             }],
             access_log: None,
+            log_formats: Vec::new(),
             error_pages: vec![],
             client_max_body_size: crate::config::DEFAULT_CLIENT_MAX_BODY_SIZE,
             gzip: crate::gzip::GzipConfig::default(),
@@ -7293,6 +7343,7 @@ mod tests {
                 next_upstream_timeout: None,
             }],
             access_log: None,
+            log_formats: Vec::new(),
             error_pages: vec![],
             client_max_body_size: crate::config::DEFAULT_CLIENT_MAX_BODY_SIZE,
             gzip: crate::gzip::GzipConfig::default(),
@@ -7415,6 +7466,7 @@ mod tests {
                 next_upstream_timeout: None,
             }],
             access_log: None,
+            log_formats: Vec::new(),
             error_pages: vec![],
             client_max_body_size: crate::config::DEFAULT_CLIENT_MAX_BODY_SIZE,
             gzip: crate::gzip::GzipConfig::default(),
@@ -7561,6 +7613,7 @@ mod tests {
                 next_upstream_timeout: None,
             }],
             access_log: None,
+            log_formats: Vec::new(),
             error_pages: vec![],
             client_max_body_size: crate::config::DEFAULT_CLIENT_MAX_BODY_SIZE,
             gzip: crate::gzip::GzipConfig::default(),
@@ -7754,6 +7807,7 @@ mod tests {
                 next_upstream_timeout: None,
             }],
             access_log: None,
+            log_formats: Vec::new(),
             error_pages: vec![],
             client_max_body_size: crate::config::DEFAULT_CLIENT_MAX_BODY_SIZE,
             gzip: crate::gzip::GzipConfig::default(),
@@ -7958,6 +8012,7 @@ mod tests {
                 next_upstream_timeout: None,
             }],
             access_log: None,
+            log_formats: Vec::new(),
             error_pages: vec![],
             client_max_body_size: crate::config::DEFAULT_CLIENT_MAX_BODY_SIZE,
             gzip: crate::gzip::GzipConfig::default(),
@@ -8041,6 +8096,7 @@ mod tests {
                 next_upstream_timeout: None,
             }],
             access_log: None,
+            log_formats: Vec::new(),
             error_pages: vec![],
             client_max_body_size: crate::config::DEFAULT_CLIENT_MAX_BODY_SIZE,
             gzip: crate::gzip::GzipConfig::default(),
@@ -8148,6 +8204,7 @@ mod tests {
                 next_upstream_timeout: None,
             }],
             access_log: None,
+            log_formats: Vec::new(),
             error_pages: vec![],
             client_max_body_size: crate::config::DEFAULT_CLIENT_MAX_BODY_SIZE,
             gzip: crate::gzip::GzipConfig::default(),
@@ -8235,6 +8292,7 @@ mod tests {
                 if_modified_since: Default::default(),
                 servers: vec![sf_server(&root, ov)],
                 access_log: None,
+                log_formats: Vec::new(),
                 error_pages: vec![],
                 client_max_body_size: crate::config::DEFAULT_CLIENT_MAX_BODY_SIZE,
                 gzip: crate::gzip::GzipConfig::default(),
@@ -8393,6 +8451,7 @@ mod tests {
                     next_upstream_timeout: None,
                 }],
                 access_log: None,
+                log_formats: Vec::new(),
                 error_pages: vec![],
                 client_max_body_size: crate::config::DEFAULT_CLIENT_MAX_BODY_SIZE,
                 gzip: crate::gzip::GzipConfig::default(),
@@ -8708,6 +8767,7 @@ mod tests {
                 next_upstream_timeout: None,
             }],
             access_log: None,
+            log_formats: Vec::new(),
             error_pages: vec![],
             client_max_body_size: crate::config::DEFAULT_CLIENT_MAX_BODY_SIZE,
             gzip: crate::gzip::GzipConfig::default(),
@@ -9313,6 +9373,7 @@ mod tests {
                 next_upstream_timeout: None,
             }],
             access_log: None,
+            log_formats: Vec::new(),
             error_pages: vec![],
             client_max_body_size: crate::config::DEFAULT_CLIENT_MAX_BODY_SIZE,
             gzip: crate::gzip::GzipConfig::default(),
@@ -9647,6 +9708,7 @@ mod tests {
                 srv(&["*.wild.test"], &root_w),
             ],
             access_log: None,
+            log_formats: Vec::new(),
             error_pages: vec![],
             client_max_body_size: crate::config::DEFAULT_CLIENT_MAX_BODY_SIZE,
             gzip: crate::gzip::GzipConfig::default(),
@@ -9726,6 +9788,7 @@ mod tests {
             if_modified_since: Default::default(),
             servers: vec![srv(&root_a), srv(&root_b)],
             access_log: None,
+            log_formats: Vec::new(),
             error_pages: vec![],
             client_max_body_size: crate::config::DEFAULT_CLIENT_MAX_BODY_SIZE,
             gzip: crate::gzip::GzipConfig::default(),
@@ -9863,6 +9926,7 @@ mod tests {
                 next_upstream_timeout: None,
             }],
             access_log: None,
+            log_formats: Vec::new(),
             error_pages: vec![],
             client_max_body_size: crate::config::DEFAULT_CLIENT_MAX_BODY_SIZE,
             gzip: crate::gzip::GzipConfig::default(),
@@ -9932,6 +9996,7 @@ mod tests {
                 next_upstream_timeout: None,
             }],
             access_log: None,
+            log_formats: Vec::new(),
             error_pages: vec![],
             client_max_body_size: crate::config::DEFAULT_CLIENT_MAX_BODY_SIZE,
             gzip: crate::gzip::GzipConfig::default(),
@@ -10220,6 +10285,7 @@ mod tests {
                 next_upstream_timeout: None,
             }],
             access_log: None,
+            log_formats: Vec::new(),
             error_pages: vec![],
             client_max_body_size: crate::config::DEFAULT_CLIENT_MAX_BODY_SIZE,
             gzip: crate::gzip::GzipConfig::default(),
@@ -10702,6 +10768,7 @@ mod tests {
                 server(vec![], cf, kf), // fallback（default_server 语义）
             ],
             access_log: None,
+            log_formats: Vec::new(),
             error_pages: vec![],
             client_max_body_size: crate::config::DEFAULT_CLIENT_MAX_BODY_SIZE,
             gzip: crate::gzip::GzipConfig::default(),

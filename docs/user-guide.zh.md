@@ -101,7 +101,8 @@ server 级（对照 nginx 合并语义；gzip/client_max_body_size/error_page
 
 | 指令 | 语法 / 缺省 | 说明 |
 |---|---|---|
-| `access_log` | `path [combined]\|off`，缺省 **关闭**（nginx 默认开 logs/access.log combined） | 仅 combined 格式；未知格式名 warn 回退 |
+| `access_log` | `path [format]\|off`，缺省 **关闭**（nginx 默认开 logs/access.log combined） | 日志目的地；`format` 引用 `log_format` 名（未知名/"combined" → 内置 combined 布局）；4k 缓冲 + 心跳 flush |
+| `log_format` | `log_format name [escape=default\|json\|none] "fmt"...;` | 自定义访问日志格式（对照 ngx_http_log_module；已知变量子集：`$remote_addr` `$remote_user` `$time_local` `$time_iso8601` `$request` `$request_method` `$request_uri` `$status` `$body_bytes_sent` `$http_referer` `$http_user_agent`——未知变量 → 配置期报错；多格式串直接拼接；`escape=json` 仅转义特殊字符（不加引号）；重名 → 报错；通用变量层为独立任务） |
 | `error_page` | `codes... target;`（target 见下） | 全局错误页（三级继承） |
 | `client_max_body_size` | `size`，缺省 **1m** | k/m 后缀；超限 413 |
 | `gzip` | `on\|off`，缺省 **off** | 响应压缩开关 |
@@ -213,7 +214,7 @@ ngx_http_keepalive_handler；CL 超出字节与 chunked 终止块后超出字节
 If-Unmodified-Since → 304/412）、Last-Modified、ETag、Range 单区间
 （206/416）、目录无尾斜杠 301、autoindex、alias、try_files、
 error_page、gzip（AE q 值决策链）、sub_filter（响应体替换）、concat
-（多文件合并）、access log（combined，4k 缓冲 + 心跳 flush）、HEAD、
+（多文件合并）、access log（combined + 自定义 `log_format`，4k 缓冲 + 心跳 flush）、HEAD、
 HTTP/0.9。
 
 **反向代理**：**流式回传**（CL 透传 / chunked 增量解码重编码 /

@@ -209,6 +209,9 @@ pub const NO_HANDLERS: PhaseHandlers = PhaseHandlers {
 pub struct HttpScope<'a> {
     pub servers: &'a mut Vec<ServerConfig>,
     pub access_log: &'a mut Option<AccessLogConfig>,
+    /// `log_format` definitions (accumulated at http level —
+    /// mirrors ngx_http_log_module's format hash)
+    pub log_formats: &'a mut Vec<(String, crate::access_log::LogFormat)>,
     pub error_pages: &'a mut Vec<ErrorPageConfig>,
     pub client_max_body_size: &'a mut u64,
     pub gzip_over: &'a mut GzipOverride,
