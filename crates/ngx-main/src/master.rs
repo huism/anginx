@@ -546,17 +546,20 @@ fn reload(state: &mut MasterState) {
         }
     };
     // error_log 指令重应用（对照 ngx_init_cycle 重新解析 error_log：
-    // 路径变化切换 writer / 级别更新；worker fork 继承 logger 状态）
-    match config::parse_error_log(&cfg.directives) {
-        Ok(Some((path, level))) => {
-            if let Err(e) =
-                ngx_core::log::reconfigure(level.unwrap_or(ngx_core::log::NOTICE), Some(&path))
-            {
+    // 多条指令 → 多路输出重配置——路径变化切换 writer / 级别更新；
+    // worker fork 继承 logger 状态）
+    match config::parse_error_logs(&cfg.directives) {
+        Ok(list) if !list.is_empty() => {
+            let specs: Vec<(u8, Option<std::path::PathBuf>)> = list
+                .into_iter()
+                .map(|(p, l)| (l.unwrap_or(ngx_core::log::NOTICE), Some(p)))
+                .collect();
+            if let Err(e) = ngx_core::log::reconfigure_sinks(&specs) {
                 ngx_core::ngx_error!("reconfiguring failed: error_log: {}", e);
                 return;
             }
         }
-        Ok(None) => {} // 无指令 → 维持当前 logger
+        Ok(_) => {} // 无指令 → 维持当前 logger
         Err(e) => {
             ngx_core::ngx_error!("reconfiguring failed: {}", e);
             return;

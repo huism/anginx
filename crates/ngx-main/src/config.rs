@@ -123,16 +123,20 @@ pub fn parse_worker_processes(value: Option<&str>) -> Result<usize, String> {
     }
 }
 
-/// error_log 指令解析（对照 ngx_core_module 的 error_log 条目：
-/// `error_log file [level];`——级别名数值对齐 ngx_log.h）。
-/// Ok(None) = 无指令；Err = 语法/级别名无效（对照 "invalid level
-/// in \"error_log\""）。
+/// 全部 error_log 指令 → 输出列表（对照 ngx_core_module 的 error_log
+/// 多条语义：每条指令一路输出，级别独立；顺序保留声明序）。
+/// 空列表 = 无指令（调用方按缺省 stderr 处理）。
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub fn parse_error_log(directives: &[Directive]) -> Result<Option<(PathBuf, Option<u8>)>, String> {
-    let d = match directives.iter().find(|d| d.name == "error_log") {
-        Some(d) => d,
-        None => return Ok(None),
-    };
+pub fn parse_error_logs(directives: &[Directive]) -> Result<Vec<(PathBuf, Option<u8>)>, String> {
+    directives
+        .iter()
+        .filter(|d| d.name == "error_log")
+        .map(parse_error_log_one)
+        .collect()
+}
+
+/// 单条 error_log 指令解析（路径 + 可选级别）。
+fn parse_error_log_one(d: &Directive) -> Result<(PathBuf, Option<u8>), String> {
     let path = match d.args.first() {
         Some(p) => PathBuf::from(p.as_str()),
         None => return Err("no path specified in \"error_log\"".to_string()),
@@ -154,7 +158,7 @@ pub fn parse_error_log(directives: &[Directive]) -> Result<Option<(PathBuf, Opti
             Some(l)
         }
     };
-    Ok(Some((path, level)))
+    Ok((path, level))
 }
 
 /// Default `worker_connections` (deviation note: nginx defaults
@@ -238,27 +242,62 @@ mod tests {
     fn parse_error_log_directive() {
         let path = tmp_config("errlog", "error_log /tmp/e1.log warn;\n");
         let cfg = load(&path).unwrap();
-        let (p, l) = parse_error_log(&cfg.directives).unwrap().unwrap();
+        let list = parse_error_logs(&cfg.directives).unwrap();
+        assert_eq!(list.len(), 1);
+        let (p, l) = list.into_iter().next().unwrap();
         assert_eq!(p, PathBuf::from("/tmp/e1.log"));
         assert_eq!(l, Some(ngx_core::log::WARN));
 
         // no level -> None
         let path2 = tmp_config("errlog2", "error_log /tmp/e2.log;\n");
         let cfg2 = load(&path2).unwrap();
-        let (_, l2) = parse_error_log(&cfg2.directives).unwrap().unwrap();
+        let (_, l2) = parse_error_logs(&cfg2.directives).unwrap()[0];
         assert_eq!(l2, None);
 
         // no directive -> Ok(None)
         let path3 = tmp_config("errlog3", "worker_processes 1;\n");
         let cfg3 = load(&path3).unwrap();
-        assert!(parse_error_log(&cfg3.directives).unwrap().is_none());
+        assert!(parse_error_logs(&cfg3.directives).unwrap().is_empty());
 
         // invalid level name -> Err
         let path4 = tmp_config("errlog4", "error_log /tmp/e4.log bogus;\n");
         let cfg4 = load(&path4).unwrap();
-        assert!(parse_error_log(&cfg4.directives).is_err());
+        assert!(parse_error_logs(&cfg4.directives).is_err());
 
         for p in [&path, &path2, &path3, &path4] {
+            fs::remove_file(p).ok();
+        }
+    }
+
+    /// Multiple `error_log` directives → output list (mirrors
+    /// ngx_core_module's repeatable error_log: each directive adds a
+    /// log context with its own level; declaration order kept).
+    #[test]
+    fn parse_error_logs_multiple() {
+        let path = tmp_config(
+            "errlog-multi",
+            "error_log /tmp/m1.log warn;\nerror_log /tmp/m2.log;\nworker_processes 1;\n",
+        );
+        let cfg = load(&path).unwrap();
+        let list = parse_error_logs(&cfg.directives).unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(
+            list[0],
+            (PathBuf::from("/tmp/m1.log"), Some(ngx_core::log::WARN))
+        );
+        assert_eq!(list[1], (PathBuf::from("/tmp/m2.log"), None));
+        // no directives → empty list
+        let path2 = tmp_config("errlog-none", "worker_processes 1;\n");
+        let cfg2 = load(&path2).unwrap();
+        assert!(parse_error_logs(&cfg2.directives).unwrap().is_empty());
+        // invalid level anywhere → Err
+        let path3 = tmp_config(
+            "errlog-bad",
+            "error_log /tmp/m3.log;\nerror_log /tmp/m4.log zz;\n",
+        );
+        let cfg3 = load(&path3).unwrap();
+        assert!(parse_error_logs(&cfg3.directives).is_err());
+        for p in [&path, &path2, &path3] {
             fs::remove_file(p).ok();
         }
     }

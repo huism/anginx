@@ -125,7 +125,7 @@ server 级（对照 nginx 合并语义；gzip/client_max_body_size/error_page
 | `listen` | `addr[:port] [ssl]` | 监听地址；ssl 标志启用 TLS（须配证书指令）。多 listener 已实现（对照 ngx_open_listening_sockets 数组：地址去重、同地址多 server 共享 socket 由 Host/SNI 路由；ssl 按该地址首 server 归组——偏差：同地址 ssl 混配取首 server） |
 | `ssl_certificate` | `path` | PEM 证书链（rustls + ring；bind 期加载，失败宽容回退明文——§8） |
 | `ssl_certificate_key` | `path` | PEM 私钥 |
-| `server_name` | `name...` | Host 路由参与（对照 ngx_http_find_virtual_server：精确 > 前导通配 `*.suffix` > 尾通配 `prefix.*` > 正则 `~pat` > 默认 server；大小写不敏感；配置期校验 EMERG）。TLS SNI 证书选择参与（精确/首段通配，§8）；偏差：`default_server` 标志未解析（默认 = 第一个 server）；TLS 连接 server 选择按 Host（nginx 以 SNI 优先） |
+| `server_name` | `name... [default_server]` | Host 路由参与（对照 ngx_http_find_virtual_server：精确 > 前导通配 `*.suffix` > 尾通配 `prefix.*` > 正则 `~pat` > 默认 server；大小写不敏感；配置期校验 EMERG）。`default_server` 标志使本 server 成为该 address:port 的默认（对照 ngx_http.c:1305-1317；重复 → EMERG；无标志时首个声明 server 为默认）。TLS SNI 证书选择参与（精确/首段通配，§8）；偏差：TLS 连接 server 选择按 Host（nginx 以 SNI 优先） |
 | `root` | `path`，缺省 **html** | 静态根 |
 | `index` | `file...`，缺省 **index.html** | 目录默认文件 |
 | `etag` | `on\|off`，缺省 off | ETag（"%xT-%xO" 格式对照 nginx） |
@@ -243,12 +243,12 @@ PING 回显、WINDOW_UPDATE 消费回补、RST/GOAWAY 错误路径；
 | worker_connections | 已强制 | 缺省 1024（nginx 512/768/1024 随构建——偏差）；accept_mutex 不需要（共享 listen fd + 内核分发） |
 | pipelining | 已实现 | CL 与 chunked 终止块后的超出字节均留存重喂（对照 keepalive handler） |
 | location 匹配 | 精确/^~/正则/命名已实现 | 命名 location `@name`（error_page/try_files 内部重定向）与正则捕获变量（alias `$1..$9`）已实现；偏差：捕获变量仅 alias（proxy_pass 正则 URI 本禁）；多字符形式支持连续数字（`$10`）与花括号（`${1}`）——字母名变量（`${host}` 等）需变量解析层，暂不支持 |
-| server_name 路由 | 已实现 | 精确/通配/正则/默认全语义（对照 ngx_hash_find_combined 序）；偏差：`default_server` 标志、TLS SNI 优先选 server、跨 server 正则全局声明序（本项目按 server 序展平） |
+| server_name 路由 | 已实现 | 精确/通配/正则/默认全语义（对照 ngx_hash_find_combined 序），含 `default_server` 标志（标志 server 优先于声明序缺省；重复 → EMERG）；偏差：TLS SNI 优先选 server、跨 server 正则全局声明序（本项目按 server 序展平） |
 | upstream weight | 已调度 | 加权轮询（rr_pick 忠实移植 ngx_http_upstream_get_round_robin_peer；等权 = 严格交替）；偏差：least_conn/hash 等其它算法未实现 |
 | upstream 死连接重试 | 已实现 | 对照 ngx_http_upstream_test_next/next：响应头未达前的 error/timeout → 换下一对等（组内轮询推进）或同主机重连（陈旧 keepalive 静默重试——cached → tries 递增）；POST/LOCK/PATCH 全发后不重试。偏差：`proxy_next_upstream`/`_tries`/`_timeout` 指令未实现（固定 error+timeout 语义与预算 = 服务器数）；max_fails/down 健康标记未实现 |
 | DNS | 异步解析 + TTL 缓存 + 多地址轮询 | 对照 ngx_resolver 简化：后台解析线程 + 心跳轮询收集（通知延迟 ≤100ms——偏差）；**`resolver`/`resolver_timeout` 指令已实现**（UDP A/AAAA 查询，响应记录 TTL + `valid=` 覆盖驱动缓存；缺省 TTL 30s）；**TTL 缓存 + 多地址轮询 + 地址级失败切换**（对照 round_robin naddrs 对等预算——connect 失败重试轮至下一地址）；偏差：执行采用 http(main) 级 resolver 列表（nginx per-conf 创建实例）；未配置 resolver → 系统解析器兜底（nginx 报错）；无 TCP 回退/负缓存/重发队列；h2 流任务仍同步首地址 resolve |
 | h2 流控 | 已实现（连接级+流级） | 发送侧 DATA 受 min(连接窗, 流窗) 约束（超窗挂起，WINDOW_UPDATE 续发）；接收侧守窗强制：连接超窗 → CONNECTION_FLOW_CONTROL_ERROR + GOAWAY、流超窗 → RST_STREAM(FLOW_CONTROL_ERROR)（连接继续）；INITIAL_WINDOW_SIZE 设置生效（新流初值 + 开放流增量调整）。偏差：MAX_FRAME_SIZE 按 16384 切块；PRIORITY 为 scoped 调度（串行 proxy 队列按依赖满足 + 权重大优先——无 nginx 优先级树带宽分配、无 priority_limit 限速） |
-| 错误日志 reload/USR1 | 已实现 | reload 重应用 error_log 指令（对照 ngx_init_cycle：路径变化切换 writer / 级别更新——`log::reconfigure`）；USR1 master 自身 error_log 亦按路径重开（对照 ngx_reopen_logs）；worker fork 继承。偏差：`error_log` 多条指令仅首条生效；级别缺省 notice |
+| 错误日志 reload/USR1 | 已实现 | reload 重应用 error_log 指令（对照 ngx_init_cycle：多条指令 → 多路输出 sink、逐路级别过滤；同路径保留 writer / 路径变化切换——`log::reconfigure_sinks`；打开失败保留旧输出集）；USR1 master 自身 error_log 亦按路径重开（对照 ngx_reopen_logs）；worker fork 继承。偏差：无 `memory`/`syslog` 目标；级别缺省 notice |
 | TLS 证书加载失败 | 宽容回退明文 | nginx 为配置期报错 |
 | PQ 加密套件 | 无 | ring 后端（aws-lc 需 cmake，未引入） |
 | keepalive_timeout | 已实现 | 空闲超时关闭已执行（对照 ngx_http_keepalive 的 idle 定时器；io_uring Timeout SQE + shutdown 发 FIN）。三级继承（location→server→http，缺省 75s 对照 nginx）。偏差：空闲定时器时长按 accept 时 listener 默认 server 取值（Host 路由的 server/location 级覆盖不参与定时器）；h2 连接不适用（多路复用空闲语义不同）。`0` 值禁用 keepalive（Connection: close、不复用——按请求以完整 server/location 解析强制） |

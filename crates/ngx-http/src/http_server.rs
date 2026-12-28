@@ -1059,6 +1059,37 @@ impl Drop for HttpServer {
 /// 的 4k 起步语义）。
 const LOG_BUFFER_CAP: usize = 4096;
 
+/// 每 listener 默认 server 索引（与 listeners 构造序对齐；:0
+/// ephemeral 每次声明独立——同 bind 去重规则）。缺省取该地址首个
+/// 声明 server；`default_server` 标志优先（对照 ngx_http.c
+/// 1305-1317 `addr[i].default_server = cscf`——标志 server 取代
+/// 声明序缺省；重复标志已在配置期报错）。
+fn compute_default_server_idx(servers: &[crate::config::ServerConfig]) -> Vec<usize> {
+    let mut idx: Vec<usize> = Vec::new();
+    for (i, s) in servers.iter().enumerate() {
+        if s.listen.port() == 0 || !idx.iter().any(|&d| servers[d].listen == s.listen) {
+            idx.push(i);
+        }
+    }
+    let mut updates: Vec<(usize, usize)> = Vec::new();
+    for (slot, &d) in idx.iter().enumerate() {
+        let addr = servers[d].listen;
+        if servers[d].default_server || addr.port() == 0 {
+            continue; // 已是标志 server；ephemeral 声明独立不交叉
+        }
+        if let Some(f) = servers
+            .iter()
+            .position(|s| s.listen == addr && s.default_server)
+        {
+            updates.push((slot, f));
+        }
+    }
+    for (slot, f) in updates {
+        idx[slot] = f;
+    }
+    idx
+}
+
 impl HttpServer {
     /// Bind all listen addresses (deduplicated, in server declaration
     /// order — mirrors the listening array of
@@ -1221,19 +1252,8 @@ impl HttpServer {
         } else {
             None
         };
-        // 每 listener 默认 server 索引（该地址首个声明 server——与
-        // listeners 构造序对齐；:0 ephemeral 每次声明独立——同 bind
-        // 去重规则）
-        let mut default_server_idx: Vec<usize> = Vec::new();
-        for (i, s) in config.servers.iter().enumerate() {
-            if s.listen.port() == 0
-                || !default_server_idx
-                    .iter()
-                    .any(|&d| config.servers[d].listen == s.listen)
-            {
-                default_server_idx.push(i);
-            }
-        }
+        // 每 listener 默认 server 索引（对照 compute_default_server_idx）
+        let default_server_idx = compute_default_server_idx(&config.servers);
         let tls_listeners: Vec<Option<Arc<rustls::ServerConfig>>> = default_server_idx
             .iter()
             .map(|&i| match config.servers[i].ssl {
@@ -5472,6 +5492,7 @@ mod tests {
                 if_modified_since: None,
                 listen: "127.0.0.1:0".parse().unwrap(),
                 server_name: vec![],
+                default_server: false,
                 root: root.to_path_buf(),
                 index: vec!["index.html".into()],
                 locations: vec![],
@@ -5771,6 +5792,7 @@ mod tests {
                 if_modified_since: None,
                 listen: "127.0.0.1:0".parse().unwrap(),
                 server_name: vec![],
+                default_server: false,
                 root: root.to_path_buf(),
                 index: vec!["index.html".into()],
                 locations: vec![],
@@ -5832,6 +5854,7 @@ mod tests {
                 if_modified_since: None,
                 listen: "127.0.0.1:0".parse().unwrap(),
                 server_name: vec![],
+                default_server: false,
                 root: root.to_path_buf(),
                 index: vec!["index.html".into()],
                 locations: vec![],
@@ -6359,6 +6382,7 @@ mod tests {
                 if_modified_since: None,
                 listen: "127.0.0.1:0".parse().unwrap(),
                 server_name: vec![],
+                default_server: false,
                 root: root.to_path_buf(),
                 index: vec!["index.html".into()],
                 locations: vec![],
@@ -6546,6 +6570,7 @@ mod tests {
                 if_modified_since: None,
                 listen: "127.0.0.1:0".parse().unwrap(),
                 server_name: vec![],
+                default_server: false,
                 root: root.to_path_buf(),
                 index: vec!["index.html".into()],
                 locations: vec![],
@@ -6679,6 +6704,7 @@ mod tests {
                 if_modified_since: None,
                 listen: "127.0.0.1:0".parse().unwrap(),
                 server_name: vec![],
+                default_server: false,
                 root: root.to_path_buf(),
                 index: vec!["index.html".into()],
                 locations: vec![LocationConfig {
@@ -6782,6 +6808,7 @@ mod tests {
                 if_modified_since: None,
                 listen: "127.0.0.1:0".parse().unwrap(),
                 server_name: vec![],
+                default_server: false,
                 root: root.to_path_buf(),
                 index: vec!["index.html".into()],
                 locations: vec![LocationConfig {
@@ -6908,6 +6935,7 @@ mod tests {
                 if_modified_since: None,
                 listen: "127.0.0.1:0".parse().unwrap(),
                 server_name: vec![],
+                default_server: false,
                 root: root.to_path_buf(),
                 index: vec!["index.html".into()],
                 locations: vec![
@@ -7003,6 +7031,7 @@ mod tests {
                 if_modified_since: None,
                 listen: "127.0.0.1:0".parse().unwrap(),
                 server_name: vec![],
+                default_server: false,
                 root: root.to_path_buf(),
                 index: vec!["index.html".into()],
                 locations: vec![
@@ -7211,6 +7240,7 @@ mod tests {
                 if_modified_since: None,
                 listen: "127.0.0.1:0".parse().unwrap(),
                 server_name: vec![],
+                default_server: false,
                 root: root.to_path_buf(),
                 index: vec!["index.html".into()],
                 locations: vec![LocationConfig {
@@ -7414,6 +7444,7 @@ mod tests {
                 if_modified_since: None,
                 listen: "127.0.0.1:0".parse().unwrap(),
                 server_name: vec![],
+                default_server: false,
                 root: root.to_path_buf(),
                 index: vec!["index.html".into()],
                 locations: vec![
@@ -7500,6 +7531,7 @@ mod tests {
                 if_modified_since: None,
                 listen: "127.0.0.1:0".parse().unwrap(),
                 server_name: vec![],
+                default_server: false,
                 root: root.to_path_buf(),
                 index: vec!["index.html".into()],
                 locations: vec![],
@@ -7599,6 +7631,7 @@ mod tests {
                 if_modified_since: None,
                 listen: "127.0.0.1:0".parse().unwrap(),
                 server_name: vec![],
+                default_server: false,
                 root: root.to_path_buf(),
                 index: vec!["index.html".into()],
                 locations: vec![],
@@ -7673,6 +7706,7 @@ mod tests {
                 if_modified_since: None,
                 listen: "127.0.0.1:0".parse().unwrap(),
                 server_name: vec![],
+                default_server: false,
                 root: root.to_path_buf(),
                 index: vec!["index.html".into()],
                 locations: vec![],
@@ -7809,6 +7843,7 @@ mod tests {
                     if_modified_since: None,
                     listen: "127.0.0.1:0".parse().unwrap(),
                     server_name: vec![],
+                    default_server: false,
                     root: root.to_path_buf(),
                     index: vec!["index.html".into()],
                     locations: vec![LocationConfig {
@@ -8111,6 +8146,7 @@ mod tests {
                 if_modified_since: None,
                 listen: "127.0.0.1:0".parse().unwrap(),
                 server_name: vec![],
+                default_server: false,
                 root: PathBuf::from("/nonexistent-proxy-test"),
                 index: vec!["index.html".into()],
                 locations: locs
@@ -8518,6 +8554,59 @@ mod tests {
         assert!(c3.pick("empty").is_none());
     }
 
+    /// 每 listener 默认 server 选取（对照 ngx_http.c 1305-1317
+    /// default_server 标志）：标志优先于声明序；无标志 → 首声明；
+    /// :0 ephemeral 独立。
+    #[test]
+    fn default_server_idx_flag_preference() {
+        fn sc(listen: &str, flagged: bool) -> crate::config::ServerConfig {
+            crate::config::ServerConfig {
+                listen: listen.parse().unwrap(),
+                server_name: vec![],
+                default_server: flagged,
+                root: Default::default(),
+                index: vec![],
+                locations: vec![],
+                etag: false,
+                if_modified_since: Default::default(),
+                autoindex: false,
+                error_pages: None,
+                client_max_body_size: None,
+                gzip: Default::default(),
+                proxy_pass: None,
+                proxy_timeout: Default::default(),
+                ssl: false,
+                ssl_certificate: None,
+                ssl_certificate_key: None,
+                keepalive_timeout: None,
+                sub_filter: Default::default(),
+                resolver: None,
+                resolver_timeout: None,
+                max_ranges: None,
+            }
+        }
+        // 无标志 → 声明序首个
+        let servers = vec![
+            sc("127.0.0.1:80", false),
+            sc("127.0.0.1:80", false),
+            sc("127.0.0.2:80", false),
+        ];
+        assert_eq!(compute_default_server_idx(&servers), vec![0, 2]);
+        // 标志 server（第二个声明）取代声明序缺省
+        let servers = vec![
+            sc("127.0.0.1:80", false),
+            sc("127.0.0.1:80", true),
+            sc("127.0.0.2:80", false),
+        ];
+        assert_eq!(compute_default_server_idx(&servers), vec![1, 2]);
+        // 标志在首声明 → 不变
+        let servers = vec![sc("127.0.0.1:80", true), sc("127.0.0.1:80", false)];
+        assert_eq!(compute_default_server_idx(&servers), vec![0]);
+        // :0 ephemeral → 每声明独立槽位
+        let servers = vec![sc("127.0.0.1:0", false), sc("127.0.0.1:0", true)];
+        assert_eq!(compute_default_server_idx(&servers), vec![0, 1]);
+    }
+
     /// 主机名代理（DNS 缓存 + 多地址轮询 + 地址级失败切换）：
     /// proxy_pass http://localhost——解析结果含 ::1（未监听）时
     /// connect 失败 → 重试轮询切至 127.0.0.1（对照 round_robin
@@ -8760,6 +8849,7 @@ mod tests {
             if_modified_since: None,
             listen: "127.0.0.1:0".parse().unwrap(),
             server_name: names.iter().map(|s| s.to_string()).collect(),
+            default_server: false,
             root: root.to_path_buf(),
             index: vec!["index.html".into()],
             locations: vec![],
@@ -8837,6 +8927,7 @@ mod tests {
             if_modified_since: None,
             listen: "127.0.0.1:0".parse().unwrap(),
             server_name: vec![],
+            default_server: false,
             root: root.to_path_buf(),
             index: vec!["index.html".into()],
             locations: vec![],
@@ -8972,6 +9063,7 @@ mod tests {
                 if_modified_since: None,
                 listen: "127.0.0.1:0".parse().unwrap(),
                 server_name: vec![],
+                default_server: false,
                 root: PathBuf::from("/nonexistent"),
                 index: vec!["index.html".into()],
                 locations: vec![],
@@ -9031,6 +9123,7 @@ mod tests {
                 if_modified_since: None,
                 listen: "127.0.0.1:0".parse().unwrap(),
                 server_name: vec![],
+                default_server: false,
                 root: PathBuf::from("/nonexistent"),
                 index: vec!["index.html".into()],
                 locations: vec![],
@@ -9300,6 +9393,7 @@ mod tests {
                 if_modified_since: None,
                 listen: "127.0.0.1:0".parse().unwrap(),
                 server_name: vec![],
+                default_server: false,
                 root: root.clone(),
                 index: vec!["index.html".into()],
                 locations: vec![],
@@ -9766,6 +9860,7 @@ mod tests {
             if_modified_since: None,
             listen: "127.0.0.1:0".parse().unwrap(),
             server_name: names.into_iter().map(String::from).collect(),
+            default_server: false,
             root: root.clone(),
             index: vec!["index.html".into()],
             locations: vec![],

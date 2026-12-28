@@ -9,9 +9,10 @@
 //!   semantics — unix sockets, default-port inheritance — not
 //!   implemented)
 //! - `server_name`: full match semantics implemented (exact > leading
-//!   wildcard > trailing wildcard > regex > default); the nginx
-//!   `default_server` flag is not parsed (the first server is the
-//!   default)
+//!   wildcard > trailing wildcard > regex > default); the
+//!   `default_server` flag is honored (flagged server wins the
+//!   per-address default; duplicates → EMERG, mirroring
+//!   ngx_http.c:1305-1317)
 //! - Unknown directives: **error at parse time** (mirrors nginx EMERG
 //!   "unknown directive"; directives are dispatched through the
 //!   module registry — removing a module makes its directives
@@ -462,6 +463,10 @@ pub(crate) fn parse_resolver_args(args: &[String]) -> Result<ResolverConfig, Con
 pub struct ServerConfig {
     pub listen: SocketAddr,
     pub server_name: Vec<String>,
+    /// The `default_server` flag of `server_name` (mirrors
+    /// ngx_http_core_server_name's default_server — the flagged
+    /// server wins the per-address default over declaration order)
+    pub default_server: bool,
     pub root: PathBuf,
     pub index: Vec<String>,
     pub locations: Vec<LocationConfig>,
@@ -857,9 +862,9 @@ impl HttpConfig {
     /// `*.suffix` (the suffix itself and subdomains) → trailing
     /// wildcard `prefix.*` (at least one subdomain label) → regex
     /// `~pat` (declaration order) → default server (`default_idx` —
-    /// for multiple listeners, the first server declared for that
-    /// address, mirroring nginx's per-addr_conf default; the nginx
-    /// default_server flag is not parsed, a deviation).
+    /// for multiple listeners, the `default_server`-flagged server
+    /// of that address when present, else the first server declared
+    /// for it — mirroring ngx_http.c's per-addr default_server).
     pub fn find_server_for(&self, host: Option<&str>, default_idx: usize) -> &ServerConfig {
         let default_idx = default_idx.min(self.servers.len() - 1);
         let h = match host {
@@ -1024,6 +1029,10 @@ pub enum ConfigError {
     /// Invalid `max_ranges` argument (mirrors ngx_conf_set_num_slot
     /// EMERG "the argument \"%V\" must be a number")
     MaxRangesInvalid(String),
+    /// Duplicate `default_server` flag for one address:port
+    /// (mirrors ngx_http.c:1305-1317 EMERG "a duplicate default
+    /// server for %V")
+    DuplicateDefaultServer(String),
 }
 
 impl fmt::Display for ConfigError {
@@ -1069,6 +1078,9 @@ impl fmt::Display for ConfigError {
             }
             ConfigError::MaxRangesInvalid(s) => {
                 write!(f, "the argument \"{}\" must be a number (max_ranges)", s)
+            }
+            ConfigError::DuplicateDefaultServer(a) => {
+                write!(f, "a duplicate default server for {}", a)
             }
         }
     }
@@ -1141,6 +1153,18 @@ pub fn parse_http_with(
     }
     if servers.is_empty() {
         return Err(ConfigError::NoServer);
+    }
+    // default_server 标志重复检查（对照 ngx_http.c 1305-1317：
+    // 每 address:port 至多一个 default_server——重复 → EMERG）
+    let mut flagged_addrs: Vec<SocketAddr> = Vec::new();
+    for s in &servers {
+        if !s.default_server {
+            continue;
+        }
+        if flagged_addrs.contains(&s.listen) {
+            return Err(ConfigError::DuplicateDefaultServer(s.listen.to_string()));
+        }
+        flagged_addrs.push(s.listen);
     }
     // http 级 gzip：缺省基值 + 本级覆盖
     let mut gzip = crate::gzip::GzipConfig::default();
@@ -1529,6 +1553,7 @@ pub(crate) fn parse_server_with(
     let mut resolver: Option<ResolverConfig> = None;
     let mut resolver_timeout: Option<Duration> = None;
     let mut max_ranges: Option<u64> = None;
+    let mut default_server = false;
 
     for d in block {
         let m = reg
@@ -1555,6 +1580,7 @@ pub(crate) fn parse_server_with(
             resolver: &mut resolver,
             resolver_timeout: &mut resolver_timeout,
             max_ranges: &mut max_ranges,
+            default_server: &mut default_server,
         });
         m.apply_command(d, &mut scope, reg)?;
     }
@@ -1582,6 +1608,7 @@ pub(crate) fn parse_server_with(
         resolver,
         resolver_timeout,
         max_ranges,
+        default_server,
     })
 }
 
@@ -1997,6 +2024,70 @@ mod tests {
             vec!["first.example"],
             "无 Host → 默认 server"
         );
+    }
+
+    /// server_name 的 `default_server` 标志（对照
+    /// ngx_http_core_server_name token 提取 + ngx_http.c 1305-1317
+    /// 重复检查）：标志不入名字列表；同地址重复 → EMERG。
+    #[test]
+    fn server_name_default_server_flag() {
+        let block = http_block(
+            r#"
+            server {
+                listen 80;
+                server_name first.example;
+            }
+            server {
+                listen 80;
+                server_name second.example default_server;
+            }
+        "#,
+        );
+        let cfg = parse_http(&block).unwrap();
+        assert_eq!(cfg.servers[0].server_name, vec!["first.example"]);
+        assert!(!cfg.servers[0].default_server);
+        assert_eq!(
+            cfg.servers[1].server_name,
+            vec!["second.example"],
+            "标志非名字"
+        );
+        assert!(cfg.servers[1].default_server);
+
+        // 同地址重复标志 → 配置期报错（对照 "a duplicate default
+        // server for %V"）
+        let block = http_block(
+            r#"
+            server {
+                listen 80;
+                server_name a.example default_server;
+            }
+            server {
+                listen 80;
+                server_name b.example default_server;
+            }
+        "#,
+        );
+        let e = parse_http(&block).unwrap_err();
+        assert!(
+            matches!(e, ConfigError::DuplicateDefaultServer(_)),
+            "{:?}",
+            e
+        );
+
+        // 不同地址各自标志 → 合法
+        let block = http_block(
+            r#"
+            server {
+                listen 8080;
+                server_name a.example default_server;
+            }
+            server {
+                listen 8081;
+                server_name b.example default_server;
+            }
+        "#,
+        );
+        assert!(parse_http(&block).is_ok());
     }
 
     /// 命名 location：`location @name` 解析为 Named（prefix 去 '@'）；

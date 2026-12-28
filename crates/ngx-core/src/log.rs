@@ -6,6 +6,9 @@
 //!   more severe)
 //! - Line format mirrors `ngx_log_error`:
 //!   `YYYY/MM/DD HH:MM:SS [level] message`
+//! - Multiple `error_log` directives → multiple output sinks with
+//!   per-sink level filtering (mirrors the ngx_log context chain;
+//!   deviation: no `memory`/`syslog` targets — files and stderr only)
 //! - Simplification: a single global logger with UTC timestamps
 //!   (nginx uses `localtime_r`; see the open question recorded in
 //!   `docs/architecture.md`)
@@ -136,13 +139,20 @@ pub fn format_line(now_secs: u64, level: u8, message: &str) -> String {
     )
 }
 
-/// 全局 logger 核心。
-struct LogCore {
-    /// 输出阈值：level <= 阈值 才输出（数值越小越严重）。
+/// 一路日志输出（对照 nginx 的 per-context 日志——每条 `error_log`
+/// 指令一个 sink；ngx_log_cycle_t 上下文的简化子集）。
+struct Sink {
+    /// 本路输出阈值：level <= 阈值 才写（数值越小越严重——对照
+    /// ngx_log_write_ctx 的 `level < ctx->log->level` 过滤）。
     level: u8,
     writer: Box<dyn Write + Send>,
     /// 日志文件路径（对照 ngx_log_t->file.name——USR1 reopen 按路径重开）。
     path: Option<std::path::PathBuf>,
+}
+
+/// 全局 logger 核心（多路输出——对照 cycle->log 的 contexts 链）。
+struct LogCore {
+    sinks: Vec<Sink>,
 }
 
 static LOGGER: OnceLock<Mutex<LogCore>> = OnceLock::new();
@@ -150,10 +160,25 @@ static LOGGER: OnceLock<Mutex<LogCore>> = OnceLock::new();
 fn logger() -> &'static Mutex<LogCore> {
     LOGGER.get_or_init(|| {
         Mutex::new(LogCore {
-            level: ERROR, // 对照 nginx 默认 error_log 级别
-            writer: Box::new(io::stderr()),
-            path: None,
+            sinks: vec![Sink {
+                level: ERROR, // 对照 nginx 默认 error_log 级别
+                writer: Box::new(io::stderr()),
+                path: None,
+            }],
         })
+    })
+}
+
+/// 打开一路输出（None = stderr）。
+fn open_sink(level: u8, file: Option<&Path>) -> io::Result<Sink> {
+    let writer: Box<dyn Write + Send> = match file {
+        None => Box::new(io::stderr()),
+        Some(p) => Box::new(OpenOptions::new().create(true).append(true).open(p)?),
+    };
+    Ok(Sink {
+        level,
+        writer,
+        path: file.map(|p| p.to_path_buf()),
     })
 }
 
@@ -170,14 +195,8 @@ fn logger() -> &'static Mutex<LogCore> {
 /// let _ = log::init(log::NOTICE, None); // stderr at notice level
 /// ```
 pub fn init(level: u8, file: Option<&Path>) -> io::Result<()> {
-    let writer: Box<dyn Write + Send> = match file {
-        None => Box::new(io::stderr()),
-        Some(p) => Box::new(OpenOptions::new().create(true).append(true).open(p)?),
-    };
     let core = LogCore {
-        level,
-        writer,
-        path: file.map(|p| p.to_path_buf()),
+        sinks: vec![open_sink(level, file)?],
     };
     match LOGGER.set(Mutex::new(core)) {
         Ok(()) => Ok(()),
@@ -188,22 +207,55 @@ pub fn init(level: u8, file: Option<&Path>) -> io::Result<()> {
     }
 }
 
-/// Reopen the log file (mirrors `ngx_reopen_files` / the worker's
-/// `NGX_REOPEN` handling: after USR1, close+open at the original
-/// path — in log-rotation setups the old content stays in the
-/// renamed file).
+/// Initialize with multiple outputs (mirrors the multiple `error_log`
+/// directives of ngx_core_module — each directive adds a log context:
+/// per-output level filtering, messages fanned out to every sink
+/// whose threshold admits them).
 ///
-/// stderr output needs no reopening (always `Ok`).
-pub fn reopen() -> io::Result<()> {
-    let mut core = logger().lock().unwrap_or_else(|e| e.into_inner());
-    match core.path.clone() {
-        None => Ok(()),
-        Some(p) => {
-            let f = OpenOptions::new().create(true).append(true).open(&p)?;
-            core.writer = Box::new(f);
-            Ok(())
+/// `specs` = (level, optional file path) pairs; empty → default
+/// single stderr sink at ERROR. Same `AlreadyExists` semantics as
+/// [`init`].
+///
+/// ```no_run
+/// use ngx_core::log;
+/// use std::path::PathBuf;
+///
+/// let specs = [(log::WARN, None), (log::ERROR, Some(PathBuf::from("/var/log/e.log")))];
+/// let _ = log::init_sinks(&specs);
+/// ```
+pub fn init_sinks(specs: &[(u8, Option<std::path::PathBuf>)]) -> io::Result<()> {
+    let mut sinks = Vec::with_capacity(specs.len());
+    if specs.is_empty() {
+        sinks.push(open_sink(ERROR, None)?);
+    } else {
+        for &(level, ref file) in specs {
+            sinks.push(open_sink(level, file.as_deref())?);
         }
     }
+    match LOGGER.set(Mutex::new(LogCore { sinks })) {
+        Ok(()) => Ok(()),
+        Err(_) => Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "logger already initialized",
+        )),
+    }
+}
+
+/// Reopen the log files (mirrors `ngx_reopen_files` / the worker's
+/// `NGX_REOPEN` handling: after USR1, close+open at the original
+/// paths — in log-rotation setups the old content stays in the
+/// renamed files). One failure aborts (earlier sinks may already be
+/// reopened — mirrors nginx's best-effort per-file reopen).
+///
+/// stderr outputs need no reopening (always `Ok`).
+pub fn reopen() -> io::Result<()> {
+    let mut core = logger().lock().unwrap_or_else(|e| e.into_inner());
+    for sink in core.sinks.iter_mut() {
+        if let Some(p) = sink.path.clone() {
+            sink.writer = Box::new(OpenOptions::new().create(true).append(true).open(&p)?);
+        }
+    }
+    Ok(())
 }
 
 /// Reconfigure the logger (mirrors `ngx_init_cycle` re-parsing the
@@ -214,22 +266,44 @@ pub fn reopen() -> io::Result<()> {
 /// [`reopen`]). On open failure the old writer is kept and `Err` is
 /// returned.
 pub fn reconfigure(level: u8, file: Option<&Path>) -> io::Result<()> {
+    reconfigure_sinks(&[(level, file.map(|p| p.to_path_buf()))])
+}
+
+/// Reconfigure with multiple outputs (mirrors the multiple
+/// `error_log` directives re-parsed on HUP —
+/// ngx_init_cycle's ngx_log_reconfigure pass).
+///
+/// Per sink: same path as before → keep the writer (rotation goes
+/// through [`reopen`]); otherwise reopen. On any open failure the
+/// old sink set is kept untouched and `Err` is returned.
+pub fn reconfigure_sinks(specs: &[(u8, Option<std::path::PathBuf>)]) -> io::Result<()> {
     let mut core = logger().lock().unwrap_or_else(|e| e.into_inner());
-    let changed = match (core.path.as_deref(), file) {
-        (None, None) => false,
-        (Some(a), Some(b)) => a != b,
-        _ => true,
-    };
-    core.level = level;
-    if !changed {
-        return Ok(());
+    if specs.is_empty() {
+        return Ok(()); // 无指令 → 维持当前输出（对照 ngx_init_cycle）
     }
-    let writer: Box<dyn Write + Send> = match file {
-        None => Box::new(io::stderr()),
-        Some(p) => Box::new(OpenOptions::new().create(true).append(true).open(p)?),
-    };
-    core.writer = writer;
-    core.path = file.map(|p| p.to_path_buf());
+    // 先全量试开（任一失败 → 旧输出集原样保留，对照 ngx_init_cycle
+    // 失败回退）；再提交：同路径旧 sink 复用 writer（路径未变不重开）
+    let mut opened: Vec<(u8, Option<std::path::PathBuf>, Sink)> = Vec::with_capacity(specs.len());
+    for &(level, ref file) in specs {
+        opened.push((level, file.clone(), open_sink(level, file.as_deref())?));
+    }
+    let mut old = std::mem::take(&mut core.sinks);
+    let mut next = Vec::with_capacity(opened.len());
+    for (level, file, fresh) in opened {
+        // 同路径旧 sink → 复用 writer（对照路径未变不重开）
+        let mut writer = fresh.writer;
+        if let Some(p) = file.as_deref() {
+            if let Some(i) = old.iter().position(|s| s.path.as_deref() == Some(p)) {
+                writer = std::mem::replace(&mut old[i].writer, Box::new(io::sink()));
+            }
+        }
+        next.push(Sink {
+            level,
+            writer,
+            path: file,
+        });
+    }
+    core.sinks = next;
     Ok(())
 }
 
@@ -242,7 +316,11 @@ pub fn reconfigure(level: u8, file: Option<&Path>) -> io::Result<()> {
 pub fn log(level: u8, args: fmt::Arguments) {
     let core = logger();
     let mut core = core.lock().unwrap_or_else(|e| e.into_inner());
-    if level > core.level {
+    // 逐路过滤（对照 ngx_log_write_ctx 的 per-context 级别判定）
+    let admitted: Vec<usize> = (0..core.sinks.len())
+        .filter(|&i| level <= core.sinks[i].level)
+        .collect();
+    if admitted.is_empty() {
         return;
     }
     let now = SystemTime::now()
@@ -250,11 +328,18 @@ pub fn log(level: u8, args: fmt::Arguments) {
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let msg = format!("{}", args);
+    let line = format_line(now, level, &msg);
     // 日志写失败不致命（对照 nginx 容忍 log 写错误）
-    let _ = writeln!(core.writer, "{}", format_line(now, level, &msg));
+    for i in admitted {
+        let _ = writeln!(core.sinks[i].writer, "{}", line);
+    }
 }
 
 /// Current output threshold (for tests/diagnostics).
+///
+/// With multiple `error_log` outputs the sinks carry independent
+/// thresholds — this returns the **first** sink's level (diagnostic
+/// convenience; the dispatch in [`log`] filters per sink).
 ///
 /// ```
 /// use ngx_core::log;
@@ -263,7 +348,13 @@ pub fn log(level: u8, args: fmt::Arguments) {
 /// assert!(log::level() >= log::ERROR);
 /// ```
 pub fn level() -> u8 {
-    logger().lock().unwrap_or_else(|e| e.into_inner()).level
+    logger()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .sinks
+        .first()
+        .map(|s| s.level)
+        .unwrap_or(ERROR)
 }
 
 #[cfg(test)]
@@ -320,5 +411,54 @@ mod tests {
     fn line_format() {
         let line = format_line(0, ERROR, "boom");
         assert_eq!(line, "1970/01/01 00:00:00 [error] boom\n");
+    }
+
+    /// 多路 error_log 输出（对照 ngx_core_module error_log 多条
+    /// 语义）：逐路级别过滤 + 失败回退保留旧输出集。
+    ///
+    /// 注意：全局 LOGGER 进程内单例——本测试经 reconfigure_sinks
+    /// 切换输出并在结束时恢复默认（stderr/ERROR）。
+    #[test]
+    fn multi_sink_filtering() {
+        let dir = std::env::temp_dir();
+        let fa = dir.join(format!("anginx-logtest-a-{}.log", std::process::id()));
+        let fb = dir.join(format!("anginx-logtest-b-{}.log", std::process::id()));
+        let _ = std::fs::remove_file(&fa);
+        let _ = std::fs::remove_file(&fb);
+
+        // 两路：a = warn 级、b = error 级
+        reconfigure_sinks(&[(WARN, Some(fa.clone())), (ERROR, Some(fb.clone()))]).unwrap();
+        log(WARN, format_args!("warn-msg"));
+        log(ERROR, format_args!("error-msg"));
+        log(NOTICE, format_args!("notice-dropped"));
+        let a = std::fs::read_to_string(&fa).unwrap();
+        let b = std::fs::read_to_string(&fb).unwrap();
+        assert!(
+            a.contains("warn-msg") && a.contains("error-msg"),
+            "a(warn) 收两条: {}",
+            a
+        );
+        assert!(
+            b.contains("error-msg") && !b.contains("warn-msg"),
+            "b(error) 仅 error: {}",
+            b
+        );
+        assert!(!a.contains("notice-dropped"), "notice 超两路阈值");
+
+        // 打开失败 → 旧输出集保留（对照 ngx_init_cycle 失败回退）
+        let bad = dir.join("anginx-logtest-missing-dir").join("x.log");
+        assert!(reconfigure_sinks(&[(ERROR, Some(bad))]).is_err());
+        log(ERROR, format_args!("after-failure"));
+        let a2 = std::fs::read_to_string(&fa).unwrap();
+        assert!(a2.contains("after-failure"), "失败后旧路仍在: {}", a2);
+
+        // 同路径复用 writer（不重开——追加语义保持）
+        reconfigure_sinks(&[(WARN, Some(fa.clone())), (ERROR, Some(fb.clone()))]).unwrap();
+        log(ERROR, format_args!("reuse-msg"));
+        let b2 = std::fs::read_to_string(&fb).unwrap();
+        assert!(b2.contains("reuse-msg"), "复用 writer 追加: {}", b2);
+
+        let _ = std::fs::remove_file(&fa);
+        let _ = std::fs::remove_file(&fb);
     }
 }

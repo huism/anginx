@@ -259,6 +259,8 @@ pub struct ServerScope<'a> {
     pub resolver_timeout: &'a mut Option<std::time::Duration>,
     /// `max_ranges` override (server level)
     pub max_ranges: &'a mut Option<u64>,
+    /// `default_server` flag of server_name (server level)
+    pub default_server: &'a mut bool,
 }
 
 /// `location`-level config scope (structural fields are pre-filled by
@@ -703,6 +705,7 @@ mod tests {
             if_modified_since: None,
             listen: std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
             server_name: Vec::new(),
+            default_server: false,
             root: PathBuf::from("html"),
             index: vec!["index.html".to_string()],
             locations: Vec::new(),

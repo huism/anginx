@@ -145,9 +145,20 @@ impl HttpModule for CoreModule {
             }
             "server_name" => {
                 let s = scope.server.as_mut().expect("server_name 仅 server 上下文");
+                // default_server 标志提取（对照 ngx_http_core_server_name
+                // 的 "default_server" token——非名字，置 clcf 标志；
+                // 其余 token 为名字列表）
+                let flagged = d.args.iter().any(|a| a == "default_server");
+                let names: Vec<String> = d
+                    .args
+                    .iter()
+                    .filter(|a| a.as_str() != "default_server")
+                    .cloned()
+                    .collect();
                 // 配置期校验（对照 ngx_http_core_server_name EMERG）
-                config::validate_server_names(&d.args)?;
-                *s.server_name = d.args.clone();
+                config::validate_server_names(&names)?;
+                *s.server_name = names;
+                *s.default_server = flagged;
                 Ok(())
             }
             "root" => {
@@ -1299,6 +1310,7 @@ mod tests {
             if_modified_since: None,
             listen: SocketAddr::from(([127, 0, 0, 1], 0)),
             server_name: vec![],
+            default_server: false,
             root: PathBuf::from("html"),
             index: vec!["index.html".into()],
             locations: vec![],
