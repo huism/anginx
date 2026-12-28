@@ -169,6 +169,10 @@ crate 适配 multishot 后切回。
 | 2026-12-27 | CQE 处理"take-out-modify-reinsert"模式 | 旧 cookie 世代+1 自动失效，防迟到 CQE 误命中；配合 slab 世代机制 |
 | 2026-12-27 | read_buf 用 UnsafeCell + no-alias 纪律 | SQE 需要 *mut；状态机保证在途期间无人访问；单线程事件循环（与 nginx worker 同构） |
 | 2026-12-27 | Connection 手动 impl Send/Sync（thread confinement） | slab 中 Arc<Connection> 需 Send；对象移入事件循环线程后不再跨线程共享 |
+| 2026-12-27 | master 无事件循环（阻塞 signalfd 读，对照 sigsuspend）；worker 各自独立 io_uring（fork 后创建） | master 仅编排（bind/pid/fork/信号）无 I/O；io_uring fd 不跨 fork 共享（内核绑定创建进程） |
+| 2026-12-27 | accept_mutex 不需要；worker_connections 不强制（M8） | single-shot 链式 accept + 多 worker 共享同一 listen fd（master fork 前绑定），内核 io_uring 唤醒自然分发、无惊群；连接数限额留 M9 资源治理 |
+| 2026-12-27 | 前台运行（无 daemonize/setsid）；-d/-g 留后续 | 开发/测试前景性直观；daemonize = fork+setsid+fd 重定向，随时可补 |
+| 2026-12-27 | worker 仅"非停止期干净退出"respawn（对照 NGX_PROCESS_RESPAWN 无条件重生——偏差） | 防崩溃循环；非零退出/信号崩溃记 error 不重生 |
 
 ## 未决问题（随开发记录决策）
 

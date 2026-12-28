@@ -119,14 +119,22 @@
       （curl --http2-prior-knowledge / --http2 e2e x4）
 - [ ] 偏差留后续：h2 下 proxy_pass（501）、发送侧流控、PRIORITY
 
-## M8 进程模型与运维
+## M8 进程模型与运维 ✅（ef00128）
 
 对照 `src/os/unix/ngx_process_cycle.c`、`src/core/nginx.c`：
 
-- [ ] master/worker fork 模型
-- [ ] 信号控制：`reload`（HUP）、`reopen logs`（USR1）、`quit`（QUIT）、`stop`（TERM）
-- [ ] pid 文件、平滑重启
-- [ ] worker_connections、accept_mutex（或 io_uring 时代不需要，记录决策）
+- [x] master/worker fork 模型（master 绑定 listen/pid/fork/信号；
+      worker 继承 fd + 独立 io_uring；前台运行——daemonize/-d/-g
+      留后续，偏差记录）
+- [x] 信号控制：`reload`（HUP）、`reopen logs`（USR1）、`quit`
+      （QUIT）、`stop`（TERM）+ `-s` 选项（对照 ngx_signal_process）；
+      USR2 二进制升级 / WINCH noaccept 留后续（偏差记录）
+- [x] pid 文件（pid 指令 + 写入/删除/`-s` 读取）、平滑重启（HUP
+      新一代 fork + 100ms + 旧代优雅退出；listen 复用/重绑；pid 路径
+      变化创新删旧——对照 ngx_init_cycle）
+- [x] worker_connections、accept_mutex——**决策记录**：不强制 /
+      不需要（single-shot 链式 accept + 多 worker 共享同一 listen
+      fd，内核 io_uring 唤醒自然分发，无惊群语义）
 
 ## M9 质量与性能
 

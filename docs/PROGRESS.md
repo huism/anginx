@@ -4,25 +4,29 @@
 
 ## 当前状态
 
-- **里程碑**：M0 ✅ M1 ✅ M2 ✅ M3 ✅ M4 ✅ M5 ✅ **M6 ✅**（TLS：
-  rustls + io_uring 非阻塞握手/读写），**M7 ✅**（HTTP/2：h2c
-  prior-knowledge + TLS ALPN h2；自研 HPACK 对照 nginx 静态表），
-  **M8（进程模型与运维）待启动**
+- **里程碑**：M0 ✅ M1 ✅ M2 ✅ M3 ✅ M4 ✅ M5 ✅ M6 ✅（TLS）
+  M7 ✅（HTTP/2：h2c + TLS ALPN h2；自研 HPACK），**M8 ✅**
+  （master/worker 进程模型：fork/信号控制/pid/reload/reopen，VM e2e
+  验证），**M9（质量与性能）待启动**
 - **最后更新**：2026-12-27（会话 4 续）
-- **测试基线**：VM 内 **309 测试全过**（bin 20 + conf 21 + core 17 +
-  event 21 + http 230）；宿主机 h2 纯逻辑 23 跨平台可测；clippy
+- **测试基线**：VM 内 **326 测试全过**（bin 34 + conf 21 + core 18 +
+  event 23 + http 230）；宿主机 h2 纯逻辑 23 跨平台可测；clippy
   --all-targets -D warnings 零警告；cargo fmt 通过
 
-## 下一步（按顺序，M8 进程模型与运维）
+## 下一步（按顺序，M9 质量与性能）
 
-1. **master/worker fork 模型**：对照 `src/os/unix/ngx_process_cycle.c`
-   ——master 负责 bind/listen/fork/信号，worker 独立事件循环；io_uring
-   时代决策记录（worker 数量、accept 分配是否需要 accept_mutex）
-2. **信号控制**：`-s quit|stop|reload|reopen`（对照 nginx.c 信号解析 +
-   ngx_signal_t 表）；signalfd 已有停止机制——扩展为信号组
-3. **pid 文件**：pid 指令 + 写入/删除（对照 ngx_create_pidfile）
-4. **reload/reopen 语义**：HUP 重读配置（fork 新 worker 旧 worker 优雅
-   退出）、USR1 重开日志；worker_connections 指令
+1. **流式架构三件套**（M5 移入）：io_uring 异步文件读/写（静态大文件
+   分片 sendfile/read）、流式 proxy 回传（边收边上）、chunked 响应
+   发送（对照 ngx_http_chunked_filter）
+2. **h2 下 proxy_pass**（M7 偏差）：上游状态机按连接组织与多路复用
+   冲突——每流独立上游请求设计
+3. **基准测试**：与 nginx 1.27.4 对比（wrk/wrk2，VM 内），记录报告
+   （docs/benchmarks/）
+4. **用户手册**：配置指令参考（对照 nginx 文档结构）、开发者文档
+   完善；CI 本地化维持（scripts/ci.sh；GitHub workflow 待 remote）
+5. 遗留偏差清理：SNI 多证书、close_notify、daemon 模式（-d/-g）、
+   USR2 二进制升级、WINCH noaccept、QUIT 在途连接排空、
+   worker_connections 强制、pipelining、location 完整匹配
 
 ## M5 完成记录（2026-12-27，会话 4）
 
@@ -95,6 +99,40 @@
   多路复用冲突，留后续）；access log 即时记录（对照 HTTP/1 写完成
   后）；发送侧流控不约束；PRIORITY/ENABLE_PUSH 忽略；编码器无
   Huffman/动态表（互操作正确、压缩率略低）
+
+## M8 完成记录（2026-12-27，会话 4 续）
+
+- **master/worker 进程模型（ef00128）**：对照 ngx_master_process_cycle
+  /ngx_worker_process_cycle/ngx_start_worker_processes/ngx_signal_process/
+  ngx_create_pidfile——
+  - master：listen 绑定（fd fork 继承）→ pid 文件（"%P%N" 语义）→
+    fork worker_processes 个 worker → 阻塞 signalfd 主循环（对照
+    sigsuspend；master 无事件循环）
+  - worker：重置信号掩码（继承 master 块集 → worker 集——对照
+    ngx_worker_process_init）→ 继承 fd 构造 HttpServer（独立 io_uring，
+    fork 后创建）→ 事件循环 → exit
+  - 信号分支：CHLD 收割（当前代干净退出 respawn——对照 RESPAWN；
+    非零退出不重生防崩溃循环）、TERM/INT 终止（worker 即时 exit）、
+    QUIT 优雅（master 关监听 fd——对照 ngx_close_listening_sockets）、
+    HUP reload（重读失败保留旧代；成功 fork 新一代 + ngx_msleep(100)
+    + 旧代 QUIT；listen 不变复用 fd/变则重绑；pid 路径变化创新删旧）、
+    USR1 reopen（worker access log 按路径 close+open + error log 经
+    ngx_core::log::reopen 保存路径重开）
+  - worker 信号语义升级：QUIT 优雅停止 / TERM/INT 立即终止 / USR1
+    重开日志（原 QUIT/TERM/INT 同语义）
+  - cli `-s stop|quit|reopen|reload`（对照 ngx_os_signal_process
+    signals 表）；worker_processes（缺省 1/auto/<1 报错）+ pid 指令
+    （缺省 logs/nginx.pid 相对 prefix）
+- **偏差记录**：前台运行（无 daemonize/setsid，-d/-g 留后续）；
+  USR2 二进制升级、WINCH noaccept 留后续；无 SIGALRM 50ms
+  escalation/KILL（worker 对 TERM 即时响应）；QUIT 在途连接不排空
+  （留 M9 流式阶段）；reload 不重初始化 error_log（logger 进程级
+  OnceLock）；worker_connections 不强制、accept_mutex 不需要
+  （single-shot 链式 accept + 多 worker 共享 listen fd，内核 io_uring
+  唤醒自然分发）
+- 测试：e2e x5（fork 计数 pgrep/QUIT/TERM/`-s stop`/HUP reload 新
+  配置生效/USR1 日志轮转）+ pid x5 + cli/config/log reopen 单元 +
+  signal 映射 x2——VM 全量 326 通过
 
 ## 会话 4 日志（2026-12-27）
 
@@ -250,7 +288,7 @@
 - M4 收尾：剩余项（chunked 收发/异步文件读/pipelining/radix tree）
   移入 M5 与流式架构一并设计
 
-### 2026-12-27 会话 4（续：M6 TLS 与 M7 HTTP/2）
+### 2026-12-27 会话 4（续：M6 TLS、M7 HTTP/2 与 M8 进程模型）
 
 - M6 TLS（`29baef3`）：rustls + io_uring 握手状态机；调试固化三语义
   （pump 空 in_buf 退出 / Finished 同包明文立即排空 / writer() 先入
@@ -267,3 +305,7 @@
   feed_h2_tls 累积剥离路径）
 - 测试增长：VM 282 → 309（http 200 → 230）；clippy/fmt 干净；
   scripts/ci.sh 本地 CI 全过
+- M8（`ef00128`）：master/worker fork 模型 + 信号控制（QUIT/TERM/
+  HUP reload/USR1 reopen）+ pid 文件 + `-s` 选项；worker 信号语义
+  分流；e2e x5（pgrep 计数/reload 生效/日志轮转）
+- 测试增长：VM 309 → 326；下一步 = M9（流式三件套/基准/手册）
