@@ -55,7 +55,7 @@ scripts/dev.sh <任意cargo命令>
 | `crates/ngx-event` | `src/event/`, `src/os/unix/` | 事件循环（epoll→io_uring）、定时器、信号、连接抽象 |
 | `crates/ngx-conf` | `src/core/ngx_conf_file.c` 等 | 配置文件词法/语法解析、指令注册 |
 | `crates/ngx-http` | `src/http/`, `src/http/modules/` | HTTP 解析、请求处理、各功能模块 |
-| `crates/ioring-nginx` | `src/core/nginx.c` | main、master/worker 进程模型、信号处理 |
+| `crates/ngx-main` | `src/core/nginx.c` | main、master/worker 进程模型、信号处理 |
 
 ## 续作提示
 

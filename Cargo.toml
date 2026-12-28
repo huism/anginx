@@ -5,7 +5,7 @@ members = [
     "crates/ngx-event",
     "crates/ngx-conf",
     "crates/ngx-http",
-    "crates/ioring-nginx",
+    "crates/ngx-main",
 ]
 
 [workspace.package]

@@ -9,9 +9,12 @@
   匹配、HTTP/1.1 pipelining）。架构性遗留项（流式三件套、h2
   proxy_pass 等）移入长期 backlog——依据见基准报告（缓冲架构无
   功能缺口，吞吐达 nginx 84%–98%）
-- **最后更新**：2026-12-27（会话 4 续）
-- **测试基线**：VM 内 **336 测试全过**（bin 34 + conf 21 + core 18 +
-  event 23 + http 240）；宿主机纯逻辑 179 跨平台；clippy
+- **最后更新**：2026-12-27（会话 5）
+- **crate 命名**：内部 crate 统一 `ngx-*` 功能域命名——
+  `crates/ioring-nginx` 已更名 `crates/ngx-main`；产物二进制名保持
+  产品名 `ioring-nginx`（版本横幅 / Server 头 / 文档一致）
+- **测试基线**：VM 内 **337 测试全过**（bin 34 + conf 21 + core 18 +
+  event 23 + http 241）；宿主机纯逻辑跨平台；clippy
   --all-targets -D warnings 零警告；cargo fmt 通过
 
 ## 下一步（里程碑已全部完成——长期 backlog，不承诺时间）

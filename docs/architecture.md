@@ -18,7 +18,7 @@ nginx 的架构：master/worker 多进程，每个 worker 内是单线程 epoll 
 ## crate 分层
 
 ```
-ioring-nginx (bin)          main、进程模型、信号分发
+ngx-main (bin)              main、进程模型、信号分发
     └── ngx-http            HTTP 协议与模块（依赖 ngx-event、ngx-core、ngx-conf）
             └── ngx-event   io_uring 事件循环、定时器、连接抽象
                     └── ngx-core    buffer/chain、日志、工具

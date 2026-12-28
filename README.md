@@ -40,7 +40,7 @@ ioring_nginx/
 │   ├── ngx-event/      # 事件层：io_uring 事件循环、定时器、信号
 │   ├── ngx-conf/       # 配置解析（nginx 配置文件语法）
 │   ├── ngx-http/       # HTTP 协议层：解析、响应、模块
-│   └── ioring-nginx/   # 主程序：master/worker 进程模型
+│   └── ngx-main/       # 主程序：master/worker 进程模型
 ├── scripts/
 │   ├── fetch-nginx.sh  # 下载 nginx 参考源码到 vendor/
 │   ├── vm-setup.sh     # colima VM 内环境初始化（幂等）

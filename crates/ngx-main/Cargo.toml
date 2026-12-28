@@ -1,9 +1,11 @@
 [package]
-name = "ioring-nginx"
-description = "基于 io_uring 的异步 nginx 复刻（Rust 实现）"
+name = "ngx-main"
+description = "ioring-nginx 主程序：入口、命令行、master/worker 进程模型、信号处理（对照 nginx src/core/nginx.c）"
 version.workspace = true
 edition.workspace = true
 
+# 产物二进制名保持产品名 ioring-nginx（用户可见标识：版本横幅/
+# Server 头/文档一致）；crate 命名遵循 ngx-* 功能域约定
 [[bin]]
 name = "ioring-nginx"
 path = "src/main.rs"
