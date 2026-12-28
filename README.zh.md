@@ -62,7 +62,7 @@ ioring_nginx/
 │   └── README.md       # 功能地图与使用指南
 ├── scripts/
 │   ├── fetch-nginx.sh  # 下载 nginx 参考源码到 vendor/
-│   ├── ci.sh           # 本地 CI（build/test/clippy/fmt/release）
+│   ├── ci.sh           # 本地 CI 流水线（fetch/fmt∥/test/clippy/release/打包∥冒烟）
 │   └── bench-m9.sh     # 基准压测（ab vs nginx，Linux 直接运行）
 ├── logs/               # 运行时产物（默认配置 pid/日志；gitignored）
 ├── html/               # 运行时产物（默认配置静态根；gitignored）

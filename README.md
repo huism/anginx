@@ -67,7 +67,7 @@ ioring_nginx/
 │   └── README.md       # feature map & usage guide
 ├── scripts/
 │   ├── fetch-nginx.sh  # download the nginx reference source into vendor/
-│   ├── ci.sh           # local CI (build/test/clippy/fmt/release)
+│   ├── ci.sh           # local CI pipeline (fetch/fmt∥/test/clippy/release/package∥smoke)
 │   └── bench-m9.sh     # benchmark (ab vs nginx, runs directly on Linux)
 ├── logs/               # runtime artifacts (pid/logs from the default config; gitignored)
 ├── html/               # runtime artifact (default-config static root; gitignored)
@@ -81,7 +81,7 @@ ioring_nginx/
 cargo build --workspace
 cargo test --workspace
 
-# or run the one-shot local CI
+# or run the local CI pipeline
 scripts/ci.sh
 ```
 

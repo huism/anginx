@@ -34,7 +34,8 @@ cargo fmt --all                    # format
 cargo clippy --workspace --all-targets -- -D warnings
 cargo run -- -c conf/nginx.conf    # run
 
-scripts/ci.sh                      # one-shot local CI (build/test/clippy/fmt/release)
+scripts/ci.sh                      # local CI pipeline (fetch → fmt ∥ →
+                                   # test → clippy → release → package ∥ smoke)
 bash scripts/bench-m9.sh           # benchmark (needs the nginx vendor build + ab)
 ```
 
@@ -157,5 +158,21 @@ commented.
 cargo test --workspace                           # everything (480)
 cargo test -p ngx-core -p ngx-conf -p ngx-http -p ngx-main   # non-Linux subset
 cargo test -p ngx-http --test fuzz_parsers --test fuzz_protocol   # single fuzz
-scripts/ci.sh                                    # full local CI
+scripts/ci.sh                                    # full local CI pipeline
 ```
+
+The CI pipeline (`scripts/ci.sh`) stages: preflight `cargo fetch`
+(one-shot dependency caching) → `fmt --check` running **in the
+background** (no cargo lock — real parallelism with the compile
+stages) → `cargo test --workspace` (the main compile; the former
+separate `build` step was merged away since clippy `--all-targets`
++ test + release cover every compilation shape) → clippy `-D
+warnings` → release build → deliver stage where **deb/rpm packaging
+runs in parallel with a release-binary smoke test** (`-t` config
+validation + a short live serve + curl check). Cargo stages share
+one target directory (the build lock serializes them anyway — the
+shared cache is what avoids repeated downloads/compiles). The
+GitHub Actions workflow (`.github/workflows/ci.yml`) mirrors the
+checks as **parallel jobs** (fmt / test / clippy / release+package)
+with registry+target caching, produces a `.deb` artifact on every
+main push, and publishes a GitHub Release on `v*` tag pushes.

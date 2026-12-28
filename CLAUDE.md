@@ -14,7 +14,7 @@
 | 异步框架 | 自研事件循环，基于 io_uring 系统调用（`io-uring` crate 或原始 syscall 绑定），不用 tokio 调度器 |
 | 开发平台 | **Linux 直接运行**——所有脚本/测试/压测无中间层（cargo 原生）；非 Linux 宿主机的本地辅助不入 git 管理（2026-12-28 用户决策；本地环境的 Claude 指引见 `CLAUDE.local.md`，不入库） |
 | 参考源码 | nginx 1.27.4（stable），位于 `vendor/nginx-1.27.4/`，gitignored，用 `scripts/fetch-nginx.sh` 获取 |
-| CI | 本地 CI（`scripts/ci.sh` 五步：build/test/clippy/fmt/release）；GitHub Actions workflow 已备（`.github/workflows/ci.yml`，配置 remote 后生效） |
+| CI | 本地 CI 流水线（`scripts/ci.sh`：fetch → fmt 并行 → test → clippy → release → 打包∥冒烟，共享 target 缓存免重复编译）；GitHub Actions（`.github/workflows/ci.yml`：fmt/test/clippy/release 并行 job + 缓存 + deb artifact + v* 标签发布） |
 
 ## 平台能力判定（开发第一步）
 
@@ -82,7 +82,7 @@
 ```bash
 cargo build --workspace           # 构建
 cargo test --workspace            # 全量测试
-scripts/ci.sh                     # 一键本地 CI（build/test/clippy/fmt/release）
+scripts/ci.sh                     # 本地 CI 流水线（fetch → fmt∥ → test → clippy → release → 打包∥冒烟）
 bash scripts/bench-m9.sh          # 基准压测
 ```
 

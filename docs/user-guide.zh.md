@@ -286,7 +286,9 @@ TLS-h2 与流任务共享 rustls 会话——对照 ssl 会话随连接模型）
 
 ```bash
 cargo test --workspace         # Linux 全量测试（当前基线 480）
-scripts/ci.sh                  # 本地 CI：build/test/clippy -D warnings/fmt/release
+scripts/ci.sh                  # 本地 CI 流水线：fetch → fmt（并行）→
+                               # test → clippy -D warnings → release →
+                               # 打包 ∥ 冒烟（--skip-package 跳过打包）
 ROUNDS=3 bash scripts/bench-m9.sh  # 多轮取中位 + 顺序对冲（轮数可调）
 bash scripts/bench-m9.sh       # 基准（Linux；nginx 对比报告见
                                # docs/benchmarks/m9-report.md）

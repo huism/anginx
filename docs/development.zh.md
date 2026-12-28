@@ -30,7 +30,8 @@ cargo fmt --all                    # 格式化
 cargo clippy --workspace --all-targets -- -D warnings
 cargo run -- -c conf/nginx.conf    # 运行
 
-scripts/ci.sh                      # 一键本地 CI（build/test/clippy/fmt/release）
+scripts/ci.sh                      # 本地 CI 流水线（fetch → fmt ∥ →
+                                   # test → clippy → release → 打包 ∥ 冒烟）
 bash scripts/bench-m9.sh           # 基准压测（需 nginx vendor 构建 + ab）
 ```
 
@@ -139,3 +140,15 @@ cargo test -p ngx-core -p ngx-conf -p ngx-http -p ngx-main   # 非 Linux 子集
 cargo test -p ngx-http --test fuzz_parsers --test fuzz_protocol   # 单 fuzz
 scripts/ci.sh                                    # 本地 CI 全流程
 ```
+
+CI 流水线（scripts/ci.sh）阶段：preflight cargo fetch（依赖一次性
+缓存）→ fmt --check **后台并行**（不占 cargo 构建锁——与编译阶段
+真并行）→ cargo test --workspace（主编译；原独立 build 步骤已并入
+——clippy --all-targets + test + release 三态合覆盖全部编译形态）
+→ clippy -D warnings → release 构建 → 交付阶段 **deb/rpm 打包与
+release 二进制冒烟并行**（-t 配置校验 + 短暂真实服务 + curl
+检查）。cargo 各阶段共享同一 target 目录（构建锁本就串行化——
+共享缓存才是避免重复下载/编译的关键）。GitHub Actions
+（.github/workflows/ci.yml）以**并行 job**（fmt / test / clippy /
+release+打包）镜像同款检查，带 registry+target 缓存；main 推送
+产出 .deb artifact，v* 标签推送发布 GitHub Release。
