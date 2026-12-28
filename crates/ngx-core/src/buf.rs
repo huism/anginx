@@ -126,8 +126,11 @@ impl WritableBuf {
         Buf::new(vec)
     }
 
-    /// 清空重写（对照 buffer 复用）。
+    /// 清空重写（对照 buffer 复用；容量保留）。
+    /// 须同时清 Vec——write 经 put_slice 追加至 len，仅归零 written
+    /// 会让下次写入落在旧数据之后且 written_slice 错位。
     pub fn clear(&mut self) {
+        self.vec.clear();
         self.written = 0;
     }
 }
@@ -340,5 +343,61 @@ mod tests {
         let chain = rc.into_chain();
         assert_eq!(chain.to_vec(), b"abcdef");
         assert_eq!(chain.len(), 2);
+    }
+
+    #[test]
+    fn buf_from_conversions_and_views() {
+        // From<Vec<u8>> / From<Bytes>（零拷贝路径）
+        let v: Buf = vec![1u8, 2, 3].into();
+        assert_eq!(v.as_slice(), &[1, 2, 3]);
+        let shared = bytes::Bytes::from_static(b"xyz");
+        let b: Buf = shared.clone().into();
+        // as_bytes 共享底层（同指针——零拷贝契约）
+        assert_eq!(b.as_bytes().as_ptr(), shared.as_ptr());
+        assert_eq!(b.as_bytes(), &shared);
+    }
+
+    #[test]
+    fn writable_buf_spare_slice_and_clear() {
+        let mut wb = WritableBuf::with_capacity(8);
+        assert_eq!(wb.write(b"ab"), 2);
+        // spare 区域视图 = [written, capacity)
+        assert_eq!(wb.spare_slice(), &[]);
+        assert_eq!(wb.spare(), 6);
+        // clear 后复用（written 归零——容量保留）
+        wb.clear();
+        assert_eq!(wb.written(), 0);
+        assert_eq!(wb.written_slice(), b"");
+        assert_eq!(wb.write(b"cd"), 2);
+        assert_eq!(wb.into_buf().as_slice(), b"cd");
+    }
+
+    #[test]
+    fn chain_iter_and_from_iterator() {
+        let c: Chain = [Buf::from(&b"a"[..]), Buf::from(&b"bc"[..])]
+            .into_iter()
+            .collect();
+        assert_eq!(c.len(), 2);
+        assert_eq!(c.total_len(), 3);
+        let lens: Vec<usize> = c.iter().map(|b| b.len()).collect();
+        assert_eq!(lens, vec![1, 2]);
+    }
+
+    #[test]
+    fn read_chain_partial_and_empty() {
+        // 读满第一段即止：第二段不提交（remaining==0 提前退出）
+        let mut rc = ReadChain::with_segments(3, 4);
+        {
+            let mut segs = rc.segments_mut();
+            segs[0][..4].copy_from_slice(b"abcd");
+        }
+        rc.commit_read(4);
+        let chain = rc.into_chain();
+        assert_eq!(chain.len(), 1, "未写段被跳过");
+        assert_eq!(chain.to_vec(), b"abcd");
+
+        // 零读入 → 空链（into_chain 过滤 written==0）
+        let rc2 = ReadChain::with_segments(2, 4);
+        assert!(rc2.into_chain().is_empty());
     }
 }
