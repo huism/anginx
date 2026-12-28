@@ -1,0 +1,253 @@
+//! 复合请求解析器：请求行 → header 管线。
+//!
+//! 对照 nginx `ngx_http_process_request_line` →
+//! `ngx_http_process_request_headers` 的驱动流程：同一读缓冲中
+//! 请求行完成后，剩余字节立即交 header 解析（经
+//! [`RequestLineParser::feed_progress`] 的消费进度衔接）。
+//!
+//! M3 决策：
+//! - invalid header 过滤（`ignore_invalid_headers on` 默认语义：
+//!   静默丢弃，对照 process_request_header 前的判断）
+//! - **不支持 pipelining**（Done 后的数据属下一请求；keepalive 场景
+//!   客户端等响应后再发，nginx 的 pipelining 队列留后续）
+
+use super::headers::{HeaderError, HeadersParser, ParsedHeader};
+use super::request_line::{FeedResult, ParseError, RequestLine, RequestLineParser};
+
+/// 解析完成的请求。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedRequest {
+    pub line: RequestLine,
+    /// 已过滤 invalid 的 header 列表（顺序保留）
+    pub headers: Vec<ParsedHeader>,
+}
+
+impl ParsedRequest {
+    /// 按名取第一个 header 值（大小写不敏感；name 已小写化）。
+    pub fn header(&self, name: &str) -> Option<&[u8]> {
+        self.headers
+            .iter()
+            .find(|h| h.name == name.as_bytes())
+            .map(|h| h.value.as_slice())
+    }
+
+    /// header 是否重复出现（对照唯一性 header 校验）。
+    pub fn has_duplicate(&self, name: &str) -> bool {
+        let mut count = 0;
+        for h in &self.headers {
+            if h.name == name.as_bytes() {
+                count += 1;
+                if count > 1 {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RequestError {
+    Line(ParseError),
+    Header(HeaderError),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RequestFeed {
+    NeedMore,
+    Done(ParsedRequest),
+    Err(RequestError),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Line,
+    Headers,
+    Finished,
+    Failed,
+}
+
+pub struct RequestParser {
+    rl: RequestLineParser,
+    hdr: HeadersParser,
+    line: Option<RequestLine>,
+    headers: Vec<ParsedHeader>,
+    phase: Phase,
+}
+
+impl Default for RequestParser {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RequestParser {
+    pub fn new() -> Self {
+        RequestParser {
+            rl: RequestLineParser::new(),
+            hdr: HeadersParser::new(),
+            line: None,
+            headers: Vec::new(),
+            phase: Phase::Line,
+        }
+    }
+
+    /// 增量喂入（对照 nginx 请求处理驱动循环）。
+    pub fn feed(&mut self, data: &[u8]) -> RequestFeed {
+        match self.phase {
+            Phase::Line => {
+                let (res, consumed) = self.rl.feed_progress(data);
+                match res {
+                    FeedResult::NeedMore => RequestFeed::NeedMore,
+                    FeedResult::Complete(line) => {
+                        self.line = Some(line);
+                        self.phase = Phase::Headers;
+                        // 同一 chunk 的剩余字节交 header 解析
+                        if consumed < data.len() {
+                            self.feed_headers(&data[consumed..])
+                        } else {
+                            RequestFeed::NeedMore
+                        }
+                    }
+                    FeedResult::Error(e) => {
+                        self.phase = Phase::Failed;
+                        RequestFeed::Err(RequestError::Line(e))
+                    }
+                }
+            }
+            Phase::Headers => self.feed_headers(data),
+            // 防御：Finished/Failed 后不应再喂（http 层重置 parser）
+            Phase::Finished | Phase::Failed => RequestFeed::NeedMore,
+        }
+    }
+
+    fn feed_headers(&mut self, data: &[u8]) -> RequestFeed {
+        match self.hdr.feed(data) {
+            super::headers::HeadersFeed::NeedMore => RequestFeed::NeedMore,
+            super::headers::HeadersFeed::Progress { headers, done } => {
+                // ignore_invalid_headers on（默认）：静默丢弃 invalid 行
+                for h in headers {
+                    if !h.invalid {
+                        self.headers.push(h);
+                    }
+                }
+                if done {
+                    self.phase = Phase::Finished;
+                    RequestFeed::Done(ParsedRequest {
+                        line: self.line.take().expect("请求行先于 header 完成"),
+                        headers: std::mem::take(&mut self.headers),
+                    })
+                } else {
+                    RequestFeed::NeedMore
+                }
+            }
+            super::headers::HeadersFeed::Error(e) => {
+                self.phase = Phase::Failed;
+                RequestFeed::Err(RequestError::Header(e))
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::super::request_line::{HttpVersion, Method};
+
+    fn parse_all(data: &[u8]) -> ParsedRequest {
+        let mut p = RequestParser::new();
+        match p.feed(data) {
+            RequestFeed::Done(r) => r,
+            other => panic!("意外: {:?}", other),
+        }
+    }
+
+    #[test]
+    fn single_chunk_full_request() {
+        // 请求行 + header + 空行全在一个 chunk（消费进度衔接验证）
+        let req = parse_all(
+            b"GET /index.html HTTP/1.1\r\nHost: example.com\r\nAccept: */*\r\n\r\n",
+        );
+        assert_eq!(req.line.method, Method::Get);
+        assert_eq!(req.line.uri, b"/index.html");
+        assert_eq!(req.line.version, HttpVersion::HTTP_1_1);
+        assert_eq!(req.headers.len(), 2);
+        assert_eq!(req.header("host").unwrap(), b"example.com");
+        assert_eq!(req.header("accept").unwrap(), b"*/*");
+    }
+
+    #[test]
+    fn request_line_spans_chunks_with_headers_in_last() {
+        // 请求行跨 chunk；header 全在最后一 chunk
+        let mut p = RequestParser::new();
+        assert_eq!(p.feed(b"GET /a"), RequestFeed::NeedMore);
+        assert_eq!(p.feed(b" HTTP/1.1\r\nHost: h\r\n"), RequestFeed::NeedMore);
+        match p.feed(b"\r\n") {
+            RequestFeed::Done(r) => {
+                assert_eq!(r.line.uri, b"/a");
+                assert_eq!(r.header("host").unwrap(), b"h");
+            }
+            other => panic!("意外: {:?}", other),
+        }
+    }
+
+    #[test]
+    fn invalid_headers_filtered() {
+        // ignore_invalid_headers on：invalid 行静默丢弃
+        let req = parse_all(b"GET / HTTP/1.1\r\nBad_Header: v\r\nHost: ok\r\n\r\n");
+        assert_eq!(req.headers.len(), 1);
+        assert_eq!(req.header("host").unwrap(), b"ok");
+    }
+
+    #[test]
+    fn duplicate_detection() {
+        let req = parse_all(b"GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n");
+        assert!(req.has_duplicate("host"));
+        let req2 = parse_all(b"GET / HTTP/1.1\r\nHost: a\r\nAccept: b\r\n\r\n");
+        assert!(!req2.has_duplicate("host"));
+    }
+
+    #[test]
+    fn error_propagation() {
+        let mut p = RequestParser::new();
+        assert_eq!(
+            p.feed(b"bad method / HTTP/1.1\r\n"),
+            RequestFeed::Err(RequestError::Line(ParseError::InvalidMethod))
+        );
+    }
+
+    #[test]
+    fn header_error_propagation() {
+        let mut p = RequestParser::new();
+        // 控制字符 header → InvalidHeader
+        assert_eq!(
+            p.feed(b"GET / HTTP/1.1\r\nA\x01B: v\r\n"),
+            RequestFeed::Err(RequestError::Header(HeaderError::InvalidHeader))
+        );
+    }
+
+    #[test]
+    fn byte_by_byte_full_request() {
+        // 逐字节喂入（极端分片）
+        let full = b"POST /x?a=1 HTTP/1.1\r\nHost: h\r\nContent-Length: 0\r\n\r\n";
+        let mut p = RequestParser::new();
+        let mut result = None;
+        for &b in full {
+            match p.feed(&[b]) {
+                RequestFeed::NeedMore => continue,
+                other => {
+                    result = Some(other);
+                    break;
+                }
+            }
+        }
+        match result.unwrap() {
+            RequestFeed::Done(r) => {
+                assert_eq!(r.line.method, Method::Post);
+                assert_eq!(r.line.args.as_deref(), Some(&b"a=1"[..]));
+                assert_eq!(r.header("content-length").unwrap(), b"0");
+            }
+            other => panic!("意外: {:?}", other),
+        }
+    }
+}

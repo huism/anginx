@@ -222,28 +222,36 @@ impl RequestLineParser {
     /// 完成后继续喂入返回 `Error(InvalidRequest)`（防御；正常调用方
     /// 在 Complete 后重置 parser 用于 keepalive 下一请求）。
     pub fn feed(&mut self, data: &[u8]) -> FeedResult {
+        self.feed_progress(data).0
+    }
+
+    /// 同 [`feed`]，但返回**已消费字节数**（完成时 = 请求行结束位，
+    /// 含行尾）。复合解析器（[`super::RequestParser`]）据此把同一
+    /// chunk 的剩余字节交给 header 解析——对照 nginx 单次
+    /// `ngx_http_parse_request_line` 调用后 `b->pos` 前移的语义。
+    pub fn feed_progress(&mut self, data: &[u8]) -> (FeedResult, usize) {
         if self.done {
-            return FeedResult::Error(ParseError::InvalidRequest);
+            return (FeedResult::Error(ParseError::InvalidRequest), 0);
         }
-        for &b in data {
+        for (i, &b) in data.iter().enumerate() {
             self.line_len += 1;
             if self.line_len > MAX_HEADER_LINE {
                 self.done = true;
-                return FeedResult::Error(ParseError::TooLongLine);
+                return (FeedResult::Error(ParseError::TooLongLine), i + 1);
             }
             match self.step(b) {
                 StepResult::Continue => {}
                 StepResult::Err(e) => {
                     self.done = true;
-                    return FeedResult::Error(e);
+                    return (FeedResult::Error(e), i + 1);
                 }
                 StepResult::Done(line) => {
                     self.done = true;
-                    return FeedResult::Complete(line);
+                    return (FeedResult::Complete(line), i + 1);
                 }
             }
         }
-        FeedResult::NeedMore
+        (FeedResult::NeedMore, data.len())
     }
 
     fn step(&mut self, ch: u8) -> StepResult {
