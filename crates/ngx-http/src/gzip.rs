@@ -2,17 +2,18 @@
 //!
 //! Mirrors nginx `src/http/modules/ngx_http_gzip_module.c`.
 //!
-//! # Simplification decisions
+//! # Matching semantics (对照 vendor 确认)
 //!
-//! - `gzip_types` matching: exact MIME subset (nginx's `*.` wildcard
-//!   / full pattern matching left for later); the Content-Type media
-//!   segment (before `;`) is used
+//! - `gzip_types`: `*` 特殊参数 → 任意 MIME 类型（对照
+//!   ngx_http_types_slot 的 `(void *)-1` 哨兵）；否则大小写不敏感
+//!   精确匹配（对照 ngx_http_test_content_type 哈希查找——nginx
+//!   无 `text/*` 通配）；Content-Type 取 `;` 前段（参数忽略）
 //! - `Accept-Encoding` parsing: token list + `q=` values (q=0
 //!   excluded; a subset of ngx_http_gzip_module's accept_encoding
 //!   check)
-//! - Only 200 responses are compressed (non-200 / existing
-//!   Content-Encoding / short responses skip; the 206 range + gzip
-//!   interaction is left for later)
+//! - Status set {200, 403, 404}（对照 ngx_http_gzip_filter_header_filter
+//!   的 status 检查链）；206 Range 响应不压缩（不在集合内——Range +
+//!   gzip 天然互斥，对照 vendor）；已有 Content-Encoding / 短响应跳过
 //! - `gzip_vary` implemented (nginx default off)
 //! - Compression level mirrors `gzip_comp_level` (default 1, max 9)
 //!
@@ -108,7 +109,7 @@ pub fn should_compress(
         Some(t) => t.split(';').next().unwrap_or(t).trim(),
         None => return false,
     };
-    if !cfg.types.iter().any(|t| t == ct) {
+    if !type_matches(&cfg.types, ct) {
         return false;
     }
     // Accept-Encoding 检查（对照 ngx_http_gzip_module 的 q 值语义）
@@ -116,6 +117,13 @@ pub fn should_compress(
         Some(ae) => accept_encoding_has_gzip(ae),
         None => false,
     }
+}
+
+/// gzip_types 匹配（对照 ngx_http_types_slot + ngx_http_test_content_type：
+/// `*` 哨兵匹配任意类型；否则大小写不敏感精确匹配——nginx 无
+/// `text/*` 通配形态）。
+pub fn type_matches(types: &[String], ct: &str) -> bool {
+    types.iter().any(|t| t == "*" || t.eq_ignore_ascii_case(ct))
 }
 
 /// Accept-Encoding 是否含有效 gzip（token 列表 + q 值；q=0 排除）。
@@ -227,6 +235,21 @@ mod tests {
         assert!(accept_encoding_has_gzip(b"deflate, gzip;q=0.5"));
         assert!(!accept_encoding_has_gzip(b"deflate, gzip;q=0, br"));
         assert!(accept_encoding_has_gzip(b"GZIP"));
+    }
+
+    #[test]
+    fn gzip_types_matching() {
+        let types = vec!["text/html".to_string(), "text/css".to_string()];
+        assert!(type_matches(&types, "text/html"));
+        // 大小写不敏感（对照哈希小写化）
+        assert!(type_matches(&types, "TEXT/CSS"));
+        // 无通配（对照 vendor 精确匹配）
+        assert!(!type_matches(&types, "text/*"));
+        assert!(!type_matches(&types, "image/png"));
+        // `*` 哨兵 → 任意类型（对照 types_slot (void*)-1）
+        let any = vec!["*".to_string()];
+        assert!(type_matches(&any, "application/json"));
+        assert!(type_matches(&any, "text/html"));
     }
 
     #[test]

@@ -804,6 +804,74 @@ struct FileSess {
     offset: u64,
     /// 剩余未发送字节
     remaining: u64,
+    /// 流式 gzip 编码器（对照 ngx_http_gzip_filter 的分块压缩链——
+    /// 常量内存；Some 时输出经 chunked 框架）
+    gzip: Option<GzStream>,
+    /// gzip 收尾完成（EOF 读后尾注已排——on_write 续读判定）
+    gz_done: bool,
+}
+
+/// gzip 输出汇（编码器产物累积——[`GzStream::feed`] 后取出排空，
+/// 编码器 zlib 状态跨调用保持）。
+struct GzSink {
+    out: Vec<u8>,
+}
+
+impl std::io::Write for GzSink {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.out.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// 流式 gzip 编码器（chunked 框架产物——对照 gzip filter 的
+/// content_length 清除 + header filter 的 Transfer-Encoding: chunked
+/// 追加）。
+struct GzStream {
+    enc: flate2::write::GzEncoder<GzSink>,
+}
+
+impl GzStream {
+    fn new(level: u32) -> std::io::Result<Self> {
+        Ok(Self {
+            enc: flate2::write::GzEncoder::new(
+                GzSink { out: Vec::new() },
+                flate2::Compression::new(level.min(9)),
+            ),
+        })
+    }
+
+    /// 喂入明文块 → chunked 框架的压缩输出（内部缓冲未满时为空——
+    /// 调用方续读下一块）。
+    fn feed(&mut self, data: &[u8]) -> std::io::Result<Vec<u8>> {
+        std::io::Write::write_all(&mut self.enc, data)?;
+        let out = std::mem::take(&mut self.enc.get_mut().out);
+        if out.is_empty() {
+            return Ok(out);
+        }
+        let mut framed = Vec::with_capacity(out.len() + 32);
+        framed.extend_from_slice(format!("{:x}\r\n", out.len()).as_bytes());
+        framed.extend_from_slice(&out);
+        framed.extend_from_slice(b"\r\n");
+        Ok(framed)
+    }
+
+    /// 收尾（flush + gzip 尾注 + 终止块 `0\r\n\r\n`）。
+    fn finish(&mut self) -> std::io::Result<Vec<u8>> {
+        self.enc.try_finish()?;
+        let out = std::mem::take(&mut self.enc.get_mut().out);
+        let mut framed = Vec::with_capacity(out.len() + 32);
+        if !out.is_empty() {
+            framed.extend_from_slice(format!("{:x}\r\n", out.len()).as_bytes());
+            framed.extend_from_slice(&out);
+            framed.extend_from_slice(b"\r\n");
+        }
+        framed.extend_from_slice(b"0\r\n\r\n");
+        Ok(framed)
+    }
 }
 
 /// DNS 解析作业（对照 ngx_resolver 的请求单元——本项目后台线程
@@ -2806,7 +2874,9 @@ impl HttpServer {
                 // 流式文件续读（对照 ngx_http output filter chain 的
                 // 读循环：写完成 → 下一块文件读）
                 if let Some(f) = &conn.file_sess {
-                    if f.remaining > 0 {
+                    // remaining 尽后仍需一次 EOF 读触发 gzip 尾注
+                    // （对照 deflate 收尾时序）
+                    if f.remaining > 0 || (f.gzip.is_some() && !f.gz_done) {
                         conn.state = ConnState::FileReading;
                         let nc = self.slab.insert(Task::Conn(conn));
                         self.register_file_read(nc);
@@ -3027,16 +3097,49 @@ impl HttpServer {
         if res > 0 {
             let n = res as usize;
             // SAFETY: Read CQE 已完成（内核写毕），缓冲可读。
-            conn.write_buf =
-                unsafe { std::slice::from_raw_parts(conn.read_buf.get() as *const u8, n) }.to_vec();
+            let chunk: &[u8] =
+                unsafe { std::slice::from_raw_parts(conn.read_buf.get() as *const u8, n) };
             f.offset += n as u64;
             f.remaining -= n as u64;
+            let out = match f.gzip.as_mut() {
+                Some(gz) => match gz.feed(chunk) {
+                    Ok(o) => o,
+                    Err(e) => {
+                        ngx_core::ngx_warn!("gzip feed failed: {}", e);
+                        return; // conn drop：关客户端 + 文件 fd
+                    }
+                },
+                None => chunk.to_vec(),
+            };
+            if out.is_empty() && f.remaining > 0 {
+                // 压缩内部缓冲未满 → 无输出：续读下一块（对照
+                // deflate 的 Z_OK 无产出分支）
+                conn.state = ConnState::FileReading;
+                let nc = self.slab.insert(Task::Conn(conn));
+                self.register_file_read(nc);
+                return;
+            }
+            conn.write_buf = out;
             self.commit_write(conn);
         } else if res == 0 {
-            // EOF：关 fd → 响应收尾（log/keepalive/关闭）
-            if let Some(f) = conn.file_sess.take() {
+            // EOF：关 fd →（gzip 时先排尾注块）响应收尾
+            if let Some(mut f) = conn.file_sess.take() {
                 unsafe {
                     libc::close(f.fd);
+                }
+                if let Some(mut gz) = f.gzip.take() {
+                    match gz.finish() {
+                        Ok(trailer) if !trailer.is_empty() => {
+                            // 尾注（含终止块）发送完毕 → on_write →
+                            // finish_response（file_sess 已清）
+                            conn.write_buf = trailer;
+                            self.commit_write(conn);
+                            return;
+                        }
+                        // 空尾注：直接收尾（file_sess 已清）
+                        Ok(_) => {}
+                        Err(e) => ngx_core::ngx_warn!("gzip finish failed: {}", e),
+                    }
                 }
             }
             self.finish_response(conn);
@@ -5133,17 +5236,21 @@ impl HttpServer {
         };
         self.registry.run_filters(&fctx, &mut resp);
 
-        // 流式文件 + gzip 适用 → 回退同步读压缩（gzip 需全量 body；
-        // 偏差记录：流式与 gzip 互斥——nginx gzip 流式压缩留后续）
-        if let Some(f) = resp.file.clone() {
+        // 流式文件 + gzip 适用 → 流式压缩标记（对照 ngx_http_gzip_
+        // filter：content_length 清除 → header filter 追加
+        // Transfer-Encoding: chunked；文件源保留——读循环增量喂
+        // 编码器，常量内存）
+        if let Some(f) = &resp.file {
             let gz = self.config.effective_gzip(server, loc);
             let ct = resp
                 .headers
                 .iter()
                 .find(|(n, _)| n.eq_ignore_ascii_case("Content-Type"))
                 .map(|(_, v)| v.as_str());
+            // 状态集对照 gzip filter 头过滤链（200/403/404——206
+            // Range 不压缩）
             let applies = req.line.method == Method::Get
-                && resp.status == 200
+                && matches!(resp.status, 200 | 403 | 404)
                 && !resp
                     .headers
                     .iter()
@@ -5155,32 +5262,20 @@ impl HttpServer {
                     req.header("accept-encoding"),
                 );
             if applies {
-                match static_mod::read_range(&f.path, f.offset, f.len) {
-                    Ok(data) => {
-                        resp.file = None;
-                        // 显式 CL 去除（serialize 按压缩后长度自动补）
-                        resp.headers
-                            .retain(|(n, _)| !n.eq_ignore_ascii_case("content-length"));
-                        // 压缩（对照 gzip filter 链替换 content_length；
-                        // 失败宽容回退原文）
-                        match crate::gzip::compress(&data, gz.comp_level) {
-                            Ok(compressed) => {
-                                resp.body = compressed;
-                                resp.headers
-                                    .push(("Content-Encoding".into(), "gzip".into()));
-                                // Vary（对照 gzip_vary 指令——与
-                                // gzip_filter 同语义）
-                                if gz.vary {
-                                    resp.headers.push(("Vary".into(), "Accept-Encoding".into()));
-                                }
-                            }
-                            Err(e) => {
-                                ngx_core::ngx_warn!("gzip fallback failed: {}", e);
-                                resp.body = data;
-                            }
-                        }
-                    }
-                    Err(_) => return error_page(version, 404, resp.keep_alive),
+                // 显式 CL 去除 + chunked 追加（对照 gzip 链的
+                // content_length 清除语义）
+                resp.headers
+                    .retain(|(n, _)| !n.eq_ignore_ascii_case("content-length"));
+                resp.headers
+                    .push(("Transfer-Encoding".into(), "chunked".into()));
+                resp.headers
+                    .push(("Content-Encoding".into(), "gzip".into()));
+                // Vary（对照 gzip_vary 指令——与 gzip_filter 同语义）
+                if gz.vary {
+                    resp.headers.push(("Vary".into(), "Accept-Encoding".into()));
+                }
+                if let Some(ff) = resp.file.as_mut() {
+                    ff.gzip_level = Some(gz.comp_level);
                 }
             }
         }
@@ -5262,10 +5357,31 @@ impl HttpServer {
             self.apply_response(conn, &r, body_only, ll);
             return;
         }
+        // 流式 gzip 编码器构建（失败 → 404——头部已声明
+        // Content-Encoding，回退原文会破坏协议）
+        let gz_stream = match f.gzip_level {
+            Some(lvl) => match GzStream::new(lvl) {
+                Ok(g) => Some(g),
+                Err(e) => {
+                    ngx_core::ngx_warn!("gzip encoder init failed: {}", e);
+                    unsafe {
+                        libc::close(fd);
+                    }
+                    let mut r = crate::response::error_page(req.line.version, 404, resp.keep_alive);
+                    let ll = self.run_log_phase(&conn, req, &r);
+                    r.keep_alive = resp.keep_alive;
+                    self.apply_response(conn, &r, body_only, ll);
+                    return;
+                }
+            },
+            None => None,
+        };
         conn.file_sess = Some(FileSess {
             fd,
             offset: f.offset,
             remaining: f.len,
+            gzip: gz_stream,
+            gz_done: false,
         });
         // 头部（0.9 body_only → 无头部）；body 空 → serialize 即头部
         let now = SystemTime::now()
@@ -8282,9 +8398,10 @@ mod tests {
         let mut out = Vec::new();
         std::io::Read::read_to_end(&mut dec, &mut out).unwrap();
         assert_eq!(out, original);
-        // Content-Length = 压缩后长度
-        let cl = resp.body.len().to_string();
-        assert_eq!(resp.header("Content-Length"), Some(cl.as_str()));
+        // 对照 gzip 链：CL 清除 → Transfer-Encoding: chunked
+        //（流式压缩长度不可预知）
+        assert_eq!(resp.header("Transfer-Encoding"), Some("chunked"));
+        assert_eq!(resp.header("Content-Length"), None);
 
         // 无 Accept-Encoding → 不压缩
         let mut s2 = connect(addr);
@@ -8309,6 +8426,100 @@ mod tests {
         assert!(headers
             .iter()
             .any(|(n, v)| n.eq_ignore_ascii_case("content-length") && v == "200"));
+
+        handle.stop();
+        jh.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// 多块流式压缩（对照 gzip filter 分块链）：文件 > READ_BUF_CAP
+    /// → 读循环多块喂编码器（跨块 zlib 状态 + chunked 框架拼接）；
+    /// 206 Range 请求不压缩（对照 vendor status 集 {200,403,404}）。
+    #[test]
+    fn gzip_multi_chunk_and_206_skip() {
+        let root = test_root("gzip-multi");
+        // 100KB 重复内容（> 8KB 读缓冲 → 多块）
+        let original: Vec<u8> = b"abcdefgh".iter().copied().cycle().take(102400).collect();
+        fs::write(root.join("big.html"), &original).unwrap();
+
+        let config = Arc::new(HttpConfig {
+            sub_filter: Default::default(),
+            if_modified_since: Default::default(),
+            servers: vec![ServerConfig {
+                sub_filter: Default::default(),
+                if_modified_since: None,
+                listen: "127.0.0.1:0".parse().unwrap(),
+                server_name: vec![],
+                default_server: false,
+                root: root.to_path_buf(),
+                index: vec!["index.html".into()],
+                locations: vec![],
+                etag: false,
+                autoindex: false,
+                error_pages: None,
+                client_max_body_size: None,
+                gzip: crate::config::GzipOverride {
+                    enabled: Some(true),
+                    ..Default::default()
+                },
+                proxy_pass: None,
+                proxy_timeout: Default::default(),
+                ssl: false,
+                reuseport: false,
+                ssl_certificate: None,
+                ssl_certificate_key: None,
+                keepalive_timeout: None,
+                resolver: None,
+                resolver_timeout: None,
+                max_ranges: None,
+                next_upstream: None,
+                next_upstream_tries: None,
+                next_upstream_timeout: None,
+            }],
+            access_log: None,
+            log_formats: Vec::new(),
+            error_pages: vec![],
+            client_max_body_size: crate::config::DEFAULT_CLIENT_MAX_BODY_SIZE,
+            gzip: crate::gzip::GzipConfig::default(),
+            upstreams: vec![],
+            module_kv: Vec::new(),
+            keepalive_timeout: None,
+            resolver: None,
+            resolver_timeout: None,
+            max_ranges: crate::config::DEFAULT_MAX_RANGES,
+            next_upstream: crate::config::DEFAULT_NEXT_UPSTREAM,
+            next_upstream_tries: 0,
+            next_upstream_timeout: std::time::Duration::ZERO,
+        });
+        let (jh, handle, addr) = spawn_config(config);
+
+        // 全量 GET + AE → chunked 流式压缩
+        let mut s = connect(addr);
+        s.write_all(b"GET /big.html HTTP/1.1\r\nHost: t\r\nAccept-Encoding: gzip\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut r = BufReader::new(s);
+        let resp = read_message(&mut r);
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.header("Content-Encoding"), Some("gzip"));
+        assert!(
+            resp.body.len() < 1024,
+            "重复内容应压缩到极小: {}",
+            resp.body.len()
+        );
+        let mut dec = flate2::read::GzDecoder::new(&resp.body[..]);
+        let mut out = Vec::new();
+        std::io::Read::read_to_end(&mut dec, &mut out).unwrap();
+        assert_eq!(out, original);
+
+        // Range 请求 → 206 不压缩（对照 vendor status 集）
+        let mut s2 = connect(addr);
+        s2.write_all(b"GET /big.html HTTP/1.1\r\nHost: t\r\nAccept-Encoding: gzip\r\nRange: bytes=0-99\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut r2 = BufReader::new(s2);
+        let resp2 = read_message(&mut r2);
+        assert_eq!(resp2.status, 206);
+        assert_eq!(resp2.header("Content-Encoding"), None);
+        assert_eq!(resp2.body.len(), 100);
 
         handle.stop();
         jh.join().unwrap();

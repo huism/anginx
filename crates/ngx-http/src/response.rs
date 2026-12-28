@@ -98,6 +98,9 @@ pub struct StreamedFile {
     pub offset: u64,
     /// Number of bytes to send.
     pub len: u64,
+    /// Streaming gzip level (对照 gzip filter 链：Some → 分块流式
+    /// 压缩 + chunked 框架；None = 原文直发)
+    pub gzip_level: Option<u32>,
 }
 
 /// An HTTP response.

@@ -641,7 +641,10 @@ impl HttpModule for GzipModule {
 
 /// gzip 响应过滤器（对照 ngx_http_gzip_module 的 handler 决策链）。
 fn gzip_filter(ctx: &FilterCtx<'_>, resp: &mut HttpResponse) {
-    if resp.status != 200 || ctx.req.line.method != Method::Get {
+    // 状态集对照 ngx_http_gzip_filter_header_filter（200/403/404；
+    // 206 Range 不在集合 → 不压缩）；GET only（对照 r->header_only
+    // 跳过——HEAD 不发压缩体）
+    if !matches!(resp.status, 200 | 403 | 404) || ctx.req.line.method != Method::Get {
         return;
     }
     // 流式文件响应：gzip 需全量 body——回退在 http 层 postprocess
@@ -1573,6 +1576,7 @@ mod tests {
                     path: PathBuf::from("/nonexistent"),
                     offset: 0,
                     len: 200,
+                    gzip_level: None,
                 });
             }
             rp.body = original.clone();
@@ -1693,6 +1697,7 @@ mod tests {
             path: PathBuf::from("/nonexistent-sub-filter-target"),
             offset: 0,
             len: 10,
+            gzip_level: None,
         });
         sub_filter_filter(
             &FilterCtx {

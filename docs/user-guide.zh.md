@@ -106,7 +106,7 @@ server 级（对照 nginx 合并语义；gzip/client_max_body_size/error_page
 | `error_page` | `codes... target;`（target 见下） | 全局错误页（三级继承） |
 | `client_max_body_size` | `size`，缺省 **1m** | k/m 后缀；超限 413 |
 | `gzip` | `on\|off`，缺省 **off** | 响应压缩开关 |
-| `gzip_types` | `type...`，缺省 **text/html** | 压缩 MIME 列表 |
+| `gzip_types` | `type...`，缺省 **text/html** | 压缩 MIME 列表（`*` 特殊参数匹配任意类型——对照 ngx_http_types_slot 哨兵；否则大小写不敏感精确匹配，无 `text/*` 通配；每级列表重预置 text/html、duplicate 跳过——对照 types_slot/merge_types） |
 | `gzip_min_length` | `size`，缺省 **20** | 小于此长度不压缩 |
 | `gzip_comp_level` | `1..9`，缺省 **1** | flate2 压缩级别 |
 | `gzip_vary` | `on\|off`，缺省 **off** | 压缩响应附加 `Vary: Accept-Encoding`（对照 ngx_http_header_filter 的 gzip_vary；未压缩响应不附加） |
@@ -237,7 +237,7 @@ PING 回显、WINDOW_UPDATE 消费回补、RST/GOAWAY 错误路径；
 
 | 项 | 状态 | 说明 |
 |---|---|---|
-| 流式架构 | 大部分实现 | 静态文件 io_uring 异步读 + proxy 流式回传（CL 透传 / chunked 增量解码重编码 / UntilClose EOF 定界→客户端 chunked）已实现；偏差：gzip 适用时静态回退同步读；无体状态（204/304/1xx）与 0.9 缓冲转发；h2 物化全量——见 `docs/benchmarks/m9-report.md` |
+| 流式架构 | 大部分实现 | 静态文件 io_uring 异步读 + proxy 流式回传（CL 透传 / chunked 增量解码重编码 / UntilClose EOF 定界→客户端 chunked）已实现；gzip 适用静态文件流式增量压缩（常量内存；Content-Length 清除 → `Transfer-Encoding: chunked` + `Content-Encoding: gzip`——对照 gzip filter 链；206 Range 响应不压缩——对照 vendor 状态集 {200,403,404}）；偏差：无体状态（204/304/1xx）与 0.9 缓冲转发；h2 物化全量——见 `docs/benchmarks/m9-report.md` |
 | h2 × proxy | h2c 已实现（scoped） | 独立 slab 流任务承载上游状态机（单活跃流 + 排队串行；单写者纪律：SETTINGS 先行通道 + busy 期帧延迟代刷）。偏差：仅 h2c（TLS-h2 proxy → 501）；每流独立上游连接（无池复用）；同步 resolve；RST_STREAM 中止活跃流 |
 | SNI 多证书 | 已实现 | 精确 > 通配（最长后缀/前缀优先——对照 ngx_hash_find_wc_head/wc_tail 链）> 正则 server_name > default 回退（对照 ngx_http_ssl_module）；**SNI server 偏好已实现**：SNI 命中的 server 成为该连接默认虚拟主机（Host 未命中请求回退此 server；未命中 → listener 默认） |
 | close_notify 送达 | best-effort | 连接销毁前发 alert；非阻塞 fd EAGAIN/短写容忍（对照 nginx 亦不保证送达） |

@@ -216,7 +216,21 @@ impl GzipOverride {
             base.enabled = v;
         }
         if let Some(v) = &self.types {
-            base.types = v.clone();
+            // 对照 ngx_http_types_slot：缺省 text/html 预置 + duplicate
+            // 跳过（大小写不敏感）——本级覆盖 = 种子 ∪ 列表（父级
+            // 列表丢弃，对照 ngx_http_merge_types 子级 keys 优先）；
+            // `*` 哨兵独占（对照 types == (void *)-1）
+            if v.iter().any(|t| t == "*") {
+                base.types = vec!["*".into()];
+            } else {
+                let mut merged: Vec<String> = Vec::with_capacity(v.len() + 1);
+                for t in std::iter::once("text/html").chain(v.iter().map(String::as_str)) {
+                    if !merged.iter().any(|m| m.eq_ignore_ascii_case(t)) {
+                        merged.push(t.to_string());
+                    }
+                }
+                base.types = merged;
+            }
         }
         if let Some(v) = self.min_length {
             base.min_length = v;
@@ -1443,7 +1457,15 @@ pub(crate) fn apply_gzip_directive(
             if d.args.is_empty() {
                 return Err(ConfigError::LocationNoBlockArg("gzip_types".into()));
             }
-            over.types = Some(d.args.clone());
+            // duplicate MIME 跳过（对照 types_slot 的 WARN + goto
+            // next——大小写不敏感去重，保序）
+            let mut seen: Vec<String> = Vec::with_capacity(d.args.len());
+            for t in &d.args {
+                if !seen.iter().any(|s| s.eq_ignore_ascii_case(t)) {
+                    seen.push(t.clone());
+                }
+            }
+            over.types = Some(seen);
         }
         "gzip_min_length" => {
             let s = first_arg(d, "gzip_min_length")?;
@@ -3127,7 +3149,8 @@ mod tests {
         );
         let cfg = parse_http(&block).unwrap();
         assert!(cfg.gzip.enabled);
-        assert_eq!(cfg.gzip.types, vec!["text/plain", "text/css"]);
+        // 对照 types_slot 缺省 text/html 预置（种子 ∪ 列表）
+        assert_eq!(cfg.gzip.types, vec!["text/html", "text/plain", "text/css"]);
         assert_eq!(cfg.gzip.min_length, 100);
         assert_eq!(cfg.gzip.comp_level, 5);
         assert!(cfg.gzip.vary);
@@ -3155,6 +3178,17 @@ mod tests {
         let g2 = cfg.effective_gzip(s, Some(loc));
         assert_eq!(g2.types, vec!["text/html"], "location 级覆盖");
         assert_eq!(g2.min_length, 50, "min_length 继承 server");
+
+        // `*` 哨兵（对照 types_slot (void *)-1）：任意类型匹配；
+        // duplicate 项跳过（对照 WARN + goto next）
+        let block = http_block("server { listen 80; gzip_types text/plain text/PLAIN text/css; }");
+        let cfg = parse_http(&block).unwrap();
+        let g = cfg.effective_gzip(&cfg.servers[0], None);
+        assert_eq!(g.types, vec!["text/html", "text/plain", "text/css"]);
+        let block = http_block("server { listen 80; gzip_types *; }");
+        let cfg = parse_http(&block).unwrap();
+        let g = cfg.effective_gzip(&cfg.servers[0], None);
+        assert_eq!(g.types, vec!["*"]);
 
         // 非法 comp_level（>9）
         assert!(parse_http(&http_block("gzip_comp_level 10; server { listen 80; }")).is_err());

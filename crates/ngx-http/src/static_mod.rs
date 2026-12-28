@@ -429,6 +429,7 @@ pub fn serve_path(
                         path: file_path.clone(),
                         offset: start as u64,
                         len,
+                        gzip_level: None,
                     });
                     return resp;
                 }
@@ -470,6 +471,7 @@ pub fn serve_path(
                             path: file_path.clone(),
                             offset: 0,
                             len: size,
+                            gzip_level: None,
                         });
                         return resp;
                     };
@@ -537,6 +539,7 @@ pub fn serve_path(
         path: file_path.clone(),
         offset: 0,
         len: size,
+        gzip_level: None,
     });
     resp
 }

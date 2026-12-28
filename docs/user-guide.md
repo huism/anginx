@@ -111,7 +111,7 @@ support three-level merging).
 | `error_page` | `codes... target;` (targets below) | global error pages (three-level inheritance) |
 | `client_max_body_size` | `size`, default **1m** | k/m suffixes; over limit → 413 |
 | `gzip` | `on\|off`, default **off** | response compression switch |
-| `gzip_types` | `type...`, default **text/html** | compressible MIME list |
+| `gzip_types` | `type...`, default **text/html** | compressible MIME list (`*` special parameter matches any type, mirroring ngx_http_types_slot; otherwise case-insensitive exact match — no `text/*` wildcards; per-level lists re-seed text/html and duplicates are skipped, mirroring types_slot/merge_types) |
 | `gzip_min_length` | `size`, default **20** | responses below this length are not compressed |
 | `gzip_comp_level` | `1..9`, default **1** | flate2 compression level |
 | `gzip_vary` | `on\|off`, default **off** | append `Vary: Accept-Encoding` to compressed responses (mirrors ngx_http_header_filter's gzip_vary; uncompressed responses get no Vary) |
@@ -259,7 +259,7 @@ implemented** (scoped — §8 deviation row).
 
 | Item | Status | Description |
 |---|---|---|
-| Streaming architecture | mostly implemented | static-file io_uring async reads + proxy streaming pass-through (CL pass-through / chunked incremental decode+re-encode / UntilClose EOF → client chunked) implemented; deviations: gzip-eligible static falls back to synchronous reads; bodyless statuses (204/304/1xx) and 0.9 forward buffered; h2 materializes fully — see `docs/benchmarks/m9-report.md` |
+| Streaming architecture | mostly implemented | static-file io_uring async reads + proxy streaming pass-through (CL pass-through / chunked incremental decode+re-encode / UntilClose EOF → client chunked) implemented; gzip-eligible static files stream-compress incrementally (constant memory; Content-Length dropped → `Transfer-Encoding: chunked` + `Content-Encoding: gzip`, mirroring the gzip filter chain; 206 Range responses are never compressed, mirroring the vendor status set {200,403,404}); deviations: bodyless statuses (204/304/1xx) and 0.9 forward buffered; h2 materializes fully — see `docs/benchmarks/m9-report.md` |
 | h2 × proxy | h2c implemented (scoped) | dedicated slab stream task carries the upstream state machine (single active stream + queued serialization; single-writer discipline: SETTINGS lead channel + deferred frame flush while busy). Deviations: h2c only (TLS-h2 proxy → 501); per-stream dedicated upstream connection (no pool reuse); synchronous resolve; RST_STREAM aborts the active stream |
 | SNI multi-certificates | implemented | exact > wildcard (longest-suffix/longest-prefix preference — mirrors the ngx_hash_find_wc_head/wc_tail chains) > regex server_name > default fallback (mirrors ngx_http_ssl_module); **SNI server preference implemented**: the SNI-matched server becomes the connection's default virtual host (Host-miss requests fall back to it; miss → listener default) |
 | close_notify delivery | best-effort | alert sent before connection destruction; non-blocking fd EAGAIN/short-write tolerated (nginx also does not guarantee delivery) |
