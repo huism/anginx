@@ -350,8 +350,8 @@ impl H2Conn {
     /// 流优先级查询（含树深度/相对权重计算——对照
     /// ngx_http_v2_node_t 的 rank/rel_weight）：依赖链上行收集
     /// （环守护：链长上限 64），自顶向下按 nginx 公式计算——
-    /// rank 逐层 +1（根之子 = 1）；rel_weight = (parent.rel / 256)
-    /// * weight（虚拟根 rel = 1.0——对照 set_dependency 4815 行与
+    /// rank 逐层 +1（根之子 = 1）；rel_weight = parent.rel/256 再乘
+    /// weight（虚拟根 rel = 1.0——对照 set_dependency 4815 行与
     /// NGX_HTTP_V2_ROOT）。调度语义对照 ngx_http_v2_waiting_queue
     /// 的比较键（rank 升序，同 rank rel_weight 降序）。
     pub fn stream_priority(&self, id: u32) -> Option<StreamPriority> {
@@ -1288,7 +1288,10 @@ mod tests {
 
         let cc = c.stream_priority(5).expect("C");
         assert_eq!(cc.rank, 3);
-        assert!((cc.rel_weight - 16.0 / 256.0).abs() < 1e-9, "rel_C = (1.0/256)*16");
+        assert!(
+            (cc.rel_weight - 16.0 / 256.0).abs() < 1e-9,
+            "rel_C = (1.0/256)*16"
+        );
 
         // 环守护：7 ↔ 9 互相依赖 → 链在环处截断（不死循环）
         let mut data2 = Vec::new();

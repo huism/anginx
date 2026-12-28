@@ -749,11 +749,71 @@ struct DnsJob {
     port: u16,
 }
 
-/// DNS 解析结果（首地址语义保持 M5.1——对照 ngx_resolver 多地址
-/// 轮询留后续）。
+/// DNS 解析结果（**全地址列表**——对照 ngx_resolver 多地址语义：
+/// 缓存 + 轮询 + 地址级失败切换由 [`DnsCache`] 承载）。
 struct DnsResult {
     id: u64,
-    result: io::Result<SocketAddr>,
+    result: io::Result<Vec<SocketAddr>>,
+}
+
+/// DNS 结果缓存（对照 ngx_resolver 的 TTL 缓存 + 多地址轮询——
+/// scoped 实现）：
+/// → TTL：条目限时（缺省 [`DNS_CACHE_TTL`]——对照 resolver
+///   `valid=` 参数语义；resolver 指令未实现，定时常量）
+/// → 轮询：同主机多地址按请求次序轮转（对照 ngx_resolver
+///   多地址 / upstream RR 的地址级对等）
+/// → 失败切换：地址级 peer_tries 扩展（对照
+///   ngx_http_upstream_round_robin 519 行 `peers->tries =
+///   ur->naddrs`——多地址 = 多对等预算；connect 失败 → 重试机制
+///   轮至下一地址）
+struct DnsCache {
+    entries: HashMap<String, (Vec<SocketAddr>, std::time::Instant)>,
+    /// 轮询游标（host → 下次选取下标）
+    rr: HashMap<String, usize>,
+    ttl: std::time::Duration,
+}
+
+/// DNS 缓存 TTL（对照 resolver `valid=30s` 语义的固定值——
+/// resolver 指令未实现）。
+const DNS_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+
+impl DnsCache {
+    fn new() -> Self {
+        DnsCache {
+            entries: HashMap::new(),
+            rr: HashMap::new(),
+            ttl: DNS_CACHE_TTL,
+        }
+    }
+
+    /// 缓存选取（对照 ngx_resolver 命中路径）：新鲜条目 → 轮询取
+    /// 下一地址 + 地址数（peer_tries 预算）；过期/缺失 → None
+    /// （调用方发解析作业）。
+    fn pick(&mut self, host: &str) -> Option<(SocketAddr, usize)> {
+        let (addrs, expires) = self.entries.get(host)?;
+        if expires.elapsed() >= self.ttl {
+            self.entries.remove(host);
+            self.rr.remove(host);
+            return None;
+        }
+        let n = addrs.len();
+        let idx = {
+            let c = self.rr.entry(host.to_string()).or_insert(0);
+            let v = *c % n;
+            *c += 1;
+            v
+        };
+        Some((addrs[idx], n))
+    }
+
+    /// 解析结果入缓存（对照 ngx_resolver 的 add_server/缓存写入）。
+    fn insert(&mut self, host: &str, addrs: Vec<SocketAddr>) {
+        if addrs.is_empty() {
+            return;
+        }
+        self.entries
+            .insert(host.to_string(), (addrs, std::time::Instant::now()));
+    }
 }
 
 /// 等待解析的连接上下文（req_buf 等已构建产物随连接挂起）。
@@ -919,6 +979,8 @@ pub struct HttpServer {
     /// 唤醒，延迟 ≤ 心跳周期 100ms）
     dns_tx: mpsc::Sender<DnsJob>,
     dns_rx: mpsc::Receiver<DnsResult>,
+    /// DNS 结果缓存（TTL + 多地址轮询——对照 ngx_resolver）
+    dns_cache: DnsCache,
     dns_seq: u64,
     /// 挂起等待解析的连接（对照 ngx_resolver 的 waiting 队列；
     /// 不入 slab——无 fd 无 SQE）
@@ -1032,14 +1094,11 @@ impl HttpServer {
             .name("dns-resolver".to_string())
             .spawn(move || {
                 for job in dns_rx {
-                    let result =
-                        (job.host.as_str(), job.port)
-                            .to_socket_addrs()
-                            .and_then(|mut addrs| {
-                                addrs.next().ok_or_else(|| {
-                                    io::Error::new(io::ErrorKind::NotFound, "no address")
-                                })
-                            });
+                    // 全地址收集（对照 ngx_resolver 多地址语义——
+                    // 首地址截断由 DnsCache 轮询取代）
+                    let result = (job.host.as_str(), job.port)
+                        .to_socket_addrs()
+                        .map(|addrs| addrs.collect());
                     if res_tx.send(DnsResult { id: job.id, result }).is_err() {
                         break; // server 已 drop
                     }
@@ -1151,6 +1210,7 @@ impl HttpServer {
             max_connections: 0,
             dns_tx,
             dns_rx: dns_rx_srv,
+            dns_cache: DnsCache::new(),
             dns_seq: 0,
             dns_waiters: HashMap::new(),
             accept_cookies,
@@ -3694,15 +3754,16 @@ impl HttpServer {
     }
 
     /// 目标解析分派（首发与死连接重试共用）：IP 字面量直连；主机名
-    /// → 异步解析挂起（对照 ngx_resolver：解析不阻塞事件循环——
-    /// M5.1 阻塞偏差修复；首地址语义保持）。
+    /// → DNS 缓存查询（对照 ngx_resolver 命中路径：TTL 内轮询取
+    /// 地址直连）→ 未命中异步解析挂起（对照 ngx_resolver：解析不
+    /// 阻塞事件循环——M5.1 阻塞偏差修复）。
     fn proxy_begin(
         &mut self,
         conn: HttpConn,
         req_buf: Vec<u8>,
         pool_key: Option<(String, u16, usize)>,
         timeouts: ProxyTimeouts,
-        meta: PeerMeta,
+        mut meta: PeerMeta,
     ) {
         let (target_host, target_port) = (meta.target.0.clone(), meta.target.1);
         match target_host.parse::<std::net::IpAddr>() {
@@ -3714,6 +3775,15 @@ impl HttpServer {
                 self.proxy_connect(conn, req_buf, pool_key, timeouts, sa, meta, false);
             }
             Err(_) => {
+                // DNS 缓存命中（对照 ngx_resolver 缓存路径）：轮询取
+                // 地址直连；地址数扩展 peer_tries 预算（对照
+                // round_robin 519 行 naddrs——多地址 = 多对等，
+                // connect 失败 → 重试轮至下一地址）
+                if let Some((sa, naddrs)) = self.dns_cache.pick(&target_host) {
+                    meta.peer_tries = meta.peer_tries.max(naddrs);
+                    self.proxy_connect(conn, req_buf, pool_key, timeouts, sa, meta, false);
+                    return;
+                }
                 let id = self.dns_seq;
                 self.dns_seq = self.dns_seq.wrapping_add(1);
                 if self
@@ -3760,14 +3830,27 @@ impl HttpServer {
                 None => continue, // 连接已不存在（防御：QUIT 清空等）
             };
             match res.result {
-                Ok(target) => {
+                Ok(addrs) => {
                     let DnsWait {
                         req_buf,
                         pool_key,
                         timeouts,
-                        meta,
+                        mut meta,
                     } = wait;
-                    self.proxy_connect(conn, req_buf, pool_key, timeouts, target, meta, false);
+                    // 入缓存（对照 ngx_resolver 缓存写入）+ 轮询选取
+                    // （地址数扩展 peer_tries——多地址 = 多对等预算）
+                    let host = meta.target.0.clone();
+                    self.dns_cache.insert(&host, addrs.clone());
+                    match self.dns_cache.pick(&host) {
+                        Some((sa, naddrs)) => {
+                            meta.peer_tries = meta.peer_tries.max(naddrs);
+                            self.proxy_connect(conn, req_buf, pool_key, timeouts, sa, meta, false);
+                        }
+                        None => {
+                            ngx_core::ngx_warn!("proxy resolve: no address");
+                            self.proxy_upstream_failed(conn, 502);
+                        }
+                    }
                 }
                 Err(e) => {
                     ngx_core::ngx_warn!("proxy resolve failed: {}", e);
@@ -7705,6 +7788,74 @@ mod tests {
         assert_eq!(resp.status, 200);
         assert_eq!(resp.body.len(), big.len());
         assert_eq!(resp.body, big, "流式分块内容应完整有序");
+        handle.stop();
+        jh.join().unwrap();
+    }
+
+    /// DnsCache 轮询 + TTL（对照 ngx_resolver 缓存语义）。
+    #[test]
+    fn dns_cache_rotation_and_ttl() {
+        let mut c = DnsCache::new();
+        let a1: SocketAddr = "127.0.0.1:80".parse().unwrap();
+        let a2: SocketAddr = "127.0.0.2:80".parse().unwrap();
+        // 缺失 → None
+        assert!(c.pick("nope").is_none());
+        // 多地址轮询
+        c.insert("h.example", vec![a1, a2]);
+        let (s1, n1) = c.pick("h.example").expect("命中");
+        let (s2, _n2) = c.pick("h.example").expect("命中");
+        let (s3, _n3) = c.pick("h.example").expect("命中");
+        assert_eq!(n1, 2, "地址数 = peer_tries 预算");
+        assert_ne!(s1, s2, "轮询应交替");
+        assert_eq!(s3, s1, "第三拍回到首地址（模轮转）");
+        // 单地址 → 恒同
+        let mut c2 = DnsCache::new();
+        c2.insert("one", vec![a1]);
+        assert_eq!(c2.pick("one").unwrap().0, a1);
+        assert_eq!(c2.pick("one").unwrap().0, a1);
+        // TTL 过期 → 清除（None）
+        let mut expired = DnsCache::new();
+        expired.ttl = std::time::Duration::ZERO;
+        expired.insert("x", vec![a1]);
+        assert!(expired.pick("x").is_none(), "TTL 0 → 立即过期");
+        // 空列表不入缓存
+        let mut c3 = DnsCache::new();
+        c3.insert("empty", vec![]);
+        assert!(c3.pick("empty").is_none());
+    }
+
+    /// 主机名代理（DNS 缓存 + 多地址轮询 + 地址级失败切换）：
+    /// proxy_pass http://localhost——解析结果含 ::1（未监听）时
+    /// connect 失败 → 重试轮询切至 127.0.0.1（对照 round_robin
+    /// naddrs 对等预算）；第二请求走缓存命中直连路径。
+    #[test]
+    fn proxy_hostname_dns_cache_failover() {
+        // 双连接后端（spawn_backend 为一次性 accept——字面 host 无
+        // upstream 池，每请求新开上游连接；线程退出即关 listener）
+        let backend_addr = spawn_backend_n(
+            |_| b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec(),
+            2,
+        );
+        let cfg = proxy_config(
+            None,
+            vec![(
+                "/".to_string(),
+                Some(pp("localhost", backend_addr.port(), None)),
+            )],
+        );
+        let (jh, handle, addr) = spawn_config(cfg);
+        let mut s = connect(addr);
+        let mut r = BufReader::new(s.try_clone().unwrap());
+        // 请求 1（首解析：异步作业 → 缓存 → 轮询/失败切换）
+        s.write_all(b"GET /a HTTP/1.1\r\nHost: t\r\n\r\n").unwrap();
+        let resp1 = read_message(&mut r);
+        assert_eq!(resp1.status, 200, "localhost 解析应可达（含 ::1 失败切换）");
+        assert_eq!(resp1.body, b"ok");
+        // 请求 2（缓存命中直连路径）
+        s.write_all(b"GET /b HTTP/1.1\r\nHost: t\r\n\r\n").unwrap();
+        let resp2 = read_message(&mut r);
+        assert_eq!(resp2.status, 200);
+        assert_eq!(resp2.body, b"ok");
         handle.stop();
         jh.join().unwrap();
     }
