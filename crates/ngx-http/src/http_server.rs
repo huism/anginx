@@ -5093,6 +5093,7 @@ impl HttpServer {
                 keep_alive: resp.keep_alive,
                 etag_enabled: false,
                 autoindex: server.effective_autoindex(Some(l)),
+                ims_mode: crate::config::ImsMode::Exact,
                 args: None,
                 range: None,
                 if_modified_since: None,
@@ -5136,6 +5137,7 @@ impl HttpServer {
                 // 简化：错误页不带条件请求/Range 语义
                 etag_enabled: false,
                 autoindex: server.effective_autoindex(tloc),
+                ims_mode: crate::config::ImsMode::Exact,
                 args: None,
                 range: None,
                 if_modified_since: None,
@@ -5398,8 +5400,10 @@ mod tests {
     ) -> Arc<HttpConfig> {
         Arc::new(HttpConfig {
             sub_filter: Default::default(),
+            if_modified_since: Default::default(),
             servers: vec![ServerConfig {
                 sub_filter: Default::default(),
+                if_modified_since: None,
                 listen: "127.0.0.1:0".parse().unwrap(),
                 server_name: vec![],
                 root: root.to_path_buf(),
@@ -5689,8 +5693,10 @@ mod tests {
         let root = test_root("ka_timeout");
         let config = Arc::new(HttpConfig {
             sub_filter: Default::default(),
+            if_modified_since: Default::default(),
             servers: vec![ServerConfig {
                 sub_filter: Default::default(),
+                if_modified_since: None,
                 listen: "127.0.0.1:0".parse().unwrap(),
                 server_name: vec![],
                 root: root.to_path_buf(),
@@ -6207,8 +6213,10 @@ mod tests {
     ) -> Arc<HttpConfig> {
         Arc::new(HttpConfig {
             sub_filter: Default::default(),
+            if_modified_since: Default::default(),
             servers: vec![ServerConfig {
                 sub_filter: Default::default(),
+                if_modified_since: None,
                 listen: "127.0.0.1:0".parse().unwrap(),
                 server_name: vec![],
                 root: root.to_path_buf(),
@@ -6386,8 +6394,10 @@ mod tests {
     fn body_config(root: &Path, max_body: Option<u64>) -> Arc<HttpConfig> {
         Arc::new(HttpConfig {
             sub_filter: Default::default(),
+            if_modified_since: Default::default(),
             servers: vec![ServerConfig {
                 sub_filter: Default::default(),
+                if_modified_since: None,
                 listen: "127.0.0.1:0".parse().unwrap(),
                 server_name: vec![],
                 root: root.to_path_buf(),
@@ -6511,8 +6521,10 @@ mod tests {
 
         let config = Arc::new(HttpConfig {
             sub_filter: Default::default(),
+            if_modified_since: Default::default(),
             servers: vec![ServerConfig {
                 sub_filter: Default::default(),
+                if_modified_since: None,
                 listen: "127.0.0.1:0".parse().unwrap(),
                 server_name: vec![],
                 root: root.to_path_buf(),
@@ -6520,6 +6532,7 @@ mod tests {
                 locations: vec![LocationConfig {
                     concat: Default::default(),
                     sub_filter: Default::default(),
+                    if_modified_since: None,
                     kind: LocationKind::Prefix,
                     regex: None,
                     prefix: "/images/".into(),
@@ -6602,8 +6615,10 @@ mod tests {
 
         let config = Arc::new(HttpConfig {
             sub_filter: Default::default(),
+            if_modified_since: Default::default(),
             servers: vec![ServerConfig {
                 sub_filter: Default::default(),
+                if_modified_since: None,
                 listen: "127.0.0.1:0".parse().unwrap(),
                 server_name: vec![],
                 root: root.to_path_buf(),
@@ -6611,6 +6626,7 @@ mod tests {
                 locations: vec![LocationConfig {
                     concat: Default::default(),
                     sub_filter: Default::default(),
+                    if_modified_since: None,
                     kind: LocationKind::Regex,
                     regex: Some(crate::config::compile_regex(r"^/img/(.+)$", false).unwrap()),
                     prefix: r"^/img/(.+)$".into(),
@@ -6695,6 +6711,7 @@ mod tests {
                 sub_filter: Default::default(),
                 kind,
                 regex: rx,
+                if_modified_since: None,
                 prefix: prefix.into(),
                 root: rt,
                 index: None,
@@ -6712,8 +6729,10 @@ mod tests {
         };
         let config = Arc::new(HttpConfig {
             sub_filter: Default::default(),
+            if_modified_since: Default::default(),
             servers: vec![ServerConfig {
                 sub_filter: Default::default(),
+                if_modified_since: None,
                 listen: "127.0.0.1:0".parse().unwrap(),
                 server_name: vec![],
                 root: root.to_path_buf(),
@@ -6799,8 +6818,10 @@ mod tests {
 
         let config = Arc::new(HttpConfig {
             sub_filter: Default::default(),
+            if_modified_since: Default::default(),
             servers: vec![ServerConfig {
                 sub_filter: Default::default(),
+                if_modified_since: None,
                 listen: "127.0.0.1:0".parse().unwrap(),
                 server_name: vec![],
                 root: root.to_path_buf(),
@@ -6811,6 +6832,7 @@ mod tests {
                         sub_filter: Default::default(),
                         kind: LocationKind::Regex,
                         regex: Some(crate::config::compile_regex(r"\.txt$", false).unwrap()),
+                        if_modified_since: None,
                         prefix: r"\.txt$".into(),
                         root: Some(rt.clone()),
                         index: None,
@@ -6830,6 +6852,7 @@ mod tests {
                         sub_filter: Default::default(),
                         kind: LocationKind::PreferPrefix,
                         regex: None,
+                        if_modified_since: None,
                         prefix: "/priv/".into(),
                         root: Some(pt.clone()),
                         index: None,
@@ -6991,8 +7014,10 @@ mod tests {
     fn try_files_config(root: &Path, tf: Vec<String>) -> Arc<HttpConfig> {
         Arc::new(HttpConfig {
             sub_filter: Default::default(),
+            if_modified_since: Default::default(),
             servers: vec![ServerConfig {
                 sub_filter: Default::default(),
+                if_modified_since: None,
                 listen: "127.0.0.1:0".parse().unwrap(),
                 server_name: vec![],
                 root: root.to_path_buf(),
@@ -7000,6 +7025,7 @@ mod tests {
                 locations: vec![LocationConfig {
                     concat: Default::default(),
                     sub_filter: Default::default(),
+                    if_modified_since: None,
                     kind: LocationKind::Prefix,
                     regex: None,
                     prefix: "/".into(),
@@ -7162,6 +7188,7 @@ mod tests {
             sub_filter: Default::default(),
             kind,
             regex: None,
+            if_modified_since: None,
             prefix: prefix.into(),
             root: root.map(|p| p.to_path_buf()),
             index: None,
@@ -7178,8 +7205,10 @@ mod tests {
         };
         let config = Arc::new(HttpConfig {
             sub_filter: Default::default(),
+            if_modified_since: Default::default(),
             servers: vec![ServerConfig {
                 sub_filter: Default::default(),
+                if_modified_since: None,
                 listen: "127.0.0.1:0".parse().unwrap(),
                 server_name: vec![],
                 root: root.to_path_buf(),
@@ -7256,8 +7285,10 @@ mod tests {
 
         let config = Arc::new(HttpConfig {
             sub_filter: Default::default(),
+            if_modified_since: Default::default(),
             servers: vec![ServerConfig {
                 sub_filter: Default::default(),
+                if_modified_since: None,
                 listen: "127.0.0.1:0".parse().unwrap(),
                 server_name: vec![],
                 root: root.to_path_buf(),
@@ -7347,8 +7378,10 @@ mod tests {
 
         let config = Arc::new(HttpConfig {
             sub_filter: Default::default(),
+            if_modified_since: Default::default(),
             servers: vec![ServerConfig {
                 sub_filter: Default::default(),
+                if_modified_since: None,
                 listen: "127.0.0.1:0".parse().unwrap(),
                 server_name: vec![],
                 root: root.to_path_buf(),
@@ -7416,6 +7449,7 @@ mod tests {
         fn sf_server(root: &Path, sub_filter: crate::config::SubFilterOverride) -> ServerConfig {
             ServerConfig {
                 sub_filter,
+                if_modified_since: None,
                 listen: "127.0.0.1:0".parse().unwrap(),
                 server_name: vec![],
                 root: root.to_path_buf(),
@@ -7440,6 +7474,8 @@ mod tests {
         let serve = |ov: crate::config::SubFilterOverride| {
             let config = Arc::new(HttpConfig {
                 sub_filter: Default::default(),
+
+                if_modified_since: Default::default(),
                 servers: vec![sf_server(&root, ov)],
                 access_log: None,
                 error_pages: vec![],
@@ -7540,8 +7576,10 @@ mod tests {
         fn concat_config(root: &Path, concat: crate::config::ConcatOverride) -> Arc<HttpConfig> {
             Arc::new(HttpConfig {
                 sub_filter: Default::default(),
+                if_modified_since: Default::default(),
                 servers: vec![ServerConfig {
                     sub_filter: Default::default(),
+                    if_modified_since: None,
                     listen: "127.0.0.1:0".parse().unwrap(),
                     server_name: vec![],
                     root: root.to_path_buf(),
@@ -7551,6 +7589,7 @@ mod tests {
                         sub_filter: Default::default(),
                         kind: LocationKind::Prefix,
                         regex: None,
+                        if_modified_since: None,
                         prefix: "/c".into(),
                         root: None,
                         index: None,
@@ -7830,8 +7869,10 @@ mod tests {
     ) -> Arc<HttpConfig> {
         Arc::new(HttpConfig {
             sub_filter: Default::default(),
+            if_modified_since: Default::default(),
             servers: vec![ServerConfig {
                 sub_filter: Default::default(),
+                if_modified_since: None,
                 listen: "127.0.0.1:0".parse().unwrap(),
                 server_name: vec![],
                 root: PathBuf::from("/nonexistent-proxy-test"),
@@ -7843,6 +7884,7 @@ mod tests {
                         sub_filter: Default::default(),
                         kind: LocationKind::Prefix,
                         regex: None,
+                        if_modified_since: None,
                         prefix,
                         root: None,
                         index: None,
@@ -8442,6 +8484,8 @@ mod tests {
         fs::write(root_d.join("who.txt"), b"DEFAULT").unwrap();
         let srv = |names: &[&str], root: &Path| ServerConfig {
             sub_filter: Default::default(),
+
+            if_modified_since: None,
             listen: "127.0.0.1:0".parse().unwrap(),
             server_name: names.iter().map(|s| s.to_string()).collect(),
             root: root.to_path_buf(),
@@ -8462,6 +8506,8 @@ mod tests {
         // 默认 server = 第一个（无 server_name）
         let config = Arc::new(HttpConfig {
             sub_filter: Default::default(),
+
+            if_modified_since: Default::default(),
             servers: vec![
                 srv(&[], &root_d),
                 srv(&["exact.test"], &root_a),
@@ -8509,6 +8555,8 @@ mod tests {
         fs::write(root_b.join("who.txt"), b"B").unwrap();
         let srv = |root: &Path| ServerConfig {
             sub_filter: Default::default(),
+
+            if_modified_since: None,
             listen: "127.0.0.1:0".parse().unwrap(),
             server_name: vec![],
             root: root.to_path_buf(),
@@ -8528,6 +8576,8 @@ mod tests {
         };
         let config = Arc::new(HttpConfig {
             sub_filter: Default::default(),
+
+            if_modified_since: Default::default(),
             servers: vec![srv(&root_a), srv(&root_b)],
             access_log: None,
             error_pages: vec![],
@@ -8632,8 +8682,10 @@ mod tests {
         // client_max_body_size 超限（按原始累积长度近似）
         let config = Arc::new(HttpConfig {
             sub_filter: Default::default(),
+            if_modified_since: Default::default(),
             servers: vec![ServerConfig {
                 sub_filter: Default::default(),
+                if_modified_since: None,
                 listen: "127.0.0.1:0".parse().unwrap(),
                 server_name: vec![],
                 root: PathBuf::from("/nonexistent"),
@@ -8683,8 +8735,10 @@ mod tests {
         });
         let config = Arc::new(HttpConfig {
             sub_filter: Default::default(),
+            if_modified_since: Default::default(),
             servers: vec![ServerConfig {
                 sub_filter: Default::default(),
+                if_modified_since: None,
                 listen: "127.0.0.1:0".parse().unwrap(),
                 server_name: vec![],
                 root: PathBuf::from("/nonexistent"),
@@ -8944,8 +8998,10 @@ mod tests {
         fs::write(&key_path, cert.key_pair.serialize_pem()).unwrap();
         let config = Arc::new(HttpConfig {
             sub_filter: Default::default(),
+            if_modified_since: Default::default(),
             servers: vec![ServerConfig {
                 sub_filter: Default::default(),
+                if_modified_since: None,
                 listen: "127.0.0.1:0".parse().unwrap(),
                 server_name: vec![],
                 root: root.clone(),
@@ -9404,6 +9460,8 @@ mod tests {
         let (cf, kf) = write_cert("f", &cert_f.cert, &cert_f.key_pair);
         let server = |names: Vec<&str>, cert: PathBuf, key: PathBuf| ServerConfig {
             sub_filter: Default::default(),
+
+            if_modified_since: None,
             listen: "127.0.0.1:0".parse().unwrap(),
             server_name: names.into_iter().map(String::from).collect(),
             root: root.clone(),
@@ -9423,6 +9481,8 @@ mod tests {
         };
         let config = Arc::new(HttpConfig {
             sub_filter: Default::default(),
+
+            if_modified_since: Default::default(),
             servers: vec![
                 server(vec!["alpha.local"], ca, ka),
                 server(vec!["*.wild.local"], cw, kw),

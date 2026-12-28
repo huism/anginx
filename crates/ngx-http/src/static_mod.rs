@@ -30,7 +30,8 @@
 //!   body materialized (synchronous interval reads) instead of an
 //!   in-file segment chain, the max_ranges directive is not
 //!   implemented (unlimited); the `If-Range` header is not handled
-//! - IMS semantics follow the nginx default `if_modified_since exact`
+//! - IMS comparison modes follow the `if_modified_since` directive
+//!   (off/exact/before; nginx 1.27.4 default exact)
 //!   (directive support left for later)
 //! - autoindex lists are simplified HTML (nginx's table/Mtime/Size
 //!   columns left for later)
@@ -69,6 +70,9 @@ pub struct StaticRequest<'a> {
     /// The `autoindex` directive (mirrors clcf->autoindex, default
     /// off)
     pub autoindex: bool,
+    /// `if_modified_since` comparison mode (mirrors
+    /// clcf->if_modified_since; nginx 1.27.4 default Exact)
+    pub ims_mode: crate::config::ImsMode,
     /// Query string (for 301 Location concatenation)
     pub args: Option<&'a [u8]>,
     /// Raw Range header value
@@ -364,12 +368,15 @@ pub fn serve_path(
         }
         // If-Modified-Since / If-None-Match → 304 判定
         if req.if_modified_since.is_some() || req.if_none_match.is_some() {
-            // test_if_modified（exact 缺省）：ims == lm → 304；
-            // ims < lm → serve；ims > lm → 304
-            let ims_modified = req
-                .if_modified_since
-                .map(|v| parse_http_time_lossy(v) < mtime)
-                .unwrap_or(false);
+            // test_if_modified（对照 not_modified_filter 141-166）：
+            // off → 恒 serve；exact（缺省）→ ims == lm 才 304；
+            // before → ims == lm 或 ims > lm → 304（ims < lm → serve）
+            let ims_modified = match (req.ims_mode, req.if_modified_since) {
+                (_, None) => false,
+                (crate::config::ImsMode::Off, Some(_)) => true,
+                (crate::config::ImsMode::Exact, Some(v)) => parse_http_time_lossy(v) != mtime,
+                (crate::config::ImsMode::Before, Some(v)) => parse_http_time_lossy(v) < mtime,
+            };
             // test_if_match(weak=1)：INM 匹配 → 304；不匹配 → serve
             let inm_modified = req
                 .if_none_match
@@ -818,6 +825,7 @@ mod tests {
             keep_alive: true,
             etag_enabled: false,
             autoindex: false,
+            ims_mode: crate::config::ImsMode::Exact,
             args: None,
             range: None,
             if_modified_since: None,
@@ -1024,6 +1032,28 @@ mod tests {
         req2.if_modified_since = Some(b"Thu, 01 Jan 1970 00:00:00 GMT");
         let resp2 = serve(&dir, &["index.html".into()], b"/hello.html", &req2);
         assert_eq!(resp2.status, 200);
+
+        // exact（缺省）：ims > lm → serve（对照 nginx 1.27.4：
+        // EXACT 分支 ims != lm 即 modified）
+        let future = format_http_date(4102444800); // 2100-01-01 UTC
+        let mut req3 = base_req();
+        req3.if_modified_since = Some(future.as_bytes());
+        let resp3 = serve(&dir, &["index.html".into()], b"/hello.html", &req3);
+        assert_eq!(resp3.status, 200, "exact：ims > lm → serve");
+
+        // before：ims > lm → 304（对照旧 substring 语义）
+        let mut req4 = base_req();
+        req4.ims_mode = crate::config::ImsMode::Before;
+        req4.if_modified_since = Some(future.as_bytes());
+        let resp4 = serve(&dir, &["index.html".into()], b"/hello.html", &req4);
+        assert_eq!(resp4.status, 304, "before：ims > lm → 304");
+
+        // off：ims 任意 → serve（对照 NGX_HTTP_IMS_OFF）
+        let mut req5 = base_req();
+        req5.ims_mode = crate::config::ImsMode::Off;
+        req5.if_modified_since = Some(lm.as_bytes());
+        let resp5 = serve(&dir, &["index.html".into()], b"/hello.html", &req5);
+        assert_eq!(resp5.status, 200, "off：恒 serve");
         let _ = fs::remove_dir_all(&dir);
     }
 

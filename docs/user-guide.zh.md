@@ -95,6 +95,7 @@ server 级（对照 nginx 合并语义；gzip/client_max_body_size/error_page
 | `worker_processes` | `n\|auto`，缺省 **1** | worker 进程数；auto = CPU 并行度；n ≥ 1（对照 ngx_core_module） |
 | `pid` | `path`，缺省 **logs/nginx.pid** | master pid 文件（写入/删除/`-s` 读取；对照 ngx_create_pidfile） |
 | `events` | `events { worker_connections N; }` | 每 worker 连接上限（缺省 1024；超限 accept 后关闭 + 告警，对照 ngx_get_connection） |
+| `if_modified_since` | `off\|exact\|before`，缺省 **exact** | If-Modified-Since 比较模式（对照 ngx_http_core_module；`off` 忽略该头、`exact` 仅相等时 304、`before` 头晚于资源时也 304；三级继承 main → server → location） |
 
 ### http 上下文
 
@@ -151,7 +152,7 @@ ngx_http_core_location：`location = /x` 与 `location =/x` 等价；
 
 | 指令 | 说明 |
 |---|---|
-| `root` / `index` / `etag` / `autoindex` | 同 server 级语义 |
+| `root` / `index` / `etag` / `autoindex` / `if_modified_since` | 同 server 级语义 |
 | `alias` | 路径映射（前缀替换：location 前缀 → alias 目录） |
 | `try_files` | `file... [=/uri\|=code]`：按序 stat（`$uri`/`$uri/` 变量），末位参数不 stat；全失 → fallback（内部 URI 或状态码；对照 try_files handler 循环） |
 | `error_page` / `client_max_body_size` / `gzip*` / `sub_filter*` | 同 server 级语义 |

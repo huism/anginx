@@ -218,6 +218,8 @@ pub struct HttpScope<'a> {
     /// `sub_filter` override (accumulated at http level — mirrors
     /// `ngx_http_sub_filter_module`)
     pub sub_filter_over: &'a mut SubFilterOverride,
+    /// `if_modified_since` (accumulated at http/main level)
+    pub if_modified_since: &'a mut crate::config::ImsMode,
 }
 
 /// `server`-level config scope: a mutable view over the
@@ -241,6 +243,8 @@ pub struct ServerScope<'a> {
     pub keepalive_timeout: &'a mut Option<std::time::Duration>,
     /// `sub_filter` override (server level)
     pub sub_filter_over: &'a mut SubFilterOverride,
+    /// `if_modified_since` override (server level)
+    pub if_modified_since: &'a mut Option<crate::config::ImsMode>,
 }
 
 /// `location`-level config scope (structural fields are pre-filled by
@@ -271,6 +275,8 @@ pub struct LocationScope<'a> {
     /// `concat` directive group (location level — mirrors
     /// `ngx_http_concat_module`)
     pub concat_over: &'a mut ConcatOverride,
+    /// `if_modified_since` override (location level)
+    pub if_modified_since: &'a mut Option<crate::config::ImsMode>,
 }
 
 /// Directive scope handle (an `apply_command` argument: exactly one
@@ -506,6 +512,7 @@ pub fn static_request_of<'a>(
         keep_alive: ctx.keep_alive,
         etag_enabled: ctx.etag,
         autoindex: ctx.autoindex,
+        ims_mode: ctx.http.effective_ims(ctx.server, ctx.loc),
         args: ctx.req.line.args.as_deref(),
         range: ctx.req.header("range"),
         if_modified_since: ctx.req.header("if-modified-since"),
@@ -672,6 +679,7 @@ mod tests {
     fn test_server(proxy_pass: Option<ProxyPassConfig>) -> ServerConfig {
         ServerConfig {
             sub_filter: Default::default(),
+            if_modified_since: None,
             listen: std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
             server_name: Vec::new(),
             root: PathBuf::from("html"),

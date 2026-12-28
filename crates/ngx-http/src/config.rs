@@ -83,6 +83,9 @@ pub struct HttpConfig {
     /// ngx_http_core_module; `None` = unset → default 75s idle
     /// enforcement — nginx's default)
     pub keepalive_timeout: Option<Duration>,
+    /// http(main)-level `if_modified_since` (mirrors
+    /// NGX_HTTP_IMS_EXACT default — exact comparison)
+    pub if_modified_since: ImsMode,
     /// http-level sub_filter override (mirrors
     /// ngx_http_sub_filter_module)
     pub sub_filter: SubFilterOverride,
@@ -304,6 +307,34 @@ pub struct ProxyTimeoutOverride {
     pub send: Option<Duration>,
 }
 
+/// `if_modified_since` comparison mode (mirrors nginx
+/// NGX_HTTP_IMS_OFF/EXACT/BEFORE, ngx_http_core_module.h:48-50;
+/// the 1.27.4 enum replaced the legacy substring mode with
+/// `before`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ImsMode {
+    /// `off` — If-Modified-Since is ignored (the resource is
+    /// always served).
+    Off,
+    /// `exact` (nginx 1.27.4 default) — 304 only when the header
+    /// equals the resource's last-modified time.
+    #[default]
+    Exact,
+    /// `before` — 304 when the header equals or is later than the
+    /// last-modified time (legacy substring-like behavior).
+    Before,
+}
+
+/// Parse an `if_modified_since` value (off/exact/before).
+pub(crate) fn parse_ims_mode(v: &str) -> Result<ImsMode, ConfigError> {
+    match v {
+        "off" => Ok(ImsMode::Off),
+        "exact" => Ok(ImsMode::Exact),
+        "before" => Ok(ImsMode::Before),
+        _ => Err(ConfigError::ImsModeInvalid(v.to_string())),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerConfig {
     pub listen: SocketAddr,
@@ -314,6 +345,10 @@ pub struct ServerConfig {
     /// The `etag` directive (mirrors ngx_http_core_module's etag,
     /// default off)
     pub etag: bool,
+    /// `if_modified_since` directive (mirrors
+    /// ngx_http_core_module if_modified_since, contexts
+    /// main/server/location; `None` = inherit)
+    pub if_modified_since: Option<ImsMode>,
     /// The `autoindex` directive (mirrors ngx_http_autoindex_module,
     /// default off)
     pub autoindex: bool,
@@ -446,6 +481,9 @@ pub struct LocationConfig {
     pub index: Option<Vec<String>>,
     /// Override of the server-level etag (`None` = inherit)
     pub etag: Option<bool>,
+    /// Override of the server-level `if_modified_since`
+    /// (`None` = inherit)
+    pub if_modified_since: Option<ImsMode>,
     /// Override of the server-level autoindex (`None` = inherit)
     pub autoindex: Option<bool>,
     /// Override of the server-level error_page (`None` = inherit;
@@ -604,6 +642,14 @@ impl HttpConfig {
             types,
             once: once.unwrap_or(true),
         }
+    }
+
+    /// Three-level `if_modified_since` resolution (location →
+    /// server → http(main) level; default Exact — nginx 1.27.4).
+    pub fn effective_ims(&self, server: &ServerConfig, loc: Option<&LocationConfig>) -> ImsMode {
+        loc.and_then(|l| l.if_modified_since)
+            .or(server.if_modified_since)
+            .unwrap_or(self.if_modified_since)
     }
 
     /// Three-level `keepalive_timeout` resolution (ngx_conf_merge:
@@ -785,6 +831,9 @@ pub enum ConfigError {
     /// Invalid server_name (mirrors the ngx_http_core_server_name
     /// EMERG "server name \"%V\" is invalid")
     ServerNameInvalid(String),
+    /// Invalid `if_modified_since` value (mirrors ngx_conf_set_enum_slot
+    /// rejecting values outside off/exact/before)
+    ImsModeInvalid(String),
 }
 
 impl fmt::Display for ConfigError {
@@ -811,6 +860,13 @@ impl fmt::Display for ConfigError {
             ConfigError::UnknownDirective(s) => write!(f, "unknown directive {}", s),
             ConfigError::ServerNameInvalid(s) => {
                 write!(f, "server name \"{}\" is invalid", s)
+            }
+            ConfigError::ImsModeInvalid(s) => {
+                write!(
+                    f,
+                    "invalid value \"{}\" (if_modified_since), must be \"off\", \"exact\" or \"before\"",
+                    s
+                )
             }
         }
     }
@@ -854,6 +910,7 @@ pub fn parse_http_with(
     let mut upstreams = Vec::new();
     let mut module_kv = Vec::new();
     let mut keepalive_timeout: Option<Duration> = None;
+    let mut ims_mode = ImsMode::default();
     // 指令注册表分派（对照 ngx_conf_file 按 ngx_command_t 注册表分派；
     // 未知指令 → 报错，对照 nginx EMERG "unknown directive"）
     for d in block {
@@ -870,6 +927,7 @@ pub fn parse_http_with(
             upstreams: &mut upstreams,
             module_kv: &mut module_kv,
             keepalive_timeout: &mut keepalive_timeout,
+            if_modified_since: &mut ims_mode,
         });
         m.apply_command(d, &mut scope, reg)?;
     }
@@ -888,6 +946,7 @@ pub fn parse_http_with(
         upstreams,
         module_kv,
         keepalive_timeout,
+        if_modified_since: ims_mode,
         sub_filter: sub_filter_over,
     })
 }
@@ -1255,6 +1314,7 @@ pub(crate) fn parse_server_with(
     let mut proxy_pass: Option<ProxyPassConfig> = None;
     let mut proxy_timeout_over = ProxyTimeoutOverride::default();
     let mut keepalive_timeout: Option<Duration> = None;
+    let mut ims_mode: Option<ImsMode> = None;
 
     for d in block {
         let m = reg
@@ -1277,6 +1337,7 @@ pub(crate) fn parse_server_with(
             proxy_timeout: &mut proxy_timeout_over,
             locations: &mut locations,
             keepalive_timeout: &mut keepalive_timeout,
+            if_modified_since: &mut ims_mode,
         });
         m.apply_command(d, &mut scope, reg)?;
     }
@@ -1292,6 +1353,7 @@ pub(crate) fn parse_server_with(
         index: index.unwrap_or_else(|| vec![DEFAULT_INDEX.to_string()]),
         locations,
         etag,
+        if_modified_since: ims_mode,
         autoindex,
         error_pages,
         client_max_body_size,
@@ -1398,6 +1460,7 @@ pub(crate) fn parse_location_with(
     let mut proxy_pass: Option<ProxyPassConfig> = None;
     let mut proxy_timeout_over = ProxyTimeoutOverride::default();
     let mut keepalive_timeout: Option<Duration> = None;
+    let mut ims_mode: Option<ImsMode> = None;
     if let Some(block) = &d.block {
         // 指令注册表分派（对照 ngx_command_t LOC_CONF 集合）
         for inner in block {
@@ -1422,6 +1485,7 @@ pub(crate) fn parse_location_with(
                 proxy_pass: &mut proxy_pass,
                 proxy_timeout: &mut proxy_timeout_over,
                 keepalive_timeout: &mut keepalive_timeout,
+                if_modified_since: &mut ims_mode,
             });
             m.apply_command(inner, &mut scope, reg)?;
         }
@@ -1457,6 +1521,7 @@ pub(crate) fn parse_location_with(
         proxy_pass,
         proxy_timeout: proxy_timeout_over,
         keepalive_timeout,
+        if_modified_since: ims_mode,
     })
 }
 
@@ -1866,6 +1931,54 @@ mod tests {
         // 非法 flag → 错误
         let block = http_block("server { listen 80; etag yes; }");
         assert!(parse_http(&block).is_err());
+    }
+
+    #[test]
+    fn if_modified_since_directive() {
+        use crate::config::ImsMode;
+
+        // 缺省 exact（对照 nginx 1.27.4 NGX_HTTP_IMS_EXACT 缺省）
+        let block = http_block("server { listen 80; }");
+        let cfg = parse_http(&block);
+        let cfg = cfg.unwrap();
+        assert_eq!(cfg.if_modified_since, ImsMode::Exact);
+        assert_eq!(cfg.effective_ims(&cfg.servers[0], None), ImsMode::Exact);
+
+        // http(main) 级覆盖
+        let block = http_block("if_modified_since off; server { listen 80; }");
+        let cfg = parse_http(&block).unwrap();
+        assert_eq!(cfg.if_modified_since, ImsMode::Off);
+
+        // server 级覆盖 + location 继承
+        let block = http_block(
+            r#"
+            server {
+                listen 80;
+                if_modified_since before;
+                location /a { }
+                location /b { if_modified_since exact; }
+            }
+        "#,
+        );
+        let cfg = parse_http(&block).unwrap();
+        let s = &cfg.servers[0];
+        let a = cfg.find_location(s, "/a/x").unwrap();
+        let b = cfg.find_location(s, "/b/x").unwrap();
+        assert_eq!(
+            cfg.effective_ims(s, Some(a)),
+            ImsMode::Before,
+            "location 继承 server"
+        );
+        assert_eq!(
+            cfg.effective_ims(s, Some(b)),
+            ImsMode::Exact,
+            "location 覆盖"
+        );
+
+        // 非法值 → 配置期报错（对照 ngx_conf_set_enum_slot）
+        let block = http_block("server { listen 80; if_modified_since substring; }");
+        let e = parse_http(&block).unwrap_err();
+        assert!(matches!(e, ConfigError::ImsModeInvalid(_)), "{:?}", e);
     }
 
     #[test]

@@ -60,6 +60,10 @@ const CORE_COMMANDS: &[CommandDef] = &[
         contexts: &[CmdContext::Server, CmdContext::Location],
     },
     CommandDef {
+        name: "if_modified_since",
+        contexts: &[CmdContext::Http, CmdContext::Server, CmdContext::Location],
+    },
+    CommandDef {
         name: "autoindex",
         contexts: &[CmdContext::Server, CmdContext::Location],
     },
@@ -163,6 +167,23 @@ impl HttpModule for CoreModule {
                     *s.etag = v;
                 } else if let Some(l) = scope.location.as_mut() {
                     *l.etag = Some(v);
+                }
+                Ok(())
+            }
+            "if_modified_since" => {
+                // 对照 ngx_conf_set_enum_slot（off/exact/before，
+                // ngx_http_core_module.c 132-136）
+                let v =
+                    d.args.first().map(|s| s.as_str()).ok_or_else(|| {
+                        ConfigError::ImsModeInvalid("missing argument".to_string())
+                    })?;
+                let mode = crate::config::parse_ims_mode(v)?;
+                if let Some(h) = scope.http.as_mut() {
+                    *h.if_modified_since = mode;
+                } else if let Some(s) = scope.server.as_mut() {
+                    *s.if_modified_since = Some(mode);
+                } else if let Some(l) = scope.location.as_mut() {
+                    *l.if_modified_since = Some(mode);
                 }
                 Ok(())
             }
@@ -1182,6 +1203,7 @@ mod tests {
     fn base_http() -> HttpConfig {
         HttpConfig {
             sub_filter: Default::default(),
+            if_modified_since: Default::default(),
             servers: vec![],
             access_log: None,
             error_pages: vec![],
@@ -1204,6 +1226,7 @@ mod tests {
     fn base_server() -> ServerConfig {
         ServerConfig {
             sub_filter: Default::default(),
+            if_modified_since: None,
             listen: SocketAddr::from(([127, 0, 0, 1], 0)),
             server_name: vec![],
             root: PathBuf::from("html"),
@@ -1450,6 +1473,7 @@ mod tests {
             kind: crate::config::LocationKind::Prefix,
             prefix: "/".into(),
             regex: None,
+            if_modified_since: None,
             root: None,
             index: None,
             etag: None,

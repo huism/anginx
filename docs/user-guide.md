@@ -100,6 +100,7 @@ support three-level merging).
 | `worker_processes` | `n\|auto`, default **1** | worker process count; auto = CPU parallelism; n ≥ 1 (mirrors ngx_core_module) |
 | `pid` | `path`, default **logs/nginx.pid** | master pid file (written/removed/read by `-s`; mirrors ngx_create_pidfile) |
 | `events` | `events { worker_connections N; }` | per-worker connection limit (default 1024; over-limit closes after accept + warning, mirrors ngx_get_connection) |
+| `if_modified_since` | `off\|exact\|before`, default **exact** | If-Modified-Since comparison mode (mirrors ngx_http_core_module; `off` ignores the header, `exact` answers 304 only on equality, `before` also answers 304 when the header is later than the resource; three-level inheritance main → server → location) |
 
 ### http context
 
@@ -160,7 +161,7 @@ are equivalent; same for `~`/`~*`/`^~`). Directives inside the block:
 
 | Directive | Description |
 |---|---|
-| `root` / `index` / `etag` / `autoindex` | same semantics as server level |
+| `root` / `index` / `etag` / `autoindex` / `if_modified_since` | same semantics as server level |
 | `alias` | path mapping (prefix replacement: location prefix → alias directory) |
 | `try_files` | `file... [=/uri\|=code]`: stat in order (`$uri`/`$uri/` variables), the last argument is not stat-ed; all miss → fallback (internal URI or status code; mirrors the try_files handler loop) |
 | `error_page` / `client_max_body_size` / `gzip*` / `sub_filter*` | same semantics as server level |
