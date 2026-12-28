@@ -278,6 +278,13 @@ Below are historical "next steps" records (all completed/closed):
   README — all bilingual
 - CLAUDE.local.md and docs/development-local.md remain
   local-only/untracked (no bilingual counterpart by design)
+- Follow-up (same session, user directive): **CLAUDE.md is
+  Chinese-only** (English version removed, no banner); **CONTRIBUTING.md
+  + CONTRIBUTING.zh.md** (contributor guide) and **LICENSE** (MIT)
+  added and linked from both READMEs; fixed a link-rewrite bug from
+  the bilingual batch (zh docs' internal links had silently kept
+  pointing at English targets — 29 links rewritten, direction audit
+  clean)
 
 ## Session 12 record (2026-12-28, `docs` branch: program unified as anginx)
 

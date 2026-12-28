@@ -1,6 +1,6 @@
 # 功能特性示例
 
-> 🌐 **English** (default): [examples](examples.md) | 中文
+> 🌐 **English** (default): [examples](examples.zh.md) | 中文
 
 > 本文档按功能特性给出**可直接使用的配置示例 + 验证命令**。
 > 每个特性在代码库中都有对应的完备测试（单元 / 集成 e2e / 模糊测试，
@@ -478,7 +478,7 @@ exec 3<&-
 
 模块体系对照 nginx：`ngx_modules[]`（auto/modules 构建期选择）→
 `ModuleRegistry`；`ngx_command_t` → `CommandDef`。完整编写指南与
-偏差记录见 [modules.md](modules.md)；此处为可运行范例
+偏差记录见 [modules.md](modules.zh.md)；此处为可运行范例
 （`crates/ngx-http/tests/modules_assembly.rs` 同源）。
 
 ### 自定义模块（响应头 + Access 短路）
@@ -544,7 +544,7 @@ let reg = ModuleRegistry::new(
 
 ## 相关文档
 
-- 指令完整参考与偏差表：[user-guide.md](user-guide.md)
-- 架构与 nginx 源码对照：[architecture.md](architecture.md)
-- 测试体系（单元/集成/模糊/覆盖率）：[development.md](development.md)
-- 模块系统（编写/组装/增删/nginx 对照）：[modules.md](modules.md)
+- 指令完整参考与偏差表：[user-guide.md](user-guide.zh.md)
+- 架构与 nginx 源码对照：[architecture.md](architecture.zh.md)
+- 测试体系（单元/集成/模糊/覆盖率）：[development.md](development.zh.md)
+- 模块系统（编写/组装/增删/nginx 对照）：[modules.md](modules.zh.md)

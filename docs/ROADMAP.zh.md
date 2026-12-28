@@ -1,6 +1,6 @@
 # 开发路线图
 
-> 🌐 **English** (default): [ROADMAP](ROADMAP.md) | 中文
+> 🌐 **English** (default): [ROADMAP](ROADMAP.zh.md) | 中文
 
 > 总体策略：自底向上，先打通"事件循环 → TCP → HTTP"主干，再逐层复刻 nginx 功能。
 > 每个里程碑结束时：测试完备、文档更新、git 提交。

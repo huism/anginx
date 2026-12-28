@@ -1,14 +1,14 @@
 # anginx
 
-> 🌐 **English** (default): [README](README.md) | 中文
+> 🌐 **English** (default): [README](README.zh.md) | 中文
 
 使用 **Rust + io_uring** 复刻 nginx 全部功能的异步 Web 服务器。
 
 > **当前状态**：里程碑 M0–M9 与长期 backlog 全部完成
 > （模块插件化 / 流式架构 / h2c proxy_pass / USR2 升级链等）；
 > Linux 内 480 测试全过。进度与偏差详见
-> [docs/PROGRESS.md](docs/PROGRESS.md) 与
-> [docs/user-guide.md](docs/user-guide.md) §8。
+> [docs/PROGRESS.md](docs/PROGRESS.zh.md) 与
+> [docs/user-guide.md](docs/user-guide.zh.md) §8。
 
 ## 项目目标
 
@@ -38,7 +38,9 @@ io_uring 是 **Linux 专属**内核特性（需要内核 ≥ 5.10，推荐 ≥ 6
 ```
 ioring_nginx/
 ├── Cargo.toml          # cargo workspace
-├── CLAUDE.md           # 开发指南与续作入口（AI/开发者必读）
+├── LICENSE             # MIT 许可证
+├── CONTRIBUTING.zh.md  # 贡献指南（英文默认版：CONTRIBUTING.md）
+├── CLAUDE.md           # 开发指南与续作入口（AI/开发者必读；仅中文）
 ├── docs/
 │   ├── ROADMAP.md      # 里程碑规划（M0-M9）
 │   ├── PROGRESS.md     # 开发进度日志（每次开发后更新）
@@ -78,11 +80,15 @@ scripts/ci.sh
 
 ## 文档
 
-- [开发路线图](docs/ROADMAP.md)
-- [当前进度](docs/PROGRESS.md)
-- [架构设计](docs/architecture.md)
-- [开发环境与测试体系](docs/development.md)
-- [用户手册](docs/user-guide.md)（指令参考 / 运维 / 已知偏差）
-- [功能特性示例](docs/examples.md)（配置示例 + 验证命令）
-- [演示站](example/README.md)（一键部署的完整示例网站 + API + 功能测试）
-- [模块系统](docs/modules.md)（插件化组装：编写 / 增删 / nginx 对照映射）
+> 每份文档均有中英双版（英文为默认）；`CLAUDE.md` 按设计仅中文版。
+
+- [开发路线图](docs/ROADMAP.zh.md)
+- [当前进度](docs/PROGRESS.zh.md)
+- [架构设计](docs/architecture.zh.md)
+- [开发环境与测试体系](docs/development.zh.md)
+- [用户手册](docs/user-guide.zh.md)（指令参考 / 运维 / 已知偏差）
+- [功能特性示例](docs/examples.zh.md)（配置示例 + 验证命令）
+- [演示站](example/README.zh.md)（一键部署的完整示例网站 + API + 功能测试）
+- [模块系统](docs/modules.zh.md)（插件化组装：编写 / 增删 / nginx 对照映射）
+- [贡献指南](CONTRIBUTING.zh.md)
+- [许可证](LICENSE)（MIT）

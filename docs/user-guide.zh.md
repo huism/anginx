@@ -1,6 +1,6 @@
 # anginx 用户手册
 
-> 🌐 **English** (default): [user-guide](user-guide.md) | 中文
+> 🌐 **English** (default): [user-guide](user-guide.zh.md) | 中文
 
 > 版本对应：仓库 main（M0–M9 与长期 backlog 已完成）。对照 nginx
 > 1.27.4 语义；偏差与限制见 [§8](#8-已知偏差与限制)。
@@ -263,8 +263,8 @@ cargo llvm-cov --workspace     # 覆盖率（cargo-llvm-cov）
 ```
 
 测试体系（单元 / 集成 e2e / 模糊测试）与覆盖率工作流详见
-[development.md](development.md) 测试章节；各功能特性的可用示例见
-[examples.md](examples.md)。
+[development.md](development.zh.md) 测试章节；各功能特性的可用示例见
+[examples.md](examples.zh.md)。
 
 测试须在 Linux 内全量运行；非 Linux 平台可跑平台无关子集
 （`cargo test -p ngx-core -p ngx-conf -p ngx-http -p ngx-main`——

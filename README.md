@@ -43,7 +43,9 @@ Linux** (native cargo, no middleware layer) — see
 ```
 ioring_nginx/
 ├── Cargo.toml          # cargo workspace
-├── CLAUDE.md           # development guide & session entry point (required reading)
+├── LICENSE             # MIT license
+├── CONTRIBUTING.md     # contribution guide (English default; 中文: CONTRIBUTING.zh.md)
+├── CLAUDE.md           # development guide & session entry point (Chinese only, by design)
 ├── docs/
 │   ├── ROADMAP.md      # milestone plan (M0-M9)
 │   ├── PROGRESS.md     # development progress log (updated after each session)
@@ -84,7 +86,7 @@ scripts/ci.sh
 ## Documentation
 
 Every document has an English (default) and a Chinese (`.zh.md`)
-version:
+version (`CLAUDE.md` is the exception — Chinese only, by design):
 
 - [Roadmap](docs/ROADMAP.md) · [中文](docs/ROADMAP.zh.md)
 - [Progress](docs/PROGRESS.md) · [中文](docs/PROGRESS.zh.md)
@@ -94,3 +96,5 @@ version:
 - [Feature examples](docs/examples.md) (config samples + verification commands) · [中文](docs/examples.zh.md)
 - [Demo site](example/README.md) (one-shot deployable site + API + feature tests) · [中文](example/README.zh.md)
 - [Module system](docs/modules.md) (plug-in assembly: authoring / add-remove / nginx mapping) · [中文](docs/modules.zh.md)
+- [Contributing guide](CONTRIBUTING.md) · [中文](CONTRIBUTING.zh.md)
+- [License](LICENSE) (MIT)

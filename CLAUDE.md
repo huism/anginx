@@ -1,106 +1,85 @@
-# CLAUDE.md — anginx development guide
+# CLAUDE.md — anginx 开发指南
 
-> 🌐 **English** (default) | [中文](CLAUDE.zh.md)
+> **本文件是项目续作的入口。** 任何新会话开始开发前，先读这里，再读 `docs/PROGRESS.md`。
 
-> **This file is the entry point for continuing development.** Before
-> starting work in any new session, read this first, then
-> `docs/PROGRESS.md`.
+## 项目一句话
 
-## Project in one sentence
+用 Rust + io_uring（Linux）复刻 nginx 的全部功能，实现异步 nginx。
 
-Reimplement the full nginx feature set with Rust + io_uring (Linux),
-building an asynchronous nginx.
+## 关键决策（已定，不要重新讨论）
 
-## Key decisions (settled — do not relitigate)
-
-| Decision | Outcome |
+| 决策 | 结论 |
 |---|---|
-| Language | Rust (user-specified) |
-| Async framework | Self-built event loop over io_uring syscalls (`io-uring` crate or raw syscall bindings); no tokio scheduler |
-| Dev platform | **Runs directly on Linux** — all scripts/tests/benchmarks have no middleware (native cargo); local helpers for non-Linux hosts are not tracked in git (2026-12-28 user decision; Claude guidance for local environments lives in `CLAUDE.local.md`, untracked) |
-| Reference source | nginx 1.27.4 (stable), in `vendor/nginx-1.27.4/`, gitignored, fetched via `scripts/fetch-nginx.sh` |
-| CI | Local CI (`scripts/ci.sh`, five steps: build/test/clippy/fmt/release); GitHub Actions workflow prepared (`.github/workflows/ci.yml`, activates once a remote is configured) |
+| 语言 | Rust（用户指定） |
+| 异步框架 | 自研事件循环，基于 io_uring 系统调用（`io-uring` crate 或原始 syscall 绑定），不用 tokio 调度器 |
+| 开发平台 | **Linux 直接运行**——所有脚本/测试/压测无中间层（cargo 原生）；非 Linux 宿主机的本地辅助不入 git 管理（2026-12-28 用户决策；本地环境的 Claude 指引见 `CLAUDE.local.md`，不入库） |
+| 参考源码 | nginx 1.27.4（stable），位于 `vendor/nginx-1.27.4/`，gitignored，用 `scripts/fetch-nginx.sh` 获取 |
+| CI | 本地 CI（`scripts/ci.sh` 五步：build/test/clippy/fmt/release）；GitHub Actions workflow 已备（`.github/workflows/ci.yml`，配置 remote 后生效） |
 
-## Platform capability check (first step of development)
+## 平台能力判定（开发第一步）
 
-Before developing, run `uname -s` to determine the platform and pick
-the matching workflow:
+开始开发前先 `uname -s` 判定运行平台，按平台选择工作流：
 
-- **Linux**: everything runs natively and directly — build/test/
-  benchmark/demo site all via plain cargo and shell. **No virtual
-  machine concept exists or is needed** (this repo deliberately
-  contains no VM-related content).
-- **Non-Linux host** (e.g. macOS): only the pure-logic subset is
-  testable in-repo (`cargo test -p ngx-core -p ngx-conf -p ngx-http
-  -p ngx-main`); for the full build/test flow consult the local
-  helper guide `CLAUDE.local.md` — that file **may not exist** (each
-  host configures its own; untracked; a Linux machine has neither and
-  should not have one). If it is absent, do not invent it: follow the
-  in-repo Linux workflow and state the limitations.
+- **Linux**：一切原生直接执行——构建/测试/压测/演示站全部 cargo 与
+  shell 直跑。**不存在也不需要任何虚拟机概念**（本仓库刻意不含
+  VM 相关内容）。
+- **非 Linux 宿主机**（如 macOS）：仓库内仅纯逻辑子集可测
+  （`cargo test -p ngx-core -p ngx-conf -p ngx-http -p ngx-main`）；
+  完整构建/测试流程查阅本机辅助指引 `CLAUDE.local.md`——该文件
+  **可能不存在**（各宿主机自行配置、不入库；Linux 机器上没有也
+  不应有），不存在时不要臆造，只按仓库内 Linux 工作流操作并说明
+  限制。
 
-## Current status at a glance
+## 当前状态速查
 
-- Milestones: **M0–M9 all ✅ + long-term backlog complete** (sessions
-  6/7/8: module plug-in architecture, streaming trio, h2c
-  proxy_pass, USR2 upgrade chain, dead-connection retry, multipart
-  range, h2 dual-layer flow control / scoped PRIORITY, etc.) — see
+- 里程碑：**M0–M9 全部 ✅ + 长期 backlog 完成**（会话 6/7/8：模块
+  插件化、流式三件套、h2c proxy_pass、USR2 升级链、死连接重试、
+  multipart range、h2 双层流控/PRIORITY scoped 等），详见
   `docs/ROADMAP.md`
-- Test baseline: all 480 tests pass on Linux; coverage 92.34%
-  (measured after session 10)
-- Progress log: `docs/PROGRESS.md` (must be updated at the end of
-  every session)
-- Next steps: see the "next steps" section at the top of
-  `docs/PROGRESS.md` (only external-dependency items remain: CI
-  remote-ization, wrk benchmarks)
+- 测试基线：Linux 内 480 测试全过；覆盖率 92.34%（会话 10 后测）
+- 进度日志：`docs/PROGRESS.md`（每次开发结束必须更新）
+- 下一步：见 `docs/PROGRESS.md` 顶部"下一步"一节（仅剩外部依赖项：
+  CI remote 化、wrk 基准）
 
-## Development conventions (mandatory)
+## 开发约定（必须遵守）
 
-1. **Git commits**: one commit per feature / bug fix / docs update.
-   - Message format: `<type>: <summary>`, type ∈ {feat, fix, docs, refactor, test, build, chore}
-   - End with `Co-Authored-By: Claude Code <noreply@anthropic.com>`
-2. **Tests**: every feature must have complete tests.
-   - Unit tests: `#[cfg(test)]` modules next to the source
-   - Integration tests: `crates/*/tests/` or workspace-level `tests/`
-   - All tests must pass on Linux; io_uring-dependent tests cannot
-     run on non-Linux platforms
-3. **Documentation**: keep docs in sync with development. Update
-   `docs/architecture.md` when public APIs or architecture decisions
-   change; update `docs/PROGRESS.md` at the end of every session.
-4. **Code style**: `cargo fmt`; keep `cargo clippy` warning-free as
-   much as possible.
-5. **nginx contrast**: when reproducing an nginx module/behavior,
-   note the corresponding nginx source file in code comments in the
-   repo's established form (e.g.
-   `// 对照: nginx src/http/ngx_http_request.c ngx_http_process_request_line`;
-   English docs use the equivalent "Mirrors nginx ..." wording).
+1. **Git 提交**：每个功能特性 / bug 修复 / 文档更新单独 commit。
+   - 提交信息格式：`<type>: <简述>`，type ∈ {feat, fix, docs, refactor, test, build, chore}
+   - 结尾加 `Co-Authored-By: Claude Code <noreply@anthropic.com>`
+2. **测试**：每个功能特性必须有完备测试。
+   - 单元测试：`#[cfg(test)]` 模块，跟随源码
+   - 集成测试：`crates/*/tests/` 或 workspace 级 `tests/`
+   - 所有测试必须在 Linux 内通过；非 Linux 平台无法运行 io_uring 相关测试
+3. **文档**：随开发同步完善。改动公共 API / 架构决策时更新 `docs/architecture.md`；
+   每个会话结束更新 `docs/PROGRESS.md`。
+4. **代码风格**：`cargo fmt`；尽量 `cargo clippy` 无警告。
+5. **对照 nginx**：复刻某 nginx 模块/行为时，在代码注释中注明对应的 nginx 源文件
+   （如 `// 对照: nginx src/http/ngx_http_request.c ngx_http_process_request_line`）。
 
-## Build and test (runs directly on Linux)
+## 构建与测试（Linux 直接运行）
 
 ```bash
-cargo build --workspace           # build
-cargo test --workspace            # full test suite
-scripts/ci.sh                     # one-shot local CI (build/test/clippy/fmt/release)
-bash scripts/bench-m9.sh          # benchmark
+cargo build --workspace           # 构建
+cargo test --workspace            # 全量测试
+scripts/ci.sh                     # 一键本地 CI（build/test/clippy/fmt/release）
+bash scripts/bench-m9.sh          # 基准压测
 ```
 
-## Directory & module mapping (against nginx source)
+## 目录与模块映射（对照 nginx 源码）
 
-| This project's crate | Corresponding nginx source | Responsibilities |
+| 本项目 crate | 对应 nginx 源码 | 职责 |
 |---|---|---|
-| `crates/ngx-core` | `src/core/`, `src/os/` | memory/buffers (ngx_buf_t), lists, logging, atomics, utilities |
-| `crates/ngx-event` | `src/event/`, `src/os/unix/` | event loop (epoll→io_uring), timers, signals, connection abstraction |
-| `crates/ngx-conf` | `src/core/ngx_conf_file.c` etc. | config file lexing/parsing, directive registration |
-| `crates/ngx-http` | `src/http/`, `src/http/modules/` | HTTP parsing, request handling, feature modules |
-| `crates/ngx-main` | `src/core/nginx.c` | main, master/worker process model, signal handling |
+| `crates/ngx-core` | `src/core/`, `src/os/` | 内存/buffer（ngx_buf_t）、链表、日志、原子操作、工具函数 |
+| `crates/ngx-event` | `src/event/`, `src/os/unix/` | 事件循环（epoll→io_uring）、定时器、信号、连接抽象 |
+| `crates/ngx-conf` | `src/core/ngx_conf_file.c` 等 | 配置文件词法/语法解析、指令注册 |
+| `crates/ngx-http` | `src/http/`, `src/http/modules/` | HTTP 解析、请求处理、各功能模块 |
+| `crates/ngx-main` | `src/core/nginx.c` | main、master/worker 进程模型、信号处理 |
 
-## Continuing-development prompts
+## 续作提示
 
-The user will say "continue development" or similar. Then:
+用户会说"继续开发"或类似提示。此时：
 
-1. Read `docs/PROGRESS.md` to find the "next steps"
-2. Read `docs/ROADMAP.md` to confirm unfinished tasks of the current
-   milestone
-3. Proceed in milestone order; commit and update PROGRESS.md as each
-   feature lands
-4. For nginx behavior details, consult the corresponding source in
-   `vendor/nginx-1.27.4/` to confirm semantics
+1. 读 `docs/PROGRESS.md` 找到"下一步"
+2. 读 `docs/ROADMAP.md` 确认当前里程碑的未完成任务
+3. 按里程碑顺序推进；每个功能完成即 commit + 更新 PROGRESS.md
+4. 若涉及 nginx 行为细节，去 `vendor/nginx-1.27.4/` 查对应源码确认语义

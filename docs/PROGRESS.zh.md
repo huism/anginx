@@ -1,6 +1,6 @@
 # 开发进度日志
 
-> 🌐 **English** (default): [PROGRESS](PROGRESS.md) | 中文
+> 🌐 **English** (default): [PROGRESS](PROGRESS.zh.md) | 中文
 
 > **每次开发会话结束必须更新本文件。** 续作时先读本文件的"当前状态"和"下一步"。
 
@@ -33,7 +33,7 @@
 ## 下一步（等待用户确认——候选任务池已整理）
 
 > **候选开发任务池 + 优先级分析已整理入
-> [ROADMAP.md](ROADMAP.md) "候选开发任务池"一节**（P0 快速清尾 →
+> [ROADMAP.md](ROADMAP.zh.md) "候选开发任务池"一节**（P0 快速清尾 →
 > P1 生产可用性 → P2 解锁与性能 → P3 工程化；HTTP/3 待重评估；
 > 动态模块/kqueue 不做、CI remote/wrk/PQ 已排除）。**未经用户
 > 确认不启动开发。**
@@ -217,6 +217,11 @@
   双语化
 - CLAUDE.local.md 与 docs/development-local.md 维持本地不入库
   （按设计不设双语版）
+- 同会话后续（用户指示）：**CLAUDE.md 仅中文版**（英文版删除、
+  去横幅）；新增 **CONTRIBUTING.md + CONTRIBUTING.zh.md**（贡献者
+  文档）与 **LICENSE**（MIT），双 README 挂链；修复双批改写遗留
+  bug（zh 文档内部链接曾静默指向英文目标——29 条链接重写，方向
+  审计通过）
 
 ## 会话 12 记录（2026-12-28，`docs` 分支：程序统一命名 anginx）
 
