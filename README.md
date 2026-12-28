@@ -1,86 +1,96 @@
 # anginx
 
-使用 **Rust + io_uring** 复刻 nginx 全部功能的异步 Web 服务器。
+> 🌐 **English** (default) | [中文](README.zh.md)
 
-> **当前状态**：里程碑 M0–M9 与长期 backlog 全部完成
-> （模块插件化 / 流式架构 / h2c proxy_pass / USR2 升级链等）；
-> Linux 内 480 测试全过。进度与偏差详见
-> [docs/PROGRESS.md](docs/PROGRESS.md) 与
-> [docs/user-guide.md](docs/user-guide.md) §8。
+An asynchronous web server that reimplements the full nginx feature set
+using **Rust + io_uring**.
 
-## 项目目标
+> **Current status**: milestones M0–M9 and the long-term backlog are
+> all complete (module plug-in architecture / streaming pipeline /
+> h2c proxy_pass / USR2 upgrade chain, etc.); all 480 tests pass on
+> Linux. See [docs/PROGRESS.md](docs/PROGRESS.md) and
+> [docs/user-guide.md](docs/user-guide.md) §8 for progress and
+> deviations.
 
-以 nginx 为功能蓝本（参考源码：nginx 1.27.4，见 `vendor/`，通过 `scripts/fetch-nginx.sh` 获取），
-用 Rust 实现一个事件驱动、基于 Linux io_uring 的高性能 HTTP 服务器，
-逐步复刻 nginx 的核心能力：
+## Project goals
 
-- 配置系统（nginx 风格配置文件解析）
-- 事件驱动网络层（io_uring：accept/read/write/timeout 全异步）
-- HTTP/1.1 完整语义（keepalive、chunked、pipelining）
-- 静态文件服务、虚拟主机、location 匹配
-- 日志系统（access log / error log）
-- 反向代理与 upstream 负载均衡
-- TLS（HTTPS）
+With nginx as the feature blueprint (reference source: nginx 1.27.4,
+in `vendor/`, fetched via `scripts/fetch-nginx.sh`), implement a
+high-performance, event-driven HTTP server on Linux io_uring in Rust,
+reproducing nginx's core capabilities step by step:
+
+- Configuration system (nginx-style config file parsing)
+- Event-driven network layer (io_uring: fully async
+  accept/read/write/timeout)
+- Full HTTP/1.1 semantics (keepalive, chunked, pipelining)
+- Static file serving, virtual hosts, location matching
+- Logging (access log / error log)
+- Reverse proxy and upstream load balancing
+- TLS (HTTPS)
 - HTTP/2
-- master/worker 多进程模型与信号控制（reload / reopen / quit /
-  USR2 二进制升级 / WINCH noaccept）
+- master/worker multi-process model with signal control
+  (reload / reopen / quit / USR2 binary upgrade / WINCH noaccept)
 
-## 平台说明
+## Platform note
 
-io_uring 是 **Linux 专属**内核特性（需要内核 ≥ 5.10，推荐 ≥ 6.x）。
-**所有脚本/测试/压测直接在 Linux 上运行**（cargo 原生，无中间层），
-详见 `docs/development.md`。
+io_uring is a **Linux-only** kernel feature (kernel ≥ 5.10 required,
+≥ 6.x recommended). **All scripts/tests/benchmarks run directly on
+Linux** (native cargo, no middleware layer) — see
+`docs/development.md`.
 
-## 目录结构
+## Layout
 
 ```
 ioring_nginx/
 ├── Cargo.toml          # cargo workspace
-├── CLAUDE.md           # 开发指南与续作入口（AI/开发者必读）
+├── CLAUDE.md           # development guide & session entry point (required reading)
 ├── docs/
-│   ├── ROADMAP.md      # 里程碑规划（M0-M9）
-│   ├── PROGRESS.md     # 开发进度日志（每次开发后更新）
-│   ├── architecture.md # 架构设计（与 nginx 源码结构对照）
-│   ├── development.md  # 开发环境、测试体系与日常工作流
-│   ├── user-guide.md   # 用户手册（指令参考/运维/偏差表）
-│   ├── examples.md     # 功能特性示例（配置 + 验证命令）
-│   ├── modules.md      # 模块系统（编写/组装/增删/nginx 对照）
-│   └── benchmarks/     # 基准测试报告（ab vs nginx 1.27.4）
+│   ├── ROADMAP.md      # milestone plan (M0-M9)
+│   ├── PROGRESS.md     # development progress log (updated after each session)
+│   ├── architecture.md # architecture design (mapped against nginx source layout)
+│   ├── development.md  # dev environment, test system, daily workflow
+│   ├── user-guide.md   # user manual (directive reference / ops / deviation table)
+│   ├── examples.md     # feature examples (config + verification commands)
+│   ├── modules.md      # module system (authoring / assembly / add-remove / nginx mapping)
+│   └── benchmarks/     # benchmark reports (ab vs nginx 1.27.4)
 ├── crates/
-│   ├── ngx-core/       # 基础设施：buffer、chain、链表、日志、工具
-│   ├── ngx-event/      # 事件层：io_uring 事件循环、定时器、信号
-│   ├── ngx-conf/       # 配置解析（nginx 配置文件语法）
-│   ├── ngx-http/       # HTTP 协议层：解析、响应、模块
-│   └── ngx-main/       # 主程序：master/worker 进程模型
-├── example/            # 演示站：静态网站 + API + 一键部署/测试脚本
-│   ├── deploy.sh       # 一键部署（构建 → 启动 → 自检）
-│   ├── test.sh         # 功能测试套件（53 项断言）
-│   └── README.md       # 功能地图与使用指南
+│   ├── ngx-core/       # foundation: buffer, chain, lists, logging, utilities
+│   ├── ngx-event/      # event layer: io_uring event loop, timers, signals
+│   ├── ngx-conf/       # config parsing (nginx config file syntax)
+│   ├── ngx-http/       # HTTP protocol layer: parsing, responses, modules
+│   └── ngx-main/       # main program: master/worker process model
+├── example/            # demo site: static site + API + one-shot deploy/test scripts
+│   ├── deploy.sh       # one-shot deploy (build → start → self-check)
+│   ├── test.sh         # feature test suite (53 assertions)
+│   └── README.md       # feature map & usage guide
 ├── scripts/
-│   ├── fetch-nginx.sh  # 下载 nginx 参考源码到 vendor/
-│   ├── ci.sh           # 本地 CI（build/test/clippy/fmt/release）
-│   └── bench-m9.sh     # 基准压测（ab vs nginx，Linux 直接运行）
-└── vendor/             # nginx 参考源码（gitignored）
+│   ├── fetch-nginx.sh  # download the nginx reference source into vendor/
+│   ├── ci.sh           # local CI (build/test/clippy/fmt/release)
+│   └── bench-m9.sh     # benchmark (ab vs nginx, runs directly on Linux)
+└── vendor/             # nginx reference source (gitignored)
 ```
 
-## 快速开始
+## Quick start
 
 ```bash
-# Linux 上直接构建与测试（需 Rust 工具链，见 docs/development.md）
+# Build and test directly on Linux (Rust toolchain required, see docs/development.md)
 cargo build --workspace
 cargo test --workspace
 
-# 或一键本地 CI
+# or run the one-shot local CI
 scripts/ci.sh
 ```
 
-## 文档
+## Documentation
 
-- [开发路线图](docs/ROADMAP.md)
-- [当前进度](docs/PROGRESS.md)
-- [架构设计](docs/architecture.md)
-- [开发环境与测试体系](docs/development.md)
-- [用户手册](docs/user-guide.md)（指令参考 / 运维 / 已知偏差）
-- [功能特性示例](docs/examples.md)（配置示例 + 验证命令）
-- [演示站](example/README.md)（一键部署的完整示例网站 + API + 功能测试）
-- [模块系统](docs/modules.md)（插件化组装：编写 / 增删 / nginx 对照映射）
+Every document has an English (default) and a Chinese (`.zh.md`)
+version:
+
+- [Roadmap](docs/ROADMAP.md) · [中文](docs/ROADMAP.zh.md)
+- [Progress](docs/PROGRESS.md) · [中文](docs/PROGRESS.zh.md)
+- [Architecture](docs/architecture.md) · [中文](docs/architecture.zh.md)
+- [Development environment & test system](docs/development.md) · [中文](docs/development.zh.md)
+- [User guide](docs/user-guide.md) (directive reference / ops / known deviations) · [中文](docs/user-guide.zh.md)
+- [Feature examples](docs/examples.md) (config samples + verification commands) · [中文](docs/examples.zh.md)
+- [Demo site](example/README.md) (one-shot deployable site + API + feature tests) · [中文](example/README.zh.md)
+- [Module system](docs/modules.md) (plug-in assembly: authoring / add-remove / nginx mapping) · [中文](docs/modules.zh.md)
