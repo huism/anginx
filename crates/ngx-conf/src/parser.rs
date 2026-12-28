@@ -1,46 +1,72 @@
-//! 语法分析：token 流 → 指令树。
+//! # Syntax analysis: token stream → directive tree
 //!
-//! 对照 nginx `src/core/ngx_conf_file.c` / `ngx_conf_module.c`：
-//! nginx 用 `ngx_command_t` 注册表在解析时同步校验指令；
-//! 本项目 M1 先产出通用指令树（Directive），语义校验/展开由上层
-//! （主程序、http 层）按指令名分派，后续里程碑再引入注册表模式。
+//! Mirrors nginx `src/core/ngx_conf_file.c` / `ngx_conf_module.c`:
+//! nginx validates directives against the `ngx_command_t` registry
+//! while parsing; here the parser first produces a generic directive
+//! tree ([`Directive`]) and semantic validation/expansion is done by
+//! the upper layers (main program, http layer) dispatching on
+//! directive names.
+//!
+//! ```
+//! use ngx_conf::{parse, tokenize};
+//!
+//! let dirs = parse(&tokenize("events { worker_connections 1024; }").unwrap()).unwrap();
+//! assert_eq!(dirs[0].name, "events");
+//! assert_eq!(dirs[0].block.as_ref().unwrap()[0].args, vec!["1024"]);
+//! ```
 
 use crate::lexer::{Spanned, Token};
 
-/// 一条配置指令：名字 + 参数列表 + 可选块。
+/// One configuration directive: name + argument list + optional block.
+///
+/// ```
+/// use ngx_conf::{parse, tokenize};
+///
+/// let dirs = parse(&tokenize("error_log logs/error.log warn;").unwrap()).unwrap();
+/// assert_eq!(dirs[0].name, "error_log");
+/// assert_eq!(dirs[0].args, vec!["logs/error.log", "warn"]);
+/// assert!(dirs[0].block.is_none());
+/// assert_eq!(dirs[0].line, 1);
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Directive {
-    /// 指令名（第一个词）。
+    /// Directive name (first word).
     pub name: String,
-    /// 参数（`;` 或 `{` 之前的词）。
+    /// Arguments (words before `;` or `{`).
     pub args: Vec<String>,
-    /// 块内容（`{ ... }`），无块为 None。
+    /// Block content (`{ ... }`); `None` when the directive has no block.
     pub block: Option<Vec<Directive>>,
-    /// 指令名所在行号（1-based，对照 nginx conf_file 行跟踪）。
+    /// Line number of the directive name (1-based, mirroring nginx
+    /// conf_file line tracking).
     pub line: usize,
 }
 
-/// 语法错误。
+/// Syntax errors.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ParseError {
-    /// 期望某 token 但遇到别的（对照 nginx conf_file 的报错风格）。
+    /// Expected a specific token but found another (nginx conf_file
+    /// error style).
     Unexpected {
         expected: &'static str,
         found: String,
         line: usize,
     },
-    /// 输入结束但结构未闭合（对照 "unexpected end of file" 类报错）。
+    /// Input ended with the structure unclosed (mirrors "unexpected
+    /// end of file" errors).
     Eof { expected: &'static str },
-    /// 多余的 `}`。
+    /// Stray `}`.
     UnexpectedClose { line: usize },
-    /// 块嵌套过深（对照偏差：nginx 解析器为迭代状态机无栈深限制；
-    /// 本实现为递归下降，须限制深度防止对抗性输入栈溢出——见 fuzz 测试）。
+    /// Block nesting too deep. Deviation note: the nginx parser is an
+    /// iterative state machine without a depth limit; this recursive
+    /// descent implementation must cap depth to survive adversarial
+    /// input (stack overflow — see the fuzz tests).
     NestingTooDeep { line: usize },
 }
 
-/// 最大块嵌套深度。递归下降每层消耗 parse_directive + parse_block
-/// 两个栈帧；512 层在 2MiB 测试线程栈下安全余量充足，且远超
-/// 现实 nginx 配置嵌套（通常 < 10 层）。
+/// Maximum block nesting depth. Each recursion level consumes two
+/// stack frames (`parse_directive` + `parse_block`); 512 levels leave
+/// ample margin on a 2 MiB test-thread stack and far exceed real
+/// nginx configurations (typically < 10 levels).
 pub const MAX_NESTING_DEPTH: usize = 512;
 
 impl std::fmt::Display for ParseError {
@@ -77,7 +103,21 @@ fn token_desc(tok: &Token) -> String {
     }
 }
 
-/// 解析 token 流为指令树。
+/// Parse a token stream into a directive tree.
+///
+/// ```
+/// use ngx_conf::{parse, tokenize, ParseError};
+///
+/// // Well-formed input
+/// let dirs = parse(&tokenize("foo bar;").unwrap()).unwrap();
+/// assert_eq!(dirs[0].args, vec!["bar"]);
+///
+/// // Unclosed block → Eof error
+/// assert!(matches!(
+///     parse(&tokenize("events {").unwrap()),
+///     Err(ParseError::Eof { .. })
+/// ));
+/// ```
 pub fn parse(tokens: &[Spanned]) -> Result<Vec<Directive>, ParseError> {
     let mut p = Parser {
         tokens,

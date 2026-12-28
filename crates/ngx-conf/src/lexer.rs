@@ -1,16 +1,25 @@
-//! 配置文件词法分析。
+//! # Configuration file lexer
 //!
-//! 对照 nginx `src/core/ngx_conf_file.c` 的 `ngx_conf_read_token()`：
-//! - 分隔符：空白；`#` 注释至行尾
-//! - 单字符 token：`{`、`}`、`;`
-//! - 词（word）：连续非特殊字符；引号（`'`/`"`）内容并入当前词
-//!   （对照 nginx 词内引号拼接语义，如 `foo"bar baz"` 是一个词）
-//! - 引号不处理转义（与 nginx 一致）
+//! Mirrors nginx `src/core/ngx_conf_file.c`'s `ngx_conf_read_token()`:
+//!
+//! - separators: whitespace; `#` comments run to end of line
+//! - single-character tokens: `{`, `}`, `;`
+//! - words: runs of non-special characters; quoted (`'`/`"`) content
+//!   is merged into the current word (nginx in-word quote splicing —
+//!   `foo"bar baz"` is one word)
+//! - quotes carry no escape processing (same as nginx)
+//!
+//! ```
+//! use ngx_conf::tokenize;
+//!
+//! let tokens = tokenize(r#"worker_processes auto; # comment"#).unwrap();
+//! assert_eq!(tokens[0].token.to_string(), "worker_processes");
+//! ```
 
-/// 词法单元。
+/// A lexical token.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Token {
-    /// 词（未加引号文本与引号内文本的拼接结果）。
+    /// A word (unquoted text spliced with quoted content).
     Word(String),
     /// `{`
     Open,
@@ -20,18 +29,40 @@ pub enum Token {
     Semi,
 }
 
-/// 带行号的 token（对照 nginx conf_file 的行跟踪，用于报错定位）。
+impl std::fmt::Display for Token {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Token::Word(w) => f.write_str(w),
+            Token::Open => f.write_str("{"),
+            Token::Close => f.write_str("}"),
+            Token::Semi => f.write_str(";"),
+        }
+    }
+}
+
+/// A token with its line number (mirrors nginx conf_file line
+/// tracking, used for error localization).
+///
+/// ```
+/// use ngx_conf::{tokenize, Token};
+///
+/// let tokens = tokenize("foo\nbar").unwrap();
+/// assert_eq!(tokens[1].line, 2);
+/// assert_eq!(tokens[1].token, Token::Word("bar".into()));
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Spanned {
+    /// The token itself.
     pub token: Token,
-    /// 1-based 行号。
+    /// 1-based line number.
     pub line: usize,
 }
 
-/// 词法错误。
+/// Lexical errors.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LexError {
-    /// 引号未闭合（对照 nginx "unexpected end of file in quoted string"）。
+    /// Unclosed quote (mirrors nginx "unexpected end of file in
+    /// quoted string").
     UnexpectedEndInQuote { line: usize },
 }
 
@@ -47,7 +78,7 @@ impl std::fmt::Display for LexError {
 
 impl std::error::Error for LexError {}
 
-/// 增量式词法分析器。
+/// Incremental lexer over a configuration source.
 pub struct Lexer<'a> {
     src: &'a [u8],
     pos: usize,
@@ -55,6 +86,16 @@ pub struct Lexer<'a> {
 }
 
 impl<'a> Lexer<'a> {
+    /// Create a lexer over `src`.
+    ///
+    /// ```
+    /// use ngx_conf::{Lexer, Token};
+    ///
+    /// let mut lx = Lexer::new("foo;");
+    /// assert_eq!(lx.next_token().unwrap().unwrap().token, Token::Word("foo".into()));
+    /// assert_eq!(lx.next_token().unwrap().unwrap().token, Token::Semi);
+    /// assert!(lx.next_token().unwrap().is_none());
+    /// ```
     pub fn new(src: &'a str) -> Lexer<'a> {
         Lexer {
             src: src.as_bytes(),
@@ -96,7 +137,7 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    /// 读取下一个 token。`None` 表示输入结束。
+    /// Read the next token; `None` means end of input.
     pub fn next_token(&mut self) -> Result<Option<Spanned>, LexError> {
         self.skip_whitespace_and_comments();
         let Some(b) = self.peek() else {
@@ -196,7 +237,15 @@ impl<'a> Lexer<'a> {
     }
 }
 
-/// 便捷函数：一次性收集全部 token。
+/// Convenience: collect all tokens at once.
+///
+/// ```
+/// use ngx_conf::{tokenize, Token};
+///
+/// let tokens = tokenize("server { listen 80; }").unwrap();
+/// assert_eq!(tokens.len(), 6); // server { listen 80 ; }
+/// assert_eq!(tokens[1].token, Token::Open);
+/// ```
 pub fn tokenize(src: &str) -> Result<Vec<Spanned>, LexError> {
     let mut lexer = Lexer::new(src);
     let mut out = Vec::new();

@@ -1,10 +1,30 @@
-//! ngx-conf：配置解析层。
+//! # ngx-conf — configuration parsing layer
 //!
-//! 对照 nginx `src/core/ngx_conf_file.c`、`ngx_conf_module.c`：
-//! - [`lexer`]：词法分析（`ngx_conf_read_token` 语义：token、注释、引号）
-//! - [`parser`]：语法结构（指令 + 参数 + 块 → Directive 树）
-//! - 指令注册表/语义校验：后续里程碑引入（对照 `ngx_command_t`）
-//! - `include` / 环境变量展开（`$VAR`）→ 按需实现
+//! Mirrors nginx `src/core/ngx_conf_file.c` / `ngx_conf_module.c`:
+//!
+//! - [`lexer`] — tokenization (`ngx_conf_read_token` semantics:
+//!   tokens, comments, in-word quotes)
+//! - [`parser`] — syntax structure (directive + args + block →
+//!   [`Directive`] tree)
+//! - Directive registry / semantic validation lives in the upper
+//!   layers (contrast: nginx's `ngx_command_t`)
+//!
+//! ## Quick start
+//!
+//! ```
+//! use ngx_conf::{parse, tokenize};
+//!
+//! let src = "worker_processes auto;\nevents { worker_connections 1024; }";
+//! let dirs = parse(&tokenize(src).unwrap()).unwrap();
+//!
+//! assert_eq!(dirs[0].name, "worker_processes");
+//! assert_eq!(dirs[0].args, vec!["auto"]);
+//! assert_eq!(dirs[1].name, "events");
+//! assert_eq!(dirs[1].block.as_ref().unwrap()[0].args, vec!["1024"]);
+//! ```
+//!
+//! `include` / environment-variable expansion (`$VAR`) are not part
+//! of this crate (implemented on demand by upper layers).
 
 pub mod lexer;
 pub mod parser;
