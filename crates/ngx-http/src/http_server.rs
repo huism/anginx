@@ -24,6 +24,7 @@ use std::io;
 use std::mem;
 use std::net::SocketAddr;
 use std::os::unix::io::RawFd;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -863,14 +864,27 @@ impl HttpServer {
             if_match: req.header("if-match"),
             if_unmodified_since: req.header("if-unmodified-since"),
         };
+        // try_files 预检（对照 ngx_http_try_files_module phase；M4：
+        // $uri / $uri/ / =CODE / /uri fallback；@name 不支持）
+        let early = match loc {
+            Some(l) => l
+                .try_files
+                .as_ref()
+                .and_then(|tf| self.try_files_precheck(tf, l, &normalized, &root, &index, &sreq)),
+            None => None,
+        };
+
         // root/alias 分派（对照 map_uri_to_path 的 root/alias 双路径）
-        let mut resp = match loc {
-            Some(l) if l.alias.is_some() => {
-                let alias = l.alias.as_ref().unwrap();
-                let fs = static_mod::map_alias_path(alias, &normalized, l.prefix.len());
-                static_mod::serve_path(&fs, &normalized, &index, &sreq)
-            }
-            _ => static_mod::serve(&root, &index, &normalized, &sreq),
+        let mut resp = match early {
+            Some(r) => r,
+            None => match loc {
+                Some(l) if l.alias.is_some() => {
+                    let alias = l.alias.as_ref().unwrap();
+                    let fs = static_mod::map_alias_path(alias, &normalized, l.prefix.len());
+                    static_mod::serve_path(&fs, &normalized, &index, &sreq)
+                }
+                _ => static_mod::serve(&root, &index, &normalized, &sreq),
+            },
         };
 
         // error_page 后处理（对照 ngx_http_special_response_handler：
@@ -987,6 +1001,131 @@ impl HttpServer {
             ep.target
         );
         error_page(version, final_status, resp.keep_alive)
+    }
+
+    /// try_files 预检（对照 ngx_http_try_files_module 的循环语义）：
+    /// - 非末位参数：stat 目标（`$uri` 文件测试 / `$uri/` 目录测试 /
+    ///   字面 `/uri` 文件测试）；命中 → 对应响应（`$uri` 命中 →
+    ///   None 走正常流程；`$uri/` 命中 → 目录处理；字面命中 →
+    ///   serve_path）
+    /// - 末位参数：恒不 stat——`=CODE` → 错误响应；`/uri` → 内部
+    ///   重定向 fallback；`@name` M4 不支持 → warn + None
+    /// - 全 miss 且末位为 stat 形式（nginx 亦 stat 末位 $uri 形式）→
+    ///   None（正常流程 → 404）
+    fn try_files_precheck(
+        &self,
+        tf: &[String],
+        loc: &crate::config::LocationConfig,
+        normalized: &[u8],
+        root: &Path,
+        index: &[String],
+        sreq: &static_mod::StaticRequest,
+    ) -> Option<HttpResponse> {
+        // uri → fs 路径映射（root 或 alias，对照 map_uri_to_path 双路径）
+        let map = |uri: &[u8]| -> Option<PathBuf> {
+            match &loc.alias {
+                Some(a) => Some(static_mod::map_alias_path(a, uri, loc.prefix.len())),
+                None => static_mod::map_uri_to_path(root, uri),
+            }
+        };
+
+        let last_idx = tf.len().saturating_sub(1);
+        for (i, item) in tf.iter().enumerate() {
+            let last = i == last_idx;
+
+            // 末位参数特判（对照 handler 的 fallback 分支：恒不 stat）
+            if last {
+                if let Some(code) = item.strip_prefix('=') {
+                    // 配置期已校验数字形式
+                    let status: u16 = code.parse().unwrap_or(500);
+                    return Some(error_page(sreq.version, status, sreq.keep_alive));
+                }
+                if item.starts_with('@') {
+                    // M4：命名 location 不支持
+                    ngx_core::ngx_warn!("try_files: named location '{}' unsupported (M4)", item);
+                    return None;
+                }
+                if item.starts_with('/') {
+                    return Some(self.try_files_fallback(item, root, index, sreq));
+                }
+                // 末位 $uri/$uri/ 形式：落入下方 stat（对照 nginx 亦 stat）
+            }
+
+            // stat 目标判定
+            let (cand_uri, test_dir) = match item.as_str() {
+                "$uri" => (normalized.to_vec(), false),
+                "$uri/" => {
+                    let mut v = normalized.to_vec();
+                    // 尾斜杠已存在则不重复追加（对照 merge_slashes 语义，
+                    // 避免 "//" 映射逃逸）
+                    if !v.ends_with(b"/") {
+                        v.push(b'/');
+                    }
+                    (v, true)
+                }
+                other => {
+                    // 字面相对路径（配置期已校验形式）：尾斜杠 → 目录测试
+                    let test_dir = other.ends_with('/');
+                    let mut v: Vec<u8> = Vec::new();
+                    if !other.starts_with('/') {
+                        v.push(b'/');
+                    }
+                    let trimmed = if test_dir {
+                        &other[..other.len() - 1]
+                    } else {
+                        other
+                    };
+                    v.extend_from_slice(trimmed.as_bytes());
+                    (v, test_dir)
+                }
+            };
+
+            let cand = match map(&cand_uri) {
+                Some(p) => p,
+                None => continue, // 映射拒绝（.. 防御）→ 视为 miss
+            };
+            let hit = if test_dir {
+                cand.is_dir()
+            } else {
+                cand.is_file()
+            };
+            if !hit {
+                continue;
+            }
+
+            // 命中：对照 handler 的 r->uri 设定 + NGX_DECLINED 后续阶段
+            return match item.as_str() {
+                "$uri" => None, // uri 不变 → 正常流程服务同一文件
+                "$uri/" => Some(static_mod::serve_path(&cand, &cand_uri, index, sreq)),
+                _ => Some(static_mod::serve_path(&cand, &cand_uri, index, sreq)),
+            };
+        }
+        None
+    }
+
+    /// try_files 末位 `/uri` fallback：内部重定向（对照
+    /// ngx_http_internal_redirect；M4 简化：当前 root 直接服务、
+    /// 不重匹配 location、无 try_files 递归——对照 uri_changes
+    /// 上限与 recursive 防护的近似）。
+    fn try_files_fallback(
+        &self,
+        target: &str,
+        root: &Path,
+        index: &[String],
+        sreq: &static_mod::StaticRequest,
+    ) -> HttpResponse {
+        // ?args 分割（对照 split_args；M4：静态服务不消费 args）
+        let path_part = target.split('?').next().unwrap_or(target);
+        let flags = UriFlags {
+            complex: path_part.contains('.') || path_part.contains('#'),
+            quoted: path_part.contains('%'),
+            plus: path_part.contains('+'),
+        };
+        let normalized = match normalize(path_part.as_bytes(), flags) {
+            Ok(n) => n,
+            Err(_) => return error_page(sreq.version, 404, sreq.keep_alive),
+        };
+        static_mod::serve(root, index, &normalized, sreq)
     }
 
     /// 解析错误 → 状态码映射（对照 research 文档第 3 节；
@@ -2000,6 +2139,7 @@ mod tests {
                     error_pages: None,
                     client_max_body_size: None,
                     alias: Some(alias_dir.clone()),
+                    try_files: None,
                 }],
                 etag: false,
                 autoindex: false,
@@ -2038,6 +2178,106 @@ mod tests {
         let resp3 = read_message(&mut r3);
         assert_eq!(resp3.status, 200);
         assert_eq!(resp3.body, b"<h1>index</h1>");
+
+        handle.stop();
+        jh.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // ---- M4 try_files 端到端 ----
+
+    fn try_files_config(root: &Path, tf: Vec<String>) -> Arc<HttpConfig> {
+        Arc::new(HttpConfig {
+            servers: vec![ServerConfig {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                server_name: vec![],
+                root: root.to_path_buf(),
+                index: vec!["index.html".into()],
+                locations: vec![LocationConfig {
+                    prefix: "/".into(),
+                    root: None,
+                    index: None,
+                    etag: None,
+                    autoindex: None,
+                    error_pages: None,
+                    client_max_body_size: None,
+                    alias: None,
+                    try_files: Some(tf),
+                }],
+                etag: false,
+                autoindex: false,
+                error_pages: None,
+                client_max_body_size: None,
+            }],
+            access_log: None,
+            error_pages: vec![],
+            client_max_body_size: crate::config::DEFAULT_CLIENT_MAX_BODY_SIZE,
+        })
+    }
+
+    #[test]
+    fn try_files_uri_dir_fallback() {
+        let root = test_root("tryfiles");
+        fs::create_dir_all(root.join("subdir")).unwrap();
+        fs::write(root.join("subdir").join("index.html"), b"idx").unwrap();
+
+        let config = try_files_config(
+            &root,
+            vec!["$uri".into(), "$uri/".into(), "/index.html".into()],
+        );
+        let (jh, handle, addr) = spawn_config(config);
+
+        // $uri 命中：/hello.txt
+        let mut s = connect(addr);
+        s.write_all(b"GET /hello.txt HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut r = BufReader::new(s);
+        let resp = read_message(&mut r);
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body, b"hello world");
+
+        // $uri/ 命中：/subdir（目录）→ 目录处理 → index
+        let mut s2 = connect(addr);
+        s2.write_all(b"GET /subdir HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut r2 = BufReader::new(s2);
+        let resp2 = read_message(&mut r2);
+        assert_eq!(resp2.status, 200);
+        assert_eq!(resp2.body, b"idx");
+
+        // 末位 fallback：/missing → 内部重定向 /index.html
+        let mut s3 = connect(addr);
+        s3.write_all(b"GET /missing HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut r3 = BufReader::new(s3);
+        let resp3 = read_message(&mut r3);
+        assert_eq!(resp3.status, 200);
+        assert_eq!(resp3.body, b"<h1>index</h1>");
+
+        handle.stop();
+        jh.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn try_files_code_fallback_404() {
+        let root = test_root("tryfiles404");
+        let config = try_files_config(&root, vec!["$uri".into(), "=404".into()]);
+        let (jh, handle, addr) = spawn_config(config);
+
+        // $uri 命中 → 200
+        let mut s = connect(addr);
+        s.write_all(b"GET /hello.txt HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut r = BufReader::new(s);
+        assert_eq!(read_message(&mut r).status, 200);
+
+        // miss → =404
+        let mut s2 = connect(addr);
+        s2.write_all(b"GET /missing HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut r2 = BufReader::new(s2);
+        assert_eq!(read_message(&mut r2).status, 404);
 
         handle.stop();
         jh.join().unwrap();

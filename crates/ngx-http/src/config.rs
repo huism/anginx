@@ -102,6 +102,10 @@ pub struct LocationConfig {
     /// 语义：uri 去掉 location 前缀长度后拼接此路径——对照
     /// ngx_http_map_uri_to_path 的 uri[alias..] 替换）
     pub alias: Option<PathBuf>,
+    /// `try_files` 参数列表（对照 ngx_http_try_files phase，仅
+    /// location 级）。M4 支持形式：`$uri`、`$uri/`、`=CODE`、
+    /// `/uri`（末位内部重定向 fallback）；其余变量留后续。
+    pub try_files: Option<Vec<String>>,
 }
 
 impl ServerConfig {
@@ -198,6 +202,7 @@ pub enum ConfigError {
     AccessLogNoPath,
     ErrorPageInvalid(String),
     SizeInvalid(String),
+    TryFilesInvalid(String),
 }
 
 impl fmt::Display for ConfigError {
@@ -214,6 +219,7 @@ impl fmt::Display for ConfigError {
             ConfigError::AccessLogNoPath => write!(f, "access_log requires a path argument"),
             ConfigError::ErrorPageInvalid(s) => write!(f, "invalid error_page: {}", s),
             ConfigError::SizeInvalid(s) => write!(f, "invalid size '{}'", s),
+            ConfigError::TryFilesInvalid(s) => write!(f, "invalid try_files: {}", s),
         }
     }
 }
@@ -448,6 +454,7 @@ fn parse_location(d: &Directive) -> Result<LocationConfig, ConfigError> {
     let mut error_pages: Option<Vec<ErrorPageConfig>> = None;
     let mut client_max_body_size: Option<u64> = None;
     let mut alias: Option<PathBuf> = None;
+    let mut try_files: Option<Vec<String>> = None;
     if let Some(block) = &d.block {
         for inner in block {
             match inner.name.as_str() {
@@ -469,6 +476,11 @@ fn parse_location(d: &Directive) -> Result<LocationConfig, ConfigError> {
                 }
                 // 对照 NGX_HTTP_LOC_CONF：alias 仅 location 级
                 "alias" => alias = Some(PathBuf::from(first_arg(inner, "alias")?)),
+                // 对照 ngx_http_core_module 的 try_files（配置期校验
+                // 参数形式，对照 ngx_http_core_try_files 的解析报错）
+                "try_files" => {
+                    try_files = Some(parse_try_files(inner)?);
+                }
                 _ => {
                     ngx_core::ngx_warn!("location: ignoring unknown directive '{}'", inner.name);
                 }
@@ -484,7 +496,31 @@ fn parse_location(d: &Directive) -> Result<LocationConfig, ConfigError> {
         error_pages,
         client_max_body_size,
         alias,
+        try_files,
     })
+}
+
+/// try_files 参数校验（对照 ngx_http_core_module try_files 的配置期
+/// 报错）：M4 支持 `$uri`、`$uri/`、`=CODE`、`/uri`；其余形式拒绝。
+fn parse_try_files(d: &Directive) -> Result<Vec<String>, ConfigError> {
+    if d.args.is_empty() {
+        return Err(ConfigError::TryFilesInvalid("no arguments".into()));
+    }
+    for a in &d.args {
+        let ok = a == "$uri"
+            || a == "$uri/"
+            || (a.starts_with('=')
+                && !a[1..].is_empty()
+                && a[1..].chars().all(|c| c.is_ascii_digit()))
+            || a.starts_with('/');
+        if !ok {
+            return Err(ConfigError::TryFilesInvalid(format!(
+                "unsupported form '{}' (M4 supports $uri, $uri/, =CODE, /uri)",
+                a
+            )));
+        }
+    }
+    Ok(d.args.clone())
 }
 
 fn first_arg(d: &Directive, what: &str) -> Result<String, ConfigError> {
@@ -741,6 +777,50 @@ mod tests {
         // 非法值
         assert!(parse_http(&http_block(
             "client_max_body_size abc; server { listen 80; }"
+        ))
+        .is_err());
+    }
+
+    #[test]
+    fn try_files_directive() {
+        // 常见形式：$uri $uri/ /index.html
+        let block = http_block(
+            r#"
+            server {
+                listen 80;
+                location / {
+                    try_files $uri $uri/ /index.html;
+                }
+            }
+        "#,
+        );
+        let cfg = parse_http(&block).unwrap();
+        let loc = cfg.find_location(&cfg.servers[0], "/x").unwrap();
+        assert_eq!(
+            loc.try_files,
+            Some(vec![
+                "$uri".to_string(),
+                "$uri/".to_string(),
+                "/index.html".to_string()
+            ])
+        );
+
+        // =CODE 形式
+        let block = http_block("server { listen 80; location / { try_files $uri =404; } }");
+        let cfg = parse_http(&block).unwrap();
+        let loc = cfg.find_location(&cfg.servers[0], "/x").unwrap();
+        assert_eq!(
+            loc.try_files.clone().unwrap(),
+            vec!["$uri".to_string(), "=404".to_string()]
+        );
+
+        // 非法形式（未知变量 / 无参数）
+        assert!(parse_http(&http_block(
+            "server { listen 80; location / { try_files $other; } }"
+        ))
+        .is_err());
+        assert!(parse_http(&http_block(
+            "server { listen 80; location / { try_files; } }"
         ))
         .is_err());
     }
