@@ -133,7 +133,7 @@ server 级（对照 nginx 合并语义；gzip/client_max_body_size/error_page
 | `autoindex` | `on\|off`，缺省 off | 目录列表（nginx `<pre>` 格式：条目补齐 32 列 + `dd-Mon-yyyy hh:mm` 日期（UTC）与人类可读尺寸列；`autoindex_localtime`/`exact_size` 未实现） |
 | `error_page` | 见下 | server 级错误页 |
 | `client_max_body_size` / `gzip*` / `sub_filter*` | 同 http 级 | 继承覆盖 |
-| `proxy_pass` | `URL`（`http://host[:port][/uri]` 或 `http://upstream名[/uri]`） | 反向代理；带 URI 时 location 前缀替换（对照 plcf->uri 语义）；**URI 部分支持变量**（已知子集：`$uri` `$document_uri` `$request_uri` `$host` `$request_method` `$args` `$query_string` `$remote_addr` `$server_name` `$scheme` `$http_<名>`；`$$` 转义；未知变量配置期报错——对照 ngx_http_script 编译期查找；URI 自带 `?` 时原始查询串不透传，对照 proxy_pass 文档语义）；h2c 已支持（scoped——§8）；TLS-h2 → 501 |
+| `proxy_pass` | `URL`（`http://host[:port][/uri]` 或 `http://upstream名[/uri]`） | 反向代理；带 URI 时 location 前缀替换（对照 plcf->uri 语义）；**URI 部分支持变量**（已知子集：`$uri` `$document_uri` `$request_uri` `$host` `$request_method` `$args` `$query_string` `$remote_addr` `$server_name` `$scheme` `$http_<名>`；`$$` 转义；未知变量配置期报错——对照 ngx_http_script 编译期查找；URI 自带 `?` 时原始查询串不透传，对照 proxy_pass 文档语义）；h2c 与 TLS-h2 均已支持（scoped——§8） |
 | `proxy_connect_timeout` / `proxy_read_timeout` / `proxy_send_timeout` | `time`，缺省 **60s** | 代理超时（s/m/h/ms/裸数秒）；超时 → 504 |
 | `proxy_next_upstream` | `error\|timeout\|invalid_header\|http_500\|http_502\|http_503\|http_504\|http_403\|http_404\|non_idempotent\|off ...`，缺省 **error timeout** | 触发换对等重试的失败类别（对照 ngx_http_upstream_module；重复指令 OR 累积；`off` 禁用重试）。状态码类仅在响应未送客户端前重试；`non_idempotent` 允许 POST/LOCK/PATCH 全发后重试 |
 | `proxy_next_upstream_tries` | `number`，缺省 **0**（无限 → peer 预算） | 单请求最大重试次数 |
@@ -231,14 +231,15 @@ ALPN（h2）。
 TLS ALPN h2（`curl --http2`）；多路复用；自研 HPACK（静态表对照
 ngx_http_v2_table.c；Huffman 解码复用 hpack crate）；SETTINGS 首帧、
 PING 回显、WINDOW_UPDATE 消费回补、RST/GOAWAY 错误路径；
-**h2c proxy_pass 已实现**（scoped——§8 偏差行）。
+**proxy_pass 已在 h2c 与 TLS-h2 实现**（scoped——§8 偏差行；
+TLS-h2 与流任务共享 rustls 会话——对照 ssl 会话随连接模型）。
 
 ## 8. 已知偏差与限制
 
 | 项 | 状态 | 说明 |
 |---|---|---|
 | 流式架构 | 大部分实现 | 静态文件 io_uring 异步读 + proxy 流式回传（CL 透传 / chunked 增量解码重编码 / UntilClose EOF 定界→客户端 chunked）已实现；gzip 适用静态文件流式增量压缩（常量内存；Content-Length 清除 → `Transfer-Encoding: chunked` + `Content-Encoding: gzip`——对照 gzip filter 链；206 Range 响应不压缩——对照 vendor 状态集 {200,403,404}）；偏差：无体状态（204/304/1xx）与 0.9 缓冲转发；h2 物化全量——见 `docs/benchmarks/m9-report.md` |
-| h2 × proxy | h2c 已实现（scoped） | 独立 slab 流任务承载上游状态机（单活跃流 + 排队串行；单写者纪律：SETTINGS 先行通道 + busy 期帧延迟代刷）。偏差：仅 h2c（TLS-h2 proxy → 501）；每流独立上游连接（无池复用）；同步 resolve；RST_STREAM 中止活跃流 |
+| h2 × proxy | 已实现（scoped） | 独立 slab 流任务承载上游状态机（单活跃流 + 排队串行；单写者纪律：SETTINGS 先行通道 + busy 期帧延迟代刷；TLS-h2 响应帧经共享 rustls 会话由流任务加密）。上游 keepalive 池复用（命名组 `keepalive N`）与异步主机名解析（resolver 线程 + 缓存——对照 ngx_resolver）已实现。偏差：单活跃流（nginx 每流并发上游）；RST_STREAM 中止活跃流 |
 | SNI 多证书 | 已实现 | 精确 > 通配（最长后缀/前缀优先——对照 ngx_hash_find_wc_head/wc_tail 链）> 正则 server_name > default 回退（对照 ngx_http_ssl_module）；**SNI server 偏好已实现**：SNI 命中的 server 成为该连接默认虚拟主机（Host 未命中请求回退此 server；未命中 → listener 默认） |
 | close_notify 送达 | best-effort | 连接销毁前发 alert；非阻塞 fd EAGAIN/短写容忍（对照 nginx 亦不保证送达） |
 | daemon 模式 | 已实现（-d） | 对照 ngx_daemon 双 fork/setsid/stdio 重定向；bind 错误在 daemon 内静默退出（偏差） |

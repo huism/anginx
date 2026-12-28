@@ -21,9 +21,7 @@
 //! - Error pages are single-level (mirroring the
 //!   recursive_error_pages off default)
 //! - h2 multiplexed requests are serialized through a single active
-//!   stream; proxy_pass over TLS-h2 returns 501 (h2c only)
-//! - gzip-eligible static file responses fall back to synchronous
-//!   reads (streaming path is for non-gzip responses)
+//!   stream (nginx runs concurrent upstreams per stream)
 //! - Signals: signalfd (SIGINT/SIGTERM/SIGQUIT → graceful stop,
 //!   mirroring ngx_signal_process semantics); the master/worker
 //!   process model lives in ngx-main
@@ -143,6 +141,10 @@ struct H2Shared {
     /// 首 feed 帧（SETTINGS——RFC 7540 §6.5 要求先于流帧上线；
     /// 流任务首写前代刷——对照 ngx_http_v2 初始化序）
     lead_frames: Vec<u8>,
+    /// TLS 共享 rustls 连接（TLS-h2 proxy：流任务代写响应帧时
+    /// 加密——对照 ngx_ssl_write；与 conn 读路径并发访问同一
+    /// ServerConnection，busy 单写者纪律下互斥竞争极低）
+    tls: Option<Arc<Mutex<rustls::ServerConnection>>>,
 }
 
 impl H2Shared {
@@ -156,6 +158,7 @@ impl H2Shared {
             queue: VecDeque::new(),
             pending_frames: Vec::new(),
             lead_frames: Vec::new(),
+            tls: None,
         }
     }
 
@@ -246,11 +249,8 @@ enum H2Op {
 /// 偏差修复的 scoped 实现）。
 ///
 /// 偏差记录（docs/user-guide.md §8）：
-/// - 仅 h2c（明文）——TLS-h2 的 rustls writer 属 conn 任务，留后续
 /// - 单活跃流 + 队列（nginx 多流并发上游）
 /// - DATA 不遵守发送窗口（16384 帧切块恒合法；超窗风险留后续）
-/// - 上游 fd 用毕即关（无 keepalive 池复用）
-/// - 主机名同步解析（异步线程池留后续）
 struct H2ProxyStream {
     shared: Arc<Mutex<H2Shared>>,
     stream_id: u32,
@@ -340,7 +340,10 @@ enum ProxyPhase {
 /// - `out_buf`/`write_off`：rustls→内核待发（握手期专用 write SQE；
 ///   建立后响应密文经 conn.write_buf 机制发送）
 struct TlsSession {
-    inner: ServerConnection,
+    /// rustls 连接（**Arc<Mutex> 共享**——h2 proxy 流任务代写响应帧
+    /// 时需与 conn 读路径并发访问同一 ServerConnection；单写者
+    /// busy 纪律下互斥竞争极低）
+    inner: Arc<Mutex<ServerConnection>>,
     in_buf: Vec<u8>,
     out_buf: Vec<u8>,
     write_off: usize,
@@ -355,6 +358,7 @@ impl TlsSession {
     /// 推进 rustls：消费 in_buf（read_tls）→ process_new_packets →
     /// wants_write 时产出 out_buf。返回握手是否完成。
     fn pump(&mut self) -> io::Result<bool> {
+        let mut rs = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             // 无待喂数据即退出（等下一个网络 CQE；wants_read 为真时
             // 空转会造成死循环——对照 read_tls 只在有数据时推进）
@@ -362,7 +366,7 @@ impl TlsSession {
                 break;
             }
             let mut cursor = std::io::Cursor::new(std::mem::take(&mut self.in_buf));
-            let r = self.inner.read_tls(&mut cursor);
+            let r = rs.read_tls(&mut cursor);
             match r {
                 Ok(_) => {}
                 Err(e)
@@ -385,25 +389,24 @@ impl TlsSession {
             let pos = cursor.position() as usize;
             self.in_buf = cursor.into_inner();
             self.in_buf.drain(..pos);
-            self.inner
-                .process_new_packets()
+            rs.process_new_packets()
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-            if !self.inner.wants_read() {
+            if !rs.wants_read() {
                 break;
             }
         }
-        if self.inner.wants_write() {
-            self.inner
-                .write_tls(&mut self.out_buf)
+        if rs.wants_write() {
+            rs.write_tls(&mut self.out_buf)
                 .map_err(|e| io::Error::new(io::ErrorKind::BrokenPipe, e))?;
         }
-        Ok(!self.inner.is_handshaking())
+        Ok(!rs.is_handshaking())
     }
 
     /// 提取已解密应用数据（握手完成后；rustls Reader 非阻塞——
     /// WouldBlock = 暂无明文，视为空）。
     fn read_plain(&mut self, out: &mut Vec<u8>) -> io::Result<()> {
-        let mut reader = self.inner.reader();
+        let mut rs = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut reader = rs.reader();
         match std::io::Read::read_to_end(&mut reader, out) {
             Ok(_) => {}
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
@@ -774,9 +777,10 @@ impl Drop for HttpConn {
         // 关闭）：alert 记录入队 → write_tls 产出 → best-effort 写 fd
         // （非阻塞 fd：EAGAIN/短写容忍——nginx 亦不保证送达）
         if let Some(tls) = &mut self.tls {
-            tls.inner.send_close_notify();
+            let mut rs = tls.inner.lock().unwrap_or_else(|e| e.into_inner());
+            rs.send_close_notify();
             let mut rec = Vec::new();
-            if tls.inner.write_tls(&mut rec).is_ok() && !rec.is_empty() {
+            if rs.write_tls(&mut rec).is_ok() && !rec.is_empty() {
                 let mut off = 0;
                 while off < rec.len() {
                     let n = unsafe {
@@ -967,18 +971,26 @@ struct DnsWait {
     meta: PeerMeta,
 }
 
-/// h2 流任务目标解析（IP 字面量直连；主机名阻塞 resolve——偏差
-/// 记录：流任务无异步 DNS 通道，线程池留后续）。
-fn resolve_socket_target(host: &str, port: u16) -> io::Result<SocketAddr> {
-    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
-        return Ok(SocketAddr::new(ip, port));
-    }
-    (host, port)
-        .to_socket_addrs()?
-        .next()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no address"))
+/// h2 流任务 DNS 等待要素（对照 ngx_resolve_name_done 回调路径——
+/// 流任务版：完成后续接 socket/connect；目标 host/port 已选定，
+/// 不重跑 peer 选择）。
+struct H2DnsWait {
+    shared: Arc<Mutex<H2Shared>>,
+    stream_id: u32,
+    req: ParsedRequest,
+    timeouts: ProxyTimeouts,
+    upstream_uri: Vec<u8>,
+    body: Vec<u8>,
+    /// 原始 proxy_pass host/port（Host 头/池语义——对照 $proxy_host）
+    pass_host: String,
+    pass_port: u16,
+    /// 已选定目标（named upstream → 组内 server；字面 → 原样）
+    target_host: String,
+    target_port: u16,
 }
 
+/// h2 流任务目标解析（IP 字面量直连；主机名阻塞 resolve——偏差
+/// 记录：流任务无异步 DNS 通道，线程池留后续）。
 /// ProxySession 哑元（预置失败任务占位；fd = -1 → Drop 不关）。
 impl ProxySession {
     fn dummy() -> Box<ProxySession> {
@@ -1137,6 +1149,8 @@ pub struct HttpServer {
     /// 挂起等待解析的连接（对照 ngx_resolver 的 waiting 队列；
     /// 不入 slab——无 fd 无 SQE）
     dns_waiters: HashMap<u64, (HttpConn, DnsWait)>,
+    /// h2 流任务 DNS 等待表（对照 ngx_resolver waiting 队列——流任务版）
+    h2_dns_waiters: HashMap<u64, H2DnsWait>,
     accept_cookies: Vec<Cookie>,
     heartbeat_cookie: Cookie,
     signal_cookie: Cookie,
@@ -1425,6 +1439,7 @@ impl HttpServer {
             dns_cache: DnsCache::new(),
             dns_seq: 0,
             dns_waiters: HashMap::new(),
+            h2_dns_waiters: HashMap::new(),
             accept_cookies,
             heartbeat_cookie,
             signal_cookie,
@@ -1485,6 +1500,7 @@ impl HttpServer {
             .len()
             .saturating_sub(PERSISTENT_TASKS_BASE + self.listeners.len())
             + self.dns_waiters.len()
+            + self.h2_dns_waiters.len()
     }
 
     /// Take a cross-thread stop handle.
@@ -1942,7 +1958,7 @@ impl HttpServer {
             match ServerConnection::new(cfg) {
                 Ok(inner) => {
                     conn.tls = Some(TlsSession {
-                        inner,
+                        inner: Arc::new(Mutex::new(inner)),
                         in_buf: Vec::new(),
                         out_buf: Vec::new(),
                         write_off: 0,
@@ -2160,8 +2176,10 @@ impl HttpServer {
             let alpn_h2 = conn
                 .tls
                 .as_ref()
-                .and_then(|t| t.inner.alpn_protocol())
-                .map(|a| a == b"h2")
+                .and_then(|t| {
+                    let rs = t.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    rs.alpn_protocol().map(|a| a == b"h2")
+                })
                 .unwrap_or(false);
             if alpn_h2 {
                 conn.h2 = Some(H2Conn::new());
@@ -2605,48 +2623,28 @@ impl HttpServer {
                             req,
                             body,
                         } => {
-                            if conn.tls.is_some() {
-                                // 偏差：TLS-h2 proxy 不支持（rustls writer
-                                // 属 conn 任务）→ 501
-                                let resp =
-                                    error_page(HttpVersion { major: 2, minor: 0 }, 501, false);
-                                let log_line = self.run_log_phase(&conn, &req, &resp);
-                                if let Some(line) = log_line {
-                                    self.log_line_to_buf(&line);
-                                }
-                                let f = {
-                                    let h2 = conn.h2.as_mut().expect("h2 状态机");
-                                    h2.response_frames(
-                                        stream_id,
-                                        resp.status,
-                                        &resp.headers,
-                                        &resp.body,
-                                    )
-                                };
-                                frames.extend_from_slice(&f);
-                            } else {
-                                // 流任务接管（独立 slab 流任务）——
-                                // spawn 延迟至帧处置后；优先级快照
-                                // （对照 ngx_http_v2_node_t 调度输入）
-                                let priority = conn
-                                    .h2
-                                    .as_ref()
-                                    .and_then(|h| h.stream_priority(stream_id))
-                                    .unwrap_or_default();
-                                if let Some(d) = self.dispatch_h2_proxy(
-                                    &mut conn,
-                                    H2Queued {
-                                        stream_id,
-                                        req,
-                                        pass,
-                                        upstream_uri,
-                                        timeouts,
-                                        body,
-                                        priority,
-                                    },
-                                ) {
-                                    deferred.push(d);
-                                }
+                            // 流任务接管（独立 slab 流任务；TLS-h2 经
+                            // H2Shared.tls 共享 rustls——流任务代写时
+                            // 加密）——spawn 延迟至帧处置后；优先级快照
+                            //（对照 ngx_http_v2_node_t 调度输入）
+                            let priority = conn
+                                .h2
+                                .as_ref()
+                                .and_then(|h| h.stream_priority(stream_id))
+                                .unwrap_or_default();
+                            if let Some(d) = self.dispatch_h2_proxy(
+                                &mut conn,
+                                H2Queued {
+                                    stream_id,
+                                    req,
+                                    pass,
+                                    upstream_uri,
+                                    timeouts,
+                                    body,
+                                    priority,
+                                },
+                            ) {
+                                deferred.push(d);
                             }
                         }
                     }
@@ -2836,19 +2834,21 @@ impl HttpServer {
         // TLS：帧明文入 rustls 发送队列 → write_tls 加密（对照
         // apply_response 的 TLS 分支——复用同型逻辑）
         if let Some(tls) = conn.tls.as_mut() {
-            {
-                let mut w = tls.inner.writer();
-                let _ = std::io::Write::write_all(&mut w, &conn.write_buf);
-            }
             tls.out_buf.clear();
             tls.write_off = 0;
-            match tls.inner.write_tls(&mut tls.out_buf) {
-                Ok(_) => {
-                    conn.write_buf = std::mem::take(&mut tls.out_buf);
+            {
+                let mut rs = tls.inner.lock().unwrap_or_else(|e| e.into_inner());
+                {
+                    let mut w = rs.writer();
+                    let _ = std::io::Write::write_all(&mut w, &conn.write_buf);
                 }
-                Err(e) => {
-                    ngx_core::ngx_warn!("tls write error: {}", e);
+                // write_tls 产出记录（对照 ngx_ssl_write 的加密段）
+                let r = rs.write_tls(&mut tls.out_buf);
+                if r.is_err() {
+                    ngx_core::ngx_warn!("tls write error: {}", r.err().unwrap());
                     conn.write_buf.clear();
+                } else {
+                    conn.write_buf = std::mem::take(&mut tls.out_buf);
                 }
             }
         }
@@ -3011,10 +3011,18 @@ impl HttpServer {
             conn.write_off = 0;
             // TLS：待发消息（rare 多 record 场景）先排空再转读
             if let Some(tls) = conn.tls.as_mut() {
-                if tls.inner.wants_write() {
+                let wants = {
+                    let rs = tls.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    rs.wants_write()
+                };
+                if wants {
                     tls.out_buf.clear();
                     tls.write_off = 0;
-                    if tls.inner.write_tls(&mut tls.out_buf).is_ok() && !tls.out_buf.is_empty() {
+                    let ok = {
+                        let mut rs = tls.inner.lock().unwrap_or_else(|e| e.into_inner());
+                        rs.write_tls(&mut tls.out_buf).is_ok()
+                    };
+                    if ok && !tls.out_buf.is_empty() {
                         conn.write_buf = std::mem::take(&mut tls.out_buf);
                         let nc = self.slab.insert(Task::Conn(conn));
                         self.register_write(nc);
@@ -3202,6 +3210,11 @@ impl HttpServer {
             let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
             sh.client_fd = conn.fd;
             sh.remote_addr = conn.peer.ip().to_string();
+            // TLS 共享（对照 ngx_http_v2 的 ssl 会话随 c 传递——
+            // 流任务代写时加密响应帧）
+            if let Some(t) = conn.tls.as_ref() {
+                sh.tls = Some(t.inner.clone());
+            }
             if sh.busy {
                 // 单活跃流约束（偏差记录）：排队串行
                 sh.queue.push_back(q);
@@ -3225,8 +3238,7 @@ impl HttpServer {
             body,
             priority: _, // 调度已在 take_next_queued 消费
         } = q;
-        // 目标解析（对照 upstream init 的 peer 选择；偏差：同步
-        // resolve——异步线程池留后续）
+        // 目标解析（对照 upstream init 的 peer 选择）
         let (target_host, target_port): (String, u16) = match self.config.find_upstream(&pass.host)
         {
             Some(idx) => {
@@ -3236,10 +3248,123 @@ impl HttpServer {
             }
             None => (pass.host.clone(), pass.port),
         };
-        let host_header = if self.config.find_upstream(&pass.host).is_some() {
-            pass.host.clone()
+        // 异步 DNS（对照 ngx_resolver——缓存命中直连；未命中 →
+        // DnsJob 挂起 + 心跳轮询续接；偏差记录：延迟 ≤ 心跳周期）
+        if target_host.parse::<std::net::IpAddr>().is_err() {
+            if let Some((sa, _naddrs)) = self.dns_cache.pick(&target_host) {
+                self.spawn_h2_stream_connect(
+                    shared,
+                    stream_id,
+                    req,
+                    timeouts,
+                    upstream_uri,
+                    body,
+                    pass.host.clone(),
+                    pass.port,
+                    target_host,
+                    target_port,
+                    sa,
+                );
+                return;
+            }
+            let id = self.dns_seq;
+            self.dns_seq = self.dns_seq.wrapping_add(1);
+            if self
+                .dns_tx
+                .send(DnsJob {
+                    id,
+                    host: target_host.clone(),
+                    port: target_port,
+                })
+                .is_err()
+            {
+                ngx_core::ngx_warn!("dns resolver thread unavailable");
+                self.spawn_h2_stream_ready(
+                    shared,
+                    stream_id,
+                    req,
+                    ProxySession::dummy(),
+                    true,
+                    502,
+                    H2Op::ClientWrite,
+                    Self::h2_error_frames(stream_id, 502),
+                );
+                return;
+            }
+            self.h2_dns_waiters.insert(
+                id,
+                H2DnsWait {
+                    shared,
+                    stream_id,
+                    req,
+                    timeouts,
+                    upstream_uri,
+                    body,
+                    pass_host: pass.host.clone(),
+                    pass_port: pass.port,
+                    target_host,
+                    target_port,
+                },
+            );
+            return;
+        }
+        let sa = match target_host.parse::<std::net::IpAddr>() {
+            Ok(ip) => SocketAddr::new(ip, target_port),
+            Err(_) => return, // 上面已判 is_err——不可达
+        };
+        self.spawn_h2_stream_connect(
+            shared,
+            stream_id,
+            req,
+            timeouts,
+            upstream_uri,
+            body,
+            pass.host.clone(),
+            pass.port,
+            target_host,
+            target_port,
+            sa,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_h2_stream_connect(
+        &mut self,
+        shared: Arc<Mutex<H2Shared>>,
+        stream_id: u32,
+        req: ParsedRequest,
+        timeouts: ProxyTimeouts,
+        upstream_uri: Vec<u8>,
+        body: Vec<u8>,
+        pass_host: String,
+        pass_port: u16,
+        target_host: String,
+        target_port: u16,
+        target: SocketAddr,
+    ) {
+        // $proxy_host（命名 upstream → 组名；字面 → host[:port]）
+        let host_header = if self.config.find_upstream(&pass_host).is_some() {
+            pass_host.clone()
         } else {
-            proxy::proxy_host_header(&pass.host, pass.port)
+            proxy::proxy_host_header(&pass_host, pass_port)
+        };
+        // upstream keepalive 池（对照 ngx_http_upstream_keepalive_module
+        // ——组配置 keepalive 才入池；字面 host 无池）
+        let pool_key: Option<(String, u16, usize)> = match self.config.find_upstream(&pass_host) {
+            Some(idx) => {
+                let u = &self.config.upstreams[idx];
+                if u.keepalive > 0 {
+                    Some((target_host.clone(), target_port, u.keepalive))
+                } else {
+                    None
+                }
+            }
+            None => None,
+        };
+        // 空闲连接复用（对照 keepalive 取池路径）
+        let idle = match &pool_key {
+            Some((h, p, _)) => self.pop_idle_conn(h, *p),
+            None => None,
         };
         let req_buf = proxy::build_proxy_request(
             req.line.method,
@@ -3248,88 +3373,158 @@ impl HttpServer {
             &req.headers,
             &host_header,
             &body,
-            false,
+            pool_key.is_some(),
         );
-        // resolve/socket/addr 失败 → 预置 502 帧任务
-        let (op, out_pending, upstream, dead, dead_status) =
-            match resolve_socket_target(&target_host, target_port)
-                .and_then(|t| to_sockaddr(t).map(|(d, sa, l)| (t, d, sa, l)))
-            {
-                Ok((_t, domain, sa, sa_len)) => {
-                    let fd =
-                        unsafe { libc::socket(domain, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
-                    if fd < 0 {
-                        ngx_core::ngx_warn!(
-                            "h2 proxy socket failed: {}",
-                            io::Error::last_os_error()
-                        );
-                        (
-                            H2Op::ClientWrite,
-                            Self::h2_error_frames(stream_id, 502),
-                            ProxySession::dummy(),
-                            true,
-                            502u16,
-                        )
-                    } else {
-                        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL, 0) };
-                        if flags >= 0 {
-                            unsafe {
-                                libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
-                            }
-                        }
-                        set_nodelay(fd);
-                        (
-                            H2Op::Connect,
-                            Vec::new(),
-                            Box::new(ProxySession {
-                                sockaddr: sa,
-                                sa_len,
-                                fd,
-                                phase: ProxyPhase::Connecting,
-                                req_buf,
-                                req_off: 0,
-                                resp_buf: Vec::new(),
-                                hdr_parser: HeadersParser::default(),
-                                sl_parser: StatusLineParser::new(),
-                                sl_fed: 0,
-                                status: None,
-                                status_consumed: 0,
-                                headers: Vec::new(),
-                                hdr_done: false,
-                                hdr_end: 0,
-                                body_expect: None,
-                                method: req.line.method,
-                                pool_key: None, // 偏差：h2 proxy 无上游池复用
-                                timeouts,
-                                timeout_ts: UnsafeCell::new(unsafe { mem::zeroed() }),
-                                stream: None,
-                                meta: PeerMeta {
-                                    upstream_idx: None,
-                                    peer_tries: 1,
-                                    attempts: 1,
-                                    target: (target_host.clone(), target_port),
-                                    retry: Default::default(),
-                                    server_idx: None,
-                                    retry_start: None,
-                                    hash_key: None,
-                                    remote_ip: None,
-                                },
-                                reused: false,
-                            }),
-                            false,
-                            0,
-                        )
-                    }
+        // socket/addr 失败 → 预置 502 帧任务（DNS 已由调用方解析）
+        let (op, out_pending, upstream, dead, dead_status) = match to_sockaddr(target)
+            .map(|(d, sa, l)| (target, d, sa, l))
+        {
+            Ok((_t, domain, sa, sa_len)) => {
+                // 复用池连接：跳过 socket/connect（对照 upstream
+                // init 复用分支——直接 Sending）
+                if let Some(fd) = idle {
+                    let method = req.line.method;
+                    return self.spawn_h2_stream_ready(
+                        shared,
+                        stream_id,
+                        req,
+                        Box::new(ProxySession {
+                            sockaddr: sa,
+                            sa_len,
+                            fd,
+                            phase: ProxyPhase::Sending,
+                            req_buf,
+                            req_off: 0,
+                            resp_buf: Vec::new(),
+                            hdr_parser: HeadersParser::default(),
+                            sl_parser: StatusLineParser::new(),
+                            sl_fed: 0,
+                            status: None,
+                            status_consumed: 0,
+                            headers: Vec::new(),
+                            hdr_done: false,
+                            hdr_end: 0,
+                            body_expect: None,
+                            method,
+                            pool_key: pool_key.clone(),
+                            timeouts,
+                            timeout_ts: UnsafeCell::new(unsafe { mem::zeroed() }),
+                            stream: None,
+                            meta: PeerMeta {
+                                upstream_idx: None,
+                                peer_tries: 1,
+                                attempts: 1,
+                                target: (target_host.clone(), target_port),
+                                retry: Default::default(),
+                                server_idx: None,
+                                retry_start: None,
+                                hash_key: None,
+                                remote_ip: None,
+                            },
+                            reused: true,
+                        }),
+                        false,
+                        0,
+                        H2Op::UpstreamWrite,
+                        Vec::new(),
+                    );
                 }
-                Err(_) => (
-                    H2Op::ClientWrite,
-                    Self::h2_error_frames(stream_id, 502),
-                    ProxySession::dummy(),
-                    true,
-                    502,
-                ),
-            };
-        let task = H2ProxyStream {
+                let fd = unsafe { libc::socket(domain, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+                if fd < 0 {
+                    ngx_core::ngx_warn!("h2 proxy socket failed: {}", io::Error::last_os_error());
+                    (
+                        H2Op::ClientWrite,
+                        Self::h2_error_frames(stream_id, 502),
+                        ProxySession::dummy(),
+                        true,
+                        502u16,
+                    )
+                } else {
+                    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL, 0) };
+                    if flags >= 0 {
+                        unsafe {
+                            libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+                        }
+                    }
+                    set_nodelay(fd);
+                    (
+                        H2Op::Connect,
+                        Vec::new(),
+                        Box::new(ProxySession {
+                            sockaddr: sa,
+                            sa_len,
+                            fd,
+                            phase: ProxyPhase::Connecting,
+                            req_buf,
+                            req_off: 0,
+                            resp_buf: Vec::new(),
+                            hdr_parser: HeadersParser::default(),
+                            sl_parser: StatusLineParser::new(),
+                            sl_fed: 0,
+                            status: None,
+                            status_consumed: 0,
+                            headers: Vec::new(),
+                            hdr_done: false,
+                            hdr_end: 0,
+                            body_expect: None,
+                            method: req.line.method,
+                            pool_key: pool_key.clone(),
+                            timeouts,
+                            timeout_ts: UnsafeCell::new(unsafe { mem::zeroed() }),
+                            stream: None,
+                            meta: PeerMeta {
+                                upstream_idx: None,
+                                peer_tries: 1,
+                                attempts: 1,
+                                target: (target_host.clone(), target_port),
+                                retry: Default::default(),
+                                server_idx: None,
+                                retry_start: None,
+                                hash_key: None,
+                                remote_ip: None,
+                            },
+                            reused: false,
+                        }),
+                        false,
+                        0,
+                    )
+                }
+            }
+            Err(_) => (
+                H2Op::ClientWrite,
+                Self::h2_error_frames(stream_id, 502),
+                ProxySession::dummy(),
+                true,
+                502,
+            ),
+        };
+        self.spawn_h2_stream_ready(
+            shared,
+            stream_id,
+            req,
+            upstream,
+            dead,
+            dead_status,
+            op,
+            out_pending,
+        );
+    }
+
+    /// 流任务组装 + 首次注册（复用池连接 / 新建 socket / 预置失败
+    /// 三路共用——对照 upstream init 的复用/新建分派）。
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_h2_stream_ready(
+        &mut self,
+        shared: Arc<Mutex<H2Shared>>,
+        stream_id: u32,
+        req: ParsedRequest,
+        upstream: Box<ProxySession>,
+        dead: bool,
+        dead_status: u16,
+        op: H2Op,
+        out_pending: Vec<u8>,
+    ) {
+        let mut task = H2ProxyStream {
             shared,
             stream_id,
             req,
@@ -3347,7 +3542,6 @@ impl HttpServer {
             registry: self.registry.clone(),
             config: self.config.clone(),
         };
-        let mut task = task;
         // 错误预置路径：lead_frames（首 feed SETTINGS）先行——
         // 对照 h2_begin_client_write 同型消化
         if op != H2Op::Connect && !task.out_pending.is_empty() {
@@ -3360,10 +3554,10 @@ impl HttpServer {
                 task.out_pending = lead;
             }
         }
-        let task = task;
         let cookie = self.slab.insert(Task::H2Stream(Box::new(task)));
         match op {
             H2Op::Connect => self.register_h2_connect(cookie),
+            H2Op::UpstreamWrite => self.register_h2_upstream_write(cookie),
             _ => self.register_h2_client_write(cookie),
         }
     }
@@ -3569,6 +3763,30 @@ impl HttpServer {
         });
         if let Some(line) = log {
             self.log_line_to_buf(&line);
+        }
+        // 上游 fd 入池（对照 keepalive 模块入池条件——帧完整（非
+        // UntilClose）+ 上游未 close + 队列未满；fd 移交池后
+        // sess.fd = -1，Drop 不关）
+        let mut t = t;
+        if let Some((host, port, cap)) = t.upstream.pool_key.clone() {
+            let framing_ok = t.upstream.body_expect != Some(BodyFraming::UntilClose);
+            let upstream_close = t.upstream.headers.iter().any(|h| {
+                h.name == b"connection"
+                    && String::from_utf8_lossy(&h.value)
+                        .to_lowercase()
+                        .contains("close")
+            });
+            if t.upstream.fd >= 0
+                && framing_ok
+                && !upstream_close
+                && self.pool_has_room(cap, &host, port)
+            {
+                self.upstream_pool
+                    .entry((host, port))
+                    .or_default()
+                    .push(t.upstream.fd);
+                t.upstream.fd = -1;
+            }
         }
         drop(t);
         if let Some(q) = next {
@@ -3881,6 +4099,57 @@ impl HttpServer {
     }
 
     fn register_h2_client_write(&mut self, cookie: Cookie) {
+        // TLS 单写者加密（对照 ngx_ssl_write）：out_pending 明文帧 →
+        // rustls 记录替换（write_off==0 纪律——部分写重提交路径已是
+        // 密文，跳过）。共享 rustls 与 conn 读路径并发（busy 单写者）
+        let need_tls = {
+            let t = match self.slab.get(cookie) {
+                Some(t) => t,
+                None => return,
+            };
+            match &*t {
+                Task::H2Stream(b) => {
+                    b.write_off == 0
+                        && !b.out_pending.is_empty()
+                        && b.shared
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .tls
+                            .is_some()
+                }
+                _ => false,
+            }
+        };
+        let cookie = if need_tls {
+            let task = match self.slab.remove(cookie) {
+                Some(t) => t,
+                None => return,
+            };
+            let mut t = match Arc::try_unwrap(task) {
+                Ok(Task::H2Stream(b)) => *b,
+                _ => return,
+            };
+            let tls = {
+                let sh = t.shared.lock().unwrap_or_else(|e| e.into_inner());
+                sh.tls.clone()
+            };
+            if let Some(tls) = tls {
+                let mut rs = tls.lock().unwrap_or_else(|e| e.into_inner());
+                {
+                    let mut w = rs.writer();
+                    let _ = std::io::Write::write_all(&mut w, &t.out_pending);
+                }
+                let mut enc = Vec::new();
+                if rs.write_tls(&mut enc).is_err() {
+                    ngx_core::ngx_warn!("h2 tls frame encrypt failed");
+                    return; // 放弃：abort/关闭路径（conn drop 关 fd）
+                }
+                t.out_pending = enc;
+            }
+            self.slab.insert(Task::H2Stream(Box::new(t)))
+        } else {
+            cookie
+        };
         let task = match self.slab.get(cookie) {
             Some(t) => t,
             None => return,
@@ -4160,6 +4429,70 @@ impl HttpServer {
             done.push(r);
         }
         for res in done {
+            // h2 流任务等待者（对照 ngx_resolve_name_done 回调路径）
+            if let Some(w) = self.h2_dns_waiters.remove(&res.id) {
+                let H2DnsWait {
+                    shared,
+                    stream_id,
+                    req,
+                    timeouts,
+                    upstream_uri,
+                    body,
+                    pass_host,
+                    pass_port,
+                    target_host,
+                    target_port,
+                } = w;
+                match res.result {
+                    Ok((addrs, ttl)) => {
+                        self.dns_cache.insert(&target_host, addrs.clone(), ttl);
+                        match self.dns_cache.pick(&target_host) {
+                            Some((sa, _naddrs)) => {
+                                self.spawn_h2_stream_connect(
+                                    shared,
+                                    stream_id,
+                                    req,
+                                    timeouts,
+                                    upstream_uri,
+                                    body,
+                                    pass_host,
+                                    pass_port,
+                                    target_host,
+                                    target_port,
+                                    sa,
+                                );
+                            }
+                            None => {
+                                ngx_core::ngx_warn!("h2 proxy resolve: no address");
+                                self.spawn_h2_stream_ready(
+                                    shared,
+                                    stream_id,
+                                    req,
+                                    ProxySession::dummy(),
+                                    true,
+                                    502,
+                                    H2Op::ClientWrite,
+                                    Self::h2_error_frames(stream_id, 502),
+                                );
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        ngx_core::ngx_warn!("h2 proxy resolve failed: {}", e);
+                        self.spawn_h2_stream_ready(
+                            shared,
+                            stream_id,
+                            req,
+                            ProxySession::dummy(),
+                            true,
+                            502,
+                            H2Op::ClientWrite,
+                            Self::h2_error_frames(stream_id, 502),
+                        );
+                    }
+                }
+                continue;
+            }
             let (conn, wait) = match self.dns_waiters.remove(&res.id) {
                 Some(v) => v,
                 None => continue, // 连接已不存在（防御：QUIT 清空等）
@@ -5146,19 +5479,21 @@ impl HttpServer {
     /// write_buf 明文 → TLS 加密（对照 ngx_ssl_write；无 TLS 直通）。
     fn encrypt_write_buf(&mut self, conn: &mut HttpConn) {
         if let Some(tls) = conn.tls.as_mut() {
-            {
-                let mut w = tls.inner.writer();
-                let _ = std::io::Write::write_all(&mut w, &conn.write_buf);
-            }
             tls.out_buf.clear();
             tls.write_off = 0;
-            match tls.inner.write_tls(&mut tls.out_buf) {
-                Ok(_) => {
-                    conn.write_buf = std::mem::take(&mut tls.out_buf);
+            {
+                let mut rs = tls.inner.lock().unwrap_or_else(|e| e.into_inner());
+                {
+                    let mut w = rs.writer();
+                    let _ = std::io::Write::write_all(&mut w, &conn.write_buf);
                 }
-                Err(e) => {
-                    ngx_core::ngx_warn!("tls write error: {}", e);
+                // write_tls 产出记录（对照 ngx_ssl_write 的加密段）
+                let r = rs.write_tls(&mut tls.out_buf);
+                if r.is_err() {
+                    ngx_core::ngx_warn!("tls write error: {}", r.err().unwrap());
                     conn.write_buf.clear();
+                } else {
+                    conn.write_buf = std::mem::take(&mut tls.out_buf);
                 }
             }
         }
@@ -9030,8 +9365,8 @@ mod tests {
         (addr, rx)
     }
 
-    /// 多连接后端：accept `n` 个连接各服务一次（对照 h2 proxy 每流
-    /// 独立上游连接的偏差语义——无池复用）。
+    /// 多连接后端：accept `n` 个连接各服务一次（对照无池复用/
+    /// keepalive 关闭场景——每流独立上游连接）。
     fn spawn_backend_n<F: Fn(&[u8]) -> Vec<u8> + Send + 'static>(resp: F, n: usize) -> SocketAddr {
         let (listener, _tx, _rx) = bind_backend();
         let addr = listener.local_addr().unwrap();
@@ -10977,6 +11312,186 @@ mod tests {
         let text = String::from_utf8_lossy(&out.stdout).into_owned();
         assert!(text.contains("HTTP/2 200"), "h2 状态头异常: {:?}", text);
         assert!(text.contains("HELLO"), "h2 proxy 响应异常: {:?}", text);
+        handle.stop();
+        jh.join().unwrap();
+    }
+
+    /// TLS-h2 proxy（对照 ALPN h2 的 ssl proxy 路径）：rustls 共享
+    /// （H2Shared.tls）下流任务代写加密响应帧。
+    #[test]
+    fn h2_tls_proxy_pass() {
+        let (backend_addr, _rx) =
+            spawn_backend(|_| b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nHELLO".to_vec());
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let root = test_root("h2-tls-proxy");
+        let cert_path = root.join("server.pem");
+        let key_path = root.join("server.key");
+        fs::write(&cert_path, cert.cert.pem()).unwrap();
+        fs::write(&key_path, cert.key_pair.serialize_pem()).unwrap();
+        let config = Arc::new(HttpConfig {
+            sub_filter: Default::default(),
+            if_modified_since: Default::default(),
+            servers: vec![ServerConfig {
+                sub_filter: Default::default(),
+                if_modified_since: None,
+                listen: "127.0.0.1:0".parse().unwrap(),
+                server_name: vec![],
+                default_server: false,
+                root: root.clone(),
+                index: vec!["index.html".into()],
+                locations: vec![LocationConfig {
+                    concat: Default::default(),
+                    sub_filter: Default::default(),
+                    kind: LocationKind::Prefix,
+                    regex: None,
+                    if_modified_since: None,
+                    prefix: "/".into(),
+                    root: None,
+                    index: None,
+                    etag: None,
+                    autoindex: None,
+                    error_pages: None,
+                    client_max_body_size: None,
+                    alias: None,
+                    try_files: None,
+                    gzip: crate::config::GzipOverride::default(),
+                    proxy_pass: Some(pp("127.0.0.1", backend_addr.port(), None)),
+                    proxy_timeout: Default::default(),
+                    keepalive_timeout: None,
+                    resolver: None,
+                    resolver_timeout: None,
+                    max_ranges: None,
+                    next_upstream: None,
+                    next_upstream_tries: None,
+                    next_upstream_timeout: None,
+                }],
+                etag: false,
+                autoindex: false,
+                error_pages: None,
+                client_max_body_size: None,
+                gzip: crate::config::GzipOverride::default(),
+                proxy_pass: None,
+                proxy_timeout: Default::default(),
+                ssl: true,
+                reuseport: false,
+                ssl_certificate: Some(cert_path),
+                ssl_certificate_key: Some(key_path),
+                keepalive_timeout: None,
+                resolver: None,
+                resolver_timeout: None,
+                max_ranges: None,
+                next_upstream: None,
+                next_upstream_tries: None,
+                next_upstream_timeout: None,
+            }],
+            access_log: None,
+            log_formats: Vec::new(),
+            error_pages: vec![],
+            client_max_body_size: crate::config::DEFAULT_CLIENT_MAX_BODY_SIZE,
+            gzip: crate::gzip::GzipConfig::default(),
+            upstreams: vec![],
+            module_kv: Vec::new(),
+            keepalive_timeout: None,
+            resolver: None,
+            resolver_timeout: None,
+            max_ranges: crate::config::DEFAULT_MAX_RANGES,
+            next_upstream: crate::config::DEFAULT_NEXT_UPSTREAM,
+            next_upstream_tries: 0,
+            next_upstream_timeout: std::time::Duration::ZERO,
+        });
+        let (jh, handle, addr) = spawn_config(config);
+        let url = format!("https://{}/x", addr);
+        let out = std::process::Command::new("curl")
+            .args(["-s", "--max-time", "10", "--http2", "-k", "-i"])
+            .arg(&url)
+            .output()
+            .expect("curl 不可用");
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert!(text.contains("HTTP/2 200"), "TLS-h2 状态头异常: {:?}", text);
+        assert!(text.contains("HELLO"), "TLS-h2 proxy 响应异常: {:?}", text);
+        handle.stop();
+        jh.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// h2 proxy 异步 DNS（对照 ngx_resolver——未配置 resolver 时
+    /// DNS 线程回退系统解析器）：localhost 名经 DnsJob 挂起 + 心跳
+    /// 续接后送达。
+    #[test]
+    fn h2_proxy_async_dns() {
+        let (backend_addr, _rx) =
+            spawn_backend(|_| b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nHELLO".to_vec());
+        let cfg = proxy_config(
+            None,
+            vec![(
+                "/".to_string(),
+                Some(pp("localhost", backend_addr.port(), None)),
+            )],
+        );
+        let (jh, handle, addr) = spawn_config(cfg);
+        let url = format!("http://{}/x", addr);
+        let out = std::process::Command::new("curl")
+            .args(["-s", "--max-time", "10", "--http2-prior-knowledge", "-i"])
+            .arg(&url)
+            .output()
+            .expect("curl 不可用");
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert!(
+            text.contains("HTTP/2 200"),
+            "异步 DNS h2 proxy 异常: {:?}",
+            text
+        );
+        assert!(
+            text.contains("HELLO"),
+            "异步 DNS h2 proxy 响应异常: {:?}",
+            text
+        );
+        handle.stop();
+        jh.join().unwrap();
+    }
+
+    /// h2 上游池复用（对照 ngx_http_upstream_keepalive_module——
+    /// 组配置 keepalive 才入池）：第一流完成后上游 fd 入池，第二流
+    /// （新客户端连接的流）复用同一上游连接——keepalive 后端单连接
+    /// 循环收两请求即证明。
+    #[test]
+    fn h2_upstream_pool_reuse() {
+        let (backend_addr, backend_rx) =
+            spawn_backend_keepalive(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nHELLO".to_vec());
+        let cfg = proxy_config_up(
+            vec![crate::config::UpstreamConfig {
+                name: "g".into(),
+                servers: vec![crate::config::UpstreamServer {
+                    host: "127.0.0.1".into(),
+                    port: backend_addr.port(),
+                    weight: 1,
+                    max_fails: 1,
+                    fail_timeout: std::time::Duration::from_secs(10),
+                    down: false,
+                }],
+                keepalive: 4,
+                algorithm: Default::default(),
+            }],
+            None,
+            vec![("/".to_string(), Some(pp("g", 80, None)))],
+        );
+        let (jh, handle, addr) = spawn_config(cfg);
+        let url = format!("http://{}/x", addr);
+        for _ in 0..2 {
+            let out = std::process::Command::new("curl")
+                .args(["-s", "--max-time", "10", "--http2-prior-knowledge"])
+                .arg(&url)
+                .output()
+                .expect("curl 不可用");
+            let text = String::from_utf8_lossy(&out.stdout).into_owned();
+            assert_eq!(text, "HELLO", "h2 池复用响应异常: {:?}", text);
+            // 第一流收尾（fd 入池）先行于第二流取池
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        // 双请求均经**同一**上游连接（后端仅 accept 一次；若第二流
+        // 新建连接则收不到第二请求）
+        backend_rx.recv().unwrap();
+        backend_rx.recv().unwrap();
         handle.stop();
         jh.join().unwrap();
     }

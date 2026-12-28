@@ -138,7 +138,7 @@ support three-level merging).
 | `autoindex` | `on\|off`, default off | directory listing (nginx `<pre>` format: entries padded to 32 columns with `dd-Mon-yyyy hh:mm` date (UTC) and human-readable size columns; `autoindex_localtime`/`exact_size` not implemented) |
 | `error_page` | see below | server-level error pages |
 | `client_max_body_size` / `gzip*` / `sub_filter*` | same as http level | inheritance override |
-| `proxy_pass` | `URL` (`http://host[:port][/uri]` or `http://upstream-name[/uri]`) | reverse proxy; with a URI, location prefix replacement (mirrors plcf->uri semantics); **URI part supports variables** (known subset: `$uri` `$document_uri` `$request_uri` `$host` `$request_method` `$args` `$query_string` `$remote_addr` `$server_name` `$scheme` `$http_<name>`; `$$` escapes; unknown variable → config error, mirroring ngx_http_script compile-time lookup; a URI containing `?` drops the original query, mirroring the documented proxy_pass semantics); supported over h2c (scoped — §8); TLS-h2 → 501 |
+| `proxy_pass` | `URL` (`http://host[:port][/uri]` or `http://upstream-name[/uri]`) | reverse proxy; with a URI, location prefix replacement (mirrors plcf->uri semantics); **URI part supports variables** (known subset: `$uri` `$document_uri` `$request_uri` `$host` `$request_method` `$args` `$query_string` `$remote_addr` `$server_name` `$scheme` `$http_<name>`; `$$` escapes; unknown variable → config error, mirroring ngx_http_script compile-time lookup; a URI containing `?` drops the original query, mirroring the documented proxy_pass semantics); supported over h2c and TLS-h2 (scoped — §8) |
 | `proxy_connect_timeout` / `proxy_read_timeout` / `proxy_send_timeout` | `time`, default **60s** | proxy timeouts (s/m/h/ms/bare seconds); timeout → 504 |
 | `proxy_next_upstream` | `error\|timeout\|invalid_header\|http_500\|http_502\|http_503\|http_504\|http_403\|http_404\|non_idempotent\|off ...`, default **error timeout** | failure classes that trigger a retry to the next peer (mirrors ngx_http_upstream_module; repeated directives OR-accumulate; `off` disables retries). Status classes retry only while the response hasn't reached the client; `non_idempotent` allows POST/LOCK/PATCH retries after full send |
 | `proxy_next_upstream_tries` | `number`, default **0** (unlimited → peer budget) | max retry attempts per request |
@@ -252,15 +252,17 @@ handshake; ALPN (h2).
 TLS ALPN h2 (`curl --http2`); multiplexing; self-contained HPACK
 (static table mirrors ngx_http_v2_table.c; Huffman decoding reuses
 the hpack crate); SETTINGS first frame, PING echo, WINDOW_UPDATE
-consumption credit, RST/GOAWAY error paths; **h2c proxy_pass
-implemented** (scoped — §8 deviation row).
+consumption credit, RST/GOAWAY error paths; **proxy_pass implemented
+over h2c and TLS-h2** (scoped — §8 deviation row; TLS-h2 shares the
+rustls session with the stream task, mirroring the ssl-session-per-
+connection model).
 
 ## 8. Known deviations and limitations
 
 | Item | Status | Description |
 |---|---|---|
 | Streaming architecture | mostly implemented | static-file io_uring async reads + proxy streaming pass-through (CL pass-through / chunked incremental decode+re-encode / UntilClose EOF → client chunked) implemented; gzip-eligible static files stream-compress incrementally (constant memory; Content-Length dropped → `Transfer-Encoding: chunked` + `Content-Encoding: gzip`, mirroring the gzip filter chain; 206 Range responses are never compressed, mirroring the vendor status set {200,403,404}); deviations: bodyless statuses (204/304/1xx) and 0.9 forward buffered; h2 materializes fully — see `docs/benchmarks/m9-report.md` |
-| h2 × proxy | h2c implemented (scoped) | dedicated slab stream task carries the upstream state machine (single active stream + queued serialization; single-writer discipline: SETTINGS lead channel + deferred frame flush while busy). Deviations: h2c only (TLS-h2 proxy → 501); per-stream dedicated upstream connection (no pool reuse); synchronous resolve; RST_STREAM aborts the active stream |
+| h2 × proxy | implemented (scoped) | dedicated slab stream task carries the upstream state machine (single active stream + queued serialization; single-writer discipline: SETTINGS lead channel + deferred frame flush while busy; TLS-h2 response frames encrypted by the stream task via the shared rustls session). Upstream keepalive pool reuse (named groups with `keepalive N`) and async hostname resolution (resolver thread + cache, mirroring ngx_resolver) implemented. Deviations: single active stream (nginx runs concurrent upstreams per stream); RST_STREAM aborts the active stream |
 | SNI multi-certificates | implemented | exact > wildcard (longest-suffix/longest-prefix preference — mirrors the ngx_hash_find_wc_head/wc_tail chains) > regex server_name > default fallback (mirrors ngx_http_ssl_module); **SNI server preference implemented**: the SNI-matched server becomes the connection's default virtual host (Host-miss requests fall back to it; miss → listener default) |
 | close_notify delivery | best-effort | alert sent before connection destruction; non-blocking fd EAGAIN/short-write tolerated (nginx also does not guarantee delivery) |
 | daemon mode | implemented (-d) | mirrors ngx_daemon double fork/setsid/stdio redirection; bind errors exit silently inside the daemon (deviation) |
