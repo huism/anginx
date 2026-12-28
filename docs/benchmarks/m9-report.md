@@ -1,7 +1,7 @@
 # M9 基准测试报告：iouring-nginx vs nginx 1.27.4
 
 > 日期：2026-12-27（会话 4 续）
-> 脚本：`scripts/bench-m9.sh`（colima VM 内运行，可复现）
+> 脚本：`scripts/bench-m9.sh`（Linux 运行，可复现）
 > 工具：ab 2.3（apache2-utils）——wrk/wrk2 路线因"构建外部克隆仓库"
 > 被安全策略阻止，改用 Ubuntu 官方仓库 ab；两侧同一压测器，对比公平。
 
@@ -9,7 +9,7 @@
 
 | 项 | 值 |
 |---|---|
-| 宿主机 | macOS（Darwin 25.6），colima VM：4 CPU / 4GB / aarch64 |
+| 宿主机 | macOS（Darwin 25.6），Linux VM：4 CPU / 4GB / aarch64 |
 | VM 内核 | Ubuntu 24.04，6.8.0（io_uring 完整支持） |
 | 被测 A | nginx 1.27.4（vendor 源码，`./configure` 默认模块，gcc -O，epoll） |
 | 被测 B | iouring-nginx（rustc 1.101.0，`--release` opt-level 3 + LTO，io_uring） |

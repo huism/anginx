@@ -28,9 +28,8 @@
 ## 平台说明
 
 io_uring 是 **Linux 专属**内核特性（需要内核 ≥ 5.10，推荐 ≥ 6.x）。
-**所有脚本/测试/压测直接在 Linux 上运行**（cargo 原生，无中间层）；
-macOS 宿主机开发可经本地 colima VM 辅助（辅助脚本不入库），详见
-`docs/development.md`。
+**所有脚本/测试/压测直接在 Linux 上运行**（cargo 原生，无中间层），
+详见 `docs/development.md`。
 
 ## 目录结构
 
@@ -61,7 +60,6 @@ ioring_nginx/
 │   ├── fetch-nginx.sh  # 下载 nginx 参考源码到 vendor/
 │   ├── ci.sh           # 本地 CI（build/test/clippy/fmt/release）
 │   └── bench-m9.sh     # 基准压测（ab vs nginx，Linux 直接运行）
-│       # （vm-setup.sh / dev.sh 为 colima 本地辅助——不入库）
 └── vendor/             # nginx 参考源码（gitignored）
 ```
 

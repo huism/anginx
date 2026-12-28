@@ -90,6 +90,5 @@ example/
 
 - `deploy.sh` 报端口未就绪：查看 `example/run/error.log` 与
   `example/run/backend.log`
-- 非 Linux 平台：`deploy.sh` 直接拒绝（io_uring 门禁）；macOS 宿主
-  经本地 colima 辅助的用法见 docs/development.md
+- 非 Linux 平台：`deploy.sh` 直接拒绝（io_uring 门禁）
 - 证书浏览器告警：自签证书，确认继续访问即可

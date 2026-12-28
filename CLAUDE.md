@@ -12,7 +12,7 @@
 |---|---|
 | 语言 | Rust（用户指定） |
 | 异步框架 | 自研事件循环，基于 io_uring 系统调用（`io-uring` crate 或原始 syscall 绑定），不用 tokio 调度器 |
-| 开发平台 | **Linux 直接运行**——所有脚本/测试/压测无中间层（cargo 原生）；colima 仅为 macOS 宿主机本地辅助（辅助脚本/说明不入库，gitignored）（2026-12-28 用户决策：解构 colima 依赖） |
+| 开发平台 | **Linux 直接运行**——所有脚本/测试/压测无中间层（cargo 原生）；非 Linux 宿主机的本地辅助不入 git 管理（2026-12-28 用户决策；本地环境的 Claude 指引见 `CLAUDE.local.md`，不入库） |
 | 参考源码 | nginx 1.27.4（stable），位于 `vendor/nginx-1.27.4/`，gitignored，用 `scripts/fetch-nginx.sh` 获取 |
 | CI | 本地 CI（`scripts/ci.sh` 五步：build/test/clippy/fmt/release）；GitHub Actions workflow 已备（`.github/workflows/ci.yml`，配置 remote 后生效） |
 
@@ -50,11 +50,6 @@ cargo test --workspace            # 全量测试
 scripts/ci.sh                     # 一键本地 CI（build/test/clippy/fmt/release）
 bash scripts/bench-m9.sh          # 基准压测
 ```
-
-macOS 宿主机开发（当前会话环境）：经本地 colima 辅助——
-`scripts/vm-setup.sh`（首次）+ `scripts/dev.sh <cargo 命令>`
-（= colima ssh 包装器）。两脚本与 colima 详解均**不入 git**
-（见本地 `docs/development-colima.md`）。
 
 ## 目录与模块映射（对照 nginx 源码）
 

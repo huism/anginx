@@ -5,11 +5,11 @@
 
 ## M0 环境与骨架 ✅（2026-12-27 完成）
 
-- [x] 调研环境，确定技术方案（Rust + io_uring + colima VM）
+- [x] 调研环境，确定技术方案（Rust + io_uring + Linux VM）
 - [x] git 仓库初始化
 - [x] nginx 参考源码下载（vendor/nginx-1.27.4）
 - [x] 文档体系建立（CLAUDE.md / ROADMAP / PROGRESS / architecture / development）
-- [x] colima VM 安装与初始化（内核 6.8.0 ≥ 5.10 ✓、rustup 1.101.0、io_uring 探测通过）
+- [x] Linux VM 安装与初始化（内核 6.8.0 ≥ 5.10 ✓、rustup 1.101.0、io_uring 探测通过）
 - [x] cargo workspace 骨架，VM 内 `cargo build`/`cargo test` 通过
 - [x] `scripts/dev.sh` 开发助手脚本可用（cargo 包装器）
 
@@ -214,7 +214,7 @@
   epoll/kqueue/io_uring 三态事件接口是对 ngx-event 及全部使用方的
   重构级改动（nginx 的 `ngx_event_module_t` 抽象层无对应物）；
   (2) 边际价值低——项目工作流即 Linux 直接运行（CLAUDE.md，
-  2026-12-28 决策解构 colima），非 Linux 平台原生运行非需求。
+  2026-12-28 决策 Linux 直接运行），非 Linux 平台原生运行非需求。
   若未来需要，前置工作 = ngx-event 事件原语抽象层 + 各使用方
   改造清单。
 - **HTTP/3（quiche）**：**延后**（里程碑级工程，非 backlog 增量）。

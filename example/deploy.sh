@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 # ============================================================
 # iouring-nginx 演示站一键部署（Linux 直接执行；io_uring 仅
-# Linux——macOS 宿主经本地 colima 辅助脚本运行时，本脚本须在
-# Linux 环境内执行，见 docs/development.md）。
+# Linux——环境准备见 docs/development.md）。
 #
 # 步骤：release 构建 → 生成证书/大文件 → 启动后端 API
 #       → 配置检查（-t）→ 启动 iouring-nginx（-d daemon）

@@ -47,17 +47,6 @@ bash scripts/bench-m9.sh           # 基准压测（需 nginx vendor 构建 + ab
   ```
 - 全量构建/测试（含 ngx-event、io_uring/fork 路径）必须在 Linux。
 
-## macOS 宿主机开发（可选，本地辅助）
-
-在 macOS 宿主机开发时，可经本地 colima Linux VM 作为构建/测试环境
-（**辅助脚本与说明不入库**，gitignored——项目本体工作流如上，全部
-Linux 直接运行）：
-
-- 本地辅助脚本：`scripts/vm-setup.sh`（VM 工具链初始化，幂等）、
-  `scripts/dev.sh`（= 经 colima ssh 在 VM 内执行 cargo 命令的包装器）
-- 配置要点与踩坑记录：本地文件 `docs/development-colima.md`
-  （不入 git；含 `--runtime none` / `:w` 挂载等必选参数说明）
-
 ## 测试体系
 
 三层测试 + 覆盖率测量。**约定：每个功能特性必须有对应完备测试**

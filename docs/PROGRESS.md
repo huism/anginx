@@ -9,10 +9,10 @@
   匹配、HTTP/1.1 pipelining）。架构性遗留项（流式三件套、h2
   proxy_pass 等）移入长期 backlog——依据见基准报告（缓冲架构无
   功能缺口，吞吐达 nginx 84%–98%）
-- **最后更新**：2026-12-28（会话 10：测试补强 + 压测 + colima
+- **最后更新**：2026-12-28（会话 10：测试补强 + 压测 + 环境
   解构——覆盖率 91.64%→92.34%、新测试 13 项；bench-m9 扩展
   E/F 场景并复测（无热路径回归）；**脚本/测试/压测改为 Linux
-  直接运行，colima 支持仅本地辅助不入 git**）
+  直接运行，本地辅助不入 git**）
 - **crate 命名**：内部 crate 统一 `ngx-*` 功能域命名——
   原 `crates/ioring-nginx` 已更名 `crates/ngx-main`；产物二进制名即
   产品名 **`iouring-nginx`**（2026-12-27 用户要求全局更名；版本横幅 /
@@ -186,7 +186,7 @@
     上游 body 纯净断言）；偏差：chunked 终止块后超出字节仍丢弃
 - 测试增长：VM 326 → 336（http 230 → 240）；宿主机纯逻辑 179
 
-## 会话 10 记录（2026-12-28，测试补强 + 压测 + colima 解构）
+## 会话 10 记录（2026-12-28，测试补强 + 压测 + 环境解构）
 
 - **覆盖率驱动补测**（8152e47 / 1b838e8 / 5e51791）：以
   `llvm-cov --json` segments 定位未覆盖区域逐项补测——
@@ -216,14 +216,12 @@
   - 排障记录：共享 CARGO_TARGET_DIR 的 worktree 构建会污染
     主 target 缓存（旧二进制被 cargo 指纹判定 fresh 不重编）
     ——对照构建须独立 target 目录或事后 clean 重建
-- **colima 解构**（1ab2cb1，用户决策）：项目所有脚本/测试/压测
-  改为 **Linux 直接运行**（cargo 原生）；colima 支持仅限 macOS
-  宿主机本地辅助且**不入 git**——dev.sh/vm-setup.sh git rm
-  --cached + gitignore（本地保留），colima 详解移至本地
-  development-colima.md（gitignored）；ci.sh 去包装直跑 cargo；
-  example deploy/stop/test 去 colima ssh 层（deploy 修复
-  stop.sh TERM 异步的 bind 竞态：后端就绪等待 + 冒烟重试）；
-  全链文档措辞同步。**验证**：VM 内原生 ci.sh 五步全过 +
+- **环境解构**（1ab2cb1，用户决策）：项目所有脚本/测试/压测
+  改为 **Linux 直接运行**（cargo 原生）；本地宿主机辅助
+  （VM 包装脚本/详解文档）**不入 git**——脚本 git rm --cached
+  + gitignore（本地保留）；ci.sh 去包装直跑 cargo；example
+  deploy/stop/test 去 VM ssh 层（deploy 修复 stop.sh TERM 异步
+  的 bind 竞态：后端就绪等待 + 冒烟重试）；全链文档措辞同步。**验证**：VM 内原生 ci.sh 五步全过 +
   deploy → test 53/53 → stop 全链路
 
 ## 会话 9 记录（2026-12-28，长期 backlog 第三批·收官）
@@ -317,7 +315,7 @@
   modules 无涉）
 - **演示站 example/**（会话 8 追加——用户要求"示例网站/API +
   一键部署 + 功能测试"）：
-  - example/deploy.sh 一键部署（colima 确保 → release 构建 →
+  - example/deploy.sh 一键部署（环境确保 → release 构建 →
     自签证书/1MiB 大文件 → python3 后端 → -t 检查 → -d 启动 →
     就绪自检）；stop.sh 幂等停止；test.sh **53 项断言全过**
     （A-H：静态缓存/Range+multipart 下载/gzip/路由与 location/
@@ -327,7 +325,7 @@
     （c05e723——静态路径已推 CL，HEAD 分支再推）；**正则 location
     alias 配置期拒绝与已实现的捕获展开矛盾**（47b4ec8——M9 遗留
     校验未随 bc54219 特性更新）
-  - 排障记录：colima ssh 后台进程须全 fd 脱离（`cd && nohup … &`
+  - 排障记录：ssh 后台进程须全 fd 脱离（`cd && nohup … &`
     复合命令后台化会令子 shell 持有 ssh 管道挂起——nohup 单独
     后台行 + stdin/out/err 全重定向）；`pkill -f` 自匹配本 shell
     命令行（[x] 括号规避）；macOS bash 3.2 变量名后紧跟多字节
@@ -565,9 +563,8 @@
 
 - [x] M0：git 仓库、文档体系、脚本（fetch-nginx/vm-setup/dev）
 - [x] M0：cargo workspace 骨架（5 crate）
-- [x] M0：colima VM 创建成功（aarch64 Ubuntu 24.04、内核 6.8.0、vz + virtiofs）
-      ——踩坑：必须 `--runtime none` + `--mount /Users/huism:w`（已记录 development.md
-      与宿主机 Desktop/README.md）
+- [x] M0：Linux VM 创建成功（aarch64 Ubuntu 24.04、内核 6.8.0）
+      ——VM 辅助配置记录于本地文档（不入库）与宿主机 Desktop/README.md
 - [x] M1：ngx-core buffer/chain（Buf/WritableBuf/Chain/ReadChain，11 测试）
 - [x] M1：ngx-core 日志系统（级别对照 ngx_log.h、时间戳/行格式、宏）
 - [x] M1：ngx-conf 词法 + 指令树解析（21 测试）
@@ -588,17 +585,16 @@
 ### 2026-12-27 会话 1（初始化）
 
 - 环境调研：macOS 26.7 arm64，无 Docker/VM 工具；确认 io_uring 为 Linux 专属
-- 用户决策：语言选 **Rust + io-uring crate**；开发环境选 **colima Linux VM**
+- 用户决策：语言选 **Rust + io-uring crate**；开发环境选 **本地 Linux VM**
 - 下载 nginx 1.27.4 参考源码至 `vendor/nginx-1.27.4/`（gitignored）
 - git 仓库初始化（main 分支）
 - 建立文档体系：README、CLAUDE.md、docs/{ROADMAP,PROGRESS,architecture,development}.md
 - 提交：`docs: 项目初始化...`、`build: workspace 骨架...`（见 git log）
-- colima 安装中（brew），VM 初始化待下个会话完成
+- VM 工具安装中，初始化待下个会话完成
 
 ### 2026-12-27 会话 1（续：VM 搭建与 M1 验证）
 
-- colima VM 创建成功；踩坑记录：`--runtime none`（无 docker CLI）+
-  `--mount /Users/huism:w`（默认只读挂载）——已写入 development.md 与
+- Linux VM 创建成功；VM 辅助配置要点记录于本地文档（不入库）与
   宿主机 Desktop/README.md
 - VM 内工具链：内核 6.8.0-117、rustup stable 1.101.0、io_uring 探测通过
 - dev.sh 修复：cargo 包装器（`dev.sh test` 曾命中 bash 内建 test 命令）

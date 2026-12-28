@@ -3,8 +3,7 @@
 # 平台说明：
 # - 项目所有脚本/测试/压测直接在 Linux 运行（cargo 原生）；
 #   GitHub 托管 runner 为 x86_64 Linux（ubuntu-latest，内核 ≥6.8，
-#   io_uring 可用）。macOS 宿主机开发经本地 colima 辅助（不入库，
-#   见 docs/development.md）。
+#   io_uring 可用）。
 # - io_uring 相关测试仅 Linux 可运行（workspace 内 ngx-event/
 #   ngx-http http_server 以 cfg(target_os = "linux") 门控）。
 # - 仓库需推送至 GitHub 后本 workflow 生效（main 分支 push/PR 触发）。
