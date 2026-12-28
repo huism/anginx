@@ -11,32 +11,30 @@
   匹配、HTTP/1.1 pipelining）。架构性遗留项（流式三件套、h2
   proxy_pass 等）移入长期 backlog——依据见基准报告（缓冲架构无
   功能缺口，吞吐达 nginx 84%–98%）
-- **最后更新**：2026-12-28（会话 12，`docs` 分支：**程序统一
-  命名 `anginx`**——二进制/横幅/Server 头/脚本/文档全量同步。
-  会话 11：**rustdoc 全量英文化**——5 crate 公共 API 文档英文 +
-  41 可运行 doctest；修 $time_local 分隔符真 bug。会话 10：
-  测试补强 + 压测 + 环境解构——覆盖率 91.64%→92.34%、新测试
-  13 项；bench-m9 扩展 E/F 场景并复测（无热路径回归）；
-  **脚本/测试/压测改为 Linux 直接运行，本地辅助不入 git**）
+- **最后更新**：2026-12-28（会话 14：**候选任务池全部完成——
+  P0 #1–#6、P1 #7–#11、P2 #12–#16、P3 #17–#18 全数落地**，逐项
+  独立 commit。会话 13：双语文档、英文默认。会话 12：程序统一
+  命名 `anginx`。会话 11：rustdoc 全量英文化。会话 10：测试
+  补强 + 压测 + 环境解构——覆盖率 91.64%→92.34%；**脚本/测试/
+  压测改为 Linux 直接运行，本地辅助不入 git**）
 - **crate 命名**：内部 crate 统一 `ngx-*` 功能域命名——
   原 `crates/ioring-nginx` 已更名 `crates/ngx-main`；产物二进制名即
   统一程序名 **`anginx`**（2026-12-28 用户定名；版本横幅 /
   Server 头 / 文档一致；仓库目录名不变。沿革：`ioring-nginx` →
   `iouring-nginx`（12-27）→ `anginx`（12-28））
-- **测试基线**：Linux 内 **480 测试全过**（conf 24+5fuzz、core 22+2
-  集成、event 26、http 单元+fuzz+组装集成、main e2e 等）；
-  宿主机纯逻辑子集跨平台；clippy --all-targets -D warnings 双侧
-  零警告；cargo fmt 通过；**行覆盖率 92.34%（会话 10 复测——
-  最低 master.rs 81.56%/main.rs 85.57%，残余为不可注入的
-  fork/kill/signal 错误分支）**
+- **测试基线**：Linux 内 **639 测试全过**（workspace 单元 + 集成 +
+  doctest，会话 14 计数）；宿主机纯逻辑子集跨平台；clippy
+  --all-targets 零警告；cargo fmt 通过；**区域覆盖率 91.71% /
+  行 92.31%（会话 14 复测；master.rs 经 fork/收割故障注入强化至
+  83.61% 区域——会话 10 基线行 92.34%）**
 
-## 下一步（等待用户确认——候选任务池已整理）
+## 下一步
 
-> **候选开发任务池 + 优先级分析已整理入
-> [ROADMAP.md](ROADMAP.zh.md) "候选开发任务池"一节**（P0 快速清尾 →
-> P1 生产可用性 → P2 解锁与性能 → P3 工程化；HTTP/3 待重评估；
-> 动态模块/kqueue 不做、CI remote/wrk/PQ 已排除）。**未经用户
-> 确认不启动开发。**
+> **候选开发任务池已全部完成（会话 14）：P0 #1–#6、P1 #7–#11、
+> P2 #12–#16、P3 #17–#18 全数落地**——见 ROADMAP.zh.md 任务池表
+> 与下方会话 14 记录。余项仅剩外部依赖项：CI remote 化（待 git
+> remote 配置）与 wrk/wrk2 基准（外部仓库构建受限）。HTTP/3 待
+> 重评估；动态模块/kqueue 不做；PQ 已排除。
 
 以下为历史"下一步"记录（均已完成/了结）：
 
@@ -199,6 +197,52 @@
     ngx_http_keepalive_handler）；e2e x2（同段双 GET、POST(CL)+GET
     上游 body 纯净断言）；偏差：chunked 终止块后超出字节仍丢弃
 - 测试增长：Linux 326 → 336（http 230 → 240）；宿主机纯逻辑 179
+
+## 会话 14 记录（2026-12-28：候选任务池全部完成）
+
+**指令**：按顺序开发 ROADMAP 候选任务池全部任务。P0/P1/P2/P3
+共 18 项，逐项独立 commit：
+
+- **P0 #1–#6**（本会话前段窗口）：getopt 合并短选项、状态行流式
+  解析、chunked trailer 对齐、keepalive_timeout 0 强制、autoindex
+  格式、目录 301 URI 转义、max_ranges、resolver + UDP DNS 客户端、
+  error_log 多路 + default_server、EMFILE accept 退避、基准方法学
+  （多轮中位 + 调度对冲）
+- **P1 #7–#11**：proxy_next_upstream 组 + upstream 健康标记
+  （单服务器组永不计数——vendor 保真）；调度算法组
+  least_conn/ip_hash/hash/random；log_format 自定义访问日志
+  （escape=json 保真）；TLS 完善（SNI server 偏好、正则
+  server_name、最长后缀通配）；listen reuseport（SO_REUSEPORT）；
+  附赠：-t 语义校验
+- **P2 #12** 变量层：variables 模块（已知变量子集 + ${name}/$$
+  形态 + 配置期校验）接入 proxy_pass URI 展开（模板含 ? 丢弃原始查询——文档语义）；sub_filter 保持字面量（vendor 证实无
+  变量支持）
+- **P2 #13** gzip 完成：流式文件压缩（常量内存增量 deflate 经
+  文件读循环；CL 清除 → chunked 框架 + gzip 尾注；206 不压缩——
+  vendor 状态集 {200,403,404}）；gzip_types vendor 语义（`*` 哨兵、
+  大小写不敏感精确匹配、每级 text/html 重预置、duplicate 跳过）
+- **P2 #14** h2 proxy 完成：TLS-h2 代理（Arc<Mutex<
+  ServerConnection>> 共享 rustls 会话，单写者纪律下流任务侧加密
+  ——取代 501）；上游 keepalive 池复用；异步主机名解析（DnsJob +
+  h2_dns_waiters + 缓存）
+- **P2 #15** h2 priority_limit DoS 限速（PRIORITY 帧预算 + 流创建
+  回补 + 耗尽 GOAWAY ENHANCE_YOUR_CALM——vendor 1.27 无字节级
+  带宽分配，排序键即全语义）
+- **P2 #16** sendfile/splice 零拷贝：sendfile on|off 指令（nginx
+  缺省 off）门禁 io_uring splice 路径（文件 → 管道 → 客户端；
+  fd 位置形态——指针 off_in 在 6.8 系内核返回 0，已记录 + 回归
+  探针）；实测回环 1.4MB 文件约 4x 吞吐（1200 → 4940 req/s）
+- **P3 #17** 安装与打包：install.sh（nginx prefix 布局 + systemd
+  单元 + 卸载）、最小 deb（dpkg-deb）/rpm（rpmbuild，缺失跳过）
+  脚本——VM 内全部验证
+- **P3 #18** master.rs 覆盖率强化：fork/收割故障注入（干净/脏退出、
+  USR2 新二进制回滚）、exec_new_binary 失败路径、broadcast 死 pid
+  容忍——master.rs 83.61% 区域覆盖；fork 测试互斥锁（waitpid(-1)
+  跨测试干扰）
+
+**验证**：scripts/ci.sh 五步全过；639 测试；双语文档随 commit 同步
+（user-guide 指令行、偏差表、安装小节；conf/nginx.conf 陈旧注释
+修正）。
 
 ## 会话 13 记录（2026-12-28：文档中英双版，英文默认）
 

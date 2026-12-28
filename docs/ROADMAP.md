@@ -307,7 +307,7 @@ docs/PROGRESS.md). Remaining:
   handshake) → ngx-event UDP event source → h3 mapping layer → h2
   conn logic reuse assessment.
 
-## Candidate development task pool (priority analysis — organized 2026-12-28, **awaits user confirmation before development**)
+## Candidate development task pool (priority analysis — organized 2026-12-28; **fully completed 2026-12-28 — P0–P3 all landed, session 14**)
 
 > Milestones and the long-term backlog are all closed; this section
 > is the candidate pool of remaining developable tasks with priority

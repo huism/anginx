@@ -15,38 +15,37 @@
   to the long-term backlog — rationale in the benchmark report
   (no functional gap under the buffered architecture, throughput
   reaches 84%–98% of nginx)
-- **Last updated**: 2026-12-28 (session 12, `docs` branch: **program
-  unified under the name `anginx`** — binary/banner/Server header/
-  scripts/docs synced. Session 11: **rustdoc fully in English** — 5
-  crates' public API docs in English + 41 runnable doctests; fixed
-  the $time_local separator real bug. Session 10: test hardening +
-  benchmarking + environment deconstruction — coverage
-  91.64%→92.34%, 13 new tests; bench-m9 extended with E/F scenarios
-  and re-measured (no hot-path regression); **scripts/tests/
-  benchmarks now run directly on Linux, local helpers untracked**)
+- **Last updated**: 2026-12-28 (session 14: **candidate task pool
+  fully completed — P0 #1–#6, P1 #7–#11, P2 #12–#16, P3 #17–#18
+  all landed**, one commit per item; session 13: bilingual
+  documentation, English default. Session 12: program unified under
+  the name `anginx`. Session 11: rustdoc fully in English. Session
+  10: test hardening + benchmarking + environment deconstruction —
+  coverage 91.64%→92.34%; **scripts/tests/benchmarks now run
+  directly on Linux, local helpers untracked**)
 - **Crate naming**: internal crates use uniform `ngx-*` functional
   domain names — the former `crates/ioring-nginx` was renamed
   `crates/ngx-main`; the built binary name is the unified program
   name **`anginx`** (user-decided 2026-12-28; version banner / Server
   header / docs consistent; repo directory name unchanged. History:
   `ioring-nginx` → `iouring-nginx` (12-27) → `anginx` (12-28))
-- **Test baseline**: all **480 tests pass** on Linux (conf 24+5 fuzz,
-  core 22+2 integration, event 26, http unit+fuzz+assembly
-  integration, main e2e, etc.); host-side pure-logic subset
-  cross-platform; clippy --all-targets -D warnings zero warnings on
-  both sides; cargo fmt passes; **line coverage 92.34% (re-measured
-  in session 10 — lowest master.rs 81.56% / main.rs 85.57%, the
-  remainder being non-injectable fork/kill/signal error branches)**
+- **Test baseline**: all **639 tests pass** on Linux (workspace
+  unit + integration + doctests, session-14 count); host-side
+  pure-logic subset cross-platform; clippy --all-targets zero
+  warnings; cargo fmt passes; **region coverage 91.71% / line
+  92.31% (session-14 re-measure; master.rs reinforced to 83.61%
+  region via fork/reap fault injection — session 10 baseline line
+  92.34%)**
 
-## Next steps (awaiting user confirmation — candidate task pool organized)
+## Next steps
 
-> **The candidate development task pool + priority analysis is
-> organized in the [ROADMAP.md](ROADMAP.md) "Candidate development
-> task pool" section** (P0 quick cleanup → P1 production readiness →
-> P2 unlocks & performance → P3 engineering; HTTP/3 awaits
-> re-evaluation; dynamic modules/kqueue won't do, CI remote/wrk/PQ
-> excluded). **Development does not start without user
-> confirmation.**
+> **The candidate development task pool is fully completed
+> (session 14): P0 #1–#6, P1 #7–#11, P2 #12–#16, P3 #17–#18 all
+> landed** — see the ROADMAP.md pool table and the session-14 record
+> below. Remaining items are external-dependency only: CI remote
+> activation (awaits git remote configuration) and wrk/wrk2
+> benchmarking (external repo builds restricted). HTTP/3 awaits
+> re-evaluation; dynamic modules/kqueue declined; PQ excluded.
 
 Below are historical "next steps" records (all completed/closed):
 
@@ -258,6 +257,65 @@ Below are historical "next steps" records (all completed/closed):
     still dropped
 - Test growth: Linux 326 → 336 (http 230 → 240); host-side pure
   logic 179
+
+## Session 14 record (2026-12-28: candidate task pool fully completed)
+
+**Directive**: develop all ROADMAP candidate task pool items in
+order. 18 items across P0/P1/P2/P3, one commit per item:
+
+- **P0 #1–#6** (earlier windows of this session): getopt merged
+  short options, status-line streaming parser, chunked trailer
+  alignment, keepalive_timeout 0 enforcement, autoindex format,
+  directory-301 URI escaping, max_ranges, resolver + UDP DNS
+  client, multi error_log + default_server, EMFILE accept
+  backoff, benchmark methodology (median rounds + order hedging)
+- **P1 #7–#11**: proxy_next_upstream group + upstream health
+  marking (single-server groups never count failures — vendor
+  fidelity); scheduling algorithms (least_conn/ip_hash/hash/
+  random); log_format custom access logs (escape=json fidelity);
+  TLS completion (SNI server preference, regex server_name,
+  longest-suffix wildcards); listen reuseport (SO_REUSEPORT);
+  bonus: `-t` semantic validation
+- **P2 #12** variable layer: `variables` module (known-variable
+  subset + `${name}`/`$$` forms + config-time validation) wired
+  into proxy_pass URI expansion (`?` in template drops original
+  query — documented semantics); sub_filter stays literal (vendor
+  confirms no variable support)
+- **P2 #13** gzip completion: streaming file compression
+  (constant-memory incremental deflate through the file-read
+  loop; CL dropped → chunked framing + gzip trailer; 206 never
+  compressed — vendor status set {200,403,404}); gzip_types
+  vendor semantics (`*` sentinel, case-insensitive exact match,
+  per-level text/html re-seed, duplicate skip)
+- **P2 #14** h2 proxy completion: TLS-h2 proxy (shared rustls
+  session via `Arc<Mutex<ServerConnection>>`, stream-task-side
+  encryption under single-writer discipline — replaces the 501);
+  upstream keepalive pool reuse; async hostname resolution
+  (DnsJob + h2_dns_waiters + cache)
+- **P2 #15** h2 priority_limit DoS throttle (PRIORITY-frame
+  budget, refill on stream open, exhaustion → GOAWAY
+  ENHANCE_YOUR_CALM — vendor 1.27 has no byte-level bandwidth
+  allocation; ordering keys are the full vendor semantics)
+- **P2 #16** sendfile/splice zero-copy: `sendfile on|off`
+  directive (nginx default off) gating an io_uring splice path
+  (file → pipe → client; fd-position mode — pointer off_in
+  returns 0 on 6.8-line kernels, documented + regression probe);
+  measured ~4x loopback throughput on 1.4MB files (1200 → 4940
+  req/s)
+- **P3 #17** installation/packaging: install.sh (nginx prefix
+  layout + systemd unit + uninstall), minimal deb (dpkg-deb) and
+  rpm (rpmbuild, skipped when absent) scripts — all verified in
+  the VM
+- **P3 #18** master.rs coverage reinforcement: fork/reap fault
+  injection (clean/dirty exit, USR2 new-binary rollback),
+  exec_new_binary failure paths, broadcast dead-pid tolerance —
+  master.rs 83.61% region coverage; fork-test mutex (waitpid(-1)
+  cross-test interference)
+
+**Verification**: `scripts/ci.sh` all 5 steps pass; 639 tests;
+bilingual docs synced per commit (user-guide directive rows,
+deviation table, install section; conf/nginx.conf stale-comment
+fix).
 
 ## Session 13 record (2026-12-28: bilingual documentation, English default)
 
