@@ -1,0 +1,1102 @@
+//! HTTP 连接处理与服务器（仅 Linux，io_uring）。
+//!
+//! 对照 nginx：
+//! - 请求处理驱动：`ngx_http_request.c` 的 process_request_line →
+//!   process_request_headers → handler 流程（对照
+//!   ngx_http_request_handler）
+//! - 语义校验（Host/TE/CL/Connection）：`ngx_http_process_request_headers`
+//!   各分支（对照 docs/research/nginx-http-parsing.md 第 3 节错误码表）
+//! - keepalive 决策：`ngx_http_keepalive_handler` + 强制关闭状态码集
+//! - worker 事件循环骨架：扩展 echo server 框架（M2）为 HTTP 管线
+//!
+//! # M3 简化决策（记录于 docs/PROGRESS.md）
+//!
+//! - 单 server/单 listener（多 server 完整匹配留 M4）
+//! - 请求 body 不支持：CL>0 → 400，chunked → 501（discard body 留 M4/M5）
+//! - pipelining 不支持：客户端须等响应再发下一请求（同一读分片中
+//!   第二个请求的字节被丢弃；keepalive 顺序请求正常）
+//! - 静态文件同步读（io_uring 异步读 M4）
+//! - 信号：signalfd（SIGINT/SIGTERM/SIGQUIT → 优雅停止，对照
+//!   ngx_signal_process 语义）；master/worker 进程模型留 M8
+
+use std::cell::UnsafeCell;
+use std::io;
+use std::mem;
+use std::net::SocketAddr;
+use std::os::unix::io::RawFd;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use io_uring::opcode;
+use io_uring::types::{Fd, Timespec};
+use libc::{signalfd_siginfo, sockaddr, sockaddr_storage, socklen_t};
+
+use ngx_core::slab::{Cookie, Slab};
+use ngx_event::listener::{from_sockaddr, Listener};
+use ngx_event::ring::EventLoop;
+use ngx_event::signal::SignalWatcher;
+
+use crate::config::{HttpConfig, ServerConfig};
+use crate::parse::{
+    HeaderError, HttpVersion, Method, ParseError, ParsedRequest, RequestError, RequestFeed,
+    RequestParser,
+};
+use crate::response::{error_page, HttpResponse};
+use crate::static_mod::{self, ServeOutcome};
+use crate::uri::{normalize, NormalizeError};
+
+/// 读缓冲容量（对照 nginx `client_header_buffer_size`/大缓冲升级机制的
+/// 单缓冲简化：8192 与 large_client_header_buffers 缺省一致）。
+const READ_BUF_CAP: usize = 8192;
+
+/// 心跳周期（stop 检查 + ring 活性探测）。
+const HEARTBEAT_MS: u64 = 100;
+
+/// M3 停止信号集（对照 ngx_signal.c：单进程即 worker 角色子集）。
+const STOP_SIGNALS: [libc::c_int; 3] = [libc::SIGINT, libc::SIGTERM, libc::SIGQUIT];
+
+// ---- slab 任务 ----
+
+// Conn 变体 ~384B（RequestParser 内含 Vec 组）：slab 存 Arc 堆对象，
+// Task 本体不上栈热点路径；差异可接受，不再 box parser。
+#[allow(clippy::large_enum_variant)]
+enum Task {
+    Accept,
+    Heartbeat,
+    Signal(SignalTask),
+    Conn(HttpConn),
+}
+
+/// accept SQE 引用的地址缓冲（Box 堆地址稳定，存活至 server drop）。
+struct AcceptCtx {
+    addr: sockaddr_storage,
+    len: socklen_t,
+}
+
+/// signalfd 读取任务（对照 ngx_signal_process 的读循环）。
+struct SignalTask {
+    watcher: SignalWatcher,
+    /// signalfd 读缓冲。no-alias 纪律：Read SQE 在途期间不访问
+    /// （on_signal 收到 CQE 后才读；重注册发生在其后）。
+    info: UnsafeCell<signalfd_siginfo>,
+}
+
+// SAFETY（thread confinement）：同 echo server——对象经 spawn 移入事件
+// 循环线程后不再跨线程共享；UnsafeCell 字段仅在事件循环线程访问。
+unsafe impl Send for HttpConn {}
+unsafe impl Sync for HttpConn {}
+unsafe impl Send for SignalTask {}
+unsafe impl Sync for SignalTask {}
+
+#[derive(PartialEq, Eq, Clone, Copy)]
+enum ConnState {
+    Reading,
+    Writing,
+}
+
+/// HTTP 连接对象（对照 `ngx_connection_t` + `ngx_http_request_t` 生命周期
+/// 的最小子集）。
+struct HttpConn {
+    fd: RawFd,
+    #[allow(dead_code)] // M4 access log 使用
+    peer: SocketAddr,
+    state: ConnState,
+    /// 读目标缓冲。no-alias 纪律：Read SQE 在途期间状态机不访问。
+    /// Box 堆上：缩小 slab Task 变体体积（clippy large_enum_variant）。
+    read_buf: Box<UnsafeCell<[u8; READ_BUF_CAP]>>,
+    parser: RequestParser,
+    write_buf: Vec<u8>,
+    write_off: usize,
+    /// 响应发送完成后的连接去留（build_response 决策，对照 keepalive
+    /// 语义：写完后复用还是关闭）。
+    keep_alive: bool,
+}
+
+impl HttpConn {
+    fn new(fd: RawFd, peer: SocketAddr) -> Self {
+        HttpConn {
+            fd,
+            peer,
+            state: ConnState::Reading,
+            read_buf: Box::new(UnsafeCell::new([0u8; READ_BUF_CAP])),
+            parser: RequestParser::new(),
+            write_buf: Vec::new(),
+            write_off: 0,
+            keep_alive: false,
+        }
+    }
+}
+
+impl Drop for HttpConn {
+    fn drop(&mut self) {
+        // 对照 ngx_close_connection：fd 随对象销毁关闭
+        unsafe {
+            libc::close(self.fd);
+        }
+    }
+}
+
+/// 跨线程停止句柄。
+pub struct ServerHandle {
+    stop: Arc<AtomicBool>,
+}
+
+impl ServerHandle {
+    /// 请求服务器退出（下次心跳生效，≤ HEARTBEAT_MS 延迟）。
+    pub fn stop(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+pub struct HttpServer {
+    ring: EventLoop,
+    slab: Slab<Task>,
+    listener: Listener,
+    accept_ctx: Box<AcceptCtx>,
+    /// 心跳 timespec：**必须堆上**（生命周期纪律，见 echo.rs）。
+    heartbeat_ts: Box<Timespec>,
+    config: Arc<HttpConfig>,
+    stop: Arc<AtomicBool>,
+    running: bool,
+    accept_cookie: Cookie,
+    heartbeat_cookie: Cookie,
+    signal_cookie: Cookie,
+}
+
+impl HttpServer {
+    /// 绑定 M3 决策：使用 config 的第一个 server（单 listener）。
+    /// 多 server/多 listener 留 M4。
+    pub fn bind(config: Arc<HttpConfig>) -> io::Result<Self> {
+        // clone 首个 server（bind_with 需 &server 且 config 移入）
+        let server = config.servers[0].clone();
+        Self::bind_with(config, &server)
+    }
+
+    pub fn bind_with(config: Arc<HttpConfig>, server: &ServerConfig) -> io::Result<Self> {
+        let listener = Listener::bind(server.listen)?;
+        let ring = EventLoop::new()?;
+        let mut slab = Slab::new();
+        let accept_cookie = slab.insert(Task::Accept);
+        let heartbeat_cookie = slab.insert(Task::Heartbeat);
+
+        // 信号任务：signalfd + 读缓冲（对照 ngx_signal_process 读循环）
+        let watcher = SignalWatcher::new(&STOP_SIGNALS)?;
+        let signal_cookie = slab.insert(Task::Signal(SignalTask {
+            watcher,
+            info: UnsafeCell::new(unsafe { mem::zeroed() }),
+        }));
+
+        let mut srv = HttpServer {
+            ring,
+            slab,
+            listener,
+            accept_ctx: Box::new(AcceptCtx {
+                addr: unsafe { mem::zeroed() },
+                len: mem::size_of::<sockaddr_storage>() as socklen_t,
+            }),
+            heartbeat_ts: Box::new(Duration::from_millis(HEARTBEAT_MS).into()),
+            config,
+            stop: Arc::new(AtomicBool::new(false)),
+            running: false,
+            accept_cookie,
+            heartbeat_cookie,
+            signal_cookie,
+        };
+
+        srv.register_accept();
+        srv.register_heartbeat();
+        srv.register_signal(srv.signal_cookie);
+        Ok(srv)
+    }
+
+    /// 实际监听地址（`:0` 端口场景，集成测试使用）。
+    pub fn local_addr(&self) -> SocketAddr {
+        self.listener.addr
+    }
+
+    /// 取跨线程停止句柄。
+    pub fn handle(&self) -> ServerHandle {
+        ServerHandle {
+            stop: self.stop.clone(),
+        }
+    }
+
+    /// 运行事件循环直到停止（对照 `ngx_process_events_and_timers`
+    /// 的 worker 主循环）。
+    pub fn run(&mut self) -> io::Result<()> {
+        self.running = true;
+        while self.running {
+            // 两阶段：poll 收集 CQE（ring 可变借用结束）→ dispatch
+            let events = self.ring.poll(1)?;
+            for (res, ud) in events {
+                self.dispatch(res, ud);
+            }
+        }
+        Ok(())
+    }
+
+    // ---- SQE 注册 ----
+
+    /// 注册 accept SQE（**single-shot 链式**；kernel 6.8 ABI 坑见 echo.rs）。
+    fn register_accept(&mut self) {
+        let addr_ptr = &mut self.accept_ctx.addr as *mut sockaddr_storage as *mut sockaddr;
+        let len_ptr = &mut self.accept_ctx.len as *mut socklen_t;
+        let fd = self.listener.fd();
+        let sqe = opcode::Accept::new(Fd(fd), addr_ptr, len_ptr)
+            .build()
+            .user_data(self.accept_cookie);
+        // SAFETY: accept_ctx 为 Box 堆对象，地址稳定且存活至 server drop。
+        assert!(
+            unsafe { self.ring.push(sqe) },
+            "accept SQE push 失败（SQ 满？）"
+        );
+    }
+
+    fn register_heartbeat(&mut self) {
+        // count=0 + MULTISHOT：无限周期重复（内核自动 rearm）
+        let sqe = ngx_event::timer::periodic(&self.heartbeat_ts, 0, self.heartbeat_cookie);
+        // SAFETY: heartbeat_ts 为 Box 堆对象，地址稳定且存活至 server drop。
+        unsafe {
+            self.ring.push(sqe);
+        };
+    }
+
+    /// 注册 signalfd 读取（对照 ngx_signal_process：一次读一个 siginfo）。
+    fn register_signal(&mut self, cookie: Cookie) {
+        let task = match self.slab.get(cookie) {
+            Some(t) => t,
+            None => return,
+        };
+        let (fd, info_ptr) = match &*task {
+            Task::Signal(s) => (s.watcher.fd(), s.info.get() as *mut u8),
+            _ => return,
+        };
+        drop(task);
+        let sqe = opcode::Read::new(
+            Fd(fd),
+            info_ptr,
+            mem::size_of::<signalfd_siginfo>() as u32,
+        )
+        .build()
+        .user_data(cookie);
+        // SAFETY: info 缓冲位于 slab Arc 堆对象；no-alias：Read 在途期间
+        // 状态机不访问 info（on_signal 在 CQE 后才读）。
+        unsafe {
+            self.ring.push(sqe);
+        };
+    }
+
+    fn register_read(&mut self, cookie: Cookie) {
+        let task = match self.slab.get(cookie) {
+            Some(t) => t,
+            None => return,
+        };
+        let (fd, buf) = match &*task {
+            Task::Conn(c) => (c.fd, c.read_buf.get() as *mut u8),
+            _ => return,
+        };
+        drop(task);
+        let sqe = opcode::Read::new(Fd(fd), buf, READ_BUF_CAP as u32)
+            .build()
+            .user_data(cookie);
+        // SAFETY: read_buf 位于 HttpConn（slab Arc 堆对象）；no-alias 纪律。
+        unsafe {
+            self.ring.push(sqe);
+        };
+    }
+
+    fn register_write(&mut self, cookie: Cookie) {
+        let task = match self.slab.get(cookie) {
+            Some(t) => t,
+            None => return,
+        };
+        let (fd, ptr, len) = match &*task {
+            Task::Conn(c) => {
+                let buf = &c.write_buf[c.write_off..];
+                (c.fd, buf.as_ptr(), buf.len())
+            }
+            _ => return,
+        };
+        drop(task);
+        let sqe = opcode::Write::new(Fd(fd), ptr, len as u32)
+            .build()
+            .user_data(cookie);
+        // SAFETY: write_buf Vec 堆地址稳定；Writing 态在途期间无代码
+        // 修改/重分配 write_buf（状态机保证）。
+        unsafe {
+            self.ring.push(sqe);
+        };
+    }
+
+    // ---- CQE 分发 ----
+
+    fn dispatch(&mut self, res: i32, ud: u64) {
+        // 先查类型（不可变借用），再调用 &mut self 方法（NLL 保证借用结束）
+        #[derive(PartialEq, Eq)]
+        enum Action {
+            Accept,
+            Heartbeat,
+            Signal,
+            Read,
+            Write,
+        }
+        let action = match self.slab.get(ud) {
+            Some(t) => match &*t {
+                Task::Accept => Action::Accept,
+                Task::Heartbeat => Action::Heartbeat,
+                Task::Signal(_) => Action::Signal,
+                Task::Conn(c) => match c.state {
+                    ConnState::Reading => Action::Read,
+                    ConnState::Writing => Action::Write,
+                },
+            },
+            // 陈旧 cookie（世代不匹配）：忽略
+            None => return,
+        };
+        match action {
+            Action::Accept => self.on_accept(res),
+            Action::Heartbeat => self.on_heartbeat(res),
+            Action::Signal => self.on_signal(res, ud),
+            Action::Read => self.on_read(res, ud),
+            Action::Write => self.on_write(res, ud),
+        }
+    }
+
+    fn on_accept(&mut self, res: i32) {
+        if res < 0 {
+            // 对照 ngx_event_accept 错误分支。TODO(M9)：EMFILE 退避重试
+            ngx_core::ngx_error!("accept failed: {}", res);
+            return;
+        }
+
+        // single-shot 链式：立即注册下一个 accept SQE
+        self.register_accept();
+        let fd = res;
+        let peer = match peer_addr_of(fd) {
+            Ok(p) => p,
+            Err(_) => {
+                unsafe {
+                    libc::close(fd);
+                }
+                return;
+            }
+        };
+        set_nodelay(fd); // 对照 nginx tcp_nodelay 默认 on
+
+        ngx_core::ngx_debug!("http connection from {}", peer);
+        let cookie = self.slab.insert(Task::Conn(HttpConn::new(fd, peer)));
+        self.register_read(cookie);
+    }
+
+    fn on_heartbeat(&mut self, res: i32) {
+        if res < 0 && res != -libc::ETIME {
+            ngx_core::ngx_error!("heartbeat error: {}", res);
+        }
+        if self.stop.load(Ordering::Relaxed) {
+            self.running = false;
+        }
+        // periodic multishot：内核自动重复，无需重注册
+    }
+
+    fn on_signal(&mut self, res: i32, cookie: Cookie) {
+        let task = match self.slab.remove(cookie) {
+            Some(t) => t,
+            None => return,
+        };
+        let sig_task = match Arc::try_unwrap(task) {
+            Ok(Task::Signal(s)) => s,
+            Ok(_) | Err(_) => return,
+        };
+
+        if res == mem::size_of::<signalfd_siginfo>() as i32 {
+            // SAFETY: Read 已完成（CQE 收到），内核不再写 info 缓冲
+            let si = unsafe { &*sig_task.info.get() };
+            let signo = si.ssi_signo as libc::c_int;
+            ngx_core::ngx_notice!(
+                "signal received: {}",
+                ngx_event::signal::signal_name(signo)
+            );
+            // 对照 ngx_signal_process：QUIT/TERM/INT → 退出
+            if signo == libc::SIGQUIT || signo == libc::SIGTERM || signo == libc::SIGINT {
+                self.stop.store(true, Ordering::Relaxed);
+            }
+            // 读循环：重插入并注册下一个 Read（旧 cookie 世代+1 失效）
+            let nc = self.slab.insert(Task::Signal(sig_task));
+            self.register_signal(nc);
+        } else if res < 0 {
+            ngx_core::ngx_error!("signalfd read error: {}", res);
+            // 错误路径：不重注册（服务器依赖心跳继续运转/停止）
+        }
+        // 其余 res（部分读，signalfd 语义下不可达）：任务丢弃
+    }
+
+    fn on_read(&mut self, res: i32, cookie: Cookie) {
+        // take-out-modify-reinsert：旧 cookie 世代+1 失效
+        let task = match self.slab.remove(cookie) {
+            Some(t) => t,
+            None => return,
+        };
+        let mut conn = match Arc::try_unwrap(task) {
+            Ok(Task::Conn(c)) => c,
+            Ok(_) | Err(_) => return,
+        };
+
+        if res > 0 {
+            let n = res as usize;
+            // SAFETY: Read 已完成，内核不再写 read_buf；n <= READ_BUF_CAP
+            let data: &[u8] =
+                unsafe { std::slice::from_raw_parts(conn.read_buf.get() as *const u8, n) };
+
+            match conn.parser.feed(data) {
+                RequestFeed::NeedMore => {
+                    let nc = self.slab.insert(Task::Conn(conn));
+                    self.register_read(nc);
+                }
+                RequestFeed::Done(req) => {
+                    let body_only = req.line.version.is_09();
+                    let resp = self.build_response(&req);
+                    self.apply_response(conn, &resp, body_only);
+                }
+                RequestFeed::Err(e) => {
+                    ngx_core::ngx_warn!("request parse error: {:?}", e);
+                    let resp = self.parse_error_response(&e);
+                    self.apply_response(conn, &resp, false);
+                }
+            }
+        } else if res == 0 {
+            // 对端关闭（FIN）：对照 ngx_event_closed；conn drop 关 fd
+        } else {
+            ngx_core::ngx_warn!("connection read error: {}", res);
+        }
+        // conn 在错误/drop 路径销毁；正常路径已移入 slab
+    }
+
+    fn on_write(&mut self, res: i32, cookie: Cookie) {
+        let task = match self.slab.remove(cookie) {
+            Some(t) => t,
+            None => return,
+        };
+        let mut conn = match Arc::try_unwrap(task) {
+            Ok(Task::Conn(c)) => c,
+            Ok(_) | Err(_) => return,
+        };
+
+        if res >= 0 {
+            conn.write_off += res as usize;
+            if conn.write_off >= conn.write_buf.len() {
+                // 写完成 → keepalive 决策（对照 ngx_http_keepalive_handler）
+                if conn.keep_alive {
+                    conn.write_buf.clear();
+                    conn.write_off = 0;
+                    conn.state = ConnState::Reading;
+                    // keepalive 下一请求：重置解析管线
+                    // （对照 ngx_http_set_keepalive：请求周期重建）
+                    conn.parser = RequestParser::new();
+                    let nc = self.slab.insert(Task::Conn(conn));
+                    self.register_read(nc);
+                }
+                // else: 关闭（conn drop 关 fd）
+            } else {
+                // 部分写：余量重提交（对照 ngx_writev_chain 循环）
+                let nc = self.slab.insert(Task::Conn(conn));
+                self.register_write(nc);
+            }
+        } else {
+            ngx_core::ngx_warn!("connection write error: {}", res);
+        }
+    }
+
+    // ---- 响应管线 ----
+
+    /// 响应写入连接（序列化 + 状态切换 + 提交写）。
+    ///
+    /// `body_only`：HTTP/0.9 请求——只回 body 无头（对照 nginx
+    /// `r->http_version == 9` 的 header filter 行为）。
+    ///
+    /// take-out-modify-reinsert：conn 已在 on_read 中移出 slab（旧 cookie
+    /// 失效），修改后以新 cookie 重插入。
+    fn apply_response(&mut self, mut conn: HttpConn, resp: &HttpResponse, body_only: bool) {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        conn.write_buf = if body_only {
+            resp.body.clone()
+        } else {
+            resp.serialize(now)
+        };
+        conn.write_off = 0;
+        // 0.9 无 keepalive 概念（对照 nginx：0.9 响应后关闭）
+        conn.keep_alive = resp.keep_alive && !body_only;
+        conn.state = ConnState::Writing;
+        let nc = self.slab.insert(Task::Conn(conn));
+        self.register_write(nc);
+    }
+
+    /// 构造响应（对照 process_request_* 语义校验链 + static handler）。
+    fn build_response(&self, req: &ParsedRequest) -> HttpResponse {
+        let version = req.line.version;
+        let v11 = version.major == 1 && version.minor >= 1;
+
+        // 校验顺序对照 nginx：Host/TE/CL 在 header 处理期
+        // （process_request_headers）判定，方法支持在 handler 分派期
+        // （static module NGX_DECLINED → 405）——即语义错误码先于 405。
+
+        // 1. Host 校验（对照 process_request_header：1.1 缺 Host → 400；
+        //    重复 Host → 400）
+        if req.has_duplicate("host") {
+            return error_page(version, 400, false);
+        }
+        let host = req
+            .header("host")
+            .map(|v| String::from_utf8_lossy(v).into_owned());
+        if v11 && host.is_none() {
+            return error_page(version, 400, false);
+        }
+
+        // 2. Transfer-Encoding（对照 TE 分支）
+        if let Some(te) = req.header("transfer-encoding") {
+            if !v11 {
+                return error_page(version, 400, false);
+            }
+            let te_lower = String::from_utf8_lossy(te).to_lowercase();
+            if te_lower.trim() != "chunked" {
+                return error_page(version, 501, false);
+            }
+            if req.header("content-length").is_some() {
+                // CL+TE 并存 → 400（对照 TE+CL 同时出现的拒绝分支）
+                return error_page(version, 400, false);
+            }
+            // chunked 请求体读取留 M4/M5（proxy 场景）
+            return error_page(version, 501, false);
+        }
+
+        // 3. Content-Length（对照 CL 分支）
+        if let Some(cl) = req.header("content-length") {
+            if req.has_duplicate("content-length") {
+                return error_page(version, 400, false);
+            }
+            match std::str::from_utf8(cl)
+                .ok()
+                .and_then(|s| s.trim().parse::<u64>().ok())
+            {
+                None => return error_page(version, 400, false),
+                Some(0) => {}
+                Some(_) => {
+                    // M3：不读请求体（discard body 留 M4/M5）→ 拒绝
+                    return error_page(version, 400, false);
+                }
+            }
+        }
+
+        // 4. 方法支持（对照 static module 只处理 GET/HEAD，其余
+        //    NGX_DECLINED → core 层 405；语义校验之后才判定）
+        if req.line.method != Method::Get && req.line.method != Method::Head {
+            return error_page(version, 405, false);
+        }
+
+        // 5. keepalive 意图（对照 Connection 头 + 版本默认）
+        let keep_alive = decide_keep_alive(req);
+
+        // 6. URI 归一化（对照 process_request_uri；%00 / .. 越界 → 400）
+        let normalized = match normalize(&req.line.uri, req.line.uri_flags) {
+            Ok(n) => n,
+            Err(NormalizeError::NullByte) | Err(NormalizeError::DotDotOverflow) => {
+                return error_page(version, 400, false)
+            }
+        };
+        let path_str = String::from_utf8_lossy(&normalized).into_owned();
+
+        // 7. server/location 匹配（M3：首 server + 最长前缀 location）
+        let server = self.config.find_server(host.as_deref());
+        let loc = self.config.find_location(server, &path_str);
+        let root = server.effective_root(loc);
+        let index = server.effective_index(loc);
+
+        // 8. 静态服务（对照 ngx_http_static_handler）
+        match static_mod::serve(&root, &index, &normalized, version, keep_alive) {
+            ServeOutcome::File(mut resp) => {
+                // HEAD：空 body + Content-Length = 原始大小
+                // （对照 header_only 语义：长度头保留，body 不发）
+                if req.line.method == Method::Head {
+                    let len = resp.body.len();
+                    resp.body.clear();
+                    resp.headers
+                        .push(("Content-Length".into(), len.to_string()));
+                }
+                resp
+            }
+            ServeOutcome::Forbidden => error_page(version, 403, keep_alive),
+            ServeOutcome::NotFound => error_page(version, 404, keep_alive),
+        }
+    }
+
+    /// 解析错误 → 状态码映射（对照 research 文档第 3 节；
+    /// 解析失败时请求版本未知 → 用 1.1 呈现）。
+    fn parse_error_response(&self, e: &RequestError) -> HttpResponse {
+        let status = match e {
+            RequestError::Line(ParseError::InvalidMethod)
+            | RequestError::Line(ParseError::InvalidRequest) => 400,
+            RequestError::Line(ParseError::InvalidVersion) => 505,
+            RequestError::Line(ParseError::TooLongLine) => 414,
+            RequestError::Header(HeaderError::InvalidHeader)
+            | RequestError::Header(HeaderError::TooLongLine) => 400,
+        };
+        // 强制关闭状态码集（对照 research：400/408/413/414/500/501/505
+        // 一律 Connection: close）
+        error_page(HttpVersion::HTTP_1_1, status, false)
+    }
+}
+
+/// keepalive 决策（对照 nginx：Connection 头显式值优先，
+/// 否则 1.1 默认 keep-alive、1.0/0.9 默认 close）。
+fn decide_keep_alive(req: &ParsedRequest) -> bool {
+    let version = req.line.version;
+    if version.is_09() {
+        return false;
+    }
+    let conn_header = req
+        .header("connection")
+        .map(|v| String::from_utf8_lossy(v).to_lowercase());
+    match conn_header {
+        Some(h) if h.contains("close") => false,
+        Some(h) if h.contains("keep-alive") => true,
+        _ => version.major == 1 && version.minor >= 1,
+    }
+}
+
+// ---- helpers ----
+
+fn peer_addr_of(fd: RawFd) -> io::Result<SocketAddr> {
+    let mut storage: sockaddr_storage = unsafe { mem::zeroed() };
+    let mut len = mem::size_of::<sockaddr_storage>() as socklen_t;
+    let r = unsafe {
+        libc::getpeername(
+            fd,
+            &mut storage as *mut sockaddr_storage as *mut sockaddr,
+            &mut len,
+        )
+    };
+    if r < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    from_sockaddr(&storage, len)
+}
+
+fn set_nodelay(fd: RawFd) {
+    let one: libc::c_int = 1;
+    unsafe {
+        libc::setsockopt(
+            fd,
+            libc::IPPROTO_TCP,
+            libc::TCP_NODELAY,
+            &one as *const _ as *const _,
+            mem::size_of::<libc::c_int>() as socklen_t,
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpStream;
+    use std::path::{Path, PathBuf};
+
+    /// 测试根目录（每测试唯一名，避免并行测试互相干扰）。
+    fn test_root(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("ioring-http-test-{}", name));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("index.html"), b"<h1>index</h1>").unwrap();
+        fs::write(dir.join("hello.txt"), b"hello world").unwrap();
+        dir
+    }
+
+    fn test_config(root: &Path) -> Arc<HttpConfig> {
+        Arc::new(HttpConfig {
+            servers: vec![ServerConfig {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                server_name: vec![],
+                root: root.to_path_buf(),
+                index: vec!["index.html".into()],
+                locations: vec![],
+            }],
+        })
+    }
+
+    /// 启动 server 线程，返回 (join handle, stop handle, 监听地址)。
+    fn spawn(root: &Path) -> (std::thread::JoinHandle<()>, ServerHandle, SocketAddr) {
+        let config = test_config(root);
+        let mut server = HttpServer::bind(config).unwrap();
+        let addr = server.local_addr();
+        let handle = server.handle();
+        let jh = std::thread::spawn(move || {
+            server.run().expect("server run failed");
+        });
+        (jh, handle, addr)
+    }
+
+    fn connect(addr: SocketAddr) -> TcpStream {
+        let s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        s.set_nodelay(true).unwrap();
+        s
+    }
+
+    struct Resp {
+        status: u16,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+    }
+
+    impl Resp {
+        fn header(&self, name: &str) -> Option<&str> {
+            self.headers
+                .iter()
+                .find(|(n, _)| n.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v.as_str())
+        }
+    }
+
+    /// 读状态行 + 头部（HEAD 响应场景：有 Content-Length 但无 body）。
+    fn read_head(r: &mut BufReader<TcpStream>) -> (u16, Vec<(String, String)>) {
+        let mut line = String::new();
+        r.read_line(&mut line).unwrap();
+        let status: u16 = line
+            .split_whitespace()
+            .nth(1)
+            .unwrap_or_else(|| panic!("状态行解析失败: {:?}", line))
+            .parse()
+            .unwrap();
+
+        let mut headers = Vec::new();
+        loop {
+            line.clear();
+            let n = r.read_line(&mut line).unwrap();
+            assert!(n > 0, "头部读取遇 EOF");
+            let l = line.trim_end_matches(['\r', '\n']);
+            if l.is_empty() {
+                break;
+            }
+            if let Some((n, v)) = l.split_once(':') {
+                headers.push((n.trim().to_string(), v.trim().to_string()));
+            }
+        }
+        (status, headers)
+    }
+
+    /// 读完整 HTTP 消息（状态行 + 头 + Content-Length body）。
+    fn read_message(r: &mut BufReader<TcpStream>) -> Resp {
+        let (status, headers) = read_head(r);
+        let cl: usize = headers
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case("content-length"))
+            .map(|(_, v)| v.parse().unwrap())
+            .unwrap_or(0);
+        let mut body = vec![0u8; cl];
+        if cl > 0 {
+            r.read_exact(&mut body).unwrap();
+        }
+        Resp {
+            status,
+            headers,
+            body,
+        }
+    }
+
+    /// 读到 EOF（HTTP/0.9 与 Connection: close 场景）。
+    fn read_to_eof(mut r: BufReader<TcpStream>) -> Vec<u8> {
+        let mut out = Vec::new();
+        r.read_to_end(&mut out).unwrap();
+        out
+    }
+
+    #[test]
+    fn get_200_file_and_index() {
+        let root = test_root("get200");
+        let (jh, handle, addr) = spawn(&root);
+
+        let mut s = connect(addr);
+        s.write_all(b"GET /hello.txt HTTP/1.1\r\nHost: t\r\n\r\n").unwrap();
+        let mut r = BufReader::new(s.try_clone().unwrap());
+        let resp = read_message(&mut r);
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body, b"hello world");
+        assert_eq!(resp.header("Content-Type"), Some("text/plain"));
+        assert_eq!(resp.header("Content-Length"), Some("11"));
+        assert!(resp.header("Server").is_some());
+        assert!(resp.header("Date").is_some());
+
+        // 目录 → index.html
+        s.write_all(b"GET / HTTP/1.1\r\nHost: t\r\n\r\n").unwrap();
+        let resp = read_message(&mut r);
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body, b"<h1>index</h1>");
+
+        handle.stop();
+        jh.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn get_404_missing() {
+        let root = test_root("get404");
+        let (jh, handle, addr) = spawn(&root);
+
+        let mut s = connect(addr);
+        s.write_all(b"GET /nope.txt HTTP/1.1\r\nHost: t\r\n\r\n").unwrap();
+        let mut r = BufReader::new(s);
+        let resp = read_message(&mut r);
+        assert_eq!(resp.status, 404);
+        assert!(String::from_utf8_lossy(&resp.body).contains("404 Not Found"));
+
+        handle.stop();
+        jh.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn head_empty_body_with_length() {
+        let root = test_root("head");
+        let (jh, handle, addr) = spawn(&root);
+
+        let mut s = connect(addr);
+        s.write_all(b"HEAD /hello.txt HTTP/1.1\r\nHost: t\r\n\r\n").unwrap();
+        let mut r = BufReader::new(s);
+        // HEAD：读状态行+头即完（Content-Length 声明大小但无 body 字节）
+        let (status, headers) = read_head(&mut r);
+        assert_eq!(status, 200);
+        let cl = headers
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case("content-length"))
+            .map(|(_, v)| v.as_str());
+        assert_eq!(cl, Some("11"), "Content-Length = 原始文件大小");
+
+        handle.stop();
+        jh.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn post_405() {
+        let root = test_root("post405");
+        let (jh, handle, addr) = spawn(&root);
+
+        let mut s = connect(addr);
+        s.write_all(b"POST /hello.txt HTTP/1.1\r\nHost: t\r\nContent-Length: 0\r\n\r\n").unwrap();
+        let mut r = BufReader::new(s);
+        assert_eq!(read_message(&mut r).status, 405);
+
+        handle.stop();
+        jh.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn invalid_method_400() {
+        let root = test_root("inv400");
+        let (jh, handle, addr) = spawn(&root);
+
+        let mut s = connect(addr);
+        s.write_all(b"BADDOWN / HTTP/1.1\r\nHost: t\r\n\r\n").unwrap();
+        let mut r = BufReader::new(s);
+        let resp = read_message(&mut r);
+        assert_eq!(resp.status, 400);
+        assert_eq!(resp.header("Connection"), Some("close"), "400 强制关闭");
+
+        handle.stop();
+        jh.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn keepalive_sequential_requests() {
+        let root = test_root("keepalive");
+        let (jh, handle, addr) = spawn(&root);
+
+        // 同一连接两个顺序请求（1.1 默认 keep-alive）
+        let mut s = connect(addr);
+        s.write_all(b"GET /hello.txt HTTP/1.1\r\nHost: t\r\n\r\n").unwrap();
+        let mut r = BufReader::new(s.try_clone().unwrap());
+        assert_eq!(read_message(&mut r).status, 200);
+
+        s.write_all(b"GET /index.html HTTP/1.1\r\nHost: t\r\n\r\n").unwrap();
+        let resp = read_message(&mut r);
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body, b"<h1>index</h1>");
+        assert_eq!(resp.header("Connection"), Some("keep-alive"));
+
+        handle.stop();
+        jh.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn connection_close_header_closes() {
+        let root = test_root("closehdr");
+        let (jh, handle, addr) = spawn(&root);
+
+        let mut s = connect(addr);
+        s.write_all(b"GET /hello.txt HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut r = BufReader::new(s.try_clone().unwrap());
+        let resp = read_message(&mut r);
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.header("Connection"), Some("close"));
+
+        // 服务端应关闭连接：后续读到 EOF
+        drop(r);
+        let mut extra = [0u8; 1];
+        assert_eq!(s.read(&mut extra).unwrap(), 0, "响应后应 EOF");
+
+        handle.stop();
+        jh.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn http11_missing_host_400() {
+        let root = test_root("nohost");
+        let (jh, handle, addr) = spawn(&root);
+
+        let mut s = connect(addr);
+        // 无 Host 头的 1.1 请求
+        s.write_all(b"GET /hello.txt HTTP/1.1\r\nAccept: */*\r\n\r\n").unwrap();
+        let mut r = BufReader::new(s);
+        assert_eq!(read_message(&mut r).status, 400);
+
+        handle.stop();
+        jh.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn http09_body_only() {
+        let root = test_root("http09");
+        let (jh, handle, addr) = spawn(&root);
+
+        // HTTP/0.9：无版本串、无 header；响应只有 body，随后关闭
+        let mut s = connect(addr);
+        s.write_all(b"GET /hello.txt\r\n").unwrap();
+        let r = BufReader::new(s);
+        let body = read_to_eof(r);
+        assert_eq!(body, b"hello world");
+
+        handle.stop();
+        jh.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dotdot_traversal_400() {
+        let root = test_root("traversal");
+        let (jh, handle, addr) = spawn(&root);
+
+        // %2e%2e 解码为 ".." 且越过根 → DotDotOverflow → 400
+        let mut s = connect(addr);
+        s.write_all(b"GET /%2e%2e/%2e%2e/etc/passwd HTTP/1.1\r\nHost: t\r\n\r\n")
+            .unwrap();
+        let mut r = BufReader::new(s);
+        assert_eq!(read_message(&mut r).status, 400);
+
+        handle.stop();
+        jh.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn http2_version_505() {
+        let root = test_root("ver505");
+        let (jh, handle, addr) = spawn(&root);
+
+        let mut s = connect(addr);
+        s.write_all(b"GET / HTTP/2.0\r\nHost: t\r\n\r\n").unwrap();
+        let mut r = BufReader::new(s);
+        let resp = read_message(&mut r);
+        assert_eq!(resp.status, 505);
+        assert_eq!(resp.header("Connection"), Some("close"));
+
+        handle.stop();
+        jh.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn content_length_positive_400() {
+        let root = test_root("clpos");
+        let (jh, handle, addr) = spawn(&root);
+
+        // M3：CL>0（请求体）不支持 → 400
+        let mut s = connect(addr);
+        s.write_all(b"POST /hello.txt HTTP/1.1\r\nHost: t\r\nContent-Length: 5\r\n\r\n")
+            .unwrap();
+        let mut r = BufReader::new(s);
+        assert_eq!(read_message(&mut r).status, 400);
+
+        handle.stop();
+        jh.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn chunked_te_501() {
+        let root = test_root("chunked");
+        let (jh, handle, addr) = spawn(&root);
+
+        let mut s = connect(addr);
+        s.write_all(
+            b"POST /hello.txt HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n",
+        )
+        .unwrap();
+        let mut r = BufReader::new(s);
+        assert_eq!(read_message(&mut r).status, 501);
+
+        handle.stop();
+        jh.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn split_request_across_writes() {
+        // 请求跨多个 TCP 分片（增量解析管线端到端验证）
+        let root = test_root("split");
+        let (jh, handle, addr) = spawn(&root);
+
+        let mut s = connect(addr);
+        s.write_all(b"GET /hel").unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        s.write_all(b"lo.txt HT").unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        s.write_all(b"TP/1.1\r\nHost: t\r\n\r\n").unwrap();
+        let mut r = BufReader::new(s);
+        let resp = read_message(&mut r);
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body, b"hello world");
+
+        handle.stop();
+        jh.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn many_sequential_connections() {
+        // 多连接轮转：slab 槽位复用与世代失效机制端到端验证
+        let root = test_root("multiconn");
+        let (jh, handle, addr) = spawn(&root);
+        for i in 0..10 {
+            let mut s = connect(addr);
+            s.write_all(b"GET /hello.txt HTTP/1.1\r\nHost: t\r\n\r\n").unwrap();
+            let mut r = BufReader::new(s.try_clone().unwrap());
+            let resp = read_message(&mut r);
+            assert_eq!(resp.status, 200, "conn {}", i);
+            drop(r);
+            drop(s); // 触发对端关闭路径（res==0）
+        }
+        handle.stop();
+        jh.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+}

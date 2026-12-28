@@ -11,6 +11,9 @@ path = "src/main.rs"
 [dependencies]
 ngx-core = { path = "../ngx-core" }
 ngx-conf = { path = "../ngx-conf" }
-# M2 起引入（ngx-event 仅 Linux 可编译，宿主机开发时 bin 暂不依赖）：
-# ngx-event = { path = "../ngx-event" }
-# ngx-http = { path = "../ngx-http" }
+
+# 事件层/HTTP 层仅 Linux 可编译（io_uring）；macOS 宿主机上 bin
+# 保持可编译可测试（Run 模式报告平台限制）。
+[target.'cfg(target_os = "linux")'.dependencies]
+ngx-event = { path = "../ngx-event" }
+ngx-http = { path = "../ngx-http" }

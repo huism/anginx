@@ -171,8 +171,9 @@ fn to_sockaddr(addr: SocketAddr) -> io::Result<(libc::c_int, sockaddr_storage, s
     }
 }
 
-/// sockaddr_storage → SocketAddr（local_addr / getpeername 用）。
-pub(crate) fn from_sockaddr(storage: &sockaddr_storage, _len: socklen_t) -> io::Result<SocketAddr> {
+/// sockaddr_storage → SocketAddr（local_addr / getpeername 用；
+/// pub 供 ngx-http http_server 跨 crate 复用）。
+pub fn from_sockaddr(storage: &sockaddr_storage, _len: socklen_t) -> io::Result<SocketAddr> {
     // sockaddr_storage 的 ss_family 判断族
     let family = unsafe { *(storage as *const sockaddr_storage as *const libc::sa_family_t) };
     match family as libc::c_int {

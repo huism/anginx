@@ -82,10 +82,10 @@ fn run(args: &[String]) -> Result<i32, String> {
     }
 }
 
-/// Run 模式（M1 占位）：初始化日志后报告事件循环未接入。
-/// M2：创建 io_uring 事件循环、解析 listen、进入 accept/read/write 主循环。
+/// Run 模式：初始化日志 → 解析 http 块 → HTTP 服务器主循环。
+/// 非 Linux 平台报告限制（io_uring 仅 Linux）。
 fn run_server(opts: &Options, cfg: &config::LoadedConfig) -> Result<i32, String> {
-    // 日志初始化：-e 文件或配置中 error_log 指令（M2 解析指令后覆盖）。
+    // 日志初始化：-e 文件或配置中 error_log 指令（M4 解析指令后覆盖）。
     // 重复初始化（测试场景并发调用）幂等容忍。
     let log_file = opts.error_log.as_deref();
     if let Err(e) = ngx_core::log::init(ngx_core::log::NOTICE, log_file.map(Path::new)) {
@@ -101,7 +101,60 @@ fn run_server(opts: &Options, cfg: &config::LoadedConfig) -> Result<i32, String>
         cfg.directives.len()
     );
 
-    Err("event loop not implemented yet (M2)".to_string())
+    #[cfg(target_os = "linux")]
+    {
+        run_http(opts, cfg)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (opts, cfg);
+        Err("HTTP server requires Linux (io_uring)".to_string())
+    }
+}
+
+/// HTTP 服务器启动（对照 nginx `ngx_master_process_cycle` 的单进程简化：
+/// M3 无 master/worker 分叉，进程内直接跑 worker 事件循环；进程模型 M8）。
+#[cfg(target_os = "linux")]
+fn run_http(opts: &Options, cfg: &config::LoadedConfig) -> Result<i32, String> {
+    use ngx_conf::Directive;
+
+    // 找 http 块（对照 ngx_core_module 的 http 指令入口）
+    let http_block: &[Directive] = cfg
+        .directives
+        .iter()
+        .find(|d| d.name == "http")
+        .and_then(|d| d.block.as_ref())
+        .ok_or("no 'http' block in configuration")?;
+
+    let mut http_config = ngx_http::config::parse_http(http_block)
+        .map_err(|e| format!("http config error: {}", e))?;
+
+    // -p prefix：相对 root 以 prefix 为基（对照 nginx prefix/html 语义）
+    if let Some(prefix) = opts.prefix.as_deref() {
+        let prefix = std::path::Path::new(prefix);
+        for server in &mut http_config.servers {
+            if server.root.is_relative() {
+                server.root = prefix.join(&server.root);
+            }
+            for loc in &mut server.locations {
+                if let Some(r) = &mut loc.root {
+                    if r.is_relative() {
+                        *r = prefix.join(&r);
+                    }
+                }
+            }
+        }
+    }
+
+    let config = std::sync::Arc::new(http_config);
+    let mut server = ngx_http::http_server::HttpServer::bind(config)
+        .map_err(|e| format!("listen error: {}", e))?;
+
+    ngx_core::ngx_notice!("listening on {}", server.local_addr());
+    server
+        .run()
+        .map_err(|e| format!("server run error: {}", e))?;
+    Ok(0)
 }
 
 #[cfg(test)]
@@ -153,12 +206,17 @@ mod tests {
     }
 
     #[test]
-    fn run_mode_placeholder_m2() {
-        // M1：Run 模式在日志初始化后报告事件循环未实现
+    fn run_mode_without_http_block() {
+        // M3：Run 模式解析 http 块；无 http 块 → 配置错误。
+        // 非 Linux：报告 io_uring 平台限制。
         let path = tmp_config("runmode", "worker_processes 1;\n");
         let r = run(&args(&["-c", path.to_str().unwrap()]));
-        assert!(r.is_err());
-        assert!(r.unwrap_err().contains("M2"));
+        let err = r.unwrap_err();
+        if cfg!(target_os = "linux") {
+            assert!(err.contains("http"), "意外错误: {}", err);
+        } else {
+            assert!(err.contains("Linux"), "意外错误: {}", err);
+        }
         fs::remove_file(&path).ok();
     }
 

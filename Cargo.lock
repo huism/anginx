@@ -37,6 +37,8 @@ version = "0.1.0"
 dependencies = [
  "ngx-conf",
  "ngx-core",
+ "ngx-event",
+ "ngx-http",
 ]
 
 [[package]]
@@ -48,9 +50,6 @@ checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 [[package]]
 name = "ngx-conf"
 version = "0.1.0"
-dependencies = [
- "ngx-core",
-]
 
 [[package]]
 name = "ngx-core"
@@ -72,6 +71,8 @@ dependencies = [
 name = "ngx-http"
 version = "0.1.0"
 dependencies = [
+ "io-uring",
+ "libc",
  "ngx-conf",
  "ngx-core",
  "ngx-event",

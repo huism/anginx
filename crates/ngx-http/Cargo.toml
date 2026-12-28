@@ -12,3 +12,5 @@ ngx-conf = { path = "../ngx-conf" }
 # 跨平台，可在宿主机开发测试。http_server 集成模块用 cfg 门控。
 [target.'cfg(target_os = "linux")'.dependencies]
 ngx-event = { path = "../ngx-event" }
+io-uring = "0.7"
+libc = "0.2"
