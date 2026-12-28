@@ -5158,6 +5158,7 @@ impl HttpServer {
                 etag_enabled: false,
                 autoindex: server.effective_autoindex(Some(l)),
                 ims_mode: crate::config::ImsMode::Exact,
+                max_ranges: crate::config::DEFAULT_MAX_RANGES,
                 args: None,
                 range: None,
                 if_modified_since: None,
@@ -5202,6 +5203,7 @@ impl HttpServer {
                 etag_enabled: false,
                 autoindex: server.effective_autoindex(tloc),
                 ims_mode: crate::config::ImsMode::Exact,
+                max_ranges: crate::config::DEFAULT_MAX_RANGES,
                 args: None,
                 range: None,
                 if_modified_since: None,
@@ -5486,6 +5488,7 @@ mod tests {
                 keepalive_timeout: None,
                 resolver: None,
                 resolver_timeout: None,
+                max_ranges: None,
             }],
             access_log,
             error_pages: vec![],
@@ -5496,6 +5499,7 @@ mod tests {
             keepalive_timeout: None,
             resolver: None,
             resolver_timeout: None,
+            max_ranges: crate::config::DEFAULT_MAX_RANGES,
         })
     }
 
@@ -5783,6 +5787,7 @@ mod tests {
                 keepalive_timeout: Some(Duration::from_secs(1)),
                 resolver: None,
                 resolver_timeout: None,
+                max_ranges: None,
             }],
             access_log: None,
             error_pages: vec![],
@@ -5793,6 +5798,7 @@ mod tests {
             keepalive_timeout: None,
             resolver: None,
             resolver_timeout: None,
+            max_ranges: crate::config::DEFAULT_MAX_RANGES,
         });
         let (jh, handle, addr) = spawn_config(config);
 
@@ -5842,6 +5848,7 @@ mod tests {
                 keepalive_timeout: Some(Duration::ZERO),
                 resolver: None,
                 resolver_timeout: None,
+                max_ranges: None,
             }],
             access_log: None,
             error_pages: vec![],
@@ -5852,6 +5859,7 @@ mod tests {
             keepalive_timeout: Some(Duration::ZERO),
             resolver: None,
             resolver_timeout: None,
+            max_ranges: crate::config::DEFAULT_MAX_RANGES,
         });
         let (jh, handle, addr) = spawn_config(config);
 
@@ -6367,6 +6375,7 @@ mod tests {
                 keepalive_timeout: None,
                 resolver: None,
                 resolver_timeout: None,
+                max_ranges: None,
             }],
             access_log: None,
             error_pages: http_level,
@@ -6377,6 +6386,7 @@ mod tests {
             keepalive_timeout: None,
             resolver: None,
             resolver_timeout: None,
+            max_ranges: crate::config::DEFAULT_MAX_RANGES,
         })
     }
 
@@ -6552,6 +6562,7 @@ mod tests {
                 keepalive_timeout: None,
                 resolver: None,
                 resolver_timeout: None,
+                max_ranges: None,
             }],
             access_log: None,
             error_pages: vec![],
@@ -6562,6 +6573,7 @@ mod tests {
             keepalive_timeout: None,
             resolver: None,
             resolver_timeout: None,
+            max_ranges: crate::config::DEFAULT_MAX_RANGES,
         })
     }
 
@@ -6690,6 +6702,7 @@ mod tests {
                     keepalive_timeout: None,
                     resolver: None,
                     resolver_timeout: None,
+                    max_ranges: None,
                 }],
                 etag: false,
                 autoindex: false,
@@ -6704,6 +6717,7 @@ mod tests {
                 keepalive_timeout: None,
                 resolver: None,
                 resolver_timeout: None,
+                max_ranges: None,
             }],
             access_log: None,
             error_pages: vec![],
@@ -6714,6 +6728,7 @@ mod tests {
             keepalive_timeout: None,
             resolver: None,
             resolver_timeout: None,
+            max_ranges: crate::config::DEFAULT_MAX_RANGES,
         });
         let (jh, handle, addr) = spawn_config(config);
 
@@ -6791,6 +6806,7 @@ mod tests {
                     keepalive_timeout: None,
                     resolver: None,
                     resolver_timeout: None,
+                    max_ranges: None,
                 }],
                 etag: false,
                 autoindex: false,
@@ -6805,6 +6821,7 @@ mod tests {
                 keepalive_timeout: None,
                 resolver: None,
                 resolver_timeout: None,
+                max_ranges: None,
             }],
             access_log: None,
             error_pages: vec![],
@@ -6815,6 +6832,7 @@ mod tests {
             keepalive_timeout: None,
             resolver: None,
             resolver_timeout: None,
+            max_ranges: crate::config::DEFAULT_MAX_RANGES,
         });
         let (jh, handle, addr) = spawn_config(config);
 
@@ -6879,6 +6897,7 @@ mod tests {
                 keepalive_timeout: None,
                 resolver: None,
                 resolver_timeout: None,
+                max_ranges: None,
             }
         };
         let config = Arc::new(HttpConfig {
@@ -6914,6 +6933,7 @@ mod tests {
                 keepalive_timeout: None,
                 resolver: None,
                 resolver_timeout: None,
+                max_ranges: None,
             }],
             access_log: None,
             error_pages: vec![],
@@ -6924,6 +6944,7 @@ mod tests {
             keepalive_timeout: None,
             resolver: None,
             resolver_timeout: None,
+            max_ranges: crate::config::DEFAULT_MAX_RANGES,
         });
         let (jh, handle, addr) = spawn_config(config);
 
@@ -7006,6 +7027,7 @@ mod tests {
                         keepalive_timeout: None,
                         resolver: None,
                         resolver_timeout: None,
+                        max_ranges: None,
                     },
                     LocationConfig {
                         concat: Default::default(),
@@ -7028,6 +7050,7 @@ mod tests {
                         keepalive_timeout: None,
                         resolver: None,
                         resolver_timeout: None,
+                        max_ranges: None,
                     },
                 ],
                 etag: false,
@@ -7043,6 +7066,7 @@ mod tests {
                 keepalive_timeout: None,
                 resolver: None,
                 resolver_timeout: None,
+                max_ranges: None,
             }],
             access_log: None,
             error_pages: vec![],
@@ -7053,6 +7077,7 @@ mod tests {
             keepalive_timeout: None,
             resolver: None,
             resolver_timeout: None,
+            max_ranges: crate::config::DEFAULT_MAX_RANGES,
         });
         let (jh, handle, addr) = spawn_config(config);
 
@@ -7209,6 +7234,7 @@ mod tests {
                     keepalive_timeout: None,
                     resolver: None,
                     resolver_timeout: None,
+                    max_ranges: None,
                 }],
                 etag: false,
                 autoindex: false,
@@ -7223,6 +7249,7 @@ mod tests {
                 keepalive_timeout: None,
                 resolver: None,
                 resolver_timeout: None,
+                max_ranges: None,
             }],
             access_log: None,
             error_pages: vec![],
@@ -7233,6 +7260,7 @@ mod tests {
             keepalive_timeout: None,
             resolver: None,
             resolver_timeout: None,
+            max_ranges: crate::config::DEFAULT_MAX_RANGES,
         })
     }
 
@@ -7376,6 +7404,7 @@ mod tests {
             keepalive_timeout: None,
             resolver: None,
             resolver_timeout: None,
+            max_ranges: None,
         };
         let config = Arc::new(HttpConfig {
             sub_filter: Default::default(),
@@ -7414,6 +7443,7 @@ mod tests {
                 keepalive_timeout: None,
                 resolver: None,
                 resolver_timeout: None,
+                max_ranges: None,
             }],
             access_log: None,
             error_pages: vec![],
@@ -7424,6 +7454,7 @@ mod tests {
             keepalive_timeout: None,
             resolver: None,
             resolver_timeout: None,
+            max_ranges: crate::config::DEFAULT_MAX_RANGES,
         });
         let (jh, handle, addr) = spawn_config(config);
 
@@ -7488,6 +7519,7 @@ mod tests {
                 keepalive_timeout: None,
                 resolver: None,
                 resolver_timeout: None,
+                max_ranges: None,
             }],
             access_log: None,
             error_pages: vec![],
@@ -7498,6 +7530,7 @@ mod tests {
             keepalive_timeout: None,
             resolver: None,
             resolver_timeout: None,
+            max_ranges: crate::config::DEFAULT_MAX_RANGES,
         });
         let (jh, handle, addr) = spawn_config(config);
 
@@ -7586,6 +7619,7 @@ mod tests {
                 keepalive_timeout: None,
                 resolver: None,
                 resolver_timeout: None,
+                max_ranges: None,
             }],
             access_log: None,
             error_pages: vec![],
@@ -7596,6 +7630,7 @@ mod tests {
             keepalive_timeout: None,
             resolver: None,
             resolver_timeout: None,
+            max_ranges: crate::config::DEFAULT_MAX_RANGES,
         });
         let (jh, handle, addr) = spawn_config(config);
 
@@ -7654,6 +7689,7 @@ mod tests {
                 keepalive_timeout: None,
                 resolver: None,
                 resolver_timeout: None,
+                max_ranges: None,
             }
         }
         let one = || Some(vec![("foo".to_string(), "foobar".to_string())]);
@@ -7674,6 +7710,7 @@ mod tests {
                 keepalive_timeout: None,
                 resolver: None,
                 resolver_timeout: None,
+                max_ranges: crate::config::DEFAULT_MAX_RANGES,
             });
             spawn_config(config)
         };
@@ -7795,6 +7832,7 @@ mod tests {
                         keepalive_timeout: None,
                         resolver: None,
                         resolver_timeout: None,
+                        max_ranges: None,
                     }],
                     etag: false,
                     autoindex: false,
@@ -7809,6 +7847,7 @@ mod tests {
                     keepalive_timeout: None,
                     resolver: None,
                     resolver_timeout: None,
+                    max_ranges: None,
                 }],
                 access_log: None,
                 error_pages: vec![],
@@ -7819,6 +7858,7 @@ mod tests {
                 keepalive_timeout: None,
                 resolver: None,
                 resolver_timeout: None,
+                max_ranges: crate::config::DEFAULT_MAX_RANGES,
             })
         }
         let fetch = |addr: SocketAddr, req: &[u8]| -> Resp {
@@ -8096,6 +8136,7 @@ mod tests {
                         keepalive_timeout: None,
                         resolver: None,
                         resolver_timeout: None,
+                        max_ranges: None,
                     })
                     .collect(),
                 etag: false,
@@ -8111,6 +8152,7 @@ mod tests {
                 keepalive_timeout: None,
                 resolver: None,
                 resolver_timeout: None,
+                max_ranges: None,
             }],
             access_log: None,
             error_pages: vec![],
@@ -8121,6 +8163,7 @@ mod tests {
             keepalive_timeout: None,
             resolver: None,
             resolver_timeout: None,
+            max_ranges: crate::config::DEFAULT_MAX_RANGES,
         })
     }
 
@@ -8733,6 +8776,7 @@ mod tests {
             keepalive_timeout: None,
             resolver: None,
             resolver_timeout: None,
+            max_ranges: None,
         };
         // 默认 server = 第一个（无 server_name）
         let config = Arc::new(HttpConfig {
@@ -8753,6 +8797,7 @@ mod tests {
             keepalive_timeout: None,
             resolver: None,
             resolver_timeout: None,
+            max_ranges: crate::config::DEFAULT_MAX_RANGES,
         });
         let (jh, handle, addr) = spawn_config(config);
 
@@ -8808,6 +8853,7 @@ mod tests {
             keepalive_timeout: None,
             resolver: None,
             resolver_timeout: None,
+            max_ranges: None,
         };
         let config = Arc::new(HttpConfig {
             sub_filter: Default::default(),
@@ -8823,6 +8869,7 @@ mod tests {
             keepalive_timeout: None,
             resolver: None,
             resolver_timeout: None,
+            max_ranges: crate::config::DEFAULT_MAX_RANGES,
         });
         let mut server = HttpServer::bind(config).unwrap();
         let addrs = server.local_addrs();
@@ -8941,6 +8988,7 @@ mod tests {
                 keepalive_timeout: None,
                 resolver: None,
                 resolver_timeout: None,
+                max_ranges: None,
             }],
             access_log: None,
             error_pages: vec![],
@@ -8951,6 +8999,7 @@ mod tests {
             keepalive_timeout: None,
             resolver: None,
             resolver_timeout: None,
+            max_ranges: crate::config::DEFAULT_MAX_RANGES,
         });
         let (jh, handle, addr) = spawn_config(config);
         let mut s = connect(addr);
@@ -9001,6 +9050,7 @@ mod tests {
                 keepalive_timeout: None,
                 resolver: None,
                 resolver_timeout: None,
+                max_ranges: None,
             }],
             access_log: None,
             error_pages: vec![],
@@ -9011,6 +9061,7 @@ mod tests {
             keepalive_timeout: None,
             resolver: None,
             resolver_timeout: None,
+            max_ranges: crate::config::DEFAULT_MAX_RANGES,
         });
         let (jh, handle, addr) = spawn_config(config);
         let mut s = connect(addr);
@@ -9265,6 +9316,7 @@ mod tests {
                 keepalive_timeout: None,
                 resolver: None,
                 resolver_timeout: None,
+                max_ranges: None,
             }],
             access_log: None,
             error_pages: vec![],
@@ -9275,6 +9327,7 @@ mod tests {
             keepalive_timeout: None,
             resolver: None,
             resolver_timeout: None,
+            max_ranges: crate::config::DEFAULT_MAX_RANGES,
         });
         spawn_config(config)
     }
@@ -9729,6 +9782,7 @@ mod tests {
             keepalive_timeout: None,
             resolver: None,
             resolver_timeout: None,
+            max_ranges: None,
         };
         let config = Arc::new(HttpConfig {
             sub_filter: Default::default(),
@@ -9748,6 +9802,7 @@ mod tests {
             keepalive_timeout: None,
             resolver: None,
             resolver_timeout: None,
+            max_ranges: crate::config::DEFAULT_MAX_RANGES,
         });
         let (jh, handle, addr) = spawn_config(config);
 

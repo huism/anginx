@@ -121,6 +121,7 @@ support three-level merging).
 | `keepalive_timeout` | `time`, default **75s** | idle keepalive connections close on timeout (mirrors the ngx_http_keepalive idle timer; three-level inheritance location→server→http — §8 deviation row) |
 | `resolver` | `address[:port] [valid=time] [ipv4=on\|off] [ipv6=on\|off];` (multiple addresses allowed; one directive per level) | DNS nameservers for dynamic `proxy_pass` hostnames (mirrors ngx_resolver; addresses are IP literals, default port 53; `valid=` overrides the cache TTL, default = response record TTL; queries run over UDP on a background thread). Deviation: execution uses the http(main)-level config (nginx creates a resolver per conf); without `resolver`, dynamic names fall back to the system resolver (nginx errors "no resolver defined") |
 | `resolver_timeout` | `time`, default **30s** | per-query UDP timeout (mirrors ngx_conf_set_msec_slot 30000ms default; three-level inheritance) |
+| `max_ranges` | `number`, default **2147483647** (NGX_MAX_INT32_VALUE) | upper bound for multi-interval Range requests (mirrors ngx_http_range_filter_module; `0` disables range processing; over-limit multi-range → full 200; single range unaffected; three-level inheritance) |
 
 ### server context
 

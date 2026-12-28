@@ -51,6 +51,11 @@ pub const DEFAULT_CLIENT_MAX_BODY_SIZE: u64 = 1024 * 1024;
 /// closed on timeout)
 pub const DEFAULT_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(75);
 
+/// `max_ranges` default (mirrors the merge default
+/// NGX_MAX_INT32_VALUE — effectively unlimited;
+/// ngx_http_core_module.c:3811-3812)
+pub const DEFAULT_MAX_RANGES: u64 = i32::MAX as u64;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HttpConfig {
     pub servers: Vec<ServerConfig>,
@@ -98,6 +103,10 @@ pub struct HttpConfig {
     /// ngx_conf_set_msec_slot default 30000ms —
     /// ngx_http_core_module.c:3865)
     pub resolver_timeout: Option<Duration>,
+    /// http-level `max_ranges` (mirrors ngx_http_core_module's
+    /// max_ranges; default NGX_MAX_INT32_VALUE —
+    /// [DEFAULT_MAX_RANGES]; 0 disables range processing)
+    pub max_ranges: u64,
 }
 
 /// Level-wise partial override of the sub_filter directive group
@@ -500,6 +509,8 @@ pub struct ServerConfig {
     pub resolver: Option<ResolverConfig>,
     /// Server-level `resolver_timeout` (`None` = inherit)
     pub resolver_timeout: Option<Duration>,
+    /// Server-level `max_ranges` (`None` = inherit)
+    pub max_ranges: Option<u64>,
 }
 
 /// Location match kind (mirrors nginx's
@@ -640,6 +651,8 @@ pub struct LocationConfig {
     pub resolver: Option<ResolverConfig>,
     /// Location-level `resolver_timeout` (`None` = inherit)
     pub resolver_timeout: Option<Duration>,
+    /// Location-level `max_ranges` (`None` = inherit)
+    pub max_ranges: Option<u64>,
     /// Location-level concat directive group (mirrors
     /// ngx_http_concat_module; location level only — see
     /// ConcatOverride for the deviation)
@@ -804,6 +817,15 @@ impl HttpConfig {
             .or(server.resolver_timeout)
             .or(self.resolver_timeout)
             .unwrap_or(Duration::from_secs(30))
+    }
+
+    /// Three-level `max_ranges` resolution (location → server →
+    /// http; default [DEFAULT_MAX_RANGES] — mirrors the
+    /// NGX_MAX_INT32_VALUE merge default).
+    pub fn effective_max_ranges(&self, server: &ServerConfig, loc: Option<&LocationConfig>) -> u64 {
+        loc.and_then(|l| l.max_ranges)
+            .or(server.max_ranges)
+            .unwrap_or(self.max_ranges)
     }
 
     /// Three-level `keepalive_timeout` resolution (ngx_conf_merge:
@@ -999,6 +1021,9 @@ pub enum ConfigError {
     /// Duplicate `resolver` directive at one level (mirrors
     /// ngx_http_core_resolver's "is duplicate" return)
     ResolverDuplicate,
+    /// Invalid `max_ranges` argument (mirrors ngx_conf_set_num_slot
+    /// EMERG "the argument \"%V\" must be a number")
+    MaxRangesInvalid(String),
 }
 
 impl fmt::Display for ConfigError {
@@ -1041,6 +1066,9 @@ impl fmt::Display for ConfigError {
             }
             ConfigError::ResolverDuplicate => {
                 write!(f, "\"resolver\" directive is duplicate")
+            }
+            ConfigError::MaxRangesInvalid(s) => {
+                write!(f, "the argument \"{}\" must be a number (max_ranges)", s)
             }
         }
     }
@@ -1087,6 +1115,7 @@ pub fn parse_http_with(
     let mut ims_mode = ImsMode::default();
     let mut resolver: Option<ResolverConfig> = None;
     let mut resolver_timeout: Option<Duration> = None;
+    let mut max_ranges = DEFAULT_MAX_RANGES;
     // 指令注册表分派（对照 ngx_conf_file 按 ngx_command_t 注册表分派；
     // 未知指令 → 报错，对照 nginx EMERG "unknown directive"）
     for d in block {
@@ -1106,6 +1135,7 @@ pub fn parse_http_with(
             if_modified_since: &mut ims_mode,
             resolver: &mut resolver,
             resolver_timeout: &mut resolver_timeout,
+            max_ranges: &mut max_ranges,
         });
         m.apply_command(d, &mut scope, reg)?;
     }
@@ -1128,6 +1158,7 @@ pub fn parse_http_with(
         sub_filter: sub_filter_over,
         resolver,
         resolver_timeout,
+        max_ranges,
     })
 }
 
@@ -1497,6 +1528,7 @@ pub(crate) fn parse_server_with(
     let mut ims_mode: Option<ImsMode> = None;
     let mut resolver: Option<ResolverConfig> = None;
     let mut resolver_timeout: Option<Duration> = None;
+    let mut max_ranges: Option<u64> = None;
 
     for d in block {
         let m = reg
@@ -1522,6 +1554,7 @@ pub(crate) fn parse_server_with(
             if_modified_since: &mut ims_mode,
             resolver: &mut resolver,
             resolver_timeout: &mut resolver_timeout,
+            max_ranges: &mut max_ranges,
         });
         m.apply_command(d, &mut scope, reg)?;
     }
@@ -1548,6 +1581,7 @@ pub(crate) fn parse_server_with(
         keepalive_timeout,
         resolver,
         resolver_timeout,
+        max_ranges,
     })
 }
 
@@ -1649,6 +1683,7 @@ pub(crate) fn parse_location_with(
     let mut ims_mode: Option<ImsMode> = None;
     let mut resolver: Option<ResolverConfig> = None;
     let mut resolver_timeout: Option<Duration> = None;
+    let mut max_ranges: Option<u64> = None;
     if let Some(block) = &d.block {
         // 指令注册表分派（对照 ngx_command_t LOC_CONF 集合）
         for inner in block {
@@ -1676,6 +1711,7 @@ pub(crate) fn parse_location_with(
                 if_modified_since: &mut ims_mode,
                 resolver: &mut resolver,
                 resolver_timeout: &mut resolver_timeout,
+                max_ranges: &mut max_ranges,
             });
             m.apply_command(inner, &mut scope, reg)?;
         }
@@ -1714,6 +1750,7 @@ pub(crate) fn parse_location_with(
         if_modified_since: ims_mode,
         resolver,
         resolver_timeout,
+        max_ranges,
     })
 }
 
@@ -2123,6 +2160,51 @@ mod tests {
         // 非法 flag → 错误
         let block = http_block("server { listen 80; etag yes; }");
         assert!(parse_http(&block).is_err());
+    }
+
+    /// max_ranges 指令（对照 ngx_conf_set_num_slot + merge 缺省
+    /// NGX_MAX_INT32_VALUE）：三级继承、0 = 禁用、非法值报错。
+    #[test]
+    fn max_ranges_directive() {
+        // 缺省 NGX_MAX_INT32_VALUE（对照 3811-3812 merge 缺省）
+        let block = http_block("server { listen 80; }");
+        let cfg = parse_http(&block).unwrap();
+        assert_eq!(cfg.max_ranges, DEFAULT_MAX_RANGES);
+        let s = &cfg.servers[0];
+        assert_eq!(cfg.effective_max_ranges(s, None), DEFAULT_MAX_RANGES);
+
+        // http 级覆盖 + server 级覆盖 + location 继承
+        let block = http_block(
+            r#"
+            max_ranges 8;
+            server {
+                listen 80;
+                max_ranges 4;
+                location /a { }
+                location /b { max_ranges 0; }
+            }
+        "#,
+        );
+        let cfg = parse_http(&block).unwrap();
+        assert_eq!(cfg.max_ranges, 8);
+        let s = &cfg.servers[0];
+        let a = cfg.find_location(s, "/a/x").unwrap();
+        let b = cfg.find_location(s, "/b/x").unwrap();
+        assert_eq!(
+            cfg.effective_max_ranges(s, Some(a)),
+            4,
+            "location 继承 server"
+        );
+        assert_eq!(
+            cfg.effective_max_ranges(s, Some(b)),
+            0,
+            "location 覆盖（0 = 禁用）"
+        );
+
+        // 非法值 → 配置期报错（对照 ngx_conf_set_num_slot EMERG）
+        let block = http_block("server { listen 80; max_ranges abc; }");
+        let e = parse_http(&block).unwrap_err();
+        assert!(matches!(e, ConfigError::MaxRangesInvalid(_)), "{:?}", e);
     }
 
     /// resolver 指令组（对照 ngx_http_core_module resolver +

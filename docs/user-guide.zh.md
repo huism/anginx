@@ -116,6 +116,7 @@ server 级（对照 nginx 合并语义；gzip/client_max_body_size/error_page
 | `keepalive_timeout` | `time`，缺省 **75s** | 空闲 keepalive 连接超时关闭（对照 ngx_http_keepalive idle 定时器；三级继承 location→server→http——§8 偏差行） |
 | `resolver` | `address[:port] [valid=time] [ipv4=on\|off] [ipv6=on\|off];`（可多地址；每级至多一条指令） | 动态 `proxy_pass` 主机名的 DNS nameserver（对照 ngx_resolver；地址为 IP 字面量，缺省端口 53；`valid=` 覆盖缓存 TTL，缺省 = 响应记录 TTL；UDP 查询由后台线程承载）。偏差：执行采用 http(main) 级配置（nginx per-conf 创建 resolver 实例）；未配置 `resolver` 时动态名回退系统解析器（nginx 报错） |
 | `resolver_timeout` | `time`，缺省 **30s** | 单次查询 UDP 超时（对照 ngx_conf_set_msec_slot 30000ms 缺省；三级继承） |
+| `max_ranges` | `number`，缺省 **2147483647**（NGX_MAX_INT32_VALUE） | Range 多区间数量上限（对照 ngx_http_range_filter_module；`0` = 禁用 Range 处理；超限多区间 → 完整 200；单区间不受限；三级继承） |
 
 ### server 上下文
 

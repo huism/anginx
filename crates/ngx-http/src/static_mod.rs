@@ -26,10 +26,12 @@
 //!   the streaming path; blocking on large files in a single-threaded
 //!   event loop is a known limitation of the fallback)
 //! - Range multi-interval multipart/byteranges implemented (boundary
-//!   segmentation + per-part Content-Type/Content-Range); deviations:
-//!   body materialized (synchronous interval reads) instead of an
-//!   in-file segment chain, the max_ranges directive is not
-//!   implemented (unlimited); the `If-Range` header is not handled
+//!   segmentation + per-part Content-Type/Content-Range) with the
+//!   `max_ranges` limit (0 disables range processing; over-limit
+//!   multi-range → full 200 — ngx_http_range_filter_module.c
+//!   166/387); deviations: body materialized (synchronous interval
+//!   reads) instead of an in-file segment chain; the `If-Range`
+//!   header is not handled
 //! - IMS comparison modes follow the `if_modified_since` directive
 //!   (off/exact/before; nginx 1.27.4 default exact)
 //!   (directive support left for later)
@@ -73,6 +75,10 @@ pub struct StaticRequest<'a> {
     /// `if_modified_since` comparison mode (mirrors
     /// clcf->if_modified_since; nginx 1.27.4 default Exact)
     pub ims_mode: crate::config::ImsMode,
+    /// The `max_ranges` directive (mirrors clcf->max_ranges;
+    /// 0 = range processing disabled; over-limit multi-range →
+    /// full 200 — ngx_http_range_filter_module.c:166/387)
+    pub max_ranges: u64,
     /// Query string (for 301 Location concatenation)
     pub args: Option<&'a [u8]>,
     /// Raw Range header value
@@ -402,8 +408,10 @@ pub fn serve_path(
     resp.keep_alive = req.keep_alive;
 
     if req.version.major >= 1 {
-        if let Some(range_hdr) = req.range {
-            match parse_range(range_hdr, size) {
+        // max_ranges == 0 → Range 处理禁用（对照
+        // ngx_http_range_filter_module 166 行直接放行完整响应）
+        if let Some(range_hdr) = req.range.filter(|_| req.max_ranges > 0) {
+            match parse_range(range_hdr, size, req.max_ranges) {
                 RangeResult::Single(start, end) => {
                     // 206 Partial Content（对照 singlepart_header；
                     // 流式发送 [start, end)——io_uring 异步读）
@@ -813,8 +821,10 @@ fn next_boundary() -> String {
 }
 
 /// Range 头解析（对照 ngx_http_range_parse 逐条规则；多有效区间 →
-/// Multi——对照 clcf->max_ranges 上限指令未实现：不设限）。
-fn parse_range(value: &[u8], size: u64) -> RangeResult {
+/// Multi）。max = clcf->max_ranges 上限（对照 387 行
+/// `if (ranges-- == 0) return NGX_DECLINED`——有效区间数超限 →
+/// DECLINED 折算完整 200）。
+fn parse_range(value: &[u8], size: u64, max: u64) -> RangeResult {
     // "bytes=" 前缀（对照 p = value + 6）；前缀不符 → DECLINED
     let p = match value.strip_prefix(b"bytes=") {
         Some(p) => p,
@@ -898,9 +908,12 @@ fn parse_range(value: &[u8], size: u64) -> RangeResult {
             end += 1;
         }
         if start < end {
-            // 有效区间收集（对照 ranges->elts push；max_ranges 上限
-            // 指令未实现——不设限）
+            // 有效区间收集（对照 ranges->elts push + 上限检查——
+            // 超限第 max+1 个区间 → DECLINED 折算完整 200）
             ranges.push((start, end));
+            if ranges.len() as u64 > max {
+                return RangeResult::Full;
+            }
         } else if start == 0 {
             // 对照：start == 0 且 start >= end → DECLINED
             return RangeResult::Full;
@@ -948,6 +961,7 @@ mod tests {
             etag_enabled: false,
             autoindex: false,
             ims_mode: crate::config::ImsMode::Exact,
+            max_ranges: crate::config::DEFAULT_MAX_RANGES,
             args: None,
             range: None,
             if_modified_since: None,
@@ -1430,6 +1444,42 @@ mod tests {
         assert_eq!(cl, expected.len().to_string());
         // 顶层 Content-Range 不出现（对照 multipart 路径清除）
         assert!(!resp.headers.iter().any(|(n, _)| n == "Content-Range"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// max_ranges 指令（对照 ngx_http_range_filter_module 166/387）：
+    /// 0 → Range 处理禁用（完整 200）；多区间超限 → DECLINED 折算
+    /// 完整 200；限额内多区间 → 206 multipart；单区间不受限额影响
+    /// （对照 single_range → ranges = 1）。
+    #[test]
+    fn max_ranges_directive() {
+        let dir = test_dir("maxranges");
+        let mut req = base_req();
+
+        // max_ranges = 0 → 禁用（完整 200，无 Content-Range）
+        req.range = Some(b"bytes=0-1,4-5");
+        req.max_ranges = 0;
+        let resp = serve(&dir, &["index.html".into()], b"/big.txt", &req);
+        assert_eq!(resp.status, 200);
+        assert!(!resp.headers.iter().any(|(n, _)| n == "Content-Range"));
+
+        // 限额 1，两个区间 → 超限 DECLINED → 完整 200
+        req.max_ranges = 1;
+        let resp = serve(&dir, &["index.html".into()], b"/big.txt", &req);
+        assert_eq!(resp.status, 200, "超限多区间 → 完整 200");
+
+        // 限额 2，两个区间 → 限额内 → 206 multipart
+        req.max_ranges = 2;
+        let resp = serve(&dir, &["index.html".into()], b"/big.txt", &req);
+        assert_eq!(resp.status, 206);
+
+        // 单区间不受限额影响（对照 r->single_range → ranges = 1；
+        // max_ranges = 1 单区间仍 206）
+        req.range = Some(b"bytes=2-5");
+        req.max_ranges = 1;
+        let resp = serve(&dir, &["index.html".into()], b"/big.txt", &req);
+        assert_eq!(resp.status, 206);
+
         let _ = fs::remove_dir_all(&dir);
     }
 

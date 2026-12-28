@@ -225,6 +225,9 @@ pub struct HttpScope<'a> {
     pub resolver: &'a mut Option<crate::config::ResolverConfig>,
     /// `resolver_timeout` (accumulated at http level)
     pub resolver_timeout: &'a mut Option<std::time::Duration>,
+    /// `max_ranges` (accumulated at http level; default
+    /// DEFAULT_MAX_RANGES)
+    pub max_ranges: &'a mut u64,
 }
 
 /// `server`-level config scope: a mutable view over the
@@ -254,6 +257,8 @@ pub struct ServerScope<'a> {
     pub resolver: &'a mut Option<crate::config::ResolverConfig>,
     /// `resolver_timeout` override (server level)
     pub resolver_timeout: &'a mut Option<std::time::Duration>,
+    /// `max_ranges` override (server level)
+    pub max_ranges: &'a mut Option<u64>,
 }
 
 /// `location`-level config scope (structural fields are pre-filled by
@@ -290,6 +295,8 @@ pub struct LocationScope<'a> {
     pub resolver: &'a mut Option<crate::config::ResolverConfig>,
     /// `resolver_timeout` override (location level)
     pub resolver_timeout: &'a mut Option<std::time::Duration>,
+    /// `max_ranges` override (location level)
+    pub max_ranges: &'a mut Option<u64>,
 }
 
 /// Directive scope handle (an `apply_command` argument: exactly one
@@ -526,6 +533,7 @@ pub fn static_request_of<'a>(
         etag_enabled: ctx.etag,
         autoindex: ctx.autoindex,
         ims_mode: ctx.http.effective_ims(ctx.server, ctx.loc),
+        max_ranges: ctx.http.effective_max_ranges(ctx.server, ctx.loc),
         args: ctx.req.line.args.as_deref(),
         range: ctx.req.header("range"),
         if_modified_since: ctx.req.header("if-modified-since"),
@@ -711,6 +719,7 @@ mod tests {
             keepalive_timeout: None,
             resolver: None,
             resolver_timeout: None,
+            max_ranges: None,
         }
     }
 

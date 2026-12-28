@@ -72,6 +72,10 @@ const CORE_COMMANDS: &[CommandDef] = &[
         contexts: &[CmdContext::Http, CmdContext::Server, CmdContext::Location],
     },
     CommandDef {
+        name: "max_ranges",
+        contexts: &[CmdContext::Http, CmdContext::Server, CmdContext::Location],
+    },
+    CommandDef {
         name: "autoindex",
         contexts: &[CmdContext::Server, CmdContext::Location],
     },
@@ -230,6 +234,23 @@ impl HttpModule for CoreModule {
                     *s.resolver_timeout = Some(dur);
                 } else if let Some(l) = scope.location.as_mut() {
                     *l.resolver_timeout = Some(dur);
+                }
+                Ok(())
+            }
+            "max_ranges" => {
+                // 对照 ngx_conf_set_num_slot（缺省 NGX_MAX_INT32_VALUE
+                // = DEFAULT_MAX_RANGES；0 = 禁用 Range 处理——
+                // ngx_http_range_filter_module 166 行）
+                let v = config::first_arg(d, "max_ranges")?;
+                let n: u64 = v
+                    .parse()
+                    .map_err(|_| ConfigError::MaxRangesInvalid(v.to_string()))?;
+                if let Some(h) = scope.http.as_mut() {
+                    *h.max_ranges = n;
+                } else if let Some(s) = scope.server.as_mut() {
+                    *s.max_ranges = Some(n);
+                } else if let Some(l) = scope.location.as_mut() {
+                    *l.max_ranges = Some(n);
                 }
                 Ok(())
             }
@@ -1260,6 +1281,7 @@ mod tests {
             keepalive_timeout: None,
             resolver: None,
             resolver_timeout: None,
+            max_ranges: crate::config::DEFAULT_MAX_RANGES,
         }
     }
 
@@ -1293,6 +1315,7 @@ mod tests {
             keepalive_timeout: None,
             resolver: None,
             resolver_timeout: None,
+            max_ranges: None,
         }
     }
 
@@ -1540,6 +1563,7 @@ mod tests {
             keepalive_timeout: None,
             resolver: None,
             resolver_timeout: None,
+            max_ranges: None,
         }
     }
 
