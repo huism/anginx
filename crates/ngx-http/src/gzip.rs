@@ -1,36 +1,65 @@
-//! gzip 压缩决策与执行（对照 nginx `src/http/modules/
-//! ngx_http_gzip_module.c`）。
+//! # gzip compression decisions and execution
 //!
-//! # M4 简化决策
+//! Mirrors nginx `src/http/modules/ngx_http_gzip_module.c`.
 //!
-//! - `gzip_types` 匹配：精确 MIME 子集（对照 nginx 的
-//!   `*.` 通配/完整模式匹配留后续）；Content-Type 取 `;` 前段
-//! - `Accept-Encoding` 解析：token 列表 + `q=` 值（q=0 排除；
-//!   对照 ngx_http_gzip_module 的 accept_encoding 检查子集）
-//! - 仅对 200 响应压缩（对照：非 200 / 已有 Content-Encoding /
-//!   短响应跳过；206 range + gzip 交互留后续）
-//! - `gzip_vary` 不实现（nginx 缺省 off）
-//! - 压缩级别对照 `gzip_comp_level`（缺省 1，上限 9）
+//! # M4 simplification decisions
+//!
+//! - `gzip_types` matching: exact MIME subset (nginx's `*.` wildcard
+//!   / full pattern matching left for later); the Content-Type media
+//!   segment (before `;`) is used
+//! - `Accept-Encoding` parsing: token list + `q=` values (q=0
+//!   excluded; a subset of ngx_http_gzip_module's accept_encoding
+//!   check)
+//! - Only 200 responses are compressed (non-200 / existing
+//!   Content-Encoding / short responses skip; the 206 range + gzip
+//!   interaction is left for later)
+//! - `gzip_vary` implemented (nginx default off)
+//! - Compression level mirrors `gzip_comp_level` (default 1, max 9)
+//!
+//! ```
+//! use ngx_http::gzip::{compress, should_compress, GzipConfig};
+//!
+//! let cfg = GzipConfig::default(); // off by default
+//! assert!(!should_compress(&cfg, Some("text/html"), 100, Some(b"gzip")));
+//!
+//! let mut on = cfg.clone();
+//! on.enabled = true;
+//! assert!(should_compress(&on, Some("text/html"), 100, Some(b"gzip")));
+//! assert!(!should_compress(&on, Some("image/png"), 100, Some(b"gzip")));
+//!
+//! // Compress + roundtrip via flate2
+//! let data = std::iter::repeat_n(b'a', 200).collect::<Vec<u8>>();
+//! let gz = compress(&data, 1).unwrap();
+//! use std::io::Read;
+//! let mut out = Vec::new();
+//! flate2::read::GzDecoder::new(&gz[..]).read_to_end(&mut out).unwrap();
+//! assert_eq!(out, data);
+//! ```
 
 use std::io::Write;
 
 use flate2::write::GzEncoder;
 use flate2::Compression;
 
-/// gzip 配置（http/server/location 三级解析后的有效值）。
+/// gzip configuration (effective values after http/server/location
+/// three-level resolution).
+///
+/// Defaults mirror nginx: off, types `[text/html]`, min_length 20,
+/// comp_level 1, vary off.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GzipConfig {
-    /// `gzip` 指令（缺省 off，对照 nginx）
+    /// The `gzip` directive (default off, per nginx).
     pub enabled: bool,
-    /// `gzip_types`（对照 nginx 缺省仅 text/html——text/html 恒压缩
-    /// 的语义并入本列表缺省值）
+    /// `gzip_types` (nginx defaults to text/html only — the "text/html
+    /// always compressible" semantics fold into this list default).
     pub types: Vec<String>,
-    /// `gzip_min_length`（对照 nginx 缺省 20）
+    /// `gzip_min_length` (nginx default 20).
     pub min_length: usize,
-    /// `gzip_comp_level`（对照 nginx 缺省 1）
+    /// `gzip_comp_level` (nginx default 1).
     pub comp_level: u32,
-    /// `gzip_vary on/off`（对照 ngx_http_core_module.c gzip_vary；
-    /// 缺省 off——压缩响应附加 Vary: Accept-Encoding）
+    /// `gzip_vary on/off` (per ngx_http_core_module.c gzip_vary;
+    /// default off — compressed responses then omit
+    /// `Vary: Accept-Encoding`).
     pub vary: bool,
 }
 
@@ -46,12 +75,25 @@ impl Default for GzipConfig {
     }
 }
 
-/// 压缩决策（对照 ngx_http_gzip_module 的跳过条件链）：
-/// - enabled 且 status 200（调用方保证）
-/// - 无已有 Content-Encoding（调用方保证：错误页/304 不进来）
-/// - body 长度 >= min_length
-/// - Content-Type 命中 types
-/// - Accept-Encoding 含 gzip（q != 0）
+/// Compression decision (mirrors the ngx_http_gzip_module skip-condition
+/// chain):
+///
+/// - enabled and status 200 (caller-guaranteed)
+/// - no existing Content-Encoding (caller-guaranteed: error pages /
+///   304 never arrive here)
+/// - body length >= min_length
+/// - Content-Type matches types
+/// - Accept-Encoding contains gzip (q != 0)
+///
+/// ```
+/// use ngx_http::gzip::{should_compress, GzipConfig};
+///
+/// let mut cfg = GzipConfig::default();
+/// cfg.enabled = true;
+/// // q=0 excludes; garbage tolerated
+/// assert!(!should_compress(&cfg, Some("text/html"), 100, Some(b"gzip;q=0")));
+/// assert!(should_compress(&cfg, Some("text/html; charset=utf-8"), 100, Some(b"deflate, gzip")));
+/// ```
 pub fn should_compress(
     cfg: &GzipConfig,
     content_type: Option<&str>,
@@ -101,8 +143,16 @@ fn accept_encoding_has_gzip(ae: &[u8]) -> bool {
     false
 }
 
-/// 压缩执行（对照 ngx_http_gzip_module 的 gzip 链；flate2 缺省
-/// 级别由 comp_level 指定，钳制 0..=9）。
+/// Run the compression (mirrors the ngx_http_gzip_module gzip chain;
+/// the flate2 level comes from `comp_level`, clamped to 0..=9).
+///
+/// ```
+/// use ngx_http::gzip::compress;
+///
+/// // Out-of-range levels clamp instead of failing
+/// assert!(compress(b"data", 99).is_ok());
+/// assert!(compress(b"", 1).is_ok());
+/// ```
 pub fn compress(data: &[u8], comp_level: u32) -> std::io::Result<Vec<u8>> {
     let level = comp_level.min(9);
     let mut enc = GzEncoder::new(Vec::new(), Compression::new(level));

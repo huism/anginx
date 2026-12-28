@@ -1,41 +1,61 @@
-//! access log 行格式（对照 nginx `ngx_http_log_module` +
-//! `ngx_http_log_request.c`）。
+//! # Access log line formatting
 //!
-//! # M4 简化决策
+//! Mirrors nginx `ngx_http_log_module` + `ngx_http_log_request.c`.
 //!
-//! - 仅内置 `combined` 格式（自定义 `log_format` 指令留后续）
-//! - `$time_local` 用 UTC + `+0000`（nginx 为本地时间+偏移；
-//!   时区换算留后续）
-//! - `$remote_user` 恒 `-`（无 auth 模块）
-//! - `$request` 由解析结果重组（对照原始请求行；0.9 无版本段）
+//! # M4 simplification decisions
+//!
+//! - Only the built-in `combined` format (a custom `log_format`
+//!   directive is left for later)
+//! - `$time_local` uses UTC + `+0000` (nginx uses local time +
+//!   offset; timezone conversion left for later)
+//! - `$remote_user` is always `-` (no auth module)
+//! - `$request` is rebuilt from the parse result (vs. the original
+//!   request line; HTTP/0.9 has no version segment)
+//!
+//! ```
+//! use ngx_http::access_log::{format_combined, LogFields};
+//!
+//! let line = format_combined(&LogFields {
+//!     remote_addr: "127.0.0.1",
+//!     time_secs: 1_798_329_600,
+//!     request: "GET / HTTP/1.1",
+//!     status: 200,
+//!     body_bytes_sent: 11,
+//!     referer: None,
+//!     user_agent: Some("curl/8"),
+//! });
+//! assert!(line.starts_with("127.0.0.1 - - [27/Dec/2026:00:00:00 +0000]"));
+//! assert!(line.contains("\"GET / HTTP/1.1\" 200 11"));
+//! ```
 
 use ngx_core::log::civil_from_days;
 
-/// 日志格式（M4：仅 combined）。
+/// Log format (M4: combined only).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AccessLogFormat {
     /// `$remote_addr - $remote_user [$time_local] "$request"
     ///  $status $body_bytes_sent "$http_referer" "$http_user_agent"`
-    /// （对照 nginx 缺省 combined 格式）
+    /// (mirrors the nginx default combined format)
     #[default]
     Combined,
 }
 
-/// 单条日志所需字段（http 层在响应构造时收集）。
+/// Fields needed for one log line (collected by the http layer while
+/// building the response).
 pub struct LogFields<'a> {
-    /// `$remote_addr`
+    /// `$remote_addr`.
     pub remote_addr: &'a str,
-    /// `$time_local`（Unix 秒）
+    /// `$time_local` (Unix seconds).
     pub time_secs: u64,
-    /// `$request`（重组的请求行）
+    /// `$request` (the rebuilt request line).
     pub request: &'a str,
-    /// `$status`
+    /// `$status`.
     pub status: u16,
-    /// `$body_bytes_sent`（HEAD 为 0：body 未发送）
+    /// `$body_bytes_sent` (0 for HEAD: no body sent).
     pub body_bytes_sent: usize,
-    /// `$http_referer`（None → "-"）
+    /// `$http_referer` (`None` → "-").
     pub referer: Option<&'a str>,
-    /// `$http_user_agent`（None → "-"）
+    /// `$http_user_agent` (`None` → "-").
     pub user_agent: Option<&'a str>,
 }
 
@@ -43,14 +63,20 @@ const MONTHS: [&str; 12] = [
     "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
 ];
 
-/// `$time_local`：`27/Dec/2026:17:59:01 +0000`（对照 nginx
-/// `ngx_http_log_script` 的 time_local 脚本；M4 UTC）。
+/// `$time_local`: `27/Dec/2026:17:59:01 +0000` (mirrors the
+/// time_local script of nginx `ngx_http_log_script`; M4 uses UTC).
+///
+/// ```
+/// use ngx_http::access_log::format_time_local;
+///
+/// assert_eq!(format_time_local(0), "01/Jan/1970:00:00:00 +0000");
+/// ```
 pub fn format_time_local(secs: u64) -> String {
     let days = (secs / 86_400) as i64;
     let sod = secs % 86_400;
     let (y, m, d) = civil_from_days(days);
     format!(
-        "{:02}/{}.{:04}:{:02}:{:02}:{:02} +0000",
+        "{:02}/{}/{:04}:{:02}:{:02}:{:02} +0000",
         d,
         MONTHS[(m - 1) as usize],
         y,
@@ -60,7 +86,8 @@ pub fn format_time_local(secs: u64) -> String {
     )
 }
 
-/// combined 格式一行（不含换行符；对照 ngx_http_log_request 输出顺序）。
+/// One combined-format line (without trailing newline; output order
+/// per ngx_http_log_request).
 pub fn format_combined(f: &LogFields) -> String {
     format!(
         "{} - - [{}] \"{}\" {} {} \"{}\" \"{}\"",
@@ -80,7 +107,7 @@ mod tests {
 
     #[test]
     fn time_local_epoch() {
-        assert_eq!(format_time_local(0), "01/Jan.1970:00:00:00 +0000");
+        assert_eq!(format_time_local(0), "01/Jan/1970:00:00:00 +0000");
     }
 
     #[test]
@@ -89,11 +116,11 @@ mod tests {
         // +58800s = 16:20:00
         assert_eq!(
             format_time_local(1_798_329_600),
-            "27/Dec.2026:00:00:00 +0000"
+            "27/Dec/2026:00:00:00 +0000"
         );
         assert_eq!(
             format_time_local(1_798_329_600 + 58_800),
-            "27/Dec.2026:16:20:00 +0000"
+            "27/Dec/2026:16:20:00 +0000"
         );
     }
 
@@ -110,7 +137,7 @@ mod tests {
         };
         assert_eq!(
             format_combined(&f),
-            r#"127.0.0.1 - - [27/Dec.2026:16:20:00 +0000] "GET /index.html HTTP/1.1" 200 13 "http://example.com" "curl/8.0""#
+            r#"127.0.0.1 - - [27/Dec/2026:16:20:00 +0000] "GET /index.html HTTP/1.1" 200 13 "http://example.com" "curl/8.0""#
         );
     }
 

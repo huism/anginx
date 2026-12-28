@@ -150,7 +150,7 @@ mod tests {
     fn parse_imf_fixdate() {
         assert_eq!(
             parse_http_time("Sun, 27 Dec 2026 16:20:00 GMT"),
-            Some(1_798_388_400 + 58_800)
+            Some(1_798_329_600 + 58_800)
         );
         assert_eq!(parse_http_time("Thu, 01 Jan 1970 00:00:00 GMT"), Some(0));
     }
@@ -160,22 +160,22 @@ mod tests {
         // 无星期前缀
         assert_eq!(
             parse_http_time("27 Dec 2026 16:20:00 GMT"),
-            Some(1_798_388_400 + 58_800)
+            Some(1_798_329_600 + 58_800)
         );
         // 多空白
         assert_eq!(
             parse_http_time("  27  Dec  2026  16:20:00  GMT"),
-            Some(1_798_388_400 + 58_800)
+            Some(1_798_329_600 + 58_800)
         );
         // 月份大小写
         assert_eq!(
             parse_http_time("27 dec 2026 16:20:00 GMT"),
-            Some(1_798_388_400 + 58_800)
+            Some(1_798_329_600 + 58_800)
         );
         // 完整星期名
         assert_eq!(
             parse_http_time("Sunday, 27 Dec 2026 16:20:00 GMT"),
-            Some(1_798_388_400 + 58_800)
+            Some(1_798_329_600 + 58_800)
         );
     }
 
