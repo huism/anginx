@@ -7,8 +7,10 @@
 //! - 错误码映射（对照 ngx_http_request.c process_request_line）：
 //!   InvalidMethod/InvalidRequest → 400，InvalidVersion → 505，TooLongLine → 414
 
+pub mod headers;
 pub mod request_line;
 
+pub use headers::{HeaderError, HeadersFeed, HeadersParser, ParsedHeader};
 pub use request_line::{
     FeedResult, HttpVersion, Method, ParseError, RequestLine, RequestLineParser, UriFlags,
     MAX_HEADER_LINE,
