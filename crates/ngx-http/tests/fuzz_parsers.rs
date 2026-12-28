@@ -216,7 +216,12 @@ fn fuzz_request_line_valid_property() {
                             break;
                         }
                     }
-                    assert_eq!(format!("{:?}", res2), res_dbg, "逐字节与一次性结果不一致: {}", line);
+                    assert_eq!(
+                        format!("{:?}", res2),
+                        res_dbg,
+                        "逐字节与一次性结果不一致: {}",
+                        line
+                    );
                 }
             }
         }
@@ -372,10 +377,7 @@ fn fuzz_headers_valid_property() {
             b"X-Test: v v\r\nX-Test2:\r\n\r\n",
             vec![("x-test", "v v"), ("x-test2", "")],
         ),
-        (
-            b"X-T: a\tb  \r\n\r\n",
-            vec![("x-t", "a\tb")],
-        ),
+        (b"X-T: a\tb  \r\n\r\n", vec![("x-t", "a\tb")]),
     ];
     for (input, expected) in cases {
         let mut p = HeadersParser::new();
@@ -701,7 +703,13 @@ fn fuzz_status_line_random() {
 
 #[test]
 fn fuzz_status_line_valid_property() {
-    const REASONS: &[&str] = &["OK", "Not Found", "Bad Request", "Internal Server Error", ""];
+    const REASONS: &[&str] = &[
+        "OK",
+        "Not Found",
+        "Bad Request",
+        "Internal Server Error",
+        "",
+    ];
     for &seed in &SEEDS {
         let mut rng = Rng::new(seed);
         for _ in 0..256 {

@@ -333,7 +333,11 @@ mod tests {
         // 在首 token 即报 Unexpected（directive name 期望），到不了深处。
         let src = "a{".repeat(MAX_NESTING_DEPTH + 50);
         let err = parse_src(&src).unwrap_err();
-        assert!(matches!(err, ParseError::NestingTooDeep { .. }), "{:?}", err);
+        assert!(
+            matches!(err, ParseError::NestingTooDeep { .. }),
+            "{:?}",
+            err
+        );
         assert!(err.to_string().contains("nesting too deep"));
 
         // 边界确认：恰好 MAX_NESTING_DEPTH 层（正确闭合）解析成功

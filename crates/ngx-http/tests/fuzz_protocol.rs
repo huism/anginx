@@ -73,9 +73,7 @@ fn rand_bytes(rng: &mut Rng, max_len: usize) -> Vec<u8> {
 /// 随机可打印 ASCII 字符串（&str 输入用）。
 fn rand_str(rng: &mut Rng, max_len: usize) -> String {
     let n = rng.below(max_len + 1);
-    (0..n)
-        .map(|_| (b' ' + rng.byte() % 95) as char)
-        .collect()
+    (0..n).map(|_| (b' ' + rng.byte() % 95) as char).collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -259,8 +257,10 @@ fn fuzz_hpack_roundtrip() {
                 headers.push((name, rand_bytes(&mut rng, vlen)));
             }
 
-            let refs: Vec<(&[u8], &[u8])> =
-                headers.iter().map(|(n, v)| (n.as_slice(), v.as_slice())).collect();
+            let refs: Vec<(&[u8], &[u8])> = headers
+                .iter()
+                .map(|(n, v)| (n.as_slice(), v.as_slice()))
+                .collect();
             let block = hpack_encode(status, &refs);
 
             let mut dec = HpackDecoder::new();
@@ -268,10 +268,7 @@ fn fuzz_hpack_roundtrip() {
                 Ok(g) => g,
                 Err(e) => panic!(
                     "encode→decode 失败 {:?}（status={}，{} 头）: {:?}",
-                    e,
-                    status,
-                    n,
-                    block
+                    e, status, n, block
                 ),
             };
 
@@ -421,20 +418,50 @@ fn fuzz_gzip_should_compress() {
     };
     // 决策矩阵（对照 ngx_http_gzip_module 跳过条件链）
     assert!(should_compress(&cfg, Some("text/html"), 100, Some(b"gzip")));
-    assert!(should_compress(&cfg, Some("text/html; charset=utf-8"), 100, Some(b"gzip")));
-    assert!(should_compress(&cfg, Some("text/html"), 20, Some(b"deflate, gzip")));
+    assert!(should_compress(
+        &cfg,
+        Some("text/html; charset=utf-8"),
+        100,
+        Some(b"gzip")
+    ));
+    assert!(should_compress(
+        &cfg,
+        Some("text/html"),
+        20,
+        Some(b"deflate, gzip")
+    ));
     assert!(should_compress(&cfg, Some("text/html"), 20, Some(b"GZIP")));
-    assert!(!should_compress(&cfg, Some("text/html"), 100, Some(b"gzip;q=0")));
-    assert!(!should_compress(&cfg, Some("text/html"), 100, Some(b"gzip;q=0.0")));
+    assert!(!should_compress(
+        &cfg,
+        Some("text/html"),
+        100,
+        Some(b"gzip;q=0")
+    ));
+    assert!(!should_compress(
+        &cfg,
+        Some("text/html"),
+        100,
+        Some(b"gzip;q=0.0")
+    ));
     assert!(!should_compress(&cfg, Some("text/html"), 100, None));
     assert!(!should_compress(&cfg, None, 100, Some(b"gzip")));
-    assert!(!should_compress(&cfg, Some("image/png"), 100, Some(b"gzip")));
+    assert!(!should_compress(
+        &cfg,
+        Some("image/png"),
+        100,
+        Some(b"gzip")
+    ));
     assert!(!should_compress(&cfg, Some("text/html"), 19, Some(b"gzip")));
     let off = GzipConfig {
         enabled: false,
         ..cfg.clone()
     };
-    assert!(!should_compress(&off, Some("text/html"), 100, Some(b"gzip")));
+    assert!(!should_compress(
+        &off,
+        Some("text/html"),
+        100,
+        Some(b"gzip")
+    ));
 
     // 随机 Accept-Encoding → 不崩溃
     for &seed in &SEEDS {
@@ -442,7 +469,11 @@ fn fuzz_gzip_should_compress() {
         for _ in 0..512 {
             let mut ae = rand_bytes(&mut rng, 30);
             if rng.below(2) == 0 {
-                let frag: &[u8] = if rng.below(2) == 0 { b"gzip" } else { b"gzip;q=0" };
+                let frag: &[u8] = if rng.below(2) == 0 {
+                    b"gzip"
+                } else {
+                    b"gzip;q=0"
+                };
                 let pos = rng.below(ae.len() + 1);
                 ae = [ae[..pos].to_vec(), frag.to_vec(), ae[pos..].to_vec()].concat();
             }
@@ -497,10 +528,7 @@ fn fuzz_response_serialize() {
                 prefix
             );
             // Server 头（产品名）
-            assert!(
-                out.windows(7).any(|w| w == &b"Server:"[..]),
-                "缺 Server 头"
-            );
+            assert!(out.windows(7).any(|w| w == &b"Server:"[..]), "缺 Server 头");
             // Content-Length：body 非空且未显式设置 → 自动填充
             let manual_cl = resp
                 .headers
@@ -521,7 +549,8 @@ fn fuzz_response_serialize() {
                 b"Connection: close".to_vec()
             };
             assert!(
-                out.windows(expect_conn.len()).any(|w| w == expect_conn.as_slice()),
+                out.windows(expect_conn.len())
+                    .any(|w| w == expect_conn.as_slice()),
                 "Connection 头不符: {:?}",
                 String::from_utf8_lossy(&out)
             );
@@ -666,7 +695,11 @@ fn fuzz_proxy_build_request() {
             let method = *rng.pick(&ALL_METHODS);
             let uri: Vec<u8> = {
                 let mut u = vec![b'/'];
-                u.extend(rand_bytes(&mut rng, 20).into_iter().map(|b| 0x20 + b % 0x60));
+                u.extend(
+                    rand_bytes(&mut rng, 20)
+                        .into_iter()
+                        .map(|b| 0x20 + b % 0x60),
+                );
                 u
             };
             let args = match rng.below(3) {
@@ -712,12 +745,16 @@ fn fuzz_proxy_build_request() {
             // Host 头
             let host_line = format!("Host: {}\r\n", proxy_host);
             assert!(
-                out.windows(host_line.len()).any(|w| w == host_line.as_bytes()),
+                out.windows(host_line.len())
+                    .any(|w| w == host_line.as_bytes()),
                 "Host 头不符"
             );
             // Connection 头（keepalive 语义）
             let conn = keep_alive_str(keepalive);
-            assert!(out.windows(conn.len()).any(|w| w == conn), "Connection 头不符");
+            assert!(
+                out.windows(conn.len()).any(|w| w == conn),
+                "Connection 头不符"
+            );
             // Content-Length：body 非空才有
             if !body.is_empty() {
                 let cl = format!("Content-Length: {}\r\n", body.len());
@@ -734,12 +771,8 @@ fn fuzz_proxy_build_request() {
                 if !EXCLUDED.contains(&name.as_str()) {
                     continue;
                 }
-                let needle: Vec<u8> = [
-                    name.as_bytes().to_vec(),
-                    vec![b':', b' '],
-                    h.value.clone(),
-                ]
-                .concat();
+                let needle: Vec<u8> =
+                    [name.as_bytes().to_vec(), vec![b':', b' '], h.value.clone()].concat();
                 assert!(
                     !out.windows(needle.len()).any(|w| w == needle.as_slice()),
                     "排除头被转发: {:?} ← {:?}",
@@ -810,10 +843,7 @@ fn fuzz_proxy_body_framing() {
             let method = *rng.pick(&ALL_METHODS);
             let status = rng.below(600) as u16;
             let headers: Vec<ParsedHeader> = (0..rng.below(4))
-                .map(|_| h(
-                    &rand_bytes(&mut rng, 8),
-                    &rand_bytes(&mut rng, 8),
-                ))
+                .map(|_| h(&rand_bytes(&mut rng, 8), &rand_bytes(&mut rng, 8)))
                 .collect();
             let _ = body_framing(method, status, &headers);
         }
@@ -824,7 +854,12 @@ fn fuzz_proxy_body_framing() {
 fn fuzz_proxy_filter_and_host() {
     // 隐藏头（对照 hide_headers + hop-by-hop）与 invalid 过滤
     let hidden: &[&str] = &[
-        "date", "server", "x-pad", "x-accel-expires", "x-accel-redirect", "connection",
+        "date",
+        "server",
+        "x-pad",
+        "x-accel-expires",
+        "x-accel-redirect",
+        "connection",
     ];
     {
         // 固定头集合（无随机性）：隐藏头 + 正常头 + invalid 头

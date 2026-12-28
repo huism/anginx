@@ -60,7 +60,9 @@ fn char_pool() -> Vec<char> {
             pool.push(c);
         }
     }
-    for c in [' ', '\n', '\t', '{', '}', ';', '#', '\'', '"', '$', '=', '*', '\\'] {
+    for c in [
+        ' ', '\n', '\t', '{', '}', ';', '#', '\'', '"', '$', '=', '*', '\\',
+    ] {
         for _ in 0..4 {
             pool.push(c);
         }
@@ -71,17 +73,25 @@ fn char_pool() -> Vec<char> {
 
 /// 纯随机文本（字符池采样）。
 fn gen_text(rng: &mut Rng, pool: &[char], len: usize) -> String {
-    (0..len)
-        .map(|_| pool[rng.below(pool.len())])
-        .collect()
+    (0..len).map(|_| pool[rng.below(pool.len())]).collect()
 }
 
 /// 半结构化配置样式输入：指令/块/注释/引号混合（贴近真实配置分布，
 /// 提高解析成功路径的覆盖）。
 fn gen_config_like(rng: &mut Rng, pool: &[char]) -> String {
     const WORDS: &[&str] = &[
-        "worker_processes", "pid", "events", "http", "server", "location", "listen",
-        "root", "error_log", "access_log", "worker_connections", "include",
+        "worker_processes",
+        "pid",
+        "events",
+        "http",
+        "server",
+        "location",
+        "listen",
+        "root",
+        "error_log",
+        "access_log",
+        "worker_connections",
+        "include",
     ];
     let mut out = String::new();
     let n_items = 1 + rng.below(12);
@@ -107,7 +117,8 @@ fn gen_config_like(rng: &mut Rng, pool: &[char]) -> String {
                             out.push('"');
                         }
                         _ => {
-                            let v = rng.pick(&["8080", "auto", "on", "off", "logs/a.log", "combined"]);
+                            let v =
+                                rng.pick(&["8080", "auto", "on", "off", "logs/a.log", "combined"]);
                             out.push_str(v);
                         }
                     }

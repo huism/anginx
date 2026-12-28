@@ -475,11 +475,7 @@ mod tests {
             prefix: None,
         });
         let err = r.unwrap_err();
-        assert!(
-            err.contains("greater than 0"),
-            "错误消息不符: {}",
-            err
-        );
+        assert!(err.contains("greater than 0"), "错误消息不符: {}", err);
         std::fs::remove_file(&pid_path).ok();
         std::fs::remove_file(&path).ok();
     }
@@ -516,7 +512,10 @@ mod tests {
         state.quit = false;
         state.terminate = true;
         reload(&mut state);
-        assert!(state.old_workers.is_empty(), "terminate 期 reload 应为 no-op");
+        assert!(
+            state.old_workers.is_empty(),
+            "terminate 期 reload 应为 no-op"
+        );
     }
 
     /// reload 失败路径：全部保留旧代（不 fork 新一代、不动 pid）。
@@ -540,10 +539,7 @@ mod tests {
         let p3 = tmp_conf("rel-nohttp", "worker_processes 1;");
         state.conf_path = p3;
         reload(&mut state);
-        assert!(
-            state.old_workers.is_empty(),
-            "失败路径不得 fork 新一代"
-        );
+        assert!(state.old_workers.is_empty(), "失败路径不得 fork 新一代");
         assert!(state.workers.is_empty());
 
         std::fs::remove_file(&p2).ok();

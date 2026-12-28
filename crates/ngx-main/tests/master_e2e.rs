@@ -501,10 +501,7 @@ mod e2e {
             if TcpStream::connect(("127.0.0.1", old_port)).is_err() {
                 break;
             }
-            assert!(
-                Instant::now() < deadline,
-                "旧端口应在旧代退出后关闭"
-            );
+            assert!(Instant::now() < deadline, "旧端口应在旧代退出后关闭");
             std::thread::sleep(Duration::from_millis(100));
         }
 
@@ -546,7 +543,11 @@ mod e2e {
         assert!(curl_get(env.port, "/hello.txt").contains("hello world"));
         assert_eq!(worker_count(env.master_pid()), 1, "旧代应保留");
         let err = env.stderr_tail();
-        assert!(err.contains("listen error"), "stderr 缺重绑失败日志: {}", err);
+        assert!(
+            err.contains("listen error"),
+            "stderr 缺重绑失败日志: {}",
+            err
+        );
 
         signal_master(&env, "QUIT");
         env.wait_exit(Duration::from_secs(5));
