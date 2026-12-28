@@ -1,0 +1,11 @@
+Package: anginx
+Version: @VERSION@
+Section: web
+Priority: optional
+Architecture: @ARCH@
+Maintainer: anginx developers <noreply@anthropic.com>
+Description: anginx — Rust + io_uring reimplementation of nginx
+ anginx replicates nginx functionality on an io_uring-based async
+ event loop (Linux only). Static file serving, reverse proxy, HTTP/2,
+ TLS, gzip, and the full directive set of the reference
+ configuration are supported.

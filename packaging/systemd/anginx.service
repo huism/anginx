@@ -1,0 +1,20 @@
+# anginx systemd 单元（install.sh 安装时 @PREFIX@ 占位替换为实际前缀）。
+#
+# 语义对照 nginx 官方 systemd 单元要点：前台运行（daemon off——
+# Type=simple 由 systemd 管理生命周期）、文件描述符上限放宽
+# （对照 worker_connections 量级）、失败重启。
+[Unit]
+Description=anginx (Rust + io_uring nginx reimplementation)
+Documentation=file:///usr/local/share/doc/anginx
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=@PREFIX@
+ExecStart=@PREFIX@/bin/anginx -g "daemon off;"
+Restart=on-failure
+RestartSec=1
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target

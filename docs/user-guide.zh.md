@@ -28,6 +28,21 @@ cargo build --release          # 产物 target/release/anginx
 默认配置文件 `conf/nginx.conf`（相对当前目录；nginx 为
 prefix/conf/nginx.conf——简化记录）。
 
+### 安装与打包
+
+```bash
+sudo PREFIX=/usr/local scripts/install.sh    # 二进制 + 配置 + logs/html + systemd 单元
+scripts/package-deb.sh                        # 最小 .deb（dpkg-deb 路线，dist/）
+scripts/package-rpm.sh                        # 最小 .rpm（rpmbuild；缺失时跳过）
+sudo PREFIX=/usr/local scripts/install.sh --uninstall
+```
+
+安装布局对照 nginx 的 prefix 约定（`$PREFIX/bin/anginx`、
+`$PREFIX/conf/nginx.conf`——已存在不覆盖、`$PREFIX/logs/`、
+`$PREFIX/html/`）；systemd 单元以 `anginx -g "daemon off;"` 前台
+运行 + `WorkingDirectory=$PREFIX`（相对 `logs/`/`html/` 路径以此为
+基）、`Type=simple`、`LimitNOFILE=65535`。
+
 ## 3. 命令行
 
 对照 nginx.c getopt（选项串 `hv?Vtqde:c:p:s:`；支持合并短选项：`-tq`、`-cfile`、`-tc file`、`-g"value"` 等）：

@@ -31,6 +31,21 @@ cargo build --release          # artifact: target/release/anginx
 Default config file `conf/nginx.conf` (relative to the current
 directory; nginx uses prefix/conf/nginx.conf — simplification note).
 
+### Installation and packaging
+
+```bash
+sudo PREFIX=/usr/local scripts/install.sh    # binary + conf + logs/html + systemd unit
+scripts/package-deb.sh                        # minimal .deb (dpkg-deb route, dist/)
+scripts/package-rpm.sh                        # minimal .rpm (rpmbuild; skipped when absent)
+sudo PREFIX=/usr/local scripts/install.sh --uninstall
+```
+
+The install layout mirrors nginx's prefix convention (`$PREFIX/bin/
+anginx`, `$PREFIX/conf/nginx.conf` — never overwritten, `$PREFIX/
+logs/`, `$PREFIX/html/`); the systemd unit runs `anginx -g "daemon
+off;"` with `WorkingDirectory=$PREFIX` (relative `logs/`/`html/`
+paths resolve against it), `Type=simple`, `LimitNOFILE=65535`.
+
 ## 3. Command line
 
 Mirrors nginx.c getopt (option string `hv?Vtqde:c:p:s:`; merged short

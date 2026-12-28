@@ -26,3 +26,6 @@
 /scripts/vm-setup.sh
 /docs/development-local.md
 /CLAUDE.local.md
+
+# 打包产物（scripts/package-*.sh）
+dist/
