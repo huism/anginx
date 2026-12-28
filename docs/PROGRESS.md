@@ -18,8 +18,9 @@
 - **测试基线**：VM 内 **420 测试全过**（conf 24+5fuzz、core 18、
   event 26、http 261 单元+32fuzz+6 组装集成、main 34+12e2e 等）；
   宿主机纯逻辑子集跨平台；clippy --all-targets -D warnings 双侧
-  零警告；cargo fmt 通过（覆盖率最近全量重测 93.13%，会话 6
-  backlog 批次后待重测）
+  零警告；cargo fmt 通过；**行覆盖率 92.93%（会话 6 backlog 批次
+  后重测；最低 ngx-main/main.rs 84.65%——残余为不可注入的 fork/
+  kill 错误分支）**
 
 ## 下一步（里程碑已全部完成——长期 backlog，不承诺时间）
 
