@@ -9,10 +9,12 @@
   匹配、HTTP/1.1 pipelining）。架构性遗留项（流式三件套、h2
   proxy_pass 等）移入长期 backlog——依据见基准报告（缓冲架构无
   功能缺口，吞吐达 nginx 84%–98%）
-- **最后更新**：2026-12-28（会话 10：测试补强 + 压测 + 环境
-  解构——覆盖率 91.64%→92.34%、新测试 13 项；bench-m9 扩展
-  E/F 场景并复测（无热路径回归）；**脚本/测试/压测改为 Linux
-  直接运行，本地辅助不入 git**）
+- **最后更新**：2026-12-28（会话 11，`docs` 分支：**rustdoc
+  全量英文化**——5 crate 公共 API 文档英文 + 41 可运行
+  doctest；修 $time_local 分隔符真 bug；CI 五步全过。会话 10：
+  测试补强 + 压测 + 环境解构——覆盖率 91.64%→92.34%、新测试
+  13 项；bench-m9 扩展 E/F 场景并复测（无热路径回归）；
+  **脚本/测试/压测改为 Linux 直接运行，本地辅助不入 git**）
 - **crate 命名**：内部 crate 统一 `ngx-*` 功能域命名——
   原 `crates/ioring-nginx` 已更名 `crates/ngx-main`；产物二进制名即
   产品名 **`iouring-nginx`**（2026-12-27 用户要求全局更名；版本横幅 /
@@ -193,6 +195,41 @@
     ngx_http_keepalive_handler）；e2e x2（同段双 GET、POST(CL)+GET
     上游 body 纯净断言）；偏差：chunked 终止块后超出字节仍丢弃
 - 测试增长：Linux 326 → 336（http 230 → 240）；宿主机纯逻辑 179
+
+## 会话 11 记录（2026-12-28，`docs` 分支：rustdoc 全量英文化）
+
+- **任务**（用户要求）：分析整理整个项目、优化文档——rustdoc
+  文档内容必须**英文**且**包含示例**、必须完整；所有修改在
+  **`docs` 分支**进行
+- **范围与产出**（每 crate 一批 commit，公共 API 文档英文 +
+  可运行 doctest；私有实现注释保留中文；nginx 对照以
+  "Mirrors nginx ..." 保留）：
+  - ngx-core（9788249）：lib/buf/log/slab，21 doctest
+  - ngx-conf（75b4212）：lib/lexer/parser（Token Display 补齐），
+    8 doctest
+  - ngx-event（416a8cd）：lib/ring/listener/timer/signal/echo，
+    15 doctest
+  - ngx-http 六批（3eccef5 / 2313921 / 15f4166 / 743750a /
+    e8f04a3 / 5615f43 / b371e82）：parse 全家（uri/http_date/
+    response/chunked/request_line 等）→ gzip/access_log
+    （**修真 bug：$time_local 用 `.` 分隔，nginx 为 `/`——
+    `27/Dec/2026`**）→ proxy/static_mod/modules（含
+    CompiledRegex::new 公共构造器）→ builtin + h2 层
+    （frame/hpack/conn 状态机）→ config.rs 公共面
+    （HttpConfig/ServerConfig/LocationConfig/ConfigError/
+    parse_http 示例）→ http_server.rs 公共面
+    （ServerHandle/HttpServer 构造与 run 等）
+  - ngx-main（0343b54）：cli/config/pid/master/main 公共面
+    （bin crate 无 lib 目标，示例不适用）
+- **doctest 基线**：workspace 41 个可运行 doctest 全过（含
+  tokenize→parse→parse_http 全链、HpackDecoder roundtrip、
+  H2Conn preface/SETTINGS、CompiledRegex、expand_alias_captures、
+  read_range 等）
+- **验证**：`scripts/ci.sh` 五步全过（build/test/clippy
+  -D warnings/fmt/release）；ngx-http 307 单测 + 41 doctest；
+  全 workspace 480 测试基线不变
+- **分支状态**：`docs` 分支领先 main 12 commits；待用户确认后
+  合回
 
 ## 会话 10 记录（2026-12-28，测试补强 + 压测 + 环境解构）
 
