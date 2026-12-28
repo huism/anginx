@@ -134,6 +134,8 @@ enum ConnState {
     /// 流式静态文件读取中（io_uring 文件读 SQE 在途——对照
     /// ngx_http output filter chain 的读循环）
     FileReading,
+    /// proxy 流式转发：客户端写 SQE 在途（上游读暂停——ping-pong）
+    ProxyStreaming,
 }
 
 /// proxy 会话相位（ProxySession 内部细态；ConnState 为粗粒度分发键）。
@@ -226,6 +228,20 @@ impl TlsSession {
 ///
 /// fd 生命周期：start_proxy 创建；随会话 Drop 关闭（正常完成/错误/
 /// 服务器停止路径均经 Drop——对照 ngx_close_connection）。
+/// 流式转发状态（对照 ngx_http_upstream 的 copy 送达：CL framing
+/// 上游 body 分块直送客户端，不全量缓冲）。
+struct ProxyStreamState {
+    /// 已转发 body 字节
+    sent: usize,
+    /// body 总长（上游 CL）
+    total: usize,
+    version: HttpVersion,
+    status: u16,
+    /// 过滤后响应头（定稿日志用）
+    headers: Vec<(String, String)>,
+    keep_alive: bool,
+}
+
 struct ProxySession {
     /// Connect SQE 引用的地址（slab Arc 堆对象内地址稳定；在途期间
     /// 无移动——Connect CQE 是 ProxyConnecting 唯一出口）。
@@ -264,6 +280,9 @@ struct ProxySession {
     /// 切换即重插入），dispatch 忽略之，后果无害（对照 read_buf
     /// 的 no-alias 纪律）。
     timeout_ts: UnsafeCell<Timespec>,
+    /// 流式转发状态（Some = CL framing 分块直送中；M5.2 流式
+    /// 回传——缓冲转发保留为回退路径）
+    stream: Option<ProxyStreamState>,
 }
 
 impl Drop for ProxySession {
@@ -1107,6 +1126,7 @@ impl HttpServer {
             ProxyWrite,
             ProxyRead,
             FileRead,
+            ProxyStreamWrite,
         }
         let action = match self.slab.get(ud) {
             Some(t) => match &*t {
@@ -1121,6 +1141,7 @@ impl HttpServer {
                     ConnState::ProxySending => Action::ProxyWrite,
                     ConnState::ProxyReceiving => Action::ProxyRead,
                     ConnState::FileReading => Action::FileRead,
+                    ConnState::ProxyStreaming => Action::ProxyStreamWrite,
                 },
             },
             // 陈旧 cookie（世代不匹配）：忽略
@@ -1137,6 +1158,7 @@ impl HttpServer {
             Action::ProxyWrite => self.on_proxy_write(res, ud),
             Action::ProxyRead => self.on_proxy_read(res, ud),
             Action::FileRead => self.on_file_read(res, ud),
+            Action::ProxyStreamWrite => self.on_proxy_stream_write(res, ud),
         }
     }
 
@@ -2253,6 +2275,7 @@ impl HttpServer {
                 pool_key,
                 timeouts,
                 timeout_ts: UnsafeCell::new(unsafe { mem::zeroed() }),
+                stream: None,
             }));
             conn.state = ConnState::ProxySending;
             let nc = self.slab.insert(Task::Conn(conn));
@@ -2391,6 +2414,7 @@ impl HttpServer {
             pool_key,
             timeouts,
             timeout_ts: UnsafeCell::new(unsafe { mem::zeroed() }),
+            stream: None,
         }));
         conn.state = ConnState::ProxyConnecting;
         let nc = self.slab.insert(Task::Conn(conn));
@@ -2482,6 +2506,47 @@ impl HttpServer {
             Ok(_) | Err(_) => return,
         };
         let mut sess = conn.proxy.take().expect("proxy 会话");
+        // 流式转发期（对照 ngx_http_upstream copy）：不再走解析管线
+        if sess.stream.is_some() {
+            if res > 0 {
+                let n = res as usize;
+                // SAFETY: Read 已完成，内核不再写 read_buf；n <= READ_BUF_CAP
+                let data: &[u8] =
+                    unsafe { std::slice::from_raw_parts(conn.read_buf.get() as *const u8, n) };
+                sess.resp_buf.extend_from_slice(data);
+                let take = {
+                    let st = sess.stream.as_ref().expect("流态");
+                    let body_start = sess.hdr_end;
+                    let avail = sess.resp_buf.len().saturating_sub(body_start);
+                    avail.min(n).min(st.total - st.sent)
+                };
+                if take > 0 {
+                    let body_start = sess.hdr_end;
+                    let chunk = sess.resp_buf[body_start..body_start + take].to_vec();
+                    sess.resp_buf.drain(..body_start + take);
+                    sess.stream.as_mut().expect("流态").sent += take;
+                    conn.write_buf = chunk;
+                    conn.write_off = 0;
+                    conn.proxy = Some(sess);
+                    self.encrypt_write_buf(&mut conn);
+                    conn.state = ConnState::ProxyStreaming;
+                    let nc = self.slab.insert(Task::Conn(conn));
+                    self.register_write(nc);
+                    return;
+                }
+                // 防御：无可转字节（不应达——写完成才注册读）→ 续读
+                conn.proxy = Some(sess);
+                let nc = self.slab.insert(Task::Conn(conn));
+                self.register_proxy_read(nc);
+                return;
+            }
+            // res == 0：上游提前关闭（sent < total 恒真——发尽即收尾
+            // 不注册读）；res < 0：IO/超时错误。头已发出无法改写状态
+            // 码 → 关连接（对照 ngx_http_upstream  prematurely close）
+            ngx_core::ngx_warn!("proxy upstream interrupted during stream (res={})", res);
+            drop(sess);
+            return; // conn drop：关客户端/上游 fd
+        }
         if res > 0 {
             let n = res as usize;
             // SAFETY: Read 已完成，内核不再写 read_buf；n <= READ_BUF_CAP
@@ -2503,6 +2568,68 @@ impl HttpServer {
         // eof（res==0）或新数据 → 推进解析
         match self.try_proxy_parse(&mut sess, res == 0) {
             ProxyParseOutcome::NeedMore => {
+                // 流式快速路径（对照 ngx_http_upstream copy 送达）：
+                // CL framing + status < 300 + 非 0.9 → body 分块直送
+                // 客户端（缓冲转发保留为回退：chunked/UntilClose/
+                // >=300/0.9/单块齐达）
+                let eligible = sess.hdr_done
+                    && matches!(sess.body_expect, Some(BodyFraming::Length(n)) if n > 0)
+                    && sess
+                        .status
+                        .as_ref()
+                        .map(|s| s.status < 300 && !s.version.is_09())
+                        .unwrap_or(false);
+                if eligible {
+                    let sl = sess.status.as_ref().expect("状态行已解析");
+                    let total = match sess.body_expect {
+                        Some(BodyFraming::Length(n)) => n,
+                        _ => unreachable!("eligibility 已检"),
+                    };
+                    let keep_alive = conn
+                        .pending_request
+                        .as_ref()
+                        .map(decide_keep_alive)
+                        .unwrap_or(false);
+                    let headers = proxy::filter_response_headers(&sess.headers);
+                    let mut resp = HttpResponse::new(sl.version, sl.status);
+                    resp.headers = headers.clone();
+                    resp.keep_alive = keep_alive;
+                    if !resp
+                        .headers
+                        .iter()
+                        .any(|(n, _)| n.eq_ignore_ascii_case("content-length"))
+                    {
+                        resp.headers
+                            .push(("Content-Length".into(), total.to_string()));
+                    }
+                    let now = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    let mut buf = resp.serialize(now);
+                    let body_start = sess.hdr_end;
+                    let avail = sess.resp_buf.len().saturating_sub(body_start);
+                    let take = avail.min(total);
+                    buf.extend_from_slice(&sess.resp_buf[body_start..body_start + take]);
+                    sess.resp_buf.clear(); // body 已移入写缓冲
+                    sess.hdr_end = 0; // 流式期 body 区从偏移 0 起
+                    sess.stream = Some(ProxyStreamState {
+                        sent: take,
+                        total,
+                        version: sl.version,
+                        status: sl.status,
+                        headers,
+                        keep_alive,
+                    });
+                    conn.proxy = Some(sess);
+                    conn.write_buf = buf;
+                    conn.write_off = 0;
+                    self.encrypt_write_buf(&mut conn);
+                    conn.state = ConnState::ProxyStreaming;
+                    let nc = self.slab.insert(Task::Conn(conn));
+                    self.register_write(nc);
+                    return;
+                }
                 conn.proxy = Some(sess);
                 let nc = self.slab.insert(Task::Conn(conn));
                 self.register_proxy_read(nc);
@@ -2535,6 +2662,80 @@ impl HttpServer {
                 self.proxy_upstream_failed(conn, 502);
             }
         }
+    }
+
+    /// 流式转发的客户端写 CQE（对照 ngx_http_upstream copy 循环）：
+    /// 部分写重提交；块发尽 → 续读上游；发尽 total → 收尾（上游 fd
+    /// 入池 + LOG + keepalive/关闭）。
+    fn on_proxy_stream_write(&mut self, res: i32, cookie: Cookie) {
+        let task = match self.slab.remove(cookie) {
+            Some(t) => t,
+            None => return,
+        };
+        let mut conn = match Arc::try_unwrap(task) {
+            Ok(Task::Conn(c)) => c,
+            Ok(_) | Err(_) => return,
+        };
+        if res < 0 {
+            ngx_core::ngx_warn!("proxy stream client write error: {}", res);
+            return; // conn/sess drop：关 fd
+        }
+        let mut sess = conn.proxy.take().expect("proxy 会话");
+        conn.write_off += res as usize;
+        if conn.write_off < conn.write_buf.len() {
+            // 部分写：余量重提交（对照 ngx_writev_chain 循环）
+            let nc = self.slab.insert(Task::Conn(conn));
+            self.register_write(nc);
+            return;
+        }
+        conn.write_buf.clear();
+        conn.write_off = 0;
+        let (sent, total) = {
+            let st = sess.stream.as_ref().expect("流态");
+            (st.sent, st.total)
+        };
+        if sent < total {
+            // 续读上游（超时重臂在 register_proxy_read）
+            conn.state = ConnState::ProxyReceiving;
+            conn.proxy = Some(sess);
+            let nc = self.slab.insert(Task::Conn(conn));
+            self.register_proxy_read(nc);
+            return;
+        }
+        // 发尽：上游 fd 入池（对照 keepalive 模块入池条件——Length
+        // framing 恒非 UntilClose；上游 close 头不入池）
+        if let Some((host, port, cap)) = sess.pool_key.clone() {
+            let upstream_close = sess.headers.iter().any(|h| {
+                h.name == b"connection"
+                    && String::from_utf8_lossy(&h.value)
+                        .to_lowercase()
+                        .contains("close")
+            });
+            if !upstream_close && self.pool_has_room(cap, &host, port) {
+                self.upstream_pool
+                    .entry((host, port))
+                    .or_default()
+                    .push(sess.fd);
+                sess.fd = -1;
+            }
+        }
+        let st = sess.stream.take().expect("流态");
+        drop(sess);
+        // 客户端定稿：LOG 阶段（对照 finalize 记录；r->sent 语义经
+        // sent_bytes 提示）+ keepalive/关闭
+        let log_line = match conn.pending_request.as_ref() {
+            Some(r) => {
+                let mut lr = HttpResponse::new(st.version, st.status);
+                lr.headers = st.headers.clone();
+                lr.keep_alive = st.keep_alive;
+                lr.sent_bytes = Some(st.total);
+                self.run_log_phase(&conn, r, &lr)
+            }
+            None => None,
+        };
+        conn.keep_alive = st.keep_alive;
+        conn.log_line = log_line;
+        self.finish_response(conn);
     }
 
     /// 上游响应增量解析（对照 process_status_line +
@@ -5359,6 +5560,39 @@ mod tests {
         let resp = read_message(&mut r);
         assert_eq!(resp.status, 200);
         assert_eq!(resp.body, b"H");
+        handle.stop();
+        jh.join().unwrap();
+    }
+
+    /// 流式 proxy 回传（对照 ngx_http_upstream copy 送达；M5.2 流式
+    /// 留后续偏差修复）：大响应（>单读缓冲）分块直送客户端，内容
+    /// 完整；随后 keepalive 请求正常。
+    #[test]
+    fn proxy_streamed_large_response() {
+        let big: Vec<u8> = (0..200_000).map(|i| (i % 251) as u8).collect();
+        let big2 = big.clone();
+        let (backend_addr, _rx) = spawn_backend(move |_req| {
+            let mut v =
+                format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", big2.len()).into_bytes();
+            v.extend_from_slice(&big2);
+            v
+        });
+        let cfg = proxy_config(
+            None,
+            vec![(
+                "/".to_string(),
+                Some(pp("127.0.0.1", backend_addr.port(), None)),
+            )],
+        );
+        let (jh, handle, addr) = spawn_config(cfg);
+        let mut s = connect(addr);
+        s.write_all(b"GET /big HTTP/1.1\r\nHost: t\r\n\r\n")
+            .unwrap();
+        let mut r = BufReader::new(s.try_clone().unwrap());
+        let resp = read_message(&mut r);
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body.len(), big.len());
+        assert_eq!(resp.body, big, "流式分块内容应完整有序");
         handle.stop();
         jh.join().unwrap();
     }

@@ -83,6 +83,9 @@ pub struct HttpResponse {
     /// 流式文件源（Some = body 不在内存，http_server 异步分块发送；
     /// body 为空且 Content-Length 显式 = len）
     pub file: Option<StreamedFile>,
+    /// 已发送字节数提示（流式 proxy 定稿日志：对照 r->sent；
+    /// None = body.len()/file.len 语义）
+    pub sent_bytes: Option<usize>,
 }
 
 impl HttpResponse {
@@ -94,6 +97,7 @@ impl HttpResponse {
             body: Vec::new(),
             keep_alive: true,
             file: None,
+            sent_bytes: None,
         }
     }
 

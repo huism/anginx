@@ -31,8 +31,8 @@
    pipelining 超出字节、upstream 加权轮询、异步 DNS、h2 发送侧
    流控、worker_connections 强制。余留：USR2 二进制升级（告警
    忽略）、h2 PRIORITY 调度（无队列——受理不调度）
-4. **流式三件套余量**：流式 proxy 回传（CL framing 范围）+
-   chunked 响应发送；h2 proxy_pass
+4. **流式三件套余量**：chunked 响应发送（响应恒 CL）；h2 proxy_pass
+   （流式 proxy 回传 CL framing 已完成——会话 6）
 5. CI remote 化（GitHub Actions 生效）；基准换 wrk/wrk2（外部仓库
    构建受安全策略限制时维持 ab）
 
@@ -233,10 +233,13 @@
     收集——M5.1 阻塞偏差修复；偏差：非事件唤醒 ≤100ms）
   - h2 连接级流控（send_window 切块挂起续发 + recv 守窗强制 +
     MAX_FRAME 16384；PRIORITY 受理不调度偏差）
+  - **流式 proxy 回传**（CL framing 范围，对照 ngx_http_upstream
+    copy：分块直送客户端 ping-pong；chunked/UntilClose/≥300/0.9
+    缓冲回退；上游 fd 入池条件保持；r->sent 经 sent_bytes 提示）
   - **流式静态文件**（io_uring 异步读分块发送——M4 同步读偏差
     修复：StreamedFile + FileReading 状态机 ping-pong + Range SQE
     尾界 + gzip 互斥回退 + h2 物化 + HEAD 仅头 + log r->sent 语义）
-  - 测试基线 404 → **420**（新增 e2e x4 + 单元/集成若干）
+  - 测试基线 404 → **421**（新增 e2e/集成/单元若干）
 - **产品更名**（用户要求）：`ioring-nginx` → **`iouring-nginx`**
   全局替换——产物二进制名（`[[bin]] name`）、版本横幅、Server 响应头、
   README/CLAUDE.md/docs/scripts/conf 全部同步；历史记录中旧 crate 名
