@@ -1,37 +1,73 @@
-//! 响应状态行解析（对照 nginx `ngx_http_parse_status_line`，
-//! src/http/ngx_http_parse.c）。
+//! # Response status line parsing
 //!
-//! M5 用途：proxy 上游响应解析（M5.1 缓冲式：状态行 + 头部整块
-//! 缓冲后一次性解析；流式状态机留后续）。
+//! Mirrors nginx `ngx_http_parse_status_line`
+//! (src/http/ngx_http_parse.c).
 //!
-//! 语义逐条对照 vendor 状态机：
-//! - `HTTP/` 前缀逐字符
-//! - major 首位 1-9（'0' → 错）；major/minor 累计 >99 → 错
-//! - 状态码：数字累计（前导空格容忍）；满 3 位转后态；**不足 3 位
-//!   也接受**（对照 sw_status 后 CR/LF 直接 done 的路径）
-//! - 状态码后：空格 / `.`（IIS 403.1 容忍，对照源码注释）/ CR / LF
-//! - 文本段：CR→LF 结束；无文本（状态码后直接 CRLF）合法
+//! M5 usage: proxy upstream response parsing (M5.1 buffered style:
+//! status line + headers buffered as a block, then parsed at once; a
+//! streaming state machine is left for later).
+//!
+//! Semantics checked line by line against the vendor state machine:
+//!
+//! - `HTTP/` prefix matched character by character
+//! - major first digit 1-9 ('0' → error); major/minor cumulative
+//!   >99 → error
+//! - status code: digits accumulate (leading spaces tolerated);
+//!   transitions after 3 digits; **fewer than 3 digits also
+//!   accepted** (per the CR/LF-after-sw_status path going straight to
+//!   done)
+//! - after the status code: space / `.` (IIS 403.1 tolerance, per the
+//!   source comment) / CR / LF
+//! - reason phrase: ends at CR→LF; no phrase (CRLF directly after the
+//!   code) is legal
 
 use super::request_line::HttpVersion;
 
-/// 解析完成的响应状态行。
+/// A fully parsed response status line.
+///
+/// ```
+/// use ngx_http::parse::parse_status_line;
+///
+/// let (line, consumed) = parse_status_line(b"HTTP/1.1 200 OK\r\n").unwrap();
+/// assert_eq!(line.status, 200);
+/// assert_eq!(line.text, b"OK");
+/// assert_eq!(consumed, 17);
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedStatusLine {
+    /// Parsed version.
     pub version: HttpVersion,
+    /// Numeric status code.
     pub status: u16,
-    /// reason phrase（原文保留；CRLF 前）
+    /// Reason phrase (raw bytes, before CRLF).
     pub text: Vec<u8>,
 }
 
+/// Status line parse errors.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StatusLineError {
-    /// 对照 NGX_ERROR（proxy 侧折算 502 Bad Gateway）
+    /// Mirrors NGX_ERROR (the proxy side folds this into
+    /// 502 Bad Gateway).
     Invalid,
 }
 
-/// 一次性解析状态行（输入须含完整行至 LF）。
+/// Parse a status line in one shot (input must contain the complete
+/// line up to LF).
 ///
-/// 返回 (状态行, 已消费字节数=行尾 LF 位置+1)。
+/// Returns `(status line, consumed bytes = position after the line's
+/// LF)`.
+///
+/// ```
+/// use ngx_http::parse::{parse_status_line, StatusLineError};
+///
+/// // No reason phrase is legal
+/// let (line, _) = parse_status_line(b"HTTP/1.0 404\r\n").unwrap();
+/// assert_eq!(line.status, 404);
+/// assert!(line.text.is_empty());
+///
+/// assert!(parse_status_line(b"garbage").is_err());
+/// let _ = StatusLineError::Invalid;
+/// ```
 pub fn parse_status_line(data: &[u8]) -> Result<(ParsedStatusLine, usize), StatusLineError> {
     let mut i = 0;
 

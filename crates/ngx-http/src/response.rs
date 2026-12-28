@@ -1,23 +1,51 @@
-//! 响应构造。
+//! # Response construction
 //!
-//! 对照 nginx：
-//! - 状态行/Server/Date/Content-Type/Content-Length/Connection 头：
-//!   `src/http/ngx_http_header_filter_module.c`
-//! - 内置错误页格式：`src/http/ngx_http_special_response.c`
+//! Mirrors nginx:
 //!
-//! M3 范围：状态行 + 常用头自动填充 + 内置错误页 + 序列化。
-//! chunked / gzip / range 等留 M4+。
+//! - Status line / Server / Date / Content-Type / Content-Length /
+//!   Connection headers: `src/http/ngx_http_header_filter_module.c`
+//! - Built-in error page format: `src/http/ngx_http_special_response.c`
+//!
+//! Scope: status line + automatic common headers + built-in error
+//! pages + serialization. chunked / gzip / range came in M4+.
+//!
+//! ```
+//! use ngx_http::parse::HttpVersion;
+//! use ngx_http::response::HttpResponse;
+//!
+//! let resp = HttpResponse::new(HttpVersion::HTTP_1_1, 200)
+//!     .with_header("Content-Type", "text/plain")
+//!     .with_body(b"hello");
+//! let bytes = resp.serialize(0);
+//! assert!(bytes.starts_with(b"HTTP/1.1 200 OK\r\n"));
+//! assert!(bytes.ends_with(b"hello"));
+//! ```
 
 use ngx_core::log::civil_from_days;
 
 use crate::parse::HttpVersion;
 
-/// Server 头值（对照 nginx `ngx_http_server_string` = "nginx/x.y.z"）。
+/// The `Server` header value (mirrors nginx `ngx_http_server_string`
+/// = "nginx/x.y.z").
+///
+/// ```
+/// use ngx_http::response::server_string;
+///
+/// assert!(server_string().starts_with("iouring-nginx/"));
+/// ```
 pub fn server_string() -> String {
     format!("iouring-nginx/{}", env!("CARGO_PKG_VERSION"))
 }
 
-/// Reason phrase 表（对照 nginx 内置状态行短语）。
+/// Reason phrase table (mirrors nginx built-in status-line phrases).
+///
+/// ```
+/// use ngx_http::response::reason_phrase;
+///
+/// assert_eq!(reason_phrase(200), "OK");
+/// assert_eq!(reason_phrase(404), "Not Found");
+/// assert_eq!(reason_phrase(599), "Unknown");
+/// ```
 pub fn reason_phrase(status: u16) -> &'static str {
     match status {
         100 => "Continue",
@@ -56,39 +84,57 @@ pub fn reason_phrase(status: u16) -> &'static str {
     }
 }
 
-/// 流式静态文件源（对照 ngx_http 输出过滤链的文件源语义：body 不
-/// 全量入内存——http_server 经 io_uring 异步读分块发送；
-/// Content-Length 与 len 一致，由产出方显式设置）。
+/// A streamed static file source (mirrors the file-source semantics
+/// of the ngx_http output filter chain: the body never fully enters
+/// memory — http_server reads it in chunks via io_uring async reads;
+/// Content-Length must equal `len` and is set explicitly by the
+/// producer).
 #[derive(Debug, Clone)]
 pub struct StreamedFile {
+    /// File to read from.
     pub path: std::path::PathBuf,
-    /// 读取起始偏移（Range start）
+    /// Read start offset (Range start).
     pub offset: u64,
-    /// 发送字节数
+    /// Number of bytes to send.
     pub len: u64,
 }
 
-/// HTTP 响应。
+/// An HTTP response.
+///
+/// ```
+/// use ngx_http::parse::HttpVersion;
+/// use ngx_http::response::HttpResponse;
+///
+/// let resp = HttpResponse::new(HttpVersion::HTTP_1_1, 404);
+/// assert!(resp.serialize(0).starts_with(b"HTTP/1.1 404 Not Found"));
+/// ```
 #[derive(Debug, Clone)]
 pub struct HttpResponse {
+    /// Response version.
     pub version: HttpVersion,
+    /// Status code.
     pub status: u16,
-    /// 显式头（顺序保留）；Server/Date/Content-Length/Connection
-    /// 由 serialize 自动补（已显式设置则跳过）。
+    /// Explicit headers (order kept); Server/Date/Content-Length/
+    /// Connection are auto-added by [`serialize`](Self::serialize)
+    /// unless already set explicitly.
     pub headers: Vec<(String, String)>,
+    /// Response body.
     pub body: Vec<u8>,
-    /// keepalive 意图（决定 Connection 头与连接复用；对照
-    /// ngx_http_keepalive_handler 决策，http 层传入）
+    /// Keepalive intent (decides the Connection header and connection
+    /// reuse; mirrors the ngx_http_keepalive_handler decision, passed
+    /// in by the http layer).
     pub keep_alive: bool,
-    /// 流式文件源（Some = body 不在内存，http_server 异步分块发送；
-    /// body 为空且 Content-Length 显式 = len）
+    /// Streamed file source (`Some` = body not in memory; http_server
+    /// sends it in async chunks; body empty and Content-Length
+    /// explicitly set to `len`).
     pub file: Option<StreamedFile>,
-    /// 已发送字节数提示（流式 proxy 定稿日志：对照 r->sent；
-    /// None = body.len()/file.len 语义）
+    /// Bytes-sent hint (final log for streamed proxy: mirrors
+    /// `r->sent`; `None` = body.len()/file.len semantics).
     pub sent_bytes: Option<usize>,
 }
 
 impl HttpResponse {
+    /// Create an empty response (keepalive on by default).
     pub fn new(version: HttpVersion, status: u16) -> Self {
         HttpResponse {
             version,
@@ -101,11 +147,13 @@ impl HttpResponse {
         }
     }
 
+    /// Builder: append an explicit header.
     pub fn with_header(mut self, name: &str, value: &str) -> Self {
         self.headers.push((name.to_string(), value.to_string()));
         self
     }
 
+    /// Builder: set the response body.
     pub fn with_body(mut self, body: impl Into<Vec<u8>>) -> Self {
         self.body = body.into();
         self
@@ -117,10 +165,12 @@ impl HttpResponse {
             .any(|(n, _)| n.eq_ignore_ascii_case(name))
     }
 
-    /// 序列化为字节流：状态行 + 头 + CRLF + body。
+    /// Serialize to bytes: status line + headers + CRLF + body.
     ///
-    /// 对照 nginx header filter 输出顺序：状态行 → Server → Date →
-    /// 用户头 → Content-Length → Connection → 空行 → body。
+    /// Output order mirrors the nginx header filter: status line →
+    /// Server → Date → user headers → Content-Length → Connection →
+    /// blank line → body. Missing Content-Length/Connection are added
+    /// automatically; explicit ones win.
     pub fn serialize(&self, now_secs: u64) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.body.len() + 256);
 
@@ -174,10 +224,20 @@ impl HttpResponse {
     }
 }
 
-/// 内置错误页（对照 ngx_http_special_response.c 的 HTML 格式）。
+/// Built-in error page (HTML format per ngx_http_special_response.c).
 ///
-/// 494/497 等内部码对外折算 400 的语义在 http 层处理（M3 简化：
-/// 直接呈现对外状态码）。
+/// Internal codes like 494/497 folded to 400 externally are handled
+/// by the http layer (M3 simplification: the external status code is
+/// presented directly).
+///
+/// ```
+/// use ngx_http::parse::HttpVersion;
+/// use ngx_http::response::error_page;
+///
+/// let resp = error_page(HttpVersion::HTTP_1_1, 404, false);
+/// assert_eq!(resp.status, 404);
+/// assert!(!resp.body.is_empty());
+/// ```
 pub fn error_page(version: HttpVersion, status: u16, keep_alive: bool) -> HttpResponse {
     let reason = reason_phrase(status);
     let body = format!(
@@ -203,8 +263,17 @@ const MONTHS: [&str; 12] = [
     "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
 ];
 
-/// Unix 时间戳 → RFC 7231 IMF-fixdate（`Sun, 27 Dec 2026 16:20:00 GMT`）。
-/// 日期换算复用 ngx-core 的 civil-from-days（UTC；对照 nginx Date 为 GMT）。
+/// Unix timestamp → RFC 7231 IMF-fixdate
+/// (`Sun, 27 Dec 2026 16:20:00 GMT`).
+///
+/// Date conversion reuses ngx-core's civil-from-days (UTC; mirrors
+/// nginx `Date` being GMT).
+///
+/// ```
+/// use ngx_http::response::format_http_date;
+///
+/// assert_eq!(format_http_date(0), "Thu, 01 Jan 1970 00:00:00 GMT");
+/// ```
 pub fn format_http_date(unix_secs: u64) -> String {
     let days = (unix_secs / 86_400) as i64;
     let sod = unix_secs % 86_400;

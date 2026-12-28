@@ -1,17 +1,40 @@
-//! ngx-http：HTTP 协议与模块层。
+//! # ngx-http — the HTTP protocol and module layer
 //!
-//! 对照 nginx `src/http/`：
-//! - [`parse`]：请求解析状态机（`ngx_http_parse.c`：请求行/头部，增量跨边界）
-//! - [`uri`]：URI 归一化（`ngx_http_parse_complex_uri`：解码/折叠/合并斜杠）
-//! - [`response`]：响应构造（状态行/头部/body）
-//! - [`access_log`]：access log 行格式（`ngx_http_log_module`）
-//! - [`chunked`]：chunked 传输编码解码（RFC 7230；上游响应解码）
-//! - [`gzip`]：gzip 压缩决策与执行（`ngx_http_gzip_module`）
-//! - [`http_date`]：HTTP 日期解析（`ngx_parse_time.c`）
-//! - [`http_server`]：HTTP 连接处理（基于 ngx-event 框架，仅 Linux）
-//! - 功能模块（static/proxy/...）→ M3-M5
+//! Mirrors nginx `src/http/`:
 //!
-//! 调研参考：docs/research/nginx-http-parsing.md
+//! - [`parse`] — request parsing state machines (`ngx_http_parse.c`:
+//!   request line / headers, incremental across buffer boundaries)
+//! - [`uri`] — URI normalization (`ngx_http_parse_complex_uri`:
+//!   decoding, dot-segment folding, slash merging)
+//! - [`response`] — response construction (status line / headers / body)
+//! - [`access_log`] — access log line formatting (`ngx_http_log_module`)
+//! - [`chunked`] — chunked transfer coding (RFC 7230; upstream response
+//!   decoding)
+//! - [`gzip`] — gzip compression decisions and execution
+//!   (`ngx_http_gzip_module`)
+//! - [`http_date`] — HTTP date parsing/formatting (`ngx_parse_time.c`)
+//! - [`config`] — configuration parsing (http/server/location scopes)
+//! - [`modules`] — module registry and phase engine (the pluggable
+//!   assembly counterpart of nginx's `ngx_modules[]`)
+//! - [`static_mod`], [`proxy`] — static file serving and reverse
+//!   proxying
+//! - [`h2`] — HTTP/2 framing, HPACK, and connection logic
+//! - [`http_server`] — the HTTP connection handler (built on ngx-event;
+//!   Linux only)
+//!
+//! Research reference: docs/research/nginx-http-parsing.md
+//!
+//! ## Quick start (parsing)
+//!
+//! ```
+//! use ngx_http::parse::{RequestLineParser, FeedResult};
+//!
+//! let mut p = RequestLineParser::new();
+//! match p.feed(b"GET /index.html HTTP/1.1\r\n") {
+//!     FeedResult::Complete(line) => assert_eq!(line.uri, b"/index.html"),
+//!     _ => panic!("expected a complete request line"),
+//! }
+//! ```
 
 pub mod access_log;
 pub mod chunked;

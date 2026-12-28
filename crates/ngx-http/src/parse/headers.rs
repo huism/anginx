@@ -1,54 +1,96 @@
-//! Header 行解析状态机。
+//! # Header line parsing state machine
 //!
-//! 对照 nginx `ngx_http_parse_header_line`（src/http/ngx_http_parse.c）。
+//! Mirrors nginx `ngx_http_parse_header_line`
+//! (src/http/ngx_http_parse.c).
 //!
-//! # 语义要点（vendor 1.27.4 源码核对）
+//! # Semantic highlights (verified against vendor 1.27.4 source)
 //!
-//! - name 有效字符（lowcase 表，vendor parse.c:834）：`0-9`、`A-Z`→小写、
-//!   `a-z`、`-`；其余字符置 invalid_header 标记且**字符丢弃**
-//! - `_`：`underscores_in_headers off`（默认）→ invalid 标记
-//! - 控制字符（<=0x20、0x7f）与 `\0` → INVALID_HEADER 错误（→ 400）
-//! - value：前导空格跳过、尾随空格 trim、中间空格保留；
-//!   CR/LF 可产生空值行（`Name:\r\n`、`Name\r\n`）
-//! - 空行（sw_start 遇 CR/LF）→ header 集合结束（对照 header_done）
-//! - 行尾时序对照 nginx：CR → sw_almost_done 等 LF；lone LF 直接结束行
-//! - 行长度 > [`crate::parse::MAX_HEADER_LINE`]（8192）→ TooLongLine
-//!   （nginx 内部 494，对外 400，映射在 http 层）
-//! - invalid 行：`ignore_invalid_headers on`（默认）→ 静默丢弃（M3 固定
-//!   on 语义：照常产出但带 invalid 标记，由 http 层决定丢弃）
+//! - Valid name characters (lowcase table, vendor parse.c:834):
+//!   `0-9`, `A-Z` (lowercased), `a-z`, `-`; any other character sets
+//!   the invalid_header flag and is **dropped**
+//! - `_`: `underscores_in_headers off` (default) → invalid flag
+//! - Control characters (<=0x20, 0x7f) and `\0` → INVALID_HEADER
+//!   error (→ 400)
+//! - Value: leading spaces skipped, trailing spaces trimmed, middle
+//!   spaces preserved; CR/LF may produce empty values (`Name:\r\n`,
+//!   `Name\r\n`)
+//! - Empty line (sw_start meeting CR/LF) → end of the header set
+//!   (per header_done)
+//! - Line-ending timing per nginx: CR → sw_almost_done awaits LF; a
+//!   lone LF ends the line directly
+//! - Line length > [`crate::parse::MAX_HEADER_LINE`] (8192) →
+//!   TooLongLine (nginx internal 494, externally 400; the mapping
+//!   lives in the http layer)
+//! - Invalid lines: `ignore_invalid_headers on` (default) → silently
+//!   dropped (M3 fixes the on semantics: lines are still produced but
+//!   carry the invalid flag; the http layer decides to drop them)
+//!
+//! ```
+//! use ngx_http::parse::{HeadersFeed, HeadersParser};
+//!
+//! let mut p = HeadersParser::new();
+//! match p.feed(b"Host: example.com\r\n\r\n") {
+//!     HeadersFeed::Progress { headers, done } => {
+//!         assert!(done);
+//!         assert_eq!(headers[0].name, b"host");
+//!         assert_eq!(headers[0].value, b"example.com");
+//!     }
+//!     other => panic!("{:?}", other),
+//! }
+//! ```
 
 use crate::parse::MAX_HEADER_LINE;
 
-/// 解析出的一条 header。
+/// One parsed header line.
+///
+/// ```
+/// use ngx_http::parse::{HeadersFeed, HeadersParser, ParsedHeader};
+///
+/// let mut p = HeadersParser::new();
+/// let HeadersFeed::Progress { headers, .. } = p.feed(b"X-Custom: a b \r\n\r\n") else { panic!() };
+/// assert_eq!(headers, vec![ParsedHeader {
+///     name: b"x-custom".to_vec(),
+///     value: b"a b".to_vec(),
+///     invalid: false,
+/// }]);
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedHeader {
-    /// 名字（已小写化，对照 lowcase 表映射）
+    /// Name (lowercased per the lowcase table mapping).
     pub name: Vec<u8>,
-    /// 值（首尾空格已 trim——对照 vendor sw_space_after_value 仅处理 ' '，
-    /// tab 等其他空白保留）
+    /// Value (leading/trailing spaces trimmed — per vendor
+    /// sw_space_after_value only `'` `'` (space) is trimmed; tabs and
+    /// other whitespace are preserved).
     pub value: Vec<u8>,
-    /// invalid_header 标记（对照 r->invalid_header）：
-    /// ignore_invalid_headers on（默认）时 http 层丢弃该行
+    /// invalid_header flag (mirrors `r->invalid_header`): with
+    /// `ignore_invalid_headers on` (default) the http layer drops the
+    /// line.
     pub invalid: bool,
 }
 
+/// Header parse errors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HeaderError {
-    /// 对照 NGX_HTTP_PARSE_INVALID_HEADER → 400
+    /// Mirrors NGX_HTTP_PARSE_INVALID_HEADER → 400.
     InvalidHeader,
-    /// 行超长 → nginx 内部 494，对外 400
+    /// Line too long → nginx internal 494, externally 400.
     TooLongLine,
 }
 
+/// Result of feeding bytes to the header parser.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HeadersFeed {
-    /// 需要更多数据
+    /// More data needed.
     NeedMore,
-    /// 产出若干完整行；`done=true` 表示遇到空行（全部 header 完成）
+    /// Zero or more complete lines produced; `done=true` means the
+    /// empty line was seen (all headers finished).
     Progress {
+        /// Lines completed by this feed.
         headers: Vec<ParsedHeader>,
+        /// Whether the header set is complete.
         done: bool,
     },
+    /// Parse error.
     Error(HeaderError),
 }
 
@@ -72,6 +114,7 @@ enum Step {
     Done,
 }
 
+/// Incremental header line parser (see the [module docs](self)).
 pub struct HeadersParser {
     state: State,
     name: Vec<u8>,
@@ -90,6 +133,7 @@ impl Default for HeadersParser {
 }
 
 impl HeadersParser {
+    /// Create a fresh parser.
     pub fn new() -> Self {
         HeadersParser {
             state: State::Start,
@@ -102,16 +146,20 @@ impl HeadersParser {
         }
     }
 
-    /// 增量喂入；一次可产出多行（数据含多个 header 时）。
+    /// Feed data incrementally; one feed may produce multiple lines
+    /// (when the data contains several headers).
     pub fn feed(&mut self, data: &[u8]) -> HeadersFeed {
         self.feed_progress(data).0
     }
 
-    /// 同 [`feed`]，但返回**已消费字节数**（对照 [`super::request_line::
-    /// RequestLineParser::feed_progress`] 的模式）：
-    /// - `done=true`/错误：= 触发字节位置 + 1（其后字节属请求体/下一请求，
-    ///   M4 body discard 需要该偏移区分 header 与 body）
-    /// - `NeedMore`/未完成行：= data.len()（全部吸收入解析状态）
+    /// Same as [`feed`](Self::feed), but also returns the number of
+    /// **consumed bytes** (same pattern as
+    /// [`super::request_line::RequestLineParser::feed_progress`]):
+    /// - `done=true` / error: trigger byte position + 1 (subsequent
+    ///   bytes belong to the request body / next request — M4 body
+    ///   discard needs this offset to separate headers from body)
+    /// - `NeedMore` / incomplete line: `data.len()` (everything was
+    ///   absorbed into the parse state)
     pub fn feed_progress(&mut self, data: &[u8]) -> (HeadersFeed, usize) {
         if self.done {
             return (

@@ -1,11 +1,21 @@
-//! 请求解析状态机（对照 nginx `src/http/ngx_http_parse.c`）。
+//! # Request parsing state machines
 //!
-//! 设计：增量解析，可跨任意字节边界（io_uring 分片读）；
-//! 解析状态存于 parser 结构（对照 nginx 把 state 存在 r->state）。
+//! Mirrors nginx `src/http/ngx_http_parse.c`.
 //!
-//! 语义以 vendor/nginx-1.27.4 源码为准（2026-12-27 核对）：
-//! - 错误码映射（对照 ngx_http_request.c process_request_line）：
-//!   InvalidMethod/InvalidRequest → 400，InvalidVersion → 505，TooLongLine → 414
+//! Design: incremental parsing across arbitrary byte boundaries
+//! (io_uring chunked reads); parse state lives in the parser structs
+//! (contrast: nginx stores state in `r->state`).
+//!
+//! Semantics follow the vendor/nginx-1.27.4 source (verified
+//! 2026-12-27):
+//!
+//! - Error-code mapping (per ngx_http_request.c process_request_line):
+//!   InvalidMethod/InvalidRequest → 400, InvalidVersion → 505,
+//!   TooLongLine → 414
+//!
+//! Modules: [`request_line`] (request line), [`headers`] (header
+//! lines), [`request`] (composite pipeline), [`status_line`]
+//! (upstream responses).
 
 pub mod headers;
 pub mod request;

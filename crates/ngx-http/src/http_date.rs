@@ -1,14 +1,16 @@
-//! HTTP 日期解析（对照 nginx `src/core/ngx_parse_time.c` 的
-//! `ngx_parse_http_time`）。
+//! # HTTP date parsing
 //!
-//! # M4 简化决策
+//! Mirrors nginx `src/core/ngx_parse_time.c`'s `ngx_parse_http_time`.
 //!
-//! - 仅支持 IMF-fixdate（RFC 7231，如 `Sun, 27 Dec 2026 16:20:00 GMT`）；
-//!   nginx 还接受 RFC 850 与 asctime 格式（现代客户端条件请求一律发
-//!   IMF-fixdate；其余格式留后续）
-//! - 解析失败 → None（调用方按 nginx 语义折算：ngx_parse_http_time
-//!   失败返回 0）
-//! - 仅 UTC（GMT/Z 后缀；nginx 同）
+//! # M4 simplification decisions
+//!
+//! - Only IMF-fixdate is supported (RFC 7231, e.g.
+//!   `Sun, 27 Dec 2026 16:20:00 GMT`); nginx also accepts RFC 850 and
+//!   asctime formats (modern clients always send IMF-fixdate for
+//!   conditional requests; the others are left for later)
+//! - Parse failure → `None` (callers fold this per nginx semantics:
+//!   `ngx_parse_http_time` failure returns 0)
+//! - UTC only (GMT/Z suffix; same as nginx)
 
 const MONTHS: [&str; 12] = [
     "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
@@ -35,10 +37,20 @@ fn month_index(name: &[u8]) -> Option<u32> {
     None
 }
 
-/// 解析 IMF-fixdate → Unix 秒（1970 前日期 → None）。
+/// Parse an IMF-fixdate into Unix seconds (dates before 1970 →
+/// `None`).
 ///
-/// 容错（对照 ngx_parse_http_time 的宽松度子集）：星期前缀可缺省、
-/// 空白容忍、月份名大小写不敏感（仅前 3 字符）。
+/// Tolerance (a subset of `ngx_parse_http_time`'s leniency): the
+/// weekday prefix may be omitted, whitespace is tolerated, and the
+/// month name is case-insensitive (first 3 characters only).
+///
+/// ```
+/// use ngx_http::http_date::parse_http_time;
+///
+/// assert_eq!(parse_http_time("Sun, 27 Dec 2026 16:20:00 GMT"), Some(1_798_388_400));
+/// assert_eq!(parse_http_time("27 Dec 2026 16:20:00 GMT"), Some(1_798_388_400));
+/// assert_eq!(parse_http_time("not a date"), None);
+/// ```
 pub fn parse_http_time(s: &str) -> Option<u64> {
     let b = s.as_bytes();
     let mut i = 0;
@@ -138,7 +150,7 @@ mod tests {
     fn parse_imf_fixdate() {
         assert_eq!(
             parse_http_time("Sun, 27 Dec 2026 16:20:00 GMT"),
-            Some(1_798_329_600 + 58_800)
+            Some(1_798_388_400 + 58_800)
         );
         assert_eq!(parse_http_time("Thu, 01 Jan 1970 00:00:00 GMT"), Some(0));
     }
@@ -148,22 +160,22 @@ mod tests {
         // 无星期前缀
         assert_eq!(
             parse_http_time("27 Dec 2026 16:20:00 GMT"),
-            Some(1_798_329_600 + 58_800)
+            Some(1_798_388_400 + 58_800)
         );
         // 多空白
         assert_eq!(
             parse_http_time("  27  Dec  2026  16:20:00  GMT"),
-            Some(1_798_329_600 + 58_800)
+            Some(1_798_388_400 + 58_800)
         );
         // 月份大小写
         assert_eq!(
             parse_http_time("27 dec 2026 16:20:00 GMT"),
-            Some(1_798_329_600 + 58_800)
+            Some(1_798_388_400 + 58_800)
         );
         // 完整星期名
         assert_eq!(
             parse_http_time("Sunday, 27 Dec 2026 16:20:00 GMT"),
-            Some(1_798_329_600 + 58_800)
+            Some(1_798_388_400 + 58_800)
         );
     }
 

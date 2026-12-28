@@ -1,24 +1,51 @@
-//! 请求行解析状态机。
+//! # Request line parsing state machine
 //!
-//! 对照 nginx `ngx_http_parse_request_line`（src/http/ngx_http_parse.c）。
+//! Mirrors nginx `ngx_http_parse_request_line`
+//! (src/http/ngx_http_parse.c).
 //!
-//! # 语义要点（vendor 1.27.4 源码核对）
+//! # Semantic highlights (verified against vendor 1.27.4 source)
 //!
-//! - 首字符仅 `[A-Z_-]`（**大写**；小写方法 → 400，对照 sw_start 校验）
-//! - method 在空格处按长度+名字匹配（16 方法），不匹配 → 400
-//! - URI 必须以 `/` 开头（path 形式）；absolute-URI（scheme 形式）M3
-//!   不支持 → 400（TODO：对照 sw_schema 系列状态补齐）
-//! - 版本匹配逐字符：`HTTP/` + major 首位 1-9（>1 → **505**；'0' → 400）
-//!   + `.` + minor 数字（累计 >99 → 400）；匹配过程任何不符 → 400
-//! - HTTP/0.9 = 无版本串形式（URI 后直接 CR/LF），且 method 必须 GET
-//! - 行尾：CR 后必须 LF；lone LF 容忍（对照 sw_almost_done / goto done）
-//! - 行长度 > [`MAX_HEADER_LINE`]（对照 large_client_header_buffers.size
-//!   默认 8192）→ 414
+//! - First character must be `[A-Z_-]` (**uppercase**; lowercase
+//!   methods → 400, per the sw_start check)
+//! - The method is matched by length + name at the space (16
+//!   methods); no match → 400
+//! - The URI must start with `/` (path form); absolute-URI (scheme
+//!   form) is unsupported → 400 (TODO: complete the sw_schema state
+//!   family)
+//! - Version matching is character-by-character: `HTTP/` + major
+//!   first digit 1-9 (>1 → **505**; '0' → 400) + `.` + minor digits
+//!   (cumulative >99 → 400); any mismatch during matching → 400
+//! - HTTP/0.9 = the no-version form (CR/LF directly after the URI),
+//!   and the method must be GET
+//! - Line ending: LF required after CR; a lone LF is tolerated (per
+//!   sw_almost_done / goto done)
+//! - Line length > [`MAX_HEADER_LINE`] (mirrors
+//!   large_client_header_buffers.size, default 8192) → 414
+//!
+//! ```
+//! use ngx_http::parse::{FeedResult, ParseError, RequestLineParser};
+//!
+//! let mut p = RequestLineParser::new();
+//! // lowercase method → 400
+//! assert!(matches!(p.feed(b"get / HTTP/1.1\r\n"),
+//!                  FeedResult::Error(ParseError::InvalidMethod)));
+//! ```
 
-/// 对照 nginx `large_client_header_buffers` 默认 size（8192）。
+/// Mirrors the nginx `large_client_header_buffers` default size
+/// (8192). Lines longer than this yield [`ParseError::TooLongLine`]
+/// (HTTP 414).
 pub const MAX_HEADER_LINE: usize = 8192;
 
-/// HTTP 方法（对照 ngx_http_core_module.h 的 NGX_HTTP_* 方法集，16 个）。
+/// HTTP methods — the 16-method NGX_HTTP_* set from
+/// ngx_http_core_module.h.
+///
+/// ```
+/// use ngx_http::parse::Method;
+///
+/// assert_eq!(Method::parse(b"GET"), Some(Method::Get));
+/// assert_eq!(Method::Get.as_str(), "GET");
+/// assert_eq!(Method::parse(b"BREW"), None);
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Method {
     Get,
@@ -40,6 +67,7 @@ pub enum Method {
 }
 
 impl Method {
+    /// The uppercase wire name of the method.
     pub fn as_str(&self) -> &'static str {
         match self {
             Method::Get => "GET",
@@ -61,7 +89,8 @@ impl Method {
         }
     }
 
-    /// 按字节匹配方法名（对照 ngx_str3_cmp 系列按长度分派）。
+    /// Match a method name by bytes (mirrors the length-dispatched
+    /// `ngx_str3_cmp` family). Case-sensitive, as on the wire.
     pub fn parse(name: &[u8]) -> Option<Method> {
         Some(match name {
             b"GET" => Method::Get,
@@ -85,68 +114,102 @@ impl Method {
     }
 }
 
-/// HTTP 版本（对照 nginx `http_major`/`http_minor`）。
+/// HTTP version (mirrors nginx `http_major`/`http_minor`).
+///
+/// ```
+/// use ngx_http::parse::HttpVersion;
+///
+/// assert!(HttpVersion::HTTP_1_1.major == 1);
+/// assert!(HttpVersion::HTTP_0_9.is_09());
+/// assert!(!HttpVersion::HTTP_1_0.is_09());
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HttpVersion {
+    /// Major version number.
     pub major: u8,
+    /// Minor version number.
     pub minor: u8,
 }
 
 impl HttpVersion {
+    /// HTTP/0.9.
     pub const HTTP_0_9: HttpVersion = HttpVersion { major: 0, minor: 9 };
+    /// HTTP/1.0.
     pub const HTTP_1_0: HttpVersion = HttpVersion { major: 1, minor: 0 };
+    /// HTTP/1.1.
     pub const HTTP_1_1: HttpVersion = HttpVersion { major: 1, minor: 1 };
 
-    /// HTTP/0.9 判定（对照 `r->http_version == 9`）。
+    /// Whether this is HTTP/0.9 (mirrors `r->http_version == 9`).
     pub fn is_09(&self) -> bool {
         self.major == 0 && self.minor == 9
     }
 }
 
-/// URI 字符类别标记（对照 nginx complex_uri/quoted_uri/plus_in_uri；
-/// 归一化层 [`crate::uri`] 据此决定拷贝+解码路径）。
+/// URI character-class markers (mirrors nginx complex_uri /
+/// quoted_uri / plus_in_uri). The normalization layer ([`crate::uri`])
+/// uses them to decide the copy+decode path.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct UriFlags {
-    /// 含 `.` 或 `#`（需路径归一化/fragment 截断）
+    /// Contains `.` or `#` (path normalization / fragment cut needed).
     pub complex: bool,
-    /// 含 `%`（需百分号解码）
+    /// Contains `%` (percent-decoding needed).
     pub quoted: bool,
-    /// 含 `+`
+    /// Contains `+`.
     pub plus: bool,
 }
 
-/// 解析完成的请求行。
+/// A fully parsed request line.
+///
+/// ```
+/// use ngx_http::parse::{FeedResult, RequestLineParser};
+///
+/// let mut p = RequestLineParser::new();
+/// match p.feed(b"GET /a/b%20c?q=1 HTTP/1.1\r\n") {
+///     FeedResult::Complete(line) => {
+///         assert_eq!(line.uri, b"/a/b%20c");
+///         assert_eq!(line.args.as_deref(), Some(&b"q=1"[..]));
+///         assert!(line.uri_flags.quoted);
+///     }
+///     other => panic!("unexpected: {:?}", other),
+/// }
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RequestLine {
+    /// Parsed method.
     pub method: Method,
-    /// 原始 URI 字节（含前导 `/`；归一化前的原样数据）
+    /// Raw URI bytes (including the leading `/`; pre-normalization).
     pub uri: Vec<u8>,
-    /// `?` 后的查询串（无 `?` 为 None；空 `?` 为 Some(空)）
+    /// Query string after `?` (`None` without `?`; `Some(empty)` for
+    /// a bare `?`).
     pub args: Option<Vec<u8>>,
+    /// Parsed version.
     pub version: HttpVersion,
+    /// Character-class markers collected during parsing.
     pub uri_flags: UriFlags,
 }
 
-/// 解析错误（→ HTTP 状态码映射在 http 层，对照 research 文档第 3 节）。
+/// Parse errors (mapped to HTTP status codes by the http layer; see
+/// section 3 of docs/research/nginx-http-parsing.md).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ParseError {
-    /// 无效方法/请求（→ 400）
+    /// Invalid method/request (→ 400).
     InvalidMethod,
+    /// Invalid request (→ 400).
     InvalidRequest,
-    /// 无效版本（→ 505）
+    /// Invalid version (→ 505).
     InvalidVersion,
-    /// 行超长（→ 414）
+    /// Line too long (→ 414).
     TooLongLine,
 }
 
-/// feed 结果。
+/// Result of feeding bytes to the parser.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FeedResult {
-    /// 需要更多数据（对照 NGX_AGAIN）
+    /// More data needed (mirrors NGX_AGAIN).
     NeedMore,
-    /// 请求行完整
+    /// The request line is complete.
     Complete(RequestLine),
-    /// 解析错误（对照 NGX_HTTP_PARSE_* 错误码）
+    /// Parse error (mirrors the NGX_HTTP_PARSE_* error codes).
     Error(ParseError),
 }
 
@@ -175,6 +238,8 @@ enum StepResult {
     Done(RequestLine),
 }
 
+/// Incremental request line parser (see the [module docs](self) for
+/// the exact semantic rules).
 pub struct RequestLineParser {
     state: State,
     method: Vec<u8>,
@@ -200,12 +265,23 @@ impl Default for RequestLineParser {
 }
 
 impl RequestLineParser {
-    /// 空闲判定辅助（请求行解析器未收到任何字节且未完成；QUIT 排空
-    /// 的 idle 连接识别用——对照 ngx_close_idle_connections）。
+    /// Idle heuristic (no bytes received and not finished; used to
+    /// identify idle connections during QUIT draining — mirrors
+    /// `ngx_close_idle_connections`).
     pub fn is_idle(&self) -> bool {
         self.line_len == 0 && !self.done
     }
 
+    /// Create a fresh parser.
+    ///
+    /// ```
+    /// use ngx_http::parse::{FeedResult, RequestLineParser};
+    ///
+    /// let mut p = RequestLineParser::new();
+    /// assert!(p.is_idle());
+    /// assert!(matches!(p.feed(b"GET /"), FeedResult::NeedMore));
+    /// assert!(!p.is_idle());
+    /// ```
     pub fn new() -> Self {
         RequestLineParser {
             state: State::Start,
@@ -223,18 +299,36 @@ impl RequestLineParser {
         }
     }
 
-    /// 增量喂入数据（对照 `ngx_http_parse_request_line(r, b)` 循环调用）。
+    /// Feed data incrementally (mirrors repeated
+    /// `ngx_http_parse_request_line(r, b)` calls). Any byte boundary
+    /// may split the line.
     ///
-    /// 完成后继续喂入返回 `Error(InvalidRequest)`（防御；正常调用方
-    /// 在 Complete 后重置 parser 用于 keepalive 下一请求）。
+    /// Feeding after completion returns `Error(InvalidRequest)`
+    /// (defensive; normal callers reset the parser after `Complete`
+    /// for the next keepalive request).
+    ///
+    /// ```
+    /// use ngx_http::parse::{FeedResult, Method, RequestLineParser};
+    ///
+    /// let mut p = RequestLineParser::new();
+    /// // Split across arbitrary boundaries
+    /// assert!(matches!(p.feed(b"GE"), FeedResult::NeedMore));
+    /// assert!(matches!(p.feed(b"T /x HT"), FeedResult::NeedMore));
+    /// match p.feed(b"TP/1.1\r\n") {
+    ///     FeedResult::Complete(l) => assert_eq!(l.method, Method::Get),
+    ///     other => panic!("{:?}", other),
+    /// }
+    /// ```
     pub fn feed(&mut self, data: &[u8]) -> FeedResult {
         self.feed_progress(data).0
     }
 
-    /// 同 [`feed`]，但返回**已消费字节数**（完成时 = 请求行结束位，
-    /// 含行尾）。复合解析器（[`super::RequestParser`]）据此把同一
-    /// chunk 的剩余字节交给 header 解析——对照 nginx 单次
-    /// `ngx_http_parse_request_line` 调用后 `b->pos` 前移的语义。
+    /// Same as [`feed`](Self::feed), but also returns the number of
+    /// **consumed bytes** (on completion: the request-line end offset,
+    /// including the line terminator). The composite parser
+    /// ([`super::RequestParser`]) uses it to hand the remainder of
+    /// the same chunk to header parsing — mirroring nginx advancing
+    /// `b->pos` after a single `ngx_http_parse_request_line` call.
     pub fn feed_progress(&mut self, data: &[u8]) -> (FeedResult, usize) {
         if self.done {
             return (FeedResult::Error(ParseError::InvalidRequest), 0);

@@ -1,29 +1,48 @@
-//! 复合请求解析器：请求行 → header 管线。
+//! # Composite request parser: request line → headers pipeline
 //!
-//! 对照 nginx `ngx_http_process_request_line` →
-//! `ngx_http_process_request_headers` 的驱动流程：同一读缓冲中
-//! 请求行完成后，剩余字节立即交 header 解析（经
-//! [`RequestLineParser::feed_progress`] 的消费进度衔接）。
+//! Mirrors the driving flow of nginx `ngx_http_process_request_line`
+//! → `ngx_http_process_request_headers`: once the request line
+//! completes inside the same read buffer, the remaining bytes go
+//! straight to header parsing (handoff via
+//! [`RequestLineParser::feed_progress`]'s consumed-byte progress).
 //!
-//! M3 决策：
-//! - invalid header 过滤（`ignore_invalid_headers on` 默认语义：
-//!   静默丢弃，对照 process_request_header 前的判断）
-//! - **不支持 pipelining**（Done 后的数据属下一请求；keepalive 场景
-//!   客户端等响应后再发，nginx 的 pipelining 队列留后续）
+//! M3 decisions:
+//! - invalid header filtering (`ignore_invalid_headers on` default
+//!   semantics: silently dropped, per the check before
+//!   process_request_header)
+//! - **pipelining not supported** (data after `Done` belongs to the
+//!   next request; in keepalive scenarios the client waits for the
+//!   response — nginx's pipelining queue is left for later)
 
 use super::headers::{HeaderError, HeadersParser, ParsedHeader};
 use super::request_line::{FeedResult, ParseError, RequestLine, RequestLineParser};
 
-/// 解析完成的请求。
+/// A fully parsed request.
+///
+/// ```
+/// use ngx_http::parse::{RequestFeed, RequestParser};
+///
+/// let mut p = RequestParser::new();
+/// match p.feed(b"GET / HTTP/1.1\r\nHost: a\r\nUser-Agent: u\r\n\r\n") {
+///     RequestFeed::Done(req) => {
+///         assert_eq!(req.header("host"), Some(&b"a"[..]));
+///         assert!(!req.has_duplicate("host"));
+///         assert_eq!(req.headers.len(), 2);
+///     }
+///     other => panic!("{:?}", other),
+/// }
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedRequest {
+    /// The parsed request line.
     pub line: RequestLine,
-    /// 已过滤 invalid 的 header 列表（顺序保留）
+    /// Header list with invalid entries filtered out (order kept).
     pub headers: Vec<ParsedHeader>,
 }
 
 impl ParsedRequest {
-    /// 按名取第一个 header 值（大小写不敏感；name 已小写化）。
+    /// First header value by name (case-insensitive; stored names are
+    /// lowercased).
     pub fn header(&self, name: &str) -> Option<&[u8]> {
         self.headers
             .iter()
@@ -31,7 +50,7 @@ impl ParsedRequest {
             .map(|h| h.value.as_slice())
     }
 
-    /// header 是否重复出现（对照唯一性 header 校验）。
+    /// Whether the header appears more than once (uniqueness checks).
     pub fn has_duplicate(&self, name: &str) -> bool {
         let mut count = 0;
         for h in &self.headers {
@@ -46,16 +65,23 @@ impl ParsedRequest {
     }
 }
 
+/// Request parse error (line or header phase).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RequestError {
+    /// Error in the request line phase.
     Line(ParseError),
+    /// Error in the header phase.
     Header(HeaderError),
 }
 
+/// Result of feeding bytes to the composite parser.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RequestFeed {
+    /// More data needed.
     NeedMore,
+    /// The whole request (line + headers) is complete.
     Done(ParsedRequest),
+    /// Parse error.
     Err(RequestError),
 }
 
@@ -67,6 +93,7 @@ enum Phase {
     Failed,
 }
 
+/// Incremental composite parser driving request line → headers.
 pub struct RequestParser {
     rl: RequestLineParser,
     hdr: HeadersParser,
@@ -82,9 +109,11 @@ impl Default for RequestParser {
 }
 
 impl RequestParser {
-    /// 空闲判定（对照 ngx_close_idle_connections 的 idle 语义：请求
-    /// 周期重建后解析器复位、尚未收到任何请求行字节）。QUIT 排空时
-    /// 用于识别"等待下一请求"的 keepalive 连接。
+    /// Idle detection (mirrors the idle semantics of
+    /// `ngx_close_idle_connections`: parser reset after the request
+    /// cycle, no request-line bytes received yet). Used during QUIT
+    /// draining to identify keepalive connections "waiting for the
+    /// next request".
     pub fn is_idle(&self) -> bool {
         matches!(self.phase, Phase::Line)
             && self.line.is_none()
@@ -92,6 +121,7 @@ impl RequestParser {
             && self.rl.is_idle()
     }
 
+    /// Create a fresh parser.
     pub fn new() -> Self {
         RequestParser {
             rl: RequestLineParser::new(),
@@ -102,14 +132,18 @@ impl RequestParser {
         }
     }
 
-    /// 增量喂入（对照 nginx 请求处理驱动循环）。
+    /// Feed data incrementally (mirrors the nginx request handling
+    /// driver loop).
     pub fn feed(&mut self, data: &[u8]) -> RequestFeed {
         self.feed_progress(data).0
     }
 
-    /// 同 [`feed`]，但返回**已消费字节数**：`Done` 时 = 请求行 + 空行
-    /// 结束位（其后字节属请求体——M4 body discard 据此区分 header
-    /// 与 body；对照 nginx 单次解析调用后 `b->pos` 前移语义）。
+    /// Same as [`feed`](Self::feed), but also returns the number of
+    /// **consumed bytes**: on `Done` this is the end offset of the
+    /// request line + empty line (subsequent bytes belong to the
+    /// request body — M4 body discard uses this offset to separate
+    /// headers from body; mirrors nginx advancing `b->pos` after a
+    /// single parse call).
     pub fn feed_progress(&mut self, data: &[u8]) -> (RequestFeed, usize) {
         match self.phase {
             Phase::Line => {

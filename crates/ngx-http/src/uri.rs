@@ -1,32 +1,69 @@
-//! URI 归一化。
+//! # URI normalization
 //!
-//! 对照 nginx `ngx_http_parse_complex_uri`（src/http/ngx_http_request.c）：
-//! - `%XX` 百分号解码（非法序列原样保留；解码产物不二次解码）
-//! - `/./`、`/../` 段折叠（`..` 越界回退到根；`%2e%2e` 解码后同样参与折叠）
-//! - `merge_slashes`（默认 on）：`//` 合并为 `/`
-//! - `#` fragment 截断（不发送给上游/文件系统）
-//! - **零拷贝快路径**：无 complex/quoted 标记时直接借用原切片
-//!   （对照 nginx 无标记时直接借用原 buffer 指针的语义）
+//! Mirrors nginx `ngx_http_parse_complex_uri`
+//! (src/http/ngx_http_request.c):
 //!
-//! M3 决策：`plus` 标记不影响 URI 归一化（`+`→空格仅属 query 语义，
-//! nginx 在 URI 中原样保留 `+`）；merge_slashes 恒开（对照默认 on，
-//! 指令化留后续）。
+//! - `%XX` percent-decoding (invalid sequences kept as-is; decoded
+//!   output is not decoded again)
+//! - `/./` and `/../` segment folding (`..` past the root falls back
+//!   to the root; `%2e%2e` participates in folding after decoding)
+//! - `merge_slashes` (default on): `//` collapses to `/`
+//! - `#` fragment cut (never sent upstream / to the filesystem)
+//! - **Zero-copy fast path**: without complex/quoted markers the
+//!   original slice is borrowed directly (mirrors nginx borrowing the
+//!   original buffer pointer when unmarked)
+//!
+//! M3 decisions: the `plus` marker does not affect URI normalization
+//! (`+` → space is query semantics only; nginx keeps `+` as-is in the
+//! URI); merge_slashes is always on (per the default on; directive
+//! support left for later).
+//!
+//! ```
+//! use ngx_http::parse::UriFlags;
+//! use ngx_http::uri::normalize;
+//!
+//! // Unmarked URIs pass through zero-copy
+//! assert_eq!(&*normalize(b"/a/b", UriFlags::default()).unwrap(), b"/a/b");
+//!
+//! // Dot segments fold; merge slashes; fragment cut
+//! let f = UriFlags { complex: true, ..Default::default() };
+//! assert_eq!(&*normalize(b"/a/./b/../c", f).unwrap(), b"/a/c");
+//! assert_eq!(&*normalize(b"/a//b#frag", f).unwrap(), b"/a/b");
+//! ```
 
 use std::borrow::Cow;
 
 use crate::parse::UriFlags;
 
-/// 归一化错误（→ http 层映射 400，对照 nginx INVALID_REQUEST 路径）。
+/// Normalization errors (mapped to 400 by the http layer, per the
+/// nginx INVALID_REQUEST path).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NormalizeError {
-    /// `%00` 解码出 \0（对照 sw_quoted_second `ch == '\0'` → 400）
+    /// `%00` decodes to a NUL byte (per sw_quoted_second
+    /// `ch == '\0'` → 400).
     NullByte,
-    /// `..` 越过 URI 头（对照 sw_dot_dot 回退越界 → 400；
-    /// 安全语义：路径穿越攻击尝试）
+    /// `..` walks past the URI head (per the sw_dot_dot overflow path
+    /// → 400; security semantics: path-traversal attempt).
     DotDotOverflow,
 }
 
-/// 归一化 URI。输入须为请求行解析出的原始 uri 段（不含 args/fragment 处理）。
+/// Normalize a URI. Input must be the raw URI segment from request
+/// line parsing (args/fragment handling excluded).
+///
+/// ```
+/// use ngx_http::parse::UriFlags;
+/// use ngx_http::uri::{normalize, NormalizeError};
+///
+/// // %2e%2e decodes to .. and folds: /a/%2e%2e/b → /b
+/// let f = UriFlags { complex: true, quoted: true, ..Default::default() };
+/// assert_eq!(&*normalize(b"/a/%2e%2e/b", f).unwrap(), b"/b");
+///
+/// // Traversal past root → error (400 upstream)
+/// assert!(matches!(
+///     normalize(b"/../x", f),
+///     Err(NormalizeError::DotDotOverflow)
+/// ));
+/// ```
 pub fn normalize(uri: &[u8], flags: UriFlags) -> Result<Cow<'_, [u8]>, NormalizeError> {
     // 零拷贝快路径（对照 nginx：无 complex/quoted 标记时借用原 buffer）
     if !flags.complex && !flags.quoted {

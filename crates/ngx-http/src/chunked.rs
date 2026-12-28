@@ -1,30 +1,60 @@
-//! chunked 传输编码解码（RFC 7230 §4.1；对照 nginx 上游 chunked
-//! 响应处理——proxy 收到 `Transfer-Encoding: chunked` 的上游响应时
-//! 解码为普通 body）。
+//! # Chunked transfer coding (RFC 7230 §4.1)
 //!
-//! # M5 范围
+//! Mirrors nginx's upstream chunked response handling — when the
+//! proxy receives an upstream response with
+//! `Transfer-Encoding: chunked`, it decodes it into a plain body.
 //!
-//! - 解码（上游响应）：本模块；格式 `chunk = size [chunk-ext] CRLF
-//!   data CRLF`，终止 `0 CRLF` + trailer 段（忽略 trailer 内容）+
-//!   末 CRLF（对照 RFC 7230 chunked-body 结构）
-//! - 编码（chunked 发送）：留流式响应阶段（M5 后续）
-//! - 全缓冲式解码（M5.1）+ 流式增量解码（[`ChunkDecoder`]——流式
-//!   proxy 回传的 chunked 上游路径）
-//! - 畸形 chunked → 调用方折算 502（对照 nginx 上游协议错误路径）
+//! # M5 scope
+//!
+//! - Decoding (upstream responses): this module; format
+//!   `chunk = size [chunk-ext] CRLF data CRLF`, terminated by
+//!   `0 CRLF` + trailer section (trailer content ignored) + final
+//!   CRLF (per the RFC 7230 chunked-body structure)
+//! - Encoding (chunked sending): served by the streaming response
+//!   path (M5 follow-up)
+//! - Fully-buffered decoding (M5.1) + streaming incremental decoding
+//!   ([`ChunkDecoder`] — the chunked upstream path of streamed proxy
+//!   relay)
+//! - Malformed chunked → the caller folds this into 502 (mirrors the
+//!   nginx upstream protocol error path)
+//!
+//! ```
+//! use ngx_http::chunked::decode_chunked;
+//!
+//! let src = b"5\r\nhello\r\n0\r\n\r\n";
+//! let (body, consumed) = decode_chunked(src).unwrap();
+//! assert_eq!(body, b"hello");
+//! assert_eq!(consumed, src.len()); // 完整消耗终止序列
+//! ```
 
+/// Chunked decoding errors.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChunkedError {
-    /// size 行非法（非 hex / 缺失 / 溢出）
+    /// Invalid size line (non-hex / missing / overflow).
     InvalidSize,
-    /// 数据截断（chunk 数据或分隔 CRLF 不足）
+    /// Truncated data (chunk data or delimiter CRLF incomplete).
     Truncated,
-    /// chunk 数据后非 CRLF 分隔
+    /// Non-CRLF delimiter after chunk data.
     InvalidDelimiter,
 }
 
-/// 全缓冲解码：返回 (body, 已消费字节数)。
+/// Fully-buffered decode: returns `(body, consumed bytes)`.
 ///
-/// 已消费 = 至终止序列（`0 CRLF` + trailer 段 + 末 CRLF）结束位。
+/// Consumed = end offset of the termination sequence (`0 CRLF` +
+/// trailer section + final CRLF).
+///
+/// ```
+/// use ngx_http::chunked::{decode_chunked, ChunkedError};
+///
+/// // Multi-chunk with chunk-ext and trailer
+/// let src = b"3\r\nabc\r\n3\r\ndef\r\n0\r\nX: 1\r\n\r\n";
+/// let (body, n) = decode_chunked(src).unwrap();
+/// assert_eq!(body, b"abcdef");
+/// assert_eq!(n, src.len()); // 完整消耗（含 trailer）
+///
+/// // Malformed → error (caller folds into 502)
+/// assert!(matches!(decode_chunked(b"zz\r\n"), Err(ChunkedError::InvalidSize)));
+/// ```
 pub fn decode_chunked(data: &[u8]) -> Result<(Vec<u8>, usize), ChunkedError> {
     let mut out: Vec<u8> = Vec::new();
     let mut i = 0;
@@ -250,6 +280,7 @@ pub struct ChunkDecoder {
 }
 
 impl ChunkDecoder {
+    /// Create a fresh incremental decoder.
     pub fn new() -> Self {
         ChunkDecoder {
             phase: ChunkPhase::Size,
@@ -259,13 +290,29 @@ impl ChunkDecoder {
         }
     }
 
+    /// Whether the terminating chunk has been consumed.
     pub fn done(&self) -> bool {
         self.phase == ChunkPhase::Done
     }
 
-    /// 喂入原始字节：解码输出追加 `out`。
-    /// Ok(false) 续（数据不足）；Ok(true) 完成（终止块）；
-    /// Err 畸形（调用方折算——流式期头已发 → 关连接）。
+    /// Feed raw bytes; decoded output is appended to `out`.
+    ///
+    /// - `Ok(false)`: continue (not enough data yet)
+    /// - `Ok(true)`: complete (terminating chunk seen)
+    /// - `Err`: malformed (caller folds — during streaming the
+    ///   headers are already sent → close the connection)
+    ///
+    /// ```
+    /// use ngx_http::chunked::ChunkDecoder;
+    ///
+    /// let mut d = ChunkDecoder::new();
+    /// let mut out = Vec::new();
+    /// // Split across arbitrary boundaries
+    /// assert!(!d.feed(b"5\r\nhel", &mut out).unwrap());
+    /// assert!(d.feed(b"lo\r\n0\r\n\r\n", &mut out).unwrap());
+    /// assert_eq!(out, b"hello");
+    /// assert!(d.done());
+    /// ```
     pub fn feed(&mut self, data: &[u8], out: &mut Vec<u8>) -> Result<bool, ChunkedError> {
         let mut i = 0;
         loop {
