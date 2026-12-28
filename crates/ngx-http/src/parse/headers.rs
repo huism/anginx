@@ -24,7 +24,8 @@ use crate::parse::MAX_HEADER_LINE;
 pub struct ParsedHeader {
     /// 名字（已小写化，对照 lowcase 表映射）
     pub name: Vec<u8>,
-    /// 值（首尾空白已 trim）
+    /// 值（首尾空格已 trim——对照 vendor sw_space_after_value 仅处理 ' '，
+    /// tab 等其他空白保留）
     pub value: Vec<u8>,
     /// invalid_header 标记（对照 r->invalid_header）：
     /// ignore_invalid_headers on（默认）时 http 层丢弃该行
