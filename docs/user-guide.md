@@ -230,6 +230,7 @@ PING 回显、WINDOW_UPDATE 消费回补、RST/GOAWAY 错误路径；
 | location 匹配 | 精确/^~/正则/命名已实现 | 命名 location `@name`（error_page/try_files 内部重定向）与正则捕获变量（alias `$1..$9`）已实现；偏差：捕获变量仅 alias（proxy_pass 正则 URI 本禁）；`${name}` 多字符变量名不支持 |
 | server_name 路由 | 已实现 | 精确/通配/正则/默认全语义（对照 ngx_hash_find_combined 序）；偏差：`default_server` 标志、TLS SNI 优先选 server、跨 server 正则全局声明序（本项目按 server 序展平） |
 | upstream weight | 已调度 | 加权轮询（rr_pick 忠实移植 ngx_http_upstream_get_round_robin_peer；等权 = 严格交替）；偏差：least_conn/hash 等其它算法未实现 |
+| upstream 死连接重试 | 已实现 | 对照 ngx_http_upstream_test_next/next：响应头未达前的 error/timeout → 换下一对等（组内轮询推进）或同主机重连（陈旧 keepalive 静默重试——cached → tries 递增）；POST/LOCK/PATCH 全发后不重试。偏差：`proxy_next_upstream`/`_tries`/`_timeout` 指令未实现（固定 error+timeout 语义与预算 = 服务器数）；max_fails/down 健康标记未实现 |
 | DNS | 异步解析（后台线程） | 对照 ngx_resolver 简化：getaddrinfo 线程池 + 心跳轮询收集（通知延迟 ≤100ms——偏差）；首地址语义；无 resolver TTL/多地址轮询 |
 | h2 流控 | 已实现（连接级） | 发送侧 DATA 受 send_window 约束（超窗挂起，WINDOW_UPDATE 续发）；接收侧对端守窗强制（超窗 → FLOW_CONTROL_ERROR）；偏差：无流级窗口、MAX_FRAME_SIZE 按 16384 切块；PRIORITY 受理不调度（无请求队列） |
 | 错误日志 reload | 不重开 | logger 进程级 OnceLock（access_log 可重开） |

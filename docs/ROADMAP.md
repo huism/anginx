@@ -99,7 +99,9 @@
       调度**已完成——会话 6**：rr_pick 忠实移植加权轮询）
 - [x] 超时指令（M5.4 proxy_connect/read/send_timeout → 504；
       proxy_buffer 随流式架构移 M9）
-- [x] keepalive 到 upstream（M5.5 空闲连接池；死连接重试留后续）
+- [x] keepalive 到 upstream（M5.5 空闲连接池；死连接重试**已完成
+      ——会话 8**：对照 test_next/next 的 cached 重试——响应头未达前
+      error/timeout 换对等重连，预算 = 组服务器数 + cached 递增）
 - [x] chunked 接收（请求体）（M5.3 全缓冲解码）
 - [x] 集成测试：搭测试内 TCP 后端验证代理语义（e2e x14：转发/头替换/
       chunked/UntilClose/HEAD/502/前缀替换/继承/轮询/超时/keepalive）

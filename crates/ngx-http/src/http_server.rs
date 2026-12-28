@@ -395,6 +395,24 @@ struct ProxyStreamState {
     keep_alive: bool,
 }
 
+/// 上游对等元数据（对照 ngx_http_upstream_t 的 peer 重试决策输入
+/// 子集：u->peer.tries / cached 判定的载体——proxy_connect / DnsWait /
+/// next 重试路径共用；对照 ngx_http_upstream_test_next 2571 行）。
+#[derive(Clone)]
+struct PeerMeta {
+    /// 命名 upstream 组下标（None = 字面 host——无组内轮询）
+    upstream_idx: Option<usize>,
+    /// 对等预算（对照 u->peer.tries：组 = 服务器数；字面 host = 1；
+    /// 复用死连接失败调用方 +1——对照 ngx_http_upstream_next 4413 行
+    /// peer.cached → tries++）
+    peer_tries: usize,
+    /// 已消耗的对等选择数（初始 1 = 首次选择；重试允许条件
+    /// attempts <= peer_tries——对照 test_next 的 tries > 1 门槛）
+    attempts: u32,
+    /// 解析后目标（对照 u->peer 的 host 形态；重试重连基准）
+    target: (String, u16),
+}
+
 struct ProxySession {
     /// Connect SQE 引用的地址（slab Arc 堆对象内地址稳定；在途期间
     /// 无移动——Connect CQE 是 ProxyConnecting 唯一出口）。
@@ -436,6 +454,11 @@ struct ProxySession {
     /// 流式转发状态（Some = CL framing 分块直送中；M5.2 流式
     /// 回传——缓冲转发保留为回退路径）
     stream: Option<ProxyStreamState>,
+    /// 对等重试元数据（对照 u->peer.tries/cached——死连接重试判定）
+    meta: PeerMeta,
+    /// 复用自 keepalive 池（对照 u->peer.cached——陈旧死连接失败的
+    /// 静默重试依据）
+    reused: bool,
 }
 
 impl Drop for ProxySession {
@@ -689,6 +712,7 @@ struct DnsWait {
     req_buf: Vec<u8>,
     pool_key: Option<(String, u16, usize)>,
     timeouts: ProxyTimeouts,
+    meta: PeerMeta,
 }
 
 /// h2 流任务目标解析（IP 字面量直连；主机名阻塞 resolve——偏差
@@ -726,6 +750,13 @@ impl ProxySession {
             timeouts: ProxyTimeouts::default(),
             timeout_ts: UnsafeCell::new(unsafe { mem::zeroed() }),
             stream: None,
+            meta: PeerMeta {
+                upstream_idx: None,
+                peer_tries: 1,
+                attempts: 1,
+                target: (String::new(), 0),
+            },
+            reused: false,
         })
     }
 }
@@ -856,9 +887,9 @@ pub struct HttpServer {
     /// 非原子可变状态，与 nginx 每周期 RR 结构一致）
     rr_state: Vec<RrGroup>,
     /// upstream 空闲连接池（键 (host, port)；对照
-    /// ngx_http_upstream_keepalive_module 的队列。M5.5 偏差记录：
-    /// 死连接复用不重试——写/读错误 → 502，对照 nginx 的
-    /// next_upstream 重连）
+    /// ngx_http_upstream_keepalive_module 的队列。陈旧死连接复用
+    /// 失败 → proxy_can_retry/proxy_retry_next 静默重连——对照
+    /// ngx_http_upstream_test_next/next 的 cached 重试路径）
     upstream_pool: HashMap<(String, u16), Vec<RawFd>>,
     /// TLS server 配置（按 listener：该地址首个声明 server 的 ssl
     /// 标志决定；对照 ngx_http_ssl_module——nginx ssl 为 listen
@@ -2850,6 +2881,13 @@ impl HttpServer {
                                 timeouts,
                                 timeout_ts: UnsafeCell::new(unsafe { mem::zeroed() }),
                                 stream: None,
+                                meta: PeerMeta {
+                                    upstream_idx: None,
+                                    peer_tries: 1,
+                                    attempts: 1,
+                                    target: (target_host.clone(), target_port),
+                                },
+                                reused: false,
                             }),
                             false,
                             0,
@@ -3526,8 +3564,20 @@ impl HttpServer {
             None => None,
         };
         let keepalive = pool_key.is_some();
-        // 空闲连接复用（对照 keepalive 模块取池路径）。M5.5 偏差：
-        // 死空闲连接不重试（对照 upstream next 重连）
+        // 对等重试元数据（对照 ngx_http_upstream_test_next 2571 行）：
+        // 组 = 服务器数预算（peer.tries）；字面 host = 1（无重试）；
+        // attempts 初值 1 = 首次对等选择已消耗
+        let upstream_idx = self.config.find_upstream(&pp.host);
+        let meta = PeerMeta {
+            upstream_idx,
+            peer_tries: upstream_idx
+                .map(|i| self.config.upstreams[i].servers.len().max(1))
+                .unwrap_or(1),
+            attempts: 1,
+            target: (target_host, target_port),
+        };
+        // 空闲连接复用（对照 keepalive 模块取池路径；陈旧死连接
+        // 失败 → proxy_next_retry 静默重连）
         let idle = match &pool_key {
             Some((h, p, _)) => self.pop_idle_conn(h, *p),
             None => None,
@@ -3573,22 +3623,36 @@ impl HttpServer {
                 timeouts,
                 timeout_ts: UnsafeCell::new(unsafe { mem::zeroed() }),
                 stream: None,
+                meta,
+                reused: true,
             }));
             conn.state = ConnState::ProxySending;
             let nc = self.slab.insert(Task::Conn(conn));
             self.register_proxy_write(nc);
             return;
         }
-        // 目标解析分派：IP 字面量直连；主机名 → 异步解析挂起
-        // （对照 ngx_resolver：解析不阻塞事件循环——M5.1 阻塞偏差
-        // 修复；首地址语义保持）
+        self.proxy_begin(conn, req_buf, pool_key, timeouts, meta);
+    }
+
+    /// 目标解析分派（首发与死连接重试共用）：IP 字面量直连；主机名
+    /// → 异步解析挂起（对照 ngx_resolver：解析不阻塞事件循环——
+    /// M5.1 阻塞偏差修复；首地址语义保持）。
+    fn proxy_begin(
+        &mut self,
+        conn: HttpConn,
+        req_buf: Vec<u8>,
+        pool_key: Option<(String, u16, usize)>,
+        timeouts: ProxyTimeouts,
+        meta: PeerMeta,
+    ) {
+        let (target_host, target_port) = (meta.target.0.clone(), meta.target.1);
         match target_host.parse::<std::net::IpAddr>() {
             Ok(ip) => {
                 let sa = match ip {
                     std::net::IpAddr::V4(v) => SocketAddr::new(v.into(), target_port),
                     std::net::IpAddr::V6(v) => SocketAddr::new(v.into(), target_port),
                 };
-                self.proxy_connect(conn, req_buf, pool_key, timeouts, sa);
+                self.proxy_connect(conn, req_buf, pool_key, timeouts, sa, meta, false);
             }
             Err(_) => {
                 let id = self.dns_seq;
@@ -3597,7 +3661,7 @@ impl HttpServer {
                     .dns_tx
                     .send(DnsJob {
                         id,
-                        host: target_host.clone(),
+                        host: target_host,
                         port: target_port,
                     })
                     .is_err()
@@ -3615,6 +3679,7 @@ impl HttpServer {
                             req_buf,
                             pool_key,
                             timeouts,
+                            meta,
                         },
                     ),
                 );
@@ -3637,7 +3702,13 @@ impl HttpServer {
             };
             match res.result {
                 Ok(target) => {
-                    self.proxy_connect(conn, wait.req_buf, wait.pool_key, wait.timeouts, target);
+                    let DnsWait {
+                        req_buf,
+                        pool_key,
+                        timeouts,
+                        meta,
+                    } = wait;
+                    self.proxy_connect(conn, req_buf, pool_key, timeouts, target, meta, false);
                 }
                 Err(e) => {
                     ngx_core::ngx_warn!("proxy resolve failed: {}", e);
@@ -3649,6 +3720,7 @@ impl HttpServer {
 
     /// connect 续接（对照 upstream init 的 connect 段）：socket →
     /// 非阻塞 → Connect SQE。IP 直连与 DNS 完成两路共用。
+    #[allow(clippy::too_many_arguments)]
     fn proxy_connect(
         &mut self,
         mut conn: HttpConn,
@@ -3656,6 +3728,8 @@ impl HttpServer {
         pool_key: Option<(String, u16, usize)>,
         timeouts: ProxyTimeouts,
         target: SocketAddr,
+        meta: PeerMeta,
+        reused: bool,
     ) {
         let method = conn
             .pending_request
@@ -3712,10 +3786,67 @@ impl HttpServer {
             timeouts,
             timeout_ts: UnsafeCell::new(unsafe { mem::zeroed() }),
             stream: None,
+            meta,
+            reused,
         }));
         conn.state = ConnState::ProxyConnecting;
         let nc = self.slab.insert(Task::Conn(conn));
         self.register_proxy_connect(nc);
+    }
+
+    /// 死连接/失败对等重试谓词（对照 ngx_http_upstream_test_next
+    /// 2571 行的门槛子集——nginx 默认 proxy_next_upstream =
+    /// error timeout）：
+    /// → 响应头未达（status is None——客户端响应不可改写）
+    /// → attempts < peer_tries（预算门槛——对照 test_next 2596 行
+    ///   tries > 1 判定；attempts 初值 1 = 首次对等选择已消耗）
+    /// → 非幂等方法（POST/LOCK/PATCH）请求全发后不重试（对照
+    ///   FT_NON_IDEMPOTENT 门槛）
+    fn proxy_can_retry(sess: &ProxySession) -> bool {
+        let sent = sess.req_off >= sess.req_buf.len();
+        let non_idem = sent && matches!(sess.method, Method::Post | Method::Lock | Method::Patch);
+        let m = &sess.meta;
+        // 对照 ngx_http_upstream_next 4413 行：复用 cached 连接失败
+        // → tries++（陈旧死连接静默重试——单服务器组也获一次机会）
+        let peer_tries = m.peer_tries + usize::from(sess.reused);
+        sess.status.is_none() && !non_idem && m.attempts < peer_tries as u32
+    }
+
+    /// 执行重试（前置 proxy_can_retry 谓词）：消耗 sess（Drop 关死
+    /// fd——对照 ngx_close_connection），选下一对等（组内轮询推进 /
+    /// 字面 host 同主机新连接）重新分派。
+    fn proxy_retry_next(&mut self, conn: HttpConn, sess: Box<ProxySession>) {
+        let meta0 = sess.meta.clone();
+        let peer_tries = meta0.peer_tries + usize::from(sess.reused);
+        let attempts = meta0.attempts + 1;
+        // 下一对等：组内再轮询（对照 round_robin peer.get 推进）；
+        // 字面 host → 同主机重连（新连接；字面无池——pool_key 恒
+        // None）
+        let (target, pool_key) = match meta0.upstream_idx {
+            Some(idx) => {
+                let i = self.rr_pick(idx);
+                let srv = &self.config.upstreams[idx].servers[i];
+                let keepalive = self.config.upstreams[idx].keepalive;
+                let pk = if keepalive > 0 {
+                    Some((srv.host.clone(), srv.port, keepalive))
+                } else {
+                    None
+                };
+                ((srv.host.clone(), srv.port), pk)
+            }
+            None => (meta0.target.clone(), None),
+        };
+        let req_buf = sess.req_buf.clone(); // 请求复用（Host = 组名/字面不变）
+        let timeouts = sess.timeouts;
+        let meta = PeerMeta {
+            upstream_idx: meta0.upstream_idx,
+            peer_tries,
+            attempts,
+            target,
+        };
+        drop(sess); // 关死 fd（对照 ngx_close_connection）
+        ngx_core::ngx_warn!("upstream retry: attempt {}", attempts);
+        self.proxy_begin(conn, req_buf, pool_key, timeouts, meta);
     }
 
     /// Connect CQE（对照 ngx_event_connect_peer 回调）。
@@ -3738,12 +3869,22 @@ impl HttpServer {
             let nc = self.slab.insert(Task::Conn(conn));
             self.register_proxy_write(nc);
         } else if res == -libc::ETIME {
-            // 连接超时（对照 proxy_connect_timeout → 504）
+            // 连接超时（对照 proxy_connect_timeout → FT_TIMEOUT
+            // 可重试；预算耗尽 → 504）
             ngx_core::ngx_warn!("proxy connect timeout");
+            if Self::proxy_can_retry(&sess) {
+                self.proxy_retry_next(conn, sess);
+                return;
+            }
             drop(sess);
             self.proxy_upstream_failed(conn, 504);
         } else {
+            // 连接失败（对照 FT_ERROR 可重试；预算耗尽 → 502）
             ngx_core::ngx_warn!("proxy connect failed: {}", res);
+            if Self::proxy_can_retry(&sess) {
+                self.proxy_retry_next(conn, sess);
+                return;
+            }
             drop(sess); // 关上游 fd（对照 ngx_close_connection）
             self.proxy_upstream_failed(conn, 502);
         }
@@ -3781,12 +3922,23 @@ impl HttpServer {
                 self.register_proxy_write(nc);
             }
         } else if res == -libc::ETIME {
-            // 写超时（对照 proxy_send_timeout → 504）
+            // 写超时（对照 proxy_send_timeout → FT_TIMEOUT 可重试；
+            // 预算耗尽 → 504）
             ngx_core::ngx_warn!("proxy send timeout");
+            if Self::proxy_can_retry(&sess) {
+                self.proxy_retry_next(conn, sess);
+                return;
+            }
             drop(sess);
             self.proxy_upstream_failed(conn, 504);
         } else {
+            // 写错误（对照 FT_ERROR——含复用死连接的 RST/EPIPE；
+            // 预算耗尽 → 502）
             ngx_core::ngx_warn!("proxy write error: {}", res);
+            if Self::proxy_can_retry(&sess) {
+                self.proxy_retry_next(conn, sess);
+                return;
+            }
             drop(sess);
             self.proxy_upstream_failed(conn, 502);
         }
@@ -3923,15 +4075,27 @@ impl HttpServer {
                 unsafe { std::slice::from_raw_parts(conn.read_buf.get() as *const u8, n) };
             sess.resp_buf.extend_from_slice(data);
         } else if res < 0 {
-            // 读超时 → 504（对照 proxy_read_timeout）；其余 IO 错误 → 502
+            // 读超时 → FT_TIMEOUT（对照 proxy_read_timeout）；其余 IO
+            // 错误 → FT_ERROR——均可重试（预算耗尽 → 504/502）
             let timeout = res == -libc::ETIME;
             if timeout {
                 ngx_core::ngx_warn!("proxy read timeout");
             } else {
                 ngx_core::ngx_warn!("proxy read error: {}", res);
             }
+            if Self::proxy_can_retry(&sess) {
+                self.proxy_retry_next(conn, sess);
+                return;
+            }
             drop(sess);
             self.proxy_upstream_failed(conn, if timeout { 504 } else { 502 });
+            return;
+        }
+        // eof（res==0）且响应头未达 → 上游提前关闭（对照
+        // process_header "upstream prematurely closed connection" →
+        // FT_ERROR；复用死连接的典型陈旧竞态——可重试则静默重连）
+        if res == 0 && sess.status.is_none() && Self::proxy_can_retry(&sess) {
+            self.proxy_retry_next(conn, sess);
             return;
         }
         // eof（res==0）或新数据 → 推进解析
@@ -7929,6 +8093,122 @@ mod tests {
         // Host = 组名
         assert!(m1.contains("Host: ka\r\n"), "{}", m1);
 
+        handle.stop();
+        jh.join().unwrap();
+    }
+
+    /// 上游陈旧死连接重试（对照 ngx_http_upstream_test_next 2596 行
+    /// 与 ngx_http_upstream_next 4413 行的 cached → tries 递增）：
+    /// 池中空闲连接被后端关闭后复用失败，静默重连新连接
+    /// （预算 = 组服务器数 + cached 递增），客户端不感知 502。
+    #[test]
+    fn proxy_stale_keepalive_conn_retried() {
+        let (listener, _tx, _rx) = bind_backend();
+        let addr = listener.local_addr().unwrap();
+        let resp = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec();
+        let (closed_tx, closed_rx) = std::sync::mpsc::channel::<Option<usize>>();
+        std::thread::spawn(move || {
+            // 连接 1：应答 → 立即关闭（后端侧 FIN——池中连接变陈旧）
+            let (mut s, _) = listener.accept().unwrap();
+            let _ = read_upstream_request_opt(&mut s);
+            let _ = s.write_all(&resp);
+            let _ = s.flush();
+            drop(s);
+            let _ = closed_tx.send(None);
+            // 连接 2（重试新连接）：正常应答
+            let (mut s2, _) = listener.accept().unwrap();
+            let m2 = read_upstream_request_opt(&mut s2);
+            let _ = closed_tx.send(m2.map(|m| m.len()));
+            let _ = s2.write_all(&resp);
+            let _ = s2.flush();
+        });
+        let cfg = proxy_config_up(
+            vec![crate::config::UpstreamConfig {
+                name: "stale".into(),
+                servers: vec![crate::config::UpstreamServer {
+                    host: "127.0.0.1".into(),
+                    port: addr.port(),
+                    weight: 1,
+                }],
+                keepalive: 4,
+            }],
+            Some(pp("stale", 80, None)),
+            vec![],
+        );
+        let (jh, handle, addr) = spawn_config(cfg);
+        let mut s = connect(addr);
+        let mut r = BufReader::new(s.try_clone().unwrap());
+
+        // 请求 1（新上游连接）→ 正常
+        s.write_all(b"GET /a HTTP/1.1\r\nHost: t\r\n\r\n").unwrap();
+        let resp1 = read_message(&mut r);
+        assert_eq!(resp1.status, 200);
+        assert_eq!(resp1.body, b"ok");
+        // 等后端关闭连接 1（池中 fd 已成陈旧死连接）
+        closed_rx.recv().unwrap();
+        // 请求 2：复用死连接失败 → 重试新连接（对照 stale 竞态）
+        s.write_all(b"GET /b HTTP/1.1\r\nHost: t\r\n\r\n").unwrap();
+        let resp2 = read_message(&mut r);
+        assert_eq!(resp2.status, 200, "死连接应静默重试而非 502");
+        assert_eq!(resp2.body, b"ok");
+        // 重试连接收到重放的请求
+        assert!(closed_rx.recv().unwrap().unwrap() > 0);
+
+        handle.stop();
+        jh.join().unwrap();
+    }
+
+    /// 组内失败对等切换（对照 ngx_http_upstream_next →
+    /// round_robin 下一 peer）：第一台应答前关闭连接（EOF 头未达
+    /// → FT_ERROR）→ 轮询切到第二台 → 200。
+    #[test]
+    fn proxy_peer_failover_round_robin() {
+        let (dead_l, _tx1, _rx1) = bind_backend();
+        let dead_port = dead_l.local_addr().unwrap().port();
+        let (ok_l, ok_tx, ok_rx) = bind_backend();
+        let ok_port = ok_l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            // 第一台：接受即关闭（请求头未达 EOF）
+            let (s, _) = dead_l.accept().unwrap();
+            drop(s);
+        });
+        std::thread::spawn(move || {
+            // 第二台：正常应答 + 收到请求的信号
+            let (mut s, _) = ok_l.accept().unwrap();
+            let m = read_upstream_request_opt(&mut s);
+            let _ = ok_tx.send(m.unwrap_or_default());
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+            let _ = s.flush();
+        });
+        let cfg = proxy_config_up(
+            vec![crate::config::UpstreamConfig {
+                name: "grp".into(),
+                servers: vec![
+                    crate::config::UpstreamServer {
+                        host: "127.0.0.1".into(),
+                        port: dead_port,
+                        weight: 1,
+                    },
+                    crate::config::UpstreamServer {
+                        host: "127.0.0.1".into(),
+                        port: ok_port,
+                        weight: 1,
+                    },
+                ],
+                keepalive: 0,
+            }],
+            Some(pp("grp", 80, None)),
+            vec![],
+        );
+        let (jh, handle, addr) = spawn_config(cfg);
+        let mut s = connect(addr);
+        let mut r = BufReader::new(s.try_clone().unwrap());
+        s.write_all(b"GET /a HTTP/1.1\r\nHost: t\r\n\r\n").unwrap();
+        let resp = read_message(&mut r);
+        assert_eq!(resp.status, 200, "失败对等应切换到下一台");
+        assert_eq!(resp.body, b"ok");
+        // The second server received the replayed request
+        assert!(!ok_rx.recv().unwrap().is_empty());
         handle.stop();
         jh.join().unwrap();
     }
