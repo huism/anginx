@@ -86,12 +86,9 @@ pub enum FrameError {
     UnknownType,
     /// length 超上限（对照 max_frame_size 65535 缺省）
     TooLarge,
-    /// stream 0 之外的保留位非零（RFC 7540 §4.1 R bit）
-    ReservedBit,
 }
 
-/// 从缓冲解析一帧。返回 (frame, 消费字节数)；缓冲不足一帧 → None
-/// （调用方等待更多数据）。
+/// 从缓冲解析一帧。缓冲不足一帧 → Ok(None)（调用方等待更多数据）。
 pub fn parse_frame(buf: &[u8]) -> Result<Option<Frame>, FrameError> {
     if buf.len() < FRAME_HEADER_LEN {
         return Ok(None);
@@ -99,10 +96,12 @@ pub fn parse_frame(buf: &[u8]) -> Result<Option<Frame>, FrameError> {
     let length = ((buf[0] as usize) << 16) | ((buf[1] as usize) << 8) | buf[2] as usize;
     let kind = FrameType::from_u8(buf[3]).ok_or(FrameError::UnknownType)?;
     let fl = buf[4];
-    let stream_id = u32::from_be_bytes([buf[5], buf[6], buf[7], buf[8] & 0x7f]);
-    if buf[8] & 0x80 != 0 {
-        return Err(FrameError::ReservedBit);
-    }
+    // Stream Identifier：32 位大端，最高位 R 为保留位。
+    // 对照 vendor ngx_http_v2.h:333 `parse_sid(p) = parse_uint32(p) & 0x7fffffff`
+    // ——nginx（与 RFC 7540 §4.1"接收方忽略保留位"一致）屏蔽 R 位而非报错。
+    // （fuzz 发现的实现 bug：曾误检 buf[8]（末字节）顶位——导致
+    // stream_id ≥ 0x80 的合法帧被误拒、≥ 2^31 的 R 位置位帧漏检。）
+    let stream_id = u32::from_be_bytes([buf[5], buf[6], buf[7], buf[8]]) & 0x7f_ff_ff_ff;
     if length > 0xffff {
         // u24 上限内；对照 max_frame_size 校验留 h2 层（INITIAL 缺省）
         return Err(FrameError::TooLarge);
@@ -223,9 +222,21 @@ mod tests {
     }
 
     #[test]
-    fn reserved_bit_error() {
-        let buf = vec![0, 0, 0, 0, 0, 0, 0, 0, 0x81]; // R bit 置位
-        assert_eq!(parse_frame(&buf), Err(FrameError::ReservedBit));
+    fn reserved_bit_masked_not_error() {
+        // R 位（Stream Identifier 最高位，即 buf[5] 的 MSB）置位：
+        // 对照 nginx parse_sid 屏蔽而非报错（RFC 7540 §4.1 接收方忽略）。
+        // 0x81000080 & 0x7fffffff = 0x01000080
+        let mut buf = vec![0, 0, 0, 0, 0];
+        buf.extend_from_slice(&[0x81, 0x00, 0x00, 0x80]);
+        let f = parse_frame(&buf).unwrap().unwrap();
+        assert_eq!(f.stream_id, 0x0100_0080);
+
+        // 末字节顶位置位不再是错误源（旧实现的误拒路径回归防护）：
+        // stream_id = 0x81 → 正常解析
+        let mut buf2 = vec![0, 0, 0, 0, 0];
+        buf2.extend_from_slice(&[0x00, 0x00, 0x00, 0x81]);
+        let f2 = parse_frame(&buf2).unwrap().unwrap();
+        assert_eq!(f2.stream_id, 0x81);
     }
 
     #[test]
