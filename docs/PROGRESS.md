@@ -259,6 +259,26 @@ Below are historical "next steps" records (all completed/closed):
 - Test growth: Linux 326 → 336 (http 230 → 240); host-side pure
   logic 179
 
+## Session 13 record (2026-12-28: bilingual documentation, English default)
+
+- **Task** (user request): every document gets an English and a
+  Chinese version, links must be correct, **English is the default**;
+  executed without multi-agent orchestration
+- **Structure**: English at the canonical path (README.md,
+  docs/*.md, docs/benchmarks/m9-report.md,
+  docs/research/nginx-http-parsing.md, example/README.md); Chinese
+  renamed to `<name>.zh.md` siblings (git mv, history preserved)
+- **Link discipline**: top-of-file language banners cross-link both
+  versions; English docs link only to English siblings; Chinese docs'
+  internal links rewritten to `.zh.md` targets; a script check
+  verified **67 markdown links all resolve**
+- **Coverage**: README / CLAUDE / ROADMAP / PROGRESS (full 750-line
+  session-log translation) / architecture / development / examples /
+  modules / user-guide / m9-report / nginx-http-parsing / example
+  README — all bilingual
+- CLAUDE.local.md and docs/development-local.md remain
+  local-only/untracked (no bilingual counterpart by design)
+
 ## Session 12 record (2026-12-28, `docs` branch: program unified as anginx)
 
 - **Rename** (user request): cargo build artifacts unified under the

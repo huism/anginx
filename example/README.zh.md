@@ -1,5 +1,7 @@
 # anginx 演示站（example）
 
+> 🌐 **English** (default): [README](README.md) | 中文
+
 一个覆盖 anginx 现有功能特性的示例网站 + API 服务，附一键部署、
 功能测试与停止脚本。适合新手快速感知特性，也回归验证端到端行为。
 

@@ -1,5 +1,7 @@
 # 开发进度日志
 
+> 🌐 **English** (default): [PROGRESS](PROGRESS.md) | 中文
+
 > **每次开发会话结束必须更新本文件。** 续作时先读本文件的"当前状态"和"下一步"。
 
 ## 当前状态
@@ -197,6 +199,24 @@
     ngx_http_keepalive_handler）；e2e x2（同段双 GET、POST(CL)+GET
     上游 body 纯净断言）；偏差：chunked 终止块后超出字节仍丢弃
 - 测试增长：Linux 326 → 336（http 230 → 240）；宿主机纯逻辑 179
+
+## 会话 13 记录（2026-12-28：文档中英双版，英文默认）
+
+- **任务**（用户要求）：所有文档准备中英文两版，对应链接正确，
+  **默认使用英文文档**；以非多 agent 方式执行
+- **结构**：英文占规范路径（README.md、docs/*.md、
+  docs/benchmarks/m9-report.md、docs/research/nginx-http-parsing.md、
+  example/README.md）；中文更名 `<name>.zh.md` 同级并存（git mv
+  保留历史）
+- **链接纪律**：文首语言横幅双向互链；英文文档只链英文同级；中文
+  文档内部链接改写为 `.zh.md` 目标；脚本核验 **67 条 markdown
+  链接全部可解析**
+- **覆盖**：README / CLAUDE / ROADMAP / PROGRESS（750 行会话日志
+  全量翻译）/ architecture / development / examples / modules /
+  user-guide / m9-report / nginx-http-parsing / example README 全部
+  双语化
+- CLAUDE.local.md 与 docs/development-local.md 维持本地不入库
+  （按设计不设双语版）
 
 ## 会话 12 记录（2026-12-28，`docs` 分支：程序统一命名 anginx）
 

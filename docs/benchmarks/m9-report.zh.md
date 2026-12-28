@@ -1,5 +1,7 @@
 # M9 基准测试报告：anginx vs nginx 1.27.4
 
+> 🌐 **English** (default): [m9-report](m9-report.md) | 中文
+
 > 日期：2026-12-27（会话 4 续）
 > 脚本：`scripts/bench-m9.sh`（Linux 运行，可复现）
 > 工具：ab 2.3（apache2-utils）——wrk/wrk2 路线因"构建外部克隆仓库"
