@@ -53,7 +53,7 @@ struct Stream {
 }
 
 /// feed 产出的事件。
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub enum H2Event {
     /// 完整请求（头 + body 齐；伪头分解后要素）
     RequestComplete {
@@ -69,6 +69,8 @@ pub enum H2Event {
     },
     /// 协议错误（调用方 → GOAWAY 已入 out + 关连接）
     ProtocolError(&'static str),
+    /// RST_STREAM（调用方中止对应流的任务——对照 h2 proxy 流中止）
+    StreamReset(u32),
 }
 
 /// preface 不匹配错误（对照 ngx_http_v2_state_preface：连接级错误）。
@@ -120,6 +122,12 @@ impl H2Conn {
 
     pub fn preface_seen(&self) -> bool {
         self.preface_seen
+    }
+
+    /// 本端 SETTINGS 是否已产出（feed_h2 首 feed 判定——SETTINGS
+    /// 先行通道判据）。
+    pub fn settings_sent(&self) -> bool {
+        self.settings_sent
     }
 
     pub fn is_closed(&self) -> bool {
@@ -208,6 +216,7 @@ impl H2Conn {
                     self.streams.remove(&frame.stream_id);
                     // 挂起 DATA 随流重置丢弃
                     self.pending_data.retain(|(sid, _)| *sid != frame.stream_id);
+                    events.push(H2Event::StreamReset(frame.stream_id));
                 }
                 FrameType::GoAway => {
                     self.closed = true;
@@ -872,7 +881,8 @@ mod tests {
         write_frame(FrameType::Headers, flags::END_HEADERS, 9, &block, &mut data);
         write_frame(FrameType::RstStream, 0, 9, &0u32.to_be_bytes(), &mut data);
         let events = c.feed(&data, &mut out);
-        assert!(events.is_empty());
+        // RST → StreamReset 事件（h2 proxy 流中止信号源）
+        assert_eq!(events, vec![H2Event::StreamReset(9)]);
         // RST 后 DATA 忽略（不再产出事件）
         let mut data2 = Vec::new();
         write_frame(FrameType::Data, flags::END_STREAM, 9, b"x", &mut data2);

@@ -325,8 +325,9 @@ pub trait HttpModule: Send + Sync {
 // ---------------------------------------------------------------------------
 
 /// 模块注册表：组装顺序即同阶段处理器执行顺序（对照 ngx_modules[]
-/// 由 auto/modules 生成顺序决定阶段 handler 次序）。
-#[derive(Default)]
+/// 由 auto/modules 生成顺序决定阶段 handler 次序）。Clone：h2
+/// proxy 流任务的 LOG 阶段依赖（模块 Arc 共享）。
+#[derive(Default, Clone)]
 pub struct ModuleRegistry {
     modules: Vec<Arc<dyn HttpModule>>,
 }

@@ -20,7 +20,7 @@
 //!   ngx_signal_process 语义）；master/worker 进程模型留 M8
 
 use std::cell::UnsafeCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::mem;
 use std::net::{SocketAddr, ToSocketAddrs};
@@ -29,6 +29,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use io_uring::opcode;
@@ -95,6 +96,117 @@ enum Task {
     Heartbeat,
     Signal(SignalTask),
     Conn(HttpConn),
+    /// h2 proxy 流任务（对照 ngx_http_v2 的 stream → upstream 绑定；
+    /// M7 501 偏差修复——独立 slab 任务承载按连接组织的上游状态机，
+    /// client fd 借用写入）
+    H2Stream(Box<H2ProxyStream>),
+}
+
+/// h2 连接级 proxy 共享状态（conn 任务与流任务协同：单活跃流 +
+/// 队列 + 单写者纪律的延迟帧缓冲）。
+struct H2Shared {
+    /// 活跃流占用（true = 流任务持有 client fd 写权）
+    busy: bool,
+    /// 活跃流 id（RST_STREAM 中止判据）
+    active: u32,
+    /// client fd（后续排队流任务复用；conn 存活期有效）
+    client_fd: RawFd,
+    /// 客户端地址（LOG 阶段 remote_addr——流任务无 conn 访问）
+    remote_addr: String,
+    /// 中止信号（RST_STREAM / 连接关闭——流任务各操作入口检查）
+    abort: Arc<AtomicBool>,
+    /// 排队的 proxy 请求（完整决议要素——下一流任务直接续接）
+    queue: VecDeque<H2Queued>,
+    /// busy 期 conn 任务延迟的输出帧（流任务代为刷出——单写者）
+    pending_frames: Vec<u8>,
+    /// 首 feed 帧（SETTINGS——RFC 7540 §6.5 要求先于流帧上线；
+    /// 流任务首写前代刷——对照 ngx_http_v2 初始化序）
+    lead_frames: Vec<u8>,
+}
+
+impl H2Shared {
+    fn new() -> Self {
+        H2Shared {
+            busy: false,
+            active: 0,
+            client_fd: -1,
+            remote_addr: String::new(),
+            abort: Arc::new(AtomicBool::new(false)),
+            queue: VecDeque::new(),
+            pending_frames: Vec::new(),
+            lead_frames: Vec::new(),
+        }
+    }
+}
+
+/// h2 请求服务产物。
+enum H2ReqOutcome {
+    /// 完整响应（conn 任务写帧）
+    Response(HttpResponse, ParsedRequest),
+    /// proxy 计划（流任务接管；body 为 h2 已缓冲请求体）
+    Proxy {
+        pass: ProxyPassConfig,
+        upstream_uri: Vec<u8>,
+        timeouts: ProxyTimeouts,
+        req: ParsedRequest,
+        body: Vec<u8>,
+    },
+}
+
+/// 排队的 h2 proxy 请求要素。
+struct H2Queued {
+    stream_id: u32,
+    req: ParsedRequest,
+    pass: ProxyPassConfig,
+    upstream_uri: Vec<u8>,
+    timeouts: ProxyTimeouts,
+    body: Vec<u8>,
+}
+
+/// h2 流任务的上游操作相位。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum H2Op {
+    Connect,
+    UpstreamWrite,
+    UpstreamRead,
+    ClientWrite,
+}
+
+/// h2 proxy 流任务（对照 ngx_http_v2 stream → ngx_http_upstream 绑定；
+/// M7 偏差修复的 scoped 实现）。
+///
+/// 偏差记录（docs/user-guide.md §8）：
+/// - 仅 h2c（明文）——TLS-h2 的 rustls writer 属 conn 任务，留后续
+/// - 单活跃流 + 队列（nginx 多流并发上游）
+/// - DATA 不遵守发送窗口（16384 帧切块恒合法；超窗风险留后续）
+/// - 上游 fd 用毕即关（无 keepalive 池复用）
+/// - 主机名同步解析（异步线程池留后续）
+struct H2ProxyStream {
+    shared: Arc<Mutex<H2Shared>>,
+    stream_id: u32,
+    req: ParsedRequest,
+    /// 上游状态机（**Box**：timeout_ts 地址稳定——SQE 引用纪律）
+    upstream: Box<ProxySession>,
+    op: H2Op,
+    /// HEADERS 帧已发（错误路径判据：未发 → 502 帧；已发 → RST）
+    hdr_sent: bool,
+    /// 预置失败（resolve/socket 失败 → 直接写错误帧后定稿）
+    dead: bool,
+    /// 定稿状态（错误路径置位）
+    dead_status: u16,
+    /// 定稿响应要素（LOG 阶段用）
+    final_status: u16,
+    final_headers: Vec<(String, String)>,
+    /// END_STREAM 已随 DATA 发出（尾块判据）
+    end_stream_sent: bool,
+    /// 待写 client fd 的帧字节（HEADERS/DATA/RST）
+    out_pending: Vec<u8>,
+    write_off: usize,
+    /// 上游读缓冲（Box 地址稳定）
+    read_buf: Box<UnsafeCell<[u8; READ_BUF_CAP]>>,
+    /// LOG 阶段依赖（注册表克隆 + 配置）
+    registry: ModuleRegistry,
+    config: Arc<HttpConfig>,
 }
 
 /// accept SQE 引用的地址缓冲（Box 堆地址稳定，存活至 server drop）。
@@ -115,6 +227,10 @@ struct SignalTask {
 // 循环线程后不再跨线程共享；UnsafeCell 字段仅在事件循环线程访问。
 unsafe impl Send for HttpConn {}
 unsafe impl Sync for HttpConn {}
+// h2 流任务：单线程事件循环模型（UnsafeCell 经 slab cookie 世代
+// 纪律约束——对照 HttpConn 同型声明）
+unsafe impl Send for H2ProxyStream {}
+unsafe impl Sync for H2ProxyStream {}
 unsafe impl Send for SignalTask {}
 unsafe impl Sync for SignalTask {}
 
@@ -434,6 +550,8 @@ struct HttpConn {
     h2_pre: Vec<u8>,
     /// 流式文件会话（Some = body 经 io_uring 异步读分块发送）
     file_sess: Option<FileSess>,
+    /// h2 proxy 共享状态（首个 proxy 请求时创建——conn/流任务协同）
+    h2_shared: Option<Arc<Mutex<H2Shared>>>,
 }
 
 impl HttpConn {
@@ -463,6 +581,7 @@ impl HttpConn {
             h2_checked: false,
             h2_pre: Vec::new(),
             file_sess: None,
+            h2_shared: None,
         }
     }
 
@@ -474,6 +593,13 @@ impl HttpConn {
 
 impl Drop for HttpConn {
     fn drop(&mut self) {
+        // h2 流任务中止（连接关闭 → 在途 proxy 流不再写 client fd）
+        if let Some(sh) = &self.h2_shared {
+            sh.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .abort
+                .store(true, Ordering::Relaxed);
+        }
         // 流式文件 fd 关闭（对照 ngx_http finalize 的资源清理）
         if let Some(f) = self.file_sess.take() {
             unsafe {
@@ -536,6 +662,45 @@ struct DnsWait {
     req_buf: Vec<u8>,
     pool_key: Option<(String, u16, usize)>,
     timeouts: ProxyTimeouts,
+}
+
+/// h2 流任务目标解析（IP 字面量直连；主机名阻塞 resolve——偏差
+/// 记录：流任务无异步 DNS 通道，线程池留后续）。
+fn resolve_socket_target(host: &str, port: u16) -> io::Result<SocketAddr> {
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return Ok(SocketAddr::new(ip, port));
+    }
+    (host, port)
+        .to_socket_addrs()?
+        .next()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no address"))
+}
+
+/// ProxySession 哑元（预置失败任务占位；fd = -1 → Drop 不关）。
+impl ProxySession {
+    fn dummy() -> Box<ProxySession> {
+        Box::new(ProxySession {
+            sockaddr: unsafe { mem::zeroed() },
+            sa_len: 0,
+            fd: -1,
+            phase: ProxyPhase::Sending,
+            req_buf: Vec::new(),
+            req_off: 0,
+            resp_buf: Vec::new(),
+            hdr_parser: HeadersParser::default(),
+            status: None,
+            status_consumed: 0,
+            headers: Vec::new(),
+            hdr_done: false,
+            hdr_end: 0,
+            body_expect: None,
+            method: Method::Get,
+            pool_key: None,
+            timeouts: ProxyTimeouts::default(),
+            timeout_ts: UnsafeCell::new(unsafe { mem::zeroed() }),
+            stream: None,
+        })
+    }
 }
 
 /// 流式转发的客户端写缓冲构造（对照 ngx_http_chunked_filter：
@@ -1172,10 +1337,12 @@ impl HttpServer {
             ProxyRead,
             FileRead,
             ProxyStreamWrite,
+            H2Stream,
         }
         let action = match self.slab.get(ud) {
             Some(t) => match &*t {
                 Task::Accept => Action::Accept,
+                Task::H2Stream(_) => Action::H2Stream,
                 Task::Heartbeat => Action::Heartbeat,
                 Task::Signal(_) => Action::Signal,
                 Task::Conn(c) => match c.state {
@@ -1204,6 +1371,7 @@ impl HttpServer {
             Action::ProxyRead => self.on_proxy_read(res, ud),
             Action::FileRead => self.on_file_read(res, ud),
             Action::ProxyStreamWrite => self.on_proxy_stream_write(res, ud),
+            Action::H2Stream => self.on_h2_stream(res, ud),
         }
     }
 
@@ -1795,15 +1963,25 @@ impl HttpServer {
         }
     }
 
+    /// h2 请求服务产物：完整响应（conn 任务写帧）或 proxy 计划
+    /// （流任务接管——M7 501 偏差修复）。
     /// M7 语义：单连接多流串行处理（feed 批次内顺序完成）；GOAWAY/
     /// 协议错误 → 帧刷出后关连接。
     fn feed_h2(&mut self, mut conn: HttpConn, data: &[u8]) {
+        // 首 feed（SETTINGS 产出次）：流任务接管时 SETTINGS 必须
+        // 先于流帧上线（RFC 7540 §6.5）→ lead_frames 通道
+        let first_feed = {
+            let h2 = conn.h2.as_ref().expect("h2 状态机");
+            !h2.settings_sent()
+        };
         let (events, mut frames) = {
             let h2 = conn.h2.as_mut().expect("h2 状态机");
             let mut out = Vec::new();
             let evs = h2.feed(data, &mut out);
             (evs, out)
         };
+        // 延迟 spawn（SETTINGS 先行——lead_frames 填充后再建流任务）
+        let mut deferred: Vec<(Arc<Mutex<H2Shared>>, H2Queued)> = Vec::new();
         for ev in events {
             match ev {
                 H2Event::RequestComplete {
@@ -1814,25 +1992,87 @@ impl HttpServer {
                     headers,
                     body,
                 } => {
-                    let (resp, req) = self.serve_h2_request(
+                    match self.serve_h2_request(
                         &conn,
                         method,
                         &path,
                         authority.as_deref(),
                         headers,
                         &body,
-                    );
-                    // LOG 阶段（对照 NGX_HTTP_LOG_PHASE；M7 偏差：响应
-                    // 构造即记录——对照 HTTP/1 路径写完成后记录）
-                    let log_line = self.run_log_phase(&conn, &req, &resp);
-                    if let Some(line) = log_line {
-                        self.log_line_to_buf(&line);
+                    ) {
+                        H2ReqOutcome::Response(resp, req) => {
+                            // LOG 阶段（对照 NGX_HTTP_LOG_PHASE；M7 偏差：
+                            // 响应构造即记录——对照 HTTP/1 路径写完成后记录）
+                            let log_line = self.run_log_phase(&conn, &req, &resp);
+                            if let Some(line) = log_line {
+                                self.log_line_to_buf(&line);
+                            }
+                            let f = {
+                                let h2 = conn.h2.as_mut().expect("h2 状态机");
+                                h2.response_frames(
+                                    stream_id,
+                                    resp.status,
+                                    &resp.headers,
+                                    &resp.body,
+                                )
+                            };
+                            frames.extend_from_slice(&f);
+                        }
+                        H2ReqOutcome::Proxy {
+                            pass,
+                            upstream_uri,
+                            timeouts,
+                            req,
+                            body,
+                        } => {
+                            if conn.tls.is_some() {
+                                // 偏差：TLS-h2 proxy 不支持（rustls writer
+                                // 属 conn 任务）→ 501
+                                let resp =
+                                    error_page(HttpVersion { major: 2, minor: 0 }, 501, false);
+                                let log_line = self.run_log_phase(&conn, &req, &resp);
+                                if let Some(line) = log_line {
+                                    self.log_line_to_buf(&line);
+                                }
+                                let f = {
+                                    let h2 = conn.h2.as_mut().expect("h2 状态机");
+                                    h2.response_frames(
+                                        stream_id,
+                                        resp.status,
+                                        &resp.headers,
+                                        &resp.body,
+                                    )
+                                };
+                                frames.extend_from_slice(&f);
+                            } else {
+                                // 流任务接管（M7 501 偏差修复）——
+                                // spawn 延迟至帧处置后
+                                if let Some(d) = self.dispatch_h2_proxy(
+                                    &mut conn,
+                                    H2Queued {
+                                        stream_id,
+                                        req,
+                                        pass,
+                                        upstream_uri,
+                                        timeouts,
+                                        body,
+                                    },
+                                ) {
+                                    deferred.push(d);
+                                }
+                            }
+                        }
                     }
-                    let f = {
-                        let h2 = conn.h2.as_mut().expect("h2 状态机");
-                        h2.response_frames(stream_id, resp.status, &resp.headers, &resp.body)
-                    };
-                    frames.extend_from_slice(&f);
+                }
+                H2Event::StreamReset(id) => {
+                    // 中止对应流（活跃 → abort 信号；排队 → 移除）
+                    if let Some(sh) = &conn.h2_shared {
+                        let mut sh = sh.lock().unwrap_or_else(|e| e.into_inner());
+                        sh.queue.retain(|q| q.stream_id != id);
+                        if sh.busy && sh.active == id {
+                            sh.abort.store(true, Ordering::Relaxed);
+                        }
+                    }
                 }
                 H2Event::ProtocolError(e) => {
                     ngx_core::ngx_warn!("h2 protocol error: {}", e);
@@ -1845,9 +2085,36 @@ impl HttpServer {
             if closed {
                 return; // 关连接（drop）
             }
+            for (shared, q) in deferred {
+                self.spawn_h2_stream(shared, q);
+            }
             let nc = self.slab.insert(Task::Conn(conn));
             self.register_read(nc);
             return;
+        }
+        // 单写者纪律：proxy 流任务活跃期帧延迟（流任务代刷——
+        // h2 帧可交错，字节级单写者保证帧完整性）
+        if let Some(sh) = &conn.h2_shared {
+            let busy = sh.lock().unwrap_or_else(|e| e.into_inner()).busy;
+            if busy {
+                let mut sh = sh.lock().unwrap_or_else(|e| e.into_inner());
+                if first_feed {
+                    // SETTINGS 先行通道（流任务首写前代刷）
+                    sh.lead_frames.extend_from_slice(&frames);
+                } else {
+                    sh.pending_frames.extend_from_slice(&frames);
+                }
+                drop(sh);
+                for (shared, q) in deferred {
+                    self.spawn_h2_stream(shared, q);
+                }
+                let nc = self.slab.insert(Task::Conn(conn));
+                self.register_read(nc);
+                return;
+            }
+        }
+        for (shared, q) in deferred {
+            self.spawn_h2_stream(shared, q);
         }
         self.write_h2_frames(conn, frames, !closed);
     }
@@ -1864,8 +2131,8 @@ impl HttpServer {
         path: &[u8],
         authority: Option<&[u8]>,
         headers: Vec<ParsedHeader>,
-        _body: &[u8],
-    ) -> (HttpResponse, ParsedRequest) {
+        body: &[u8],
+    ) -> H2ReqOutcome {
         let version = HttpVersion { major: 2, minor: 0 };
         // ?args 切分（对照请求行 args 语义）
         let (uri_part, args) = match path.iter().position(|&b| b == b'?') {
@@ -1908,7 +2175,7 @@ impl HttpServer {
         // URI 归一化（对照 process_request_uri）
         let normalized = match normalize(uri_part, flags) {
             Ok(n) => n,
-            Err(_) => return (err_resp(400), req),
+            Err(_) => return H2ReqOutcome::Response(err_resp(400), req),
         };
         let path_str = String::from_utf8_lossy(&normalized).into_owned();
         let host = req
@@ -1919,10 +2186,10 @@ impl HttpServer {
 
         // 语义校验（对照 HTTP/1 路径时序）
         if let Err(resp) = self.validate_request(&req, server, loc) {
-            return (err_resp(resp.status), req);
+            return H2ReqOutcome::Response(err_resp(resp.status), req);
         }
-        // 阶段引擎（对照 HTTP/1 时序；M7 偏差：proxy → 501——上游
-        // 状态机按连接组织，与 h2 多路复用冲突，留后续）
+        // 阶段引擎（对照 HTTP/1 时序；proxy 计划 → 流任务接管
+        // ——M7 501 偏差修复）
         let keep_alive = decide_keep_alive(&req);
         let phase_ctx = PhaseCtx {
             req: &req,
@@ -1937,19 +2204,29 @@ impl HttpServer {
             autoindex: server.effective_autoindex(loc),
         };
         let outcome = self.run_phases(&phase_ctx);
-        let resp = match outcome {
-            PhaseOutcome::Proxy(_) => return (err_resp(501), req),
+        let plan = match outcome {
+            PhaseOutcome::Proxy(plan) => {
+                // body 已在事件里全量交付（h2 请求体缓冲语义）——
+                // 流任务转发源
+                return H2ReqOutcome::Proxy {
+                    pass: plan.pass,
+                    upstream_uri: plan.upstream_uri,
+                    timeouts: plan.timeouts,
+                    req,
+                    body: body.to_vec(),
+                };
+            }
             PhaseOutcome::Response(r) => r,
             // 无内容模块命中（注册表增删后果）→ 404
             PhaseOutcome::Next => error_page(version, 404, keep_alive),
         };
         // 后处理链（error_page → 过滤器 → HEAD；LOG 阶段由调用方执行
         // ——h2 响应构造即记录，M7 偏差）
-        let resp = self.postprocess_response(&req, resp);
+        let resp = self.postprocess_response(&req, plan);
         // 流式文件 → 物化为全量 body（偏差记录：h2 流式发送留后续；
         // 帧构造需全量 body）
         let resp = static_mod::materialize(resp);
-        (resp, req)
+        H2ReqOutcome::Response(resp, req)
     }
 
     /// h2 帧写出（TLS 连接经加密层；对照 ngx_http_v2 的发送路径）。
@@ -2227,7 +2504,756 @@ impl HttpServer {
         }
     }
 
-    // ---- proxy 状态机（对照 ngx_http_upstream.c 相位子集） ----
+    // ---- h2 proxy 流任务（M7 501 偏差修复；scoped 设计偏差记录见
+    // docs/user-guide.md §8） ----
+
+    /// proxy 决议分派（feed_h2 调用）：busy → 队列；否则创建流任务。
+    /// proxy 决议登记（对照 ngx_http_v2 create_stream → upstream
+    /// 绑定）：busy/active/queue 标记即刻；流任务 spawn 延迟到
+    /// feed_h2 帧处置之后——首 feed 的 SETTINGS 必须先入
+    /// lead_frames（否则流帧抢跑上线）。返回 Some 时调用方
+    /// 负责 spawn_h2_stream。
+    fn dispatch_h2_proxy(
+        &self,
+        conn: &mut HttpConn,
+        q: H2Queued,
+    ) -> Option<(Arc<Mutex<H2Shared>>, H2Queued)> {
+        let shared = conn
+            .h2_shared
+            .get_or_insert_with(|| Arc::new(Mutex::new(H2Shared::new())))
+            .clone();
+        {
+            let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
+            sh.client_fd = conn.fd;
+            sh.remote_addr = conn.peer.ip().to_string();
+            if sh.busy {
+                // 单活跃流约束（偏差记录）：排队串行
+                sh.queue.push_back(q);
+                return None;
+            }
+            sh.busy = true;
+            sh.active = q.stream_id;
+        }
+        Some((shared, q))
+    }
+
+    /// 流任务创建（对照 ngx_http_v2 create_stream → upstream init）：
+    /// resolve/socket（失败 → 预置错误帧任务）→ Connect SQE。
+    fn spawn_h2_stream(&mut self, shared: Arc<Mutex<H2Shared>>, q: H2Queued) {
+        let H2Queued {
+            stream_id,
+            req,
+            pass,
+            upstream_uri,
+            timeouts,
+            body,
+        } = q;
+        // 目标解析（对照 upstream init 的 peer 选择；偏差：同步
+        // resolve——异步线程池留后续）
+        let (target_host, target_port): (String, u16) = match self.config.find_upstream(&pass.host)
+        {
+            Some(idx) => {
+                let i = self.rr_pick(idx);
+                let srv = &self.config.upstreams[idx].servers[i];
+                (srv.host.clone(), srv.port)
+            }
+            None => (pass.host.clone(), pass.port),
+        };
+        let host_header = if self.config.find_upstream(&pass.host).is_some() {
+            pass.host.clone()
+        } else {
+            proxy::proxy_host_header(&pass.host, pass.port)
+        };
+        let req_buf = proxy::build_proxy_request(
+            req.line.method,
+            &upstream_uri,
+            req.line.args.as_deref(),
+            &req.headers,
+            &host_header,
+            &body,
+            false,
+        );
+        // resolve/socket/addr 失败 → 预置 502 帧任务
+        let (op, out_pending, upstream, dead, dead_status) =
+            match resolve_socket_target(&target_host, target_port)
+                .and_then(|t| to_sockaddr(t).map(|(d, sa, l)| (t, d, sa, l)))
+            {
+                Ok((_t, domain, sa, sa_len)) => {
+                    let fd =
+                        unsafe { libc::socket(domain, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+                    if fd < 0 {
+                        ngx_core::ngx_warn!(
+                            "h2 proxy socket failed: {}",
+                            io::Error::last_os_error()
+                        );
+                        (
+                            H2Op::ClientWrite,
+                            Self::h2_error_frames(stream_id, 502),
+                            ProxySession::dummy(),
+                            true,
+                            502u16,
+                        )
+                    } else {
+                        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL, 0) };
+                        if flags >= 0 {
+                            unsafe {
+                                libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+                            }
+                        }
+                        set_nodelay(fd);
+                        (
+                            H2Op::Connect,
+                            Vec::new(),
+                            Box::new(ProxySession {
+                                sockaddr: sa,
+                                sa_len,
+                                fd,
+                                phase: ProxyPhase::Connecting,
+                                req_buf,
+                                req_off: 0,
+                                resp_buf: Vec::new(),
+                                hdr_parser: HeadersParser::default(),
+                                status: None,
+                                status_consumed: 0,
+                                headers: Vec::new(),
+                                hdr_done: false,
+                                hdr_end: 0,
+                                body_expect: None,
+                                method: req.line.method,
+                                pool_key: None, // 偏差：h2 proxy 无上游池复用
+                                timeouts,
+                                timeout_ts: UnsafeCell::new(unsafe { mem::zeroed() }),
+                                stream: None,
+                            }),
+                            false,
+                            0,
+                        )
+                    }
+                }
+                Err(_) => (
+                    H2Op::ClientWrite,
+                    Self::h2_error_frames(stream_id, 502),
+                    ProxySession::dummy(),
+                    true,
+                    502,
+                ),
+            };
+        let task = H2ProxyStream {
+            shared,
+            stream_id,
+            req,
+            upstream,
+            op,
+            hdr_sent: false,
+            dead,
+            dead_status,
+            final_status: 0,
+            final_headers: Vec::new(),
+            end_stream_sent: false,
+            out_pending,
+            write_off: 0,
+            read_buf: Box::new(UnsafeCell::new([0u8; READ_BUF_CAP])),
+            registry: self.registry.clone(),
+            config: self.config.clone(),
+        };
+        let mut task = task;
+        // 错误预置路径：lead_frames（首 feed SETTINGS）先行——
+        // 对照 h2_begin_client_write 同型消化
+        if op != H2Op::Connect && !task.out_pending.is_empty() {
+            let mut lead = {
+                let mut sh = task.shared.lock().unwrap_or_else(|e| e.into_inner());
+                std::mem::take(&mut sh.lead_frames)
+            };
+            if !lead.is_empty() {
+                lead.append(&mut task.out_pending);
+                task.out_pending = lead;
+            }
+        }
+        let task = task;
+        let cookie = self.slab.insert(Task::H2Stream(Box::new(task)));
+        match op {
+            H2Op::Connect => self.register_h2_connect(cookie),
+            _ => self.register_h2_client_write(cookie),
+        }
+    }
+
+    /// 错误帧（HEADERS + DATA + END_STREAM——对照 special_response
+    /// 的 h2 呈现）。
+    fn h2_error_frames(stream_id: u32, status: u16) -> Vec<u8> {
+        use crate::h2::frame::{flags, write_frame, FrameType};
+        let resp = error_page(HttpVersion { major: 2, minor: 0 }, status, false);
+        let hdrs: Vec<(String, &[u8])> = resp
+            .headers
+            .iter()
+            .filter(|(n, _)| {
+                !matches!(
+                    n.to_lowercase().as_str(),
+                    "connection"
+                        | "keep-alive"
+                        | "transfer-encoding"
+                        | "upgrade"
+                        | "proxy-connection"
+                )
+            })
+            .map(|(n, v)| (n.to_lowercase(), v.as_bytes()))
+            .collect();
+        let hdr_refs: Vec<(&[u8], &[u8])> = hdrs.iter().map(|(n, v)| (n.as_bytes(), *v)).collect();
+        let block = crate::h2::hpack::encode(status, &hdr_refs);
+        let mut out = Vec::new();
+        write_frame(
+            FrameType::Headers,
+            flags::END_HEADERS,
+            stream_id,
+            &block,
+            &mut out,
+        );
+        write_frame(
+            FrameType::Data,
+            flags::END_STREAM,
+            stream_id,
+            &resp.body,
+            &mut out,
+        );
+        out
+    }
+
+    /// 流任务失败路径：未发 HEADERS → 错误帧；已发 → RST_STREAM
+    /// （对照 ngx_http_v2 的 stream 错误处理）。
+    fn h2_fail(&mut self, t: &mut H2ProxyStream, status: u16) {
+        use crate::h2::frame::{write_frame, FrameType};
+        if t.hdr_sent {
+            let mut p = Vec::with_capacity(4);
+            p.extend_from_slice(&0x2u32.to_be_bytes()); // INTERNAL_ERROR
+            write_frame(FrameType::RstStream, 0, t.stream_id, &p, &mut t.out_pending);
+            t.dead = true;
+            t.dead_status = t.final_status;
+        } else {
+            t.out_pending = Self::h2_error_frames(t.stream_id, status);
+            t.dead = true;
+            t.dead_status = status;
+        }
+        t.op = H2Op::ClientWrite;
+        t.write_off = 0;
+    }
+
+    /// HEADERS 帧构造 + 帧模式初始化（hdr_done 后一次）。
+    fn h2_init_framing(&mut self, t: &mut H2ProxyStream) {
+        use crate::h2::frame::{flags, write_frame, FrameType};
+        let sl = t.upstream.status.as_ref().expect("状态行已解析");
+        t.final_status = sl.status;
+        t.final_headers = proxy::filter_response_headers(&t.upstream.headers);
+        // h2 线路规则：连接特定头剔除（对照 response_frames 过滤）
+        let hdrs: Vec<(String, &[u8])> = t
+            .final_headers
+            .iter()
+            .filter(|(n, _)| {
+                !matches!(
+                    n.to_lowercase().as_str(),
+                    "connection"
+                        | "keep-alive"
+                        | "transfer-encoding"
+                        | "upgrade"
+                        | "proxy-connection"
+                )
+            })
+            .map(|(n, v)| (n.to_lowercase(), v.as_bytes()))
+            .collect();
+        let hdr_refs: Vec<(&[u8], &[u8])> = hdrs.iter().map(|(n, v)| (n.as_bytes(), *v)).collect();
+        let block = crate::h2::hpack::encode(sl.status, &hdr_refs);
+        let framing = match t.upstream.body_expect {
+            Some(BodyFraming::Length(n)) if n > 0 => Some(StreamFraming::Length { total: n }),
+            Some(BodyFraming::Chunked) => Some(StreamFraming::Chunked(ChunkDecoder::new())),
+            Some(BodyFraming::UntilClose) => Some(StreamFraming::UntilClose),
+            _ => None, // None / Length(0)：无 body
+        };
+        let end_stream = framing.is_none();
+        write_frame(
+            FrameType::Headers,
+            if end_stream {
+                flags::END_HEADERS | flags::END_STREAM
+            } else {
+                flags::END_HEADERS
+            },
+            t.stream_id,
+            &block,
+            &mut t.out_pending,
+        );
+        t.hdr_sent = true;
+        if let Some(f) = framing {
+            t.upstream.stream = Some(ProxyStreamState {
+                framing: f,
+                sent: 0,
+                finishing: false,
+                version: sl.version,
+                status: sl.status,
+                headers: t.final_headers.clone(),
+                keep_alive: false,
+            });
+        }
+    }
+
+    /// DATA 帧追加（≤16384 切块——偏差记录：不遵守发送窗口；
+    /// END_STREAM 随尾块；终止单独到达时零长 DATA 承载）。
+    fn h2_append_data_frames(&mut self, t: &mut H2ProxyStream, out: &[u8]) {
+        use crate::h2::frame::{flags, write_frame, FrameType};
+        const MAXF: usize = 16384;
+        let (finishing, length_done) = match t.upstream.stream.as_ref() {
+            Some(st) => (
+                st.finishing,
+                st.framing
+                    .length()
+                    .map(|tot| st.sent >= tot)
+                    .unwrap_or(false),
+            ),
+            None => (false, false),
+        };
+        let done = finishing || length_done;
+        let mut off = 0;
+        while off < out.len() {
+            let n = MAXF.min(out.len() - off);
+            let last = done && off + n >= out.len();
+            write_frame(
+                FrameType::Data,
+                if last && !t.end_stream_sent {
+                    flags::END_STREAM
+                } else {
+                    0
+                },
+                t.stream_id,
+                &out[off..off + n],
+                &mut t.out_pending,
+            );
+            if last {
+                t.end_stream_sent = true;
+            }
+            off += n;
+        }
+        if done && !t.end_stream_sent && out.is_empty() {
+            // 终止单独到达（无新数据）：零长 DATA END_STREAM
+            write_frame(
+                FrameType::Data,
+                flags::END_STREAM,
+                t.stream_id,
+                b"",
+                &mut t.out_pending,
+            );
+            t.end_stream_sent = true;
+        }
+    }
+
+    /// 流定稿：LOG 阶段（合成 resp——sent_bytes 语义）→ 释放 busy →
+    /// 队列续接下一流。
+    fn h2_stream_complete(&mut self, t: H2ProxyStream) {
+        let status = if t.dead {
+            t.dead_status
+        } else {
+            t.final_status
+        };
+        let sent = t.upstream.stream.as_ref().map(|s| s.sent).unwrap_or(0);
+        let (shared, remote, next) = {
+            let mut sh = t.shared.lock().unwrap_or_else(|e| e.into_inner());
+            sh.busy = false;
+            sh.active = 0;
+            (
+                t.shared.clone(),
+                sh.remote_addr.clone(),
+                sh.queue.pop_front(),
+            )
+        };
+        let mut lr = HttpResponse::new(HttpVersion { major: 2, minor: 0 }, status);
+        lr.headers = t.final_headers.clone();
+        lr.sent_bytes = Some(sent);
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let log = t.registry.run_log(&LogCtx {
+            req: &t.req,
+            resp: &lr,
+            remote_addr: &remote,
+            now_secs: now,
+            http: &t.config,
+        });
+        if let Some(line) = log {
+            self.log_line_to_buf(&line);
+        }
+        drop(t);
+        if let Some(q) = next {
+            self.spawn_h2_stream(shared, q);
+        }
+    }
+
+    /// h2 流任务 CQE 分发（对照 ngx_http_v2 stream 事件处理）。
+    fn on_h2_stream(&mut self, res: i32, cookie: Cookie) {
+        let task = match self.slab.remove(cookie) {
+            Some(t) => t,
+            None => return,
+        };
+        let mut t = match Arc::try_unwrap(task) {
+            Ok(Task::H2Stream(b)) => *b,
+            Ok(_) | Err(_) => return,
+        };
+        // 中止检查（RST_STREAM / 连接关闭）：不再写 client fd
+        if t.shared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .abort
+            .load(Ordering::Relaxed)
+        {
+            return; // drop：上游 fd 关闭
+        }
+        match t.op {
+            H2Op::Connect => {
+                if res == 0 {
+                    t.upstream.phase = ProxyPhase::Sending;
+                    t.op = H2Op::UpstreamWrite;
+                    let nc = self.slab.insert(Task::H2Stream(Box::new(t)));
+                    self.register_h2_upstream_write(nc);
+                } else {
+                    let st = if res == -libc::ETIME { 504 } else { 502 };
+                    self.h2_fail(&mut t, st);
+                    self.h2_begin_client_write(t);
+                }
+            }
+            H2Op::UpstreamWrite => {
+                if res >= 0 {
+                    t.upstream.req_off += res as usize;
+                    if t.upstream.req_off >= t.upstream.req_buf.len() {
+                        t.op = H2Op::UpstreamRead;
+                        let nc = self.slab.insert(Task::H2Stream(Box::new(t)));
+                        self.register_h2_upstream_read(nc);
+                    } else {
+                        let nc = self.slab.insert(Task::H2Stream(Box::new(t)));
+                        self.register_h2_upstream_write(nc);
+                    }
+                } else {
+                    let st = if res == -libc::ETIME { 504 } else { 502 };
+                    self.h2_fail(&mut t, st);
+                    self.h2_begin_client_write(t);
+                }
+            }
+            H2Op::UpstreamRead => {
+                if res > 0 {
+                    let n = res as usize;
+                    // SAFETY: Read 已完成，内核不再写 read_buf
+                    let data: &[u8] =
+                        unsafe { std::slice::from_raw_parts(t.read_buf.get() as *const u8, n) };
+                    t.upstream.resp_buf.extend_from_slice(data);
+                    // 增量解析（状态行 + 头块——复用 HTTP/1 路径）
+                    match Self::proxy_parse(&mut t.upstream, false) {
+                        // 响应齐达（单读快路径——小响应）：HEADERS +
+                        // DATA(END_STREAM) 一次交付（对照 proxy_parse
+                        // Complete 语义：status 已被 take）
+                        ProxyParseOutcome::Complete(pc) if !t.hdr_sent => {
+                            use crate::h2::frame::{flags, write_frame, FrameType};
+                            t.final_status = pc.status;
+                            t.final_headers = pc.headers.clone();
+                            let hdrs: Vec<(String, &[u8])> = t
+                                .final_headers
+                                .iter()
+                                .filter(|(n, _)| {
+                                    !matches!(
+                                        n.to_lowercase().as_str(),
+                                        "connection"
+                                            | "keep-alive"
+                                            | "transfer-encoding"
+                                            | "upgrade"
+                                            | "proxy-connection"
+                                    )
+                                })
+                                .map(|(n, v)| (n.to_lowercase(), v.as_bytes()))
+                                .collect();
+                            let hdr_refs: Vec<(&[u8], &[u8])> =
+                                hdrs.iter().map(|(n, v)| (n.as_bytes(), *v)).collect();
+                            let block = crate::h2::hpack::encode(pc.status, &hdr_refs);
+                            let end_stream = pc.body.is_empty();
+                            write_frame(
+                                FrameType::Headers,
+                                if end_stream {
+                                    flags::END_HEADERS | flags::END_STREAM
+                                } else {
+                                    flags::END_HEADERS
+                                },
+                                t.stream_id,
+                                &block,
+                                &mut t.out_pending,
+                            );
+                            t.hdr_sent = true;
+                            let mut off = 0;
+                            while off < pc.body.len() {
+                                let n = 16384.min(pc.body.len() - off);
+                                let last = off + n >= pc.body.len();
+                                write_frame(
+                                    FrameType::Data,
+                                    if last { flags::END_STREAM } else { 0 },
+                                    t.stream_id,
+                                    &pc.body[off..off + n],
+                                    &mut t.out_pending,
+                                );
+                                off += n;
+                            }
+                            t.end_stream_sent = true;
+                            self.h2_begin_client_write(t);
+                            return;
+                        }
+                        ProxyParseOutcome::BadGateway => {
+                            self.h2_fail(&mut t, 502);
+                            self.h2_begin_client_write(t);
+                            return;
+                        }
+                        _ => {}
+                    }
+                    if t.upstream.hdr_done && t.upstream.stream.is_none() {
+                        self.h2_init_framing(&mut t);
+                        if t.upstream.stream.is_none() {
+                            // 无 body：HEADERS(END_STREAM) 写毕定稿
+                            self.h2_begin_client_write(t);
+                            return;
+                        }
+                    }
+                    if t.upstream.stream.is_some() {
+                        let mut out: Vec<u8> = Vec::new();
+                        if Self::stream_advance(&mut t.upstream, &mut out).is_err() {
+                            // 上游 chunked 畸形：头已发 → RST
+                            self.h2_fail(&mut t, 502);
+                            self.h2_begin_client_write(t);
+                            return;
+                        }
+                        self.h2_append_data_frames(&mut t, &out);
+                        self.h2_begin_client_write(t);
+                        return;
+                    }
+                    // 头未完成 → 续读
+                    let nc = self.slab.insert(Task::H2Stream(Box::new(t)));
+                    self.register_h2_upstream_read(nc);
+                } else if res == 0 {
+                    // EOF：UntilClose → 收尾（零长 DATA END_STREAM）；
+                    // 其余 → 上游提前关闭
+                    let uc = t
+                        .upstream
+                        .stream
+                        .as_ref()
+                        .map(|s| matches!(s.framing, StreamFraming::UntilClose))
+                        .unwrap_or(false);
+                    if uc {
+                        if let Some(st) = t.upstream.stream.as_mut() {
+                            st.finishing = true;
+                        }
+                        self.h2_append_data_frames(&mut t, b"");
+                        self.h2_begin_client_write(t);
+                    } else {
+                        ngx_core::ngx_warn!("h2 proxy upstream premature close");
+                        self.h2_fail(&mut t, 502);
+                        self.h2_begin_client_write(t);
+                    }
+                } else {
+                    let st = if res == -libc::ETIME { 504 } else { 502 };
+                    self.h2_fail(&mut t, st);
+                    self.h2_begin_client_write(t);
+                }
+            }
+            H2Op::ClientWrite => {
+                if res < 0 {
+                    // client 写失败（连接关闭等）：放弃（abort 路径）
+                    return;
+                }
+                t.write_off += res as usize;
+                if t.write_off < t.out_pending.len() {
+                    let nc = self.slab.insert(Task::H2Stream(Box::new(t)));
+                    self.register_h2_client_write(nc);
+                    return;
+                }
+                t.out_pending.clear();
+                t.write_off = 0;
+                if t.dead {
+                    self.h2_stream_complete(t);
+                    return;
+                }
+                // 单写者代刷：conn 任务延迟帧先行（对照帧完整性）
+                let deferred = {
+                    let mut sh = t.shared.lock().unwrap_or_else(|e| e.into_inner());
+                    if sh.pending_frames.is_empty() {
+                        None
+                    } else {
+                        Some(std::mem::take(&mut sh.pending_frames))
+                    }
+                };
+                if let Some(frames) = deferred {
+                    t.out_pending = frames;
+                    let nc = self.slab.insert(Task::H2Stream(Box::new(t)));
+                    self.register_h2_client_write(nc);
+                    return;
+                }
+                // 定稿判定
+                let finish = match t.upstream.stream.as_ref() {
+                    None => true, // 无 body 响应：HEADERS(END_STREAM) 后定稿
+                    Some(st) => {
+                        st.finishing
+                            || st
+                                .framing
+                                .length()
+                                .map(|tot| st.sent >= tot)
+                                .unwrap_or(false)
+                    }
+                };
+                if finish {
+                    self.h2_stream_complete(t);
+                } else {
+                    t.op = H2Op::UpstreamRead;
+                    let nc = self.slab.insert(Task::H2Stream(Box::new(t)));
+                    self.register_h2_upstream_read(nc);
+                }
+            }
+        }
+    }
+
+    // ---- h2 流任务 SQE 注册（对照 register_proxy_* 同型；
+    // sockaddr/read_buf/timeout_ts 均 Box 堆稳定地址） ----
+
+    fn register_h2_connect(&mut self, cookie: Cookie) {
+        let task = match self.slab.get(cookie) {
+            Some(t) => t,
+            None => return,
+        };
+        let (fd, ptr, len, timeout) = match &*task {
+            Task::H2Stream(b) => (
+                b.upstream.fd,
+                &b.upstream.sockaddr as *const sockaddr_storage as *const sockaddr,
+                b.upstream.sa_len,
+                b.upstream.timeouts.connect,
+            ),
+            _ => return,
+        };
+        drop(task);
+        let sqe = opcode::Connect::new(Fd(fd), ptr, len)
+            .build()
+            .user_data(cookie);
+        // SAFETY: sockaddr 位于 Box<ProxySession> 堆（地址稳定）。
+        unsafe {
+            self.ring.push(sqe);
+        };
+        self.push_h2_timeout(cookie, timeout);
+    }
+
+    fn register_h2_upstream_write(&mut self, cookie: Cookie) {
+        let task = match self.slab.get(cookie) {
+            Some(t) => t,
+            None => return,
+        };
+        let (fd, ptr, len, timeout) = match &*task {
+            Task::H2Stream(b) => {
+                let buf = &b.upstream.req_buf[b.upstream.req_off..];
+                (
+                    b.upstream.fd,
+                    buf.as_ptr(),
+                    buf.len(),
+                    b.upstream.timeouts.send,
+                )
+            }
+            _ => return,
+        };
+        drop(task);
+        let sqe = opcode::Write::new(Fd(fd), ptr, len as u32)
+            .build()
+            .user_data(cookie);
+        // SAFETY: req_buf 位于 Box<ProxySession> 堆（地址稳定）。
+        unsafe {
+            self.ring.push(sqe);
+        };
+        self.push_h2_timeout(cookie, timeout);
+    }
+
+    fn register_h2_upstream_read(&mut self, cookie: Cookie) {
+        let task = match self.slab.get(cookie) {
+            Some(t) => t,
+            None => return,
+        };
+        let (fd, buf, timeout) = match &*task {
+            Task::H2Stream(b) => (
+                b.upstream.fd,
+                b.read_buf.get() as *mut u8,
+                b.upstream.timeouts.read,
+            ),
+            _ => return,
+        };
+        drop(task);
+        let sqe = opcode::Read::new(Fd(fd), buf, READ_BUF_CAP as u32)
+            .build()
+            .user_data(cookie);
+        // SAFETY: read_buf 位于任务 Box 堆（地址稳定至任务结束）。
+        unsafe {
+            self.ring.push(sqe);
+        };
+        self.push_h2_timeout(cookie, timeout);
+    }
+
+    fn register_h2_client_write(&mut self, cookie: Cookie) {
+        let task = match self.slab.get(cookie) {
+            Some(t) => t,
+            None => return,
+        };
+        let (fd, ptr, len) = match &*task {
+            Task::H2Stream(b) => {
+                let fd = b.shared.lock().unwrap_or_else(|e| e.into_inner()).client_fd;
+                let buf = &b.out_pending[b.write_off..];
+                (fd, buf.as_ptr(), buf.len())
+            }
+            _ => return,
+        };
+        drop(task);
+        let sqe = opcode::Write::new(Fd(fd), ptr, len as u32)
+            .build()
+            .user_data(cookie);
+        // SAFETY: out_pending 位于任务 Box 堆；client fd 借用 conn
+        // （中止信号拦截复用窗口——偏差记录同既有写路径风险面）。
+        unsafe {
+            self.ring.push(sqe);
+        };
+    }
+
+    /// client 写注册（先消化 lead_frames：首 feed 的 SETTINGS 帧
+    /// 必须先于流帧上线——RFC 7540 §6.5；对照 ngx_http_v2
+    /// 初始化序）。
+    fn h2_begin_client_write(&mut self, mut t: H2ProxyStream) {
+        let lead = {
+            let mut sh = t.shared.lock().unwrap_or_else(|e| e.into_inner());
+            if sh.lead_frames.is_empty() {
+                None
+            } else {
+                Some(std::mem::take(&mut sh.lead_frames))
+            }
+        };
+        if let Some(mut lead) = lead {
+            lead.append(&mut t.out_pending);
+            t.out_pending = lead;
+        }
+        t.op = H2Op::ClientWrite;
+        t.write_off = 0;
+        let nc = self.slab.insert(Task::H2Stream(Box::new(t)));
+        self.register_h2_client_write(nc);
+    }
+
+    /// h2 流任务 Timeout SQE 臂（对照 push_proxy_timeout 同型；
+    /// timespec 位于 Box<ProxySession> 堆——地址稳定）。
+    fn push_h2_timeout(&mut self, cookie: Cookie, d: Duration) {
+        let ts = match self.slab.get(cookie) {
+            Some(t) => match &*t {
+                Task::H2Stream(b) => Some(b.upstream.timeout_ts.get()),
+                _ => None,
+            },
+            None => None,
+        };
+        let ts = match ts {
+            Some(p) => p,
+            None => return,
+        };
+        // SAFETY: 重臂写入与旧 SQE 内核读取的竞态后果无害（世代
+        // 失效拦截旧 CQE——对照 push_proxy_timeout 注释）。
+        unsafe {
+            *ts = timespec(d);
+            self.ring.push(one_shot(&*ts, cookie));
+        };
+    } // ---- proxy 状态机（对照 ngx_http_upstream.c 相位子集） ----
 
     /// proxy 启动（对照 ngx_http_proxy_handler → proxy_create_request →
     /// connect 期）：resolve → socket → Connect SQE。
@@ -2683,7 +3709,7 @@ impl HttpServer {
             return;
         }
         // eof（res==0）或新数据 → 推进解析
-        match self.try_proxy_parse(&mut sess, res == 0) {
+        match Self::proxy_parse(&mut sess, res == 0) {
             ProxyParseOutcome::NeedMore => {
                 // 流式快速路径（对照 ngx_http_upstream copy 送达）：
                 // length/chunked/UntilClose + status < 300 + 非 0.9 →
@@ -2891,7 +3917,7 @@ impl HttpServer {
 
     /// 上游响应增量解析（对照 process_status_line +
     /// ngx_http_parse_header_line + upstream body 帧处理）。
-    fn try_proxy_parse(&self, sess: &mut ProxySession, eof: bool) -> ProxyParseOutcome {
+    fn proxy_parse(sess: &mut ProxySession, eof: bool) -> ProxyParseOutcome {
         // 1. 状态行（对照 ngx_http_parse_status_line）
         if sess.status.is_none() {
             let first_lf = match sess.resp_buf.iter().position(|&b| b == b'\n') {
@@ -5418,6 +6444,25 @@ mod tests {
         (addr, rx)
     }
 
+    /// 多连接后端：accept `n` 个连接各服务一次（对照 h2 proxy 每流
+    /// 独立上游连接的偏差语义——无池复用）。
+    fn spawn_backend_n<F: Fn(&[u8]) -> Vec<u8> + Send + 'static>(resp: F, n: usize) -> SocketAddr {
+        let (listener, _tx, _rx) = bind_backend();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for _ in 0..n {
+                let (mut stream, _) = match listener.accept() {
+                    Ok(s) => s,
+                    Err(_) => break,
+                };
+                let buf = read_upstream_request(&mut stream);
+                let resp = resp(&buf);
+                backend_finish(&mut stream, &resp);
+            }
+        });
+        addr
+    }
+
     /// keepalive 后端：accept 一个连接后在**同一连接**上循环收请求
     /// （对照真实 upstream keepalive 语义——响应后不半关闭）。线程
     /// 在对端关闭（服务器停止）时结束。
@@ -6431,6 +7476,64 @@ mod tests {
         handle.stop();
         jh.join().unwrap();
         let _ = fs::remove_dir_all(&root);
+    }
+
+    /// h2 proxy_pass（M7 501 偏差修复）：h2c 请求经流任务代投上游，
+    /// HEADERS/DATA 帧回送。
+    #[test]
+    fn h2c_proxy_pass() {
+        let (backend_addr, _rx) =
+            spawn_backend(|_| b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nHELLO".to_vec());
+        let cfg = proxy_config(
+            None,
+            vec![(
+                "/".to_string(),
+                Some(pp("127.0.0.1", backend_addr.port(), None)),
+            )],
+        );
+        let (jh, handle, addr) = spawn_config(cfg);
+        let url = format!("http://{}/x", addr);
+        let out = std::process::Command::new("curl")
+            .args(["-s", "--max-time", "10", "--http2-prior-knowledge", "-i"])
+            .arg(&url)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert!(text.contains("HTTP/2 200"), "h2 状态头异常: {:?}", text);
+        assert!(text.contains("HELLO"), "h2 proxy 响应异常: {:?}", text);
+        handle.stop();
+        jh.join().unwrap();
+    }
+
+    /// h2 proxy 单活跃流约束（偏差记录）：同连接双 proxy 请求排队
+    /// 串行，均正常送达。
+    #[test]
+    fn h2c_proxy_queued_streams() {
+        // 每流独立上游连接（偏差：无池复用）→ 双连接后端
+        let backend_addr = spawn_backend_n(
+            |_| b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nHELLO".to_vec(),
+            2,
+        );
+        let cfg = proxy_config(
+            None,
+            vec![(
+                "/".to_string(),
+                Some(pp("127.0.0.1", backend_addr.port(), None)),
+            )],
+        );
+        let (jh, handle, addr) = spawn_config(cfg);
+        let url1 = format!("http://{}/a", addr);
+        let url2 = format!("http://{}/b", addr);
+        let out = std::process::Command::new("curl")
+            .args(["-s", "--max-time", "10", "--http2-prior-knowledge"])
+            .arg(&url1)
+            .arg(&url2)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert_eq!(text.matches("HELLO").count(), 2, "双流响应异常: {:?}", text);
+        handle.stop();
+        jh.join().unwrap();
     }
 
     #[test]
