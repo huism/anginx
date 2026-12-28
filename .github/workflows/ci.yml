@@ -43,3 +43,6 @@ jobs:
 
       - name: Format
         run: cargo fmt --all -- --check
+
+      - name: Release build (构建产物)
+        run: cargo build --release --workspace
