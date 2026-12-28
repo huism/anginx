@@ -64,6 +64,14 @@ const CORE_COMMANDS: &[CommandDef] = &[
         contexts: &[CmdContext::Http, CmdContext::Server, CmdContext::Location],
     },
     CommandDef {
+        name: "resolver",
+        contexts: &[CmdContext::Http, CmdContext::Server, CmdContext::Location],
+    },
+    CommandDef {
+        name: "resolver_timeout",
+        contexts: &[CmdContext::Http, CmdContext::Server, CmdContext::Location],
+    },
+    CommandDef {
         name: "autoindex",
         contexts: &[CmdContext::Server, CmdContext::Location],
     },
@@ -184,6 +192,44 @@ impl HttpModule for CoreModule {
                     *s.if_modified_since = Some(mode);
                 } else if let Some(l) = scope.location.as_mut() {
                     *l.if_modified_since = Some(mode);
+                }
+                Ok(())
+            }
+            "resolver" => {
+                // 对照 ngx_http_core_resolver：每级至多一条
+                // （duplicate → 报错）；参数扫描对照
+                // ngx_resolver_create（valid=/ipv4=/ipv6= 前缀，
+                // 其余为地址字面量）
+                let parsed = config::parse_resolver_args(&d.args)?;
+                if let Some(h) = scope.http.as_mut() {
+                    if h.resolver.is_some() {
+                        return Err(ConfigError::ResolverDuplicate);
+                    }
+                    *h.resolver = Some(parsed);
+                } else if let Some(s) = scope.server.as_mut() {
+                    if s.resolver.is_some() {
+                        return Err(ConfigError::ResolverDuplicate);
+                    }
+                    *s.resolver = Some(parsed);
+                } else if let Some(l) = scope.location.as_mut() {
+                    if l.resolver.is_some() {
+                        return Err(ConfigError::ResolverDuplicate);
+                    }
+                    *l.resolver = Some(parsed);
+                }
+                Ok(())
+            }
+            "resolver_timeout" => {
+                // 对照 ngx_conf_set_msec_slot（默认 30000ms——
+                // effective_resolver_timeout 缺省）
+                let v = config::first_arg(d, "resolver_timeout")?;
+                let dur = config::parse_time_value(&v, "resolver_timeout")?;
+                if let Some(h) = scope.http.as_mut() {
+                    *h.resolver_timeout = Some(dur);
+                } else if let Some(s) = scope.server.as_mut() {
+                    *s.resolver_timeout = Some(dur);
+                } else if let Some(l) = scope.location.as_mut() {
+                    *l.resolver_timeout = Some(dur);
                 }
                 Ok(())
             }
@@ -1212,6 +1258,8 @@ mod tests {
             upstreams: vec![],
             module_kv: Vec::new(),
             keepalive_timeout: None,
+            resolver: None,
+            resolver_timeout: None,
         }
     }
 
@@ -1243,6 +1291,8 @@ mod tests {
             ssl_certificate: None,
             ssl_certificate_key: None,
             keepalive_timeout: None,
+            resolver: None,
+            resolver_timeout: None,
         }
     }
 
@@ -1488,6 +1538,8 @@ mod tests {
             proxy_pass: None,
             proxy_timeout: Default::default(),
             keepalive_timeout: None,
+            resolver: None,
+            resolver_timeout: None,
         }
     }
 

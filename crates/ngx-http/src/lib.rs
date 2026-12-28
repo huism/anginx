@@ -39,6 +39,7 @@
 pub mod access_log;
 pub mod chunked;
 pub mod config;
+pub mod dns;
 pub mod gzip;
 pub mod h2;
 pub mod http_date;

@@ -220,6 +220,11 @@ pub struct HttpScope<'a> {
     pub sub_filter_over: &'a mut SubFilterOverride,
     /// `if_modified_since` (accumulated at http/main level)
     pub if_modified_since: &'a mut crate::config::ImsMode,
+    /// `resolver` (accumulated at http/main level; duplicate
+    /// directive → error, mirroring ngx_http_core_resolver)
+    pub resolver: &'a mut Option<crate::config::ResolverConfig>,
+    /// `resolver_timeout` (accumulated at http level)
+    pub resolver_timeout: &'a mut Option<std::time::Duration>,
 }
 
 /// `server`-level config scope: a mutable view over the
@@ -245,6 +250,10 @@ pub struct ServerScope<'a> {
     pub sub_filter_over: &'a mut SubFilterOverride,
     /// `if_modified_since` override (server level)
     pub if_modified_since: &'a mut Option<crate::config::ImsMode>,
+    /// `resolver` override (server level)
+    pub resolver: &'a mut Option<crate::config::ResolverConfig>,
+    /// `resolver_timeout` override (server level)
+    pub resolver_timeout: &'a mut Option<std::time::Duration>,
 }
 
 /// `location`-level config scope (structural fields are pre-filled by
@@ -277,6 +286,10 @@ pub struct LocationScope<'a> {
     pub concat_over: &'a mut ConcatOverride,
     /// `if_modified_since` override (location level)
     pub if_modified_since: &'a mut Option<crate::config::ImsMode>,
+    /// `resolver` override (location level)
+    pub resolver: &'a mut Option<crate::config::ResolverConfig>,
+    /// `resolver_timeout` override (location level)
+    pub resolver_timeout: &'a mut Option<std::time::Duration>,
 }
 
 /// Directive scope handle (an `apply_command` argument: exactly one
@@ -696,6 +709,8 @@ mod tests {
             ssl_certificate: None,
             ssl_certificate_key: None,
             keepalive_timeout: None,
+            resolver: None,
+            resolver_timeout: None,
         }
     }
 

@@ -756,25 +756,28 @@ struct FileSess {
     remaining: u64,
 }
 
-/// DNS 解析作业（对照 ngx_resolver 的请求单元——本项目后台线程池
-/// 承载 getaddrinfo；通知经心跳轮询收集，偏差记录于 docs）。
+/// DNS 解析作业（对照 ngx_resolver 的请求单元——本项目后台线程
+/// 承载：`resolver` 配置 → UDP 查询，未配置 → 系统解析器；通知
+/// 经心跳轮询收集，偏差记录于 docs）。
 struct DnsJob {
     id: u64,
     host: String,
     port: u16,
 }
 
-/// DNS 解析结果（**全地址列表**——对照 ngx_resolver 多地址语义：
-/// 缓存 + 轮询 + 地址级失败切换由 [`DnsCache`] 承载）。
+/// DNS 解析结果（**全地址列表 + TTL**——对照 ngx_resolver 多地址
+/// 语义：缓存 + 轮询 + 地址级失败切换由 [`DnsCache`] 承载；TTL =
+/// `valid=` 覆盖值或响应记录 TTL，None → 缓存缺省
+/// [`DNS_CACHE_TTL`]）。
 struct DnsResult {
     id: u64,
-    result: io::Result<Vec<SocketAddr>>,
+    result: io::Result<(Vec<SocketAddr>, Option<std::time::Duration>)>,
 }
 
 /// DNS 结果缓存（对照 ngx_resolver 的 TTL 缓存 + 多地址轮询——
 /// scoped 实现）：
-/// → TTL：条目限时（缺省 [`DNS_CACHE_TTL`]——对照 resolver
-///   `valid=` 参数语义；resolver 指令未实现，定时常量）
+/// → TTL：条目限时（**逐条目**——`valid=` 覆盖或响应记录 TTL；
+///   缺省 [`DNS_CACHE_TTL`]，对照 ngx_resolver 节点 expired 计算）
 /// → 轮询：同主机多地址按请求次序轮转（对照 ngx_resolver
 ///   多地址 / upstream RR 的地址级对等）
 /// → 失败切换：地址级 peer_tries 扩展（对照
@@ -782,14 +785,13 @@ struct DnsResult {
 ///   ur->naddrs`——多地址 = 多对等预算；connect 失败 → 重试机制
 ///   轮至下一地址）
 struct DnsCache {
-    entries: HashMap<String, (Vec<SocketAddr>, std::time::Instant)>,
+    entries: HashMap<String, (Vec<SocketAddr>, std::time::Instant, std::time::Duration)>,
     /// 轮询游标（host → 下次选取下标）
     rr: HashMap<String, usize>,
-    ttl: std::time::Duration,
 }
 
-/// DNS 缓存 TTL（对照 resolver `valid=30s` 语义的固定值——
-/// resolver 指令未实现）。
+/// DNS 缓存缺省 TTL（响应无 TTL 信息且 `valid=` 未配置时的兜底；
+/// 对照 ngx_resolver `r->valid == 0` 且响应 TTL 缺失路径）。
 const DNS_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(30);
 
 impl DnsCache {
@@ -797,7 +799,6 @@ impl DnsCache {
         DnsCache {
             entries: HashMap::new(),
             rr: HashMap::new(),
-            ttl: DNS_CACHE_TTL,
         }
     }
 
@@ -805,8 +806,9 @@ impl DnsCache {
     /// 下一地址 + 地址数（peer_tries 预算）；过期/缺失 → None
     /// （调用方发解析作业）。
     fn pick(&mut self, host: &str) -> Option<(SocketAddr, usize)> {
-        let (addrs, expires) = self.entries.get(host)?;
-        if expires.elapsed() >= self.ttl {
+        let (addrs, expires, ttl) = self.entries.get(host)?;
+        let (ttl, expires) = (*ttl, *expires);
+        if expires.elapsed() >= ttl {
             self.entries.remove(host);
             self.rr.remove(host);
             return None;
@@ -822,12 +824,20 @@ impl DnsCache {
     }
 
     /// 解析结果入缓存（对照 ngx_resolver 的 add_server/缓存写入）。
-    fn insert(&mut self, host: &str, addrs: Vec<SocketAddr>) {
+    /// ttl = `valid=` 覆盖或响应记录 TTL（None → 缺省
+    /// [`DNS_CACHE_TTL`]）。
+    fn insert(&mut self, host: &str, addrs: Vec<SocketAddr>, ttl: Option<std::time::Duration>) {
         if addrs.is_empty() {
             return;
         }
-        self.entries
-            .insert(host.to_string(), (addrs, std::time::Instant::now()));
+        self.entries.insert(
+            host.to_string(),
+            (
+                addrs,
+                std::time::Instant::now(),
+                ttl.unwrap_or(DNS_CACHE_TTL),
+            ),
+        );
     }
 }
 
@@ -992,9 +1002,10 @@ pub struct HttpServer {
     /// 每 worker 连接上限（worker_connections 指令；对照
     /// ngx_cycle->connection_n。0 = 不限制——测试默认）
     max_connections: usize,
-    /// DNS 异步解析（对照 ngx_resolver：后台线程承载阻塞
-    /// getaddrinfo；结果经心跳轮询收集——偏差记录：非事件驱动
-    /// 唤醒，延迟 ≤ 心跳周期 100ms）
+    /// DNS 异步解析（对照 ngx_resolver：后台线程承载——配置
+    /// `resolver` 指令走 UDP 查询，未配置走系统解析器；结果经
+    /// 心跳轮询收集——偏差记录：非事件驱动唤醒，延迟 ≤ 心跳周期
+    /// 100ms）
     dns_tx: mpsc::Sender<DnsJob>,
     dns_rx: mpsc::Receiver<DnsResult>,
     /// DNS 结果缓存（TTL + 多地址轮询——对照 ngx_resolver）
@@ -1110,8 +1121,18 @@ impl HttpServer {
         listeners: Vec<Listener>,
         registry: ModuleRegistry,
     ) -> io::Result<Self> {
-        // DNS 解析线程（对照 ngx_resolver 线程池的简化单线程：
-        // 阻塞 getaddrinfo 承载于后台；worker 进程存活期常驻）
+        // DNS 解析线程（对照 ngx_resolver 的简化单线程）：配置了
+        // `resolver` 指令 → UDP 查询（ngx_resolver.c 子集，
+        // crates/ngx-http/src/dns.rs）承载于后台；未配置 → 系统
+        // 解析器 getaddrinfo 兜底（偏差记录：nginx 对动态名无
+        // resolver 时报 "no resolver defined"，本项目保留系统
+        // 解析兼容）。偏差记录：resolver 指令组三级可解析，执行
+        // 采用 http(main) 级配置快照（nginx per-conf resolver
+        // 实例的简化——单 worker 线程）。
+        let dns_resolver = config.resolver.clone().unwrap_or_default();
+        let dns_timeout = config
+            .resolver_timeout
+            .unwrap_or(std::time::Duration::from_secs(30));
         let (dns_tx, dns_rx) = mpsc::channel::<DnsJob>();
         let (res_tx, dns_rx_srv) = mpsc::channel::<DnsResult>();
         std::thread::Builder::new()
@@ -1119,10 +1140,23 @@ impl HttpServer {
             .spawn(move || {
                 for job in dns_rx {
                     // 全地址收集（对照 ngx_resolver 多地址语义——
-                    // 首地址截断由 DnsCache 轮询取代）
-                    let result = (job.host.as_str(), job.port)
-                        .to_socket_addrs()
-                        .map(|addrs| addrs.collect());
+                    // 首地址截断由 DnsCache 轮询取代）；TTL =
+                    // `valid=` 覆盖或响应记录 TTL
+                    let result = if dns_resolver.servers.is_empty() {
+                        (job.host.as_str(), job.port)
+                            .to_socket_addrs()
+                            .map(|addrs| (addrs.collect(), None))
+                    } else {
+                        crate::dns::resolve(
+                            &dns_resolver.servers,
+                            &job.host,
+                            job.port,
+                            dns_resolver.ipv4,
+                            dns_resolver.ipv6,
+                            dns_timeout,
+                            dns_resolver.valid,
+                        )
+                    };
                     if res_tx.send(DnsResult { id: job.id, result }).is_err() {
                         break; // server 已 drop
                     }
@@ -3866,17 +3900,18 @@ impl HttpServer {
                 None => continue, // 连接已不存在（防御：QUIT 清空等）
             };
             match res.result {
-                Ok(addrs) => {
+                Ok((addrs, ttl)) => {
                     let DnsWait {
                         req_buf,
                         pool_key,
                         timeouts,
                         mut meta,
                     } = wait;
-                    // 入缓存（对照 ngx_resolver 缓存写入）+ 轮询选取
+                    // 入缓存（对照 ngx_resolver 缓存写入——TTL =
+                    // `valid=` 覆盖或响应记录 TTL）+ 轮询选取
                     // （地址数扩展 peer_tries——多地址 = 多对等预算）
                     let host = meta.target.0.clone();
-                    self.dns_cache.insert(&host, addrs.clone());
+                    self.dns_cache.insert(&host, addrs.clone(), ttl);
                     match self.dns_cache.pick(&host) {
                         Some((sa, naddrs)) => {
                             meta.peer_tries = meta.peer_tries.max(naddrs);
@@ -5449,6 +5484,8 @@ mod tests {
                 ssl_certificate: None,
                 ssl_certificate_key: None,
                 keepalive_timeout: None,
+                resolver: None,
+                resolver_timeout: None,
             }],
             access_log,
             error_pages: vec![],
@@ -5457,6 +5494,8 @@ mod tests {
             upstreams: vec![],
             module_kv: Vec::new(),
             keepalive_timeout: None,
+            resolver: None,
+            resolver_timeout: None,
         })
     }
 
@@ -5742,6 +5781,8 @@ mod tests {
                 ssl_certificate: None,
                 ssl_certificate_key: None,
                 keepalive_timeout: Some(Duration::from_secs(1)),
+                resolver: None,
+                resolver_timeout: None,
             }],
             access_log: None,
             error_pages: vec![],
@@ -5750,6 +5791,8 @@ mod tests {
             upstreams: vec![],
             module_kv: Vec::new(),
             keepalive_timeout: None,
+            resolver: None,
+            resolver_timeout: None,
         });
         let (jh, handle, addr) = spawn_config(config);
 
@@ -5797,6 +5840,8 @@ mod tests {
                 ssl_certificate: None,
                 ssl_certificate_key: None,
                 keepalive_timeout: Some(Duration::ZERO),
+                resolver: None,
+                resolver_timeout: None,
             }],
             access_log: None,
             error_pages: vec![],
@@ -5805,6 +5850,8 @@ mod tests {
             upstreams: vec![],
             module_kv: Vec::new(),
             keepalive_timeout: Some(Duration::ZERO),
+            resolver: None,
+            resolver_timeout: None,
         });
         let (jh, handle, addr) = spawn_config(config);
 
@@ -6318,6 +6365,8 @@ mod tests {
                 ssl_certificate: None,
                 ssl_certificate_key: None,
                 keepalive_timeout: None,
+                resolver: None,
+                resolver_timeout: None,
             }],
             access_log: None,
             error_pages: http_level,
@@ -6326,6 +6375,8 @@ mod tests {
             upstreams: vec![],
             module_kv: Vec::new(),
             keepalive_timeout: None,
+            resolver: None,
+            resolver_timeout: None,
         })
     }
 
@@ -6499,6 +6550,8 @@ mod tests {
                 ssl_certificate: None,
                 ssl_certificate_key: None,
                 keepalive_timeout: None,
+                resolver: None,
+                resolver_timeout: None,
             }],
             access_log: None,
             error_pages: vec![],
@@ -6507,6 +6560,8 @@ mod tests {
             upstreams: vec![],
             module_kv: Vec::new(),
             keepalive_timeout: None,
+            resolver: None,
+            resolver_timeout: None,
         })
     }
 
@@ -6633,6 +6688,8 @@ mod tests {
                     proxy_pass: None,
                     proxy_timeout: Default::default(),
                     keepalive_timeout: None,
+                    resolver: None,
+                    resolver_timeout: None,
                 }],
                 etag: false,
                 autoindex: false,
@@ -6645,6 +6702,8 @@ mod tests {
                 ssl_certificate: None,
                 ssl_certificate_key: None,
                 keepalive_timeout: None,
+                resolver: None,
+                resolver_timeout: None,
             }],
             access_log: None,
             error_pages: vec![],
@@ -6653,6 +6712,8 @@ mod tests {
             upstreams: vec![],
             module_kv: Vec::new(),
             keepalive_timeout: None,
+            resolver: None,
+            resolver_timeout: None,
         });
         let (jh, handle, addr) = spawn_config(config);
 
@@ -6728,6 +6789,8 @@ mod tests {
                     proxy_pass: None,
                     proxy_timeout: Default::default(),
                     keepalive_timeout: None,
+                    resolver: None,
+                    resolver_timeout: None,
                 }],
                 etag: false,
                 autoindex: false,
@@ -6740,6 +6803,8 @@ mod tests {
                 ssl_certificate: None,
                 ssl_certificate_key: None,
                 keepalive_timeout: None,
+                resolver: None,
+                resolver_timeout: None,
             }],
             access_log: None,
             error_pages: vec![],
@@ -6748,6 +6813,8 @@ mod tests {
             upstreams: vec![],
             module_kv: Vec::new(),
             keepalive_timeout: None,
+            resolver: None,
+            resolver_timeout: None,
         });
         let (jh, handle, addr) = spawn_config(config);
 
@@ -6810,6 +6877,8 @@ mod tests {
                 proxy_pass: None,
                 proxy_timeout: Default::default(),
                 keepalive_timeout: None,
+                resolver: None,
+                resolver_timeout: None,
             }
         };
         let config = Arc::new(HttpConfig {
@@ -6843,6 +6912,8 @@ mod tests {
                 ssl_certificate: None,
                 ssl_certificate_key: None,
                 keepalive_timeout: None,
+                resolver: None,
+                resolver_timeout: None,
             }],
             access_log: None,
             error_pages: vec![],
@@ -6851,6 +6922,8 @@ mod tests {
             upstreams: vec![],
             module_kv: Vec::new(),
             keepalive_timeout: None,
+            resolver: None,
+            resolver_timeout: None,
         });
         let (jh, handle, addr) = spawn_config(config);
 
@@ -6931,6 +7004,8 @@ mod tests {
                         proxy_pass: None,
                         proxy_timeout: Default::default(),
                         keepalive_timeout: None,
+                        resolver: None,
+                        resolver_timeout: None,
                     },
                     LocationConfig {
                         concat: Default::default(),
@@ -6951,6 +7026,8 @@ mod tests {
                         proxy_pass: None,
                         proxy_timeout: Default::default(),
                         keepalive_timeout: None,
+                        resolver: None,
+                        resolver_timeout: None,
                     },
                 ],
                 etag: false,
@@ -6964,6 +7041,8 @@ mod tests {
                 ssl_certificate: None,
                 ssl_certificate_key: None,
                 keepalive_timeout: None,
+                resolver: None,
+                resolver_timeout: None,
             }],
             access_log: None,
             error_pages: vec![],
@@ -6972,6 +7051,8 @@ mod tests {
             upstreams: vec![],
             module_kv: Vec::new(),
             keepalive_timeout: None,
+            resolver: None,
+            resolver_timeout: None,
         });
         let (jh, handle, addr) = spawn_config(config);
 
@@ -7126,6 +7207,8 @@ mod tests {
                     proxy_pass: None,
                     proxy_timeout: Default::default(),
                     keepalive_timeout: None,
+                    resolver: None,
+                    resolver_timeout: None,
                 }],
                 etag: false,
                 autoindex: false,
@@ -7138,6 +7221,8 @@ mod tests {
                 ssl_certificate: None,
                 ssl_certificate_key: None,
                 keepalive_timeout: None,
+                resolver: None,
+                resolver_timeout: None,
             }],
             access_log: None,
             error_pages: vec![],
@@ -7146,6 +7231,8 @@ mod tests {
             upstreams: vec![],
             module_kv: Vec::new(),
             keepalive_timeout: None,
+            resolver: None,
+            resolver_timeout: None,
         })
     }
 
@@ -7287,6 +7374,8 @@ mod tests {
             proxy_pass: None,
             proxy_timeout: Default::default(),
             keepalive_timeout: None,
+            resolver: None,
+            resolver_timeout: None,
         };
         let config = Arc::new(HttpConfig {
             sub_filter: Default::default(),
@@ -7323,6 +7412,8 @@ mod tests {
                 ssl_certificate: None,
                 ssl_certificate_key: None,
                 keepalive_timeout: None,
+                resolver: None,
+                resolver_timeout: None,
             }],
             access_log: None,
             error_pages: vec![],
@@ -7331,6 +7422,8 @@ mod tests {
             upstreams: vec![],
             module_kv: Vec::new(),
             keepalive_timeout: None,
+            resolver: None,
+            resolver_timeout: None,
         });
         let (jh, handle, addr) = spawn_config(config);
 
@@ -7393,6 +7486,8 @@ mod tests {
                 ssl_certificate: None,
                 ssl_certificate_key: None,
                 keepalive_timeout: None,
+                resolver: None,
+                resolver_timeout: None,
             }],
             access_log: None,
             error_pages: vec![],
@@ -7401,6 +7496,8 @@ mod tests {
             upstreams: vec![],
             module_kv: Vec::new(),
             keepalive_timeout: None,
+            resolver: None,
+            resolver_timeout: None,
         });
         let (jh, handle, addr) = spawn_config(config);
 
@@ -7487,6 +7584,8 @@ mod tests {
                 ssl_certificate: None,
                 ssl_certificate_key: None,
                 keepalive_timeout: None,
+                resolver: None,
+                resolver_timeout: None,
             }],
             access_log: None,
             error_pages: vec![],
@@ -7495,6 +7594,8 @@ mod tests {
             upstreams: vec![],
             module_kv: Vec::new(),
             keepalive_timeout: None,
+            resolver: None,
+            resolver_timeout: None,
         });
         let (jh, handle, addr) = spawn_config(config);
 
@@ -7551,6 +7652,8 @@ mod tests {
                 ssl_certificate: None,
                 ssl_certificate_key: None,
                 keepalive_timeout: None,
+                resolver: None,
+                resolver_timeout: None,
             }
         }
         let one = || Some(vec![("foo".to_string(), "foobar".to_string())]);
@@ -7569,6 +7672,8 @@ mod tests {
                 upstreams: vec![],
                 module_kv: Vec::new(),
                 keepalive_timeout: None,
+                resolver: None,
+                resolver_timeout: None,
             });
             spawn_config(config)
         };
@@ -7688,6 +7793,8 @@ mod tests {
                         proxy_pass: None,
                         proxy_timeout: Default::default(),
                         keepalive_timeout: None,
+                        resolver: None,
+                        resolver_timeout: None,
                     }],
                     etag: false,
                     autoindex: false,
@@ -7700,6 +7807,8 @@ mod tests {
                     ssl_certificate: None,
                     ssl_certificate_key: None,
                     keepalive_timeout: None,
+                    resolver: None,
+                    resolver_timeout: None,
                 }],
                 access_log: None,
                 error_pages: vec![],
@@ -7708,6 +7817,8 @@ mod tests {
                 upstreams: vec![],
                 module_kv: Vec::new(),
                 keepalive_timeout: None,
+                resolver: None,
+                resolver_timeout: None,
             })
         }
         let fetch = |addr: SocketAddr, req: &[u8]| -> Resp {
@@ -7983,6 +8094,8 @@ mod tests {
                         proxy_pass: pp,
                         proxy_timeout: Default::default(),
                         keepalive_timeout: None,
+                        resolver: None,
+                        resolver_timeout: None,
                     })
                     .collect(),
                 etag: false,
@@ -7996,6 +8109,8 @@ mod tests {
                 ssl_certificate: None,
                 ssl_certificate_key: None,
                 keepalive_timeout: None,
+                resolver: None,
+                resolver_timeout: None,
             }],
             access_log: None,
             error_pages: vec![],
@@ -8004,6 +8119,8 @@ mod tests {
             upstreams,
             module_kv: Vec::new(),
             keepalive_timeout: None,
+            resolver: None,
+            resolver_timeout: None,
         })
     }
 
@@ -8336,7 +8453,7 @@ mod tests {
         // 缺失 → None
         assert!(c.pick("nope").is_none());
         // 多地址轮询
-        c.insert("h.example", vec![a1, a2]);
+        c.insert("h.example", vec![a1, a2], None);
         let (s1, n1) = c.pick("h.example").expect("命中");
         let (s2, _n2) = c.pick("h.example").expect("命中");
         let (s3, _n3) = c.pick("h.example").expect("命中");
@@ -8345,17 +8462,16 @@ mod tests {
         assert_eq!(s3, s1, "第三拍回到首地址（模轮转）");
         // 单地址 → 恒同
         let mut c2 = DnsCache::new();
-        c2.insert("one", vec![a1]);
+        c2.insert("one", vec![a1], None);
         assert_eq!(c2.pick("one").unwrap().0, a1);
         assert_eq!(c2.pick("one").unwrap().0, a1);
-        // TTL 过期 → 清除（None）
+        // TTL 过期 → 清除（None）——逐条目 TTL（valid=/响应 TTL）
         let mut expired = DnsCache::new();
-        expired.ttl = std::time::Duration::ZERO;
-        expired.insert("x", vec![a1]);
+        expired.insert("x", vec![a1], Some(std::time::Duration::ZERO));
         assert!(expired.pick("x").is_none(), "TTL 0 → 立即过期");
         // 空列表不入缓存
         let mut c3 = DnsCache::new();
-        c3.insert("empty", vec![]);
+        c3.insert("empty", vec![], None);
         assert!(c3.pick("empty").is_none());
     }
 
@@ -8615,6 +8731,8 @@ mod tests {
             ssl_certificate: None,
             ssl_certificate_key: None,
             keepalive_timeout: None,
+            resolver: None,
+            resolver_timeout: None,
         };
         // 默认 server = 第一个（无 server_name）
         let config = Arc::new(HttpConfig {
@@ -8633,6 +8751,8 @@ mod tests {
             upstreams: vec![],
             module_kv: Vec::new(),
             keepalive_timeout: None,
+            resolver: None,
+            resolver_timeout: None,
         });
         let (jh, handle, addr) = spawn_config(config);
 
@@ -8686,6 +8806,8 @@ mod tests {
             ssl_certificate: None,
             ssl_certificate_key: None,
             keepalive_timeout: None,
+            resolver: None,
+            resolver_timeout: None,
         };
         let config = Arc::new(HttpConfig {
             sub_filter: Default::default(),
@@ -8699,6 +8821,8 @@ mod tests {
             upstreams: vec![],
             module_kv: Vec::new(),
             keepalive_timeout: None,
+            resolver: None,
+            resolver_timeout: None,
         });
         let mut server = HttpServer::bind(config).unwrap();
         let addrs = server.local_addrs();
@@ -8815,6 +8939,8 @@ mod tests {
                 ssl_certificate: None,
                 ssl_certificate_key: None,
                 keepalive_timeout: None,
+                resolver: None,
+                resolver_timeout: None,
             }],
             access_log: None,
             error_pages: vec![],
@@ -8823,6 +8949,8 @@ mod tests {
             upstreams: vec![],
             module_kv: Vec::new(),
             keepalive_timeout: None,
+            resolver: None,
+            resolver_timeout: None,
         });
         let (jh, handle, addr) = spawn_config(config);
         let mut s = connect(addr);
@@ -8871,6 +8999,8 @@ mod tests {
                 ssl_certificate: None,
                 ssl_certificate_key: None,
                 keepalive_timeout: None,
+                resolver: None,
+                resolver_timeout: None,
             }],
             access_log: None,
             error_pages: vec![],
@@ -8879,6 +9009,8 @@ mod tests {
             upstreams: vec![],
             module_kv: Vec::new(),
             keepalive_timeout: None,
+            resolver: None,
+            resolver_timeout: None,
         });
         let (jh, handle, addr) = spawn_config(config);
         let mut s = connect(addr);
@@ -9131,6 +9263,8 @@ mod tests {
                 ssl_certificate: Some(cert_path),
                 ssl_certificate_key: Some(key_path),
                 keepalive_timeout: None,
+                resolver: None,
+                resolver_timeout: None,
             }],
             access_log: None,
             error_pages: vec![],
@@ -9139,6 +9273,8 @@ mod tests {
             upstreams: vec![],
             module_kv: Vec::new(),
             keepalive_timeout: None,
+            resolver: None,
+            resolver_timeout: None,
         });
         spawn_config(config)
     }
@@ -9591,6 +9727,8 @@ mod tests {
             ssl_certificate: Some(cert),
             ssl_certificate_key: Some(key),
             keepalive_timeout: None,
+            resolver: None,
+            resolver_timeout: None,
         };
         let config = Arc::new(HttpConfig {
             sub_filter: Default::default(),
@@ -9608,6 +9746,8 @@ mod tests {
             upstreams: vec![],
             module_kv: Vec::new(),
             keepalive_timeout: None,
+            resolver: None,
+            resolver_timeout: None,
         });
         let (jh, handle, addr) = spawn_config(config);
 

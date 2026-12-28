@@ -1,6 +1,6 @@
 # anginx 用户手册
 
-> 🌐 **English** (default): [user-guide](user-guide.zh.md) | 中文
+> 🌐 **English** (default): [user-guide](user-guide.md) | 中文
 
 > 版本对应：仓库 main（全部开发里程碑与长期 backlog 已完成）。对照 nginx
 > 1.27.4 语义；偏差与限制见 [§8](#8-已知偏差与限制)。
@@ -114,6 +114,8 @@ server 级（对照 nginx 合并语义；gzip/client_max_body_size/error_page
 | `sub_filter_once` | `on\|off`，缺省 **on** | on = 仅替换首处；off = 全部替换 |
 | `upstream` | `upstream name { server addr[:port] [weight=N]; keepalive N; }` | 上游组；加权轮询调度（对照 ngx_http_upstream_get_round_robin_peer）；keepalive 空闲连接池 |
 | `keepalive_timeout` | `time`，缺省 **75s** | 空闲 keepalive 连接超时关闭（对照 ngx_http_keepalive idle 定时器；三级继承 location→server→http——§8 偏差行） |
+| `resolver` | `address[:port] [valid=time] [ipv4=on\|off] [ipv6=on\|off];`（可多地址；每级至多一条指令） | 动态 `proxy_pass` 主机名的 DNS nameserver（对照 ngx_resolver；地址为 IP 字面量，缺省端口 53；`valid=` 覆盖缓存 TTL，缺省 = 响应记录 TTL；UDP 查询由后台线程承载）。偏差：执行采用 http(main) 级配置（nginx per-conf 创建 resolver 实例）；未配置 `resolver` 时动态名回退系统解析器（nginx 报错） |
+| `resolver_timeout` | `time`，缺省 **30s** | 单次查询 UDP 超时（对照 ngx_conf_set_msec_slot 30000ms 缺省；三级继承） |
 
 ### server 上下文
 
@@ -243,7 +245,7 @@ PING 回显、WINDOW_UPDATE 消费回补、RST/GOAWAY 错误路径；
 | server_name 路由 | 已实现 | 精确/通配/正则/默认全语义（对照 ngx_hash_find_combined 序）；偏差：`default_server` 标志、TLS SNI 优先选 server、跨 server 正则全局声明序（本项目按 server 序展平） |
 | upstream weight | 已调度 | 加权轮询（rr_pick 忠实移植 ngx_http_upstream_get_round_robin_peer；等权 = 严格交替）；偏差：least_conn/hash 等其它算法未实现 |
 | upstream 死连接重试 | 已实现 | 对照 ngx_http_upstream_test_next/next：响应头未达前的 error/timeout → 换下一对等（组内轮询推进）或同主机重连（陈旧 keepalive 静默重试——cached → tries 递增）；POST/LOCK/PATCH 全发后不重试。偏差：`proxy_next_upstream`/`_tries`/`_timeout` 指令未实现（固定 error+timeout 语义与预算 = 服务器数）；max_fails/down 健康标记未实现 |
-| DNS | 异步解析 + TTL 缓存 + 多地址轮询 | 对照 ngx_resolver 简化：getaddrinfo 后台线程 + 心跳轮询收集（通知延迟 ≤100ms——偏差）；**TTL 缓存（30s 固定——对照 resolver `valid=` 语义，指令未实现）+ 多地址轮询 + 地址级失败切换**（对照 round_robin naddrs 对等预算——connect 失败重试轮至下一地址）；偏差：h2 流任务仍同步首地址 resolve |
+| DNS | 异步解析 + TTL 缓存 + 多地址轮询 | 对照 ngx_resolver 简化：后台解析线程 + 心跳轮询收集（通知延迟 ≤100ms——偏差）；**`resolver`/`resolver_timeout` 指令已实现**（UDP A/AAAA 查询，响应记录 TTL + `valid=` 覆盖驱动缓存；缺省 TTL 30s）；**TTL 缓存 + 多地址轮询 + 地址级失败切换**（对照 round_robin naddrs 对等预算——connect 失败重试轮至下一地址）；偏差：执行采用 http(main) 级 resolver 列表（nginx per-conf 创建实例）；未配置 resolver → 系统解析器兜底（nginx 报错）；无 TCP 回退/负缓存/重发队列；h2 流任务仍同步首地址 resolve |
 | h2 流控 | 已实现（连接级+流级） | 发送侧 DATA 受 min(连接窗, 流窗) 约束（超窗挂起，WINDOW_UPDATE 续发）；接收侧守窗强制：连接超窗 → CONNECTION_FLOW_CONTROL_ERROR + GOAWAY、流超窗 → RST_STREAM(FLOW_CONTROL_ERROR)（连接继续）；INITIAL_WINDOW_SIZE 设置生效（新流初值 + 开放流增量调整）。偏差：MAX_FRAME_SIZE 按 16384 切块；PRIORITY 为 scoped 调度（串行 proxy 队列按依赖满足 + 权重大优先——无 nginx 优先级树带宽分配、无 priority_limit 限速） |
 | 错误日志 reload/USR1 | 已实现 | reload 重应用 error_log 指令（对照 ngx_init_cycle：路径变化切换 writer / 级别更新——`log::reconfigure`）；USR1 master 自身 error_log 亦按路径重开（对照 ngx_reopen_logs）；worker fork 继承。偏差：`error_log` 多条指令仅首条生效；级别缺省 notice |
 | TLS 证书加载失败 | 宽容回退明文 | nginx 为配置期报错 |

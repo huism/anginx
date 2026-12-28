@@ -89,6 +89,15 @@ pub struct HttpConfig {
     /// http-level sub_filter override (mirrors
     /// ngx_http_sub_filter_module)
     pub sub_filter: SubFilterOverride,
+    /// http(main)-level `resolver` (mirrors
+    /// ngx_http_core_module resolver, NGX_HTTP_MAIN_CONF; `None` =
+    /// unset → dynamic proxy names fall back to the system
+    /// resolver — deviation recorded in docs)
+    pub resolver: Option<ResolverConfig>,
+    /// http-level `resolver_timeout` (mirrors
+    /// ngx_conf_set_msec_slot default 30000ms —
+    /// ngx_http_core_module.c:3865)
+    pub resolver_timeout: Option<Duration>,
 }
 
 /// Level-wise partial override of the sub_filter directive group
@@ -335,6 +344,111 @@ pub(crate) fn parse_ims_mode(v: &str) -> Result<ImsMode, ConfigError> {
     }
 }
 
+/// One configured nameserver (mirrors the ngx_resolver
+/// connection list entry — nginx parses each address argument with
+/// `ngx_parse_url`, default port 53).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResolverServer {
+    /// Nameserver IP literal (nginx accepts IP addresses only —
+    /// hostnames are not resolved at config time)
+    pub addr: std::net::IpAddr,
+    /// UDP port (default 53 — ngx_resolver.c default_port)
+    pub port: u16,
+}
+
+/// `resolver` directive group (mirrors ngx_http_core_module's
+/// resolver + ngx_resolver_create parameter scan,
+/// ngx_resolver.c:213-296; contexts main/server/location).
+/// `servers` empty = no resolver configured.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolverConfig {
+    /// Nameserver address list (`resolver a.b.c.d [e.f.g.h] ...`)
+    pub servers: Vec<ResolverServer>,
+    /// `valid=` — cache TTL override (`None` = use the response
+    /// record TTL, mirroring nginx's `r->valid == 0` default;
+    /// responses without TTL info fall back to the 30s constant)
+    pub valid: Option<Duration>,
+    /// `ipv4=` (mirrors ngx_resolver.c `r->ipv4`, default on)
+    pub ipv4: bool,
+    /// `ipv6=` (mirrors ngx_resolver.c `r->ipv6`, default on under
+    /// NGX_HAVE_INET6)
+    pub ipv6: bool,
+}
+
+impl Default for ResolverConfig {
+    fn default() -> Self {
+        ResolverConfig {
+            servers: Vec::new(),
+            valid: None,
+            // nginx defaults: r->ipv4 = 1; r->ipv6 = 1 (INET6)
+            ipv4: true,
+            ipv6: true,
+        }
+    }
+}
+
+/// Parse one resolver address argument (mirrors the ngx_parse_url
+/// subset of ngx_resolver.c:277-284: IP literal with optional
+/// `:port`, bracketed IPv6 `[::1]:53`; default port 53).
+pub(crate) fn parse_resolver_address(s: &str) -> Result<ResolverServer, ConfigError> {
+    let invalid = || ConfigError::ResolverAddressInvalid(s.to_string());
+    // Bracketed IPv6 form: [addr] or [addr]:port
+    if let Some(rest) = s.strip_prefix('[') {
+        let (host, tail) = rest.split_once(']').ok_or_else(invalid)?;
+        let addr: std::net::IpAddr = host.parse().map_err(|_| invalid())?;
+        let port = match tail.strip_prefix(':') {
+            Some(p) => p.parse::<u16>().map_err(|_| invalid())?,
+            None => 53,
+        };
+        return Ok(ResolverServer { addr, port });
+    }
+    // Bare IP literal (no port)
+    if let Ok(addr) = s.parse::<std::net::IpAddr>() {
+        return Ok(ResolverServer { addr, port: 53 });
+    }
+    // host:port form (last colon splits — bare IPv6 literals without
+    // brackets are ambiguous; the bracketed form is the documented
+    // one)
+    let (host, port_s) = s.rsplit_once(':').ok_or_else(invalid)?;
+    let addr: std::net::IpAddr = host.parse().map_err(|_| invalid())?;
+    let port: u16 = port_s.parse().map_err(|_| invalid())?;
+    Ok(ResolverServer { addr, port })
+}
+
+/// Parse `resolver` directive arguments (mirrors ngx_resolver_create's
+/// parameter scan: `valid=`/`ipv4=`/`ipv6=` prefixes recognized, all
+/// other tokens are address literals; nginx EMERG
+/// "invalid parameter: %V" on bad flag values, and the
+/// `"ipv4" and "ipv6" cannot both be "off"` check).
+pub(crate) fn parse_resolver_args(args: &[String]) -> Result<ResolverConfig, ConfigError> {
+    let mut cfg = ResolverConfig::default();
+    for a in args {
+        if let Some(v) = a.strip_prefix("valid=") {
+            cfg.valid = Some(parse_time_value(v, "resolver")?);
+        } else if let Some(v) = a.strip_prefix("ipv4=") {
+            cfg.ipv4 = match v {
+                "on" => true,
+                "off" => false,
+                _ => return Err(ConfigError::ResolverInvalidParam(a.clone())),
+            };
+        } else if let Some(v) = a.strip_prefix("ipv6=") {
+            cfg.ipv6 = match v {
+                "on" => true,
+                "off" => false,
+                _ => return Err(ConfigError::ResolverInvalidParam(a.clone())),
+            };
+        } else {
+            cfg.servers.push(parse_resolver_address(a)?);
+        }
+    }
+    if !cfg.ipv4 && !cfg.ipv6 {
+        return Err(ConfigError::ResolverInvalidParam(
+            "\"ipv4\" and \"ipv6\" cannot both be \"off\"".to_string(),
+        ));
+    }
+    Ok(cfg)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerConfig {
     pub listen: SocketAddr,
@@ -381,6 +495,11 @@ pub struct ServerConfig {
     /// Server-level sub_filter override (mirrors
     /// ngx_http_sub_filter_module)
     pub sub_filter: SubFilterOverride,
+    /// Server-level `resolver` (`None` = inherit from http level;
+    /// mirrors ngx_http_core_module resolver NGX_HTTP_SRV_CONF)
+    pub resolver: Option<ResolverConfig>,
+    /// Server-level `resolver_timeout` (`None` = inherit)
+    pub resolver_timeout: Option<Duration>,
 }
 
 /// Location match kind (mirrors nginx's
@@ -516,6 +635,11 @@ pub struct LocationConfig {
     /// Location-level sub_filter override (mirrors
     /// ngx_http_sub_filter_module)
     pub sub_filter: SubFilterOverride,
+    /// Location-level `resolver` (`None` = inherit; mirrors
+    /// ngx_http_core_module resolver NGX_HTTP_LOC_CONF)
+    pub resolver: Option<ResolverConfig>,
+    /// Location-level `resolver_timeout` (`None` = inherit)
+    pub resolver_timeout: Option<Duration>,
     /// Location-level concat directive group (mirrors
     /// ngx_http_concat_module; location level only — see
     /// ConcatOverride for the deviation)
@@ -650,6 +774,36 @@ impl HttpConfig {
         loc.and_then(|l| l.if_modified_since)
             .or(server.if_modified_since)
             .unwrap_or(self.if_modified_since)
+    }
+
+    /// Three-level `resolver` resolution (location → server →
+    /// http(main); ngx_conf_merge semantics — whole-config
+    /// inheritance, no per-address merge). The result is cloned:
+    /// resolution runs off the worker-level snapshot, so the
+    /// main-level list is what the DNS thread actually queries
+    /// (deviation recorded in http_server.rs).
+    pub fn effective_resolver(
+        &self,
+        server: &ServerConfig,
+        loc: Option<&LocationConfig>,
+    ) -> Option<ResolverConfig> {
+        loc.and_then(|l| l.resolver.clone())
+            .or_else(|| server.resolver.clone())
+            .or_else(|| self.resolver.clone())
+    }
+
+    /// Three-level `resolver_timeout` resolution (default 30s —
+    /// mirrors the ngx_conf_set_msec_slot initial value
+    /// 30000ms, ngx_http_core_module.c:3865-3866).
+    pub fn effective_resolver_timeout(
+        &self,
+        server: &ServerConfig,
+        loc: Option<&LocationConfig>,
+    ) -> Duration {
+        loc.and_then(|l| l.resolver_timeout)
+            .or(server.resolver_timeout)
+            .or(self.resolver_timeout)
+            .unwrap_or(Duration::from_secs(30))
     }
 
     /// Three-level `keepalive_timeout` resolution (ngx_conf_merge:
@@ -834,6 +988,17 @@ pub enum ConfigError {
     /// Invalid `if_modified_since` value (mirrors ngx_conf_set_enum_slot
     /// rejecting values outside off/exact/before)
     ImsModeInvalid(String),
+    /// Invalid `resolver` parameter (mirrors ngx_resolver.c EMERG
+    /// "invalid parameter: %V" for bad ipv4=/ipv6= values, plus the
+    /// `"ipv4" and "ipv6" cannot both be "off"` check)
+    ResolverInvalidParam(String),
+    /// Invalid `resolver` address argument (mirrors the
+    /// `%s in resolver "%V"` EMERG on ngx_parse_url failure —
+    /// nginx accepts IP literals only)
+    ResolverAddressInvalid(String),
+    /// Duplicate `resolver` directive at one level (mirrors
+    /// ngx_http_core_resolver's "is duplicate" return)
+    ResolverDuplicate,
 }
 
 impl fmt::Display for ConfigError {
@@ -867,6 +1032,15 @@ impl fmt::Display for ConfigError {
                     "invalid value \"{}\" (if_modified_since), must be \"off\", \"exact\" or \"before\"",
                     s
                 )
+            }
+            ConfigError::ResolverInvalidParam(s) => {
+                write!(f, "invalid parameter: {} (resolver)", s)
+            }
+            ConfigError::ResolverAddressInvalid(s) => {
+                write!(f, "invalid address in resolver \"{}\"", s)
+            }
+            ConfigError::ResolverDuplicate => {
+                write!(f, "\"resolver\" directive is duplicate")
             }
         }
     }
@@ -911,6 +1085,8 @@ pub fn parse_http_with(
     let mut module_kv = Vec::new();
     let mut keepalive_timeout: Option<Duration> = None;
     let mut ims_mode = ImsMode::default();
+    let mut resolver: Option<ResolverConfig> = None;
+    let mut resolver_timeout: Option<Duration> = None;
     // 指令注册表分派（对照 ngx_conf_file 按 ngx_command_t 注册表分派；
     // 未知指令 → 报错，对照 nginx EMERG "unknown directive"）
     for d in block {
@@ -928,6 +1104,8 @@ pub fn parse_http_with(
             module_kv: &mut module_kv,
             keepalive_timeout: &mut keepalive_timeout,
             if_modified_since: &mut ims_mode,
+            resolver: &mut resolver,
+            resolver_timeout: &mut resolver_timeout,
         });
         m.apply_command(d, &mut scope, reg)?;
     }
@@ -948,6 +1126,8 @@ pub fn parse_http_with(
         keepalive_timeout,
         if_modified_since: ims_mode,
         sub_filter: sub_filter_over,
+        resolver,
+        resolver_timeout,
     })
 }
 
@@ -1315,6 +1495,8 @@ pub(crate) fn parse_server_with(
     let mut proxy_timeout_over = ProxyTimeoutOverride::default();
     let mut keepalive_timeout: Option<Duration> = None;
     let mut ims_mode: Option<ImsMode> = None;
+    let mut resolver: Option<ResolverConfig> = None;
+    let mut resolver_timeout: Option<Duration> = None;
 
     for d in block {
         let m = reg
@@ -1338,6 +1520,8 @@ pub(crate) fn parse_server_with(
             locations: &mut locations,
             keepalive_timeout: &mut keepalive_timeout,
             if_modified_since: &mut ims_mode,
+            resolver: &mut resolver,
+            resolver_timeout: &mut resolver_timeout,
         });
         m.apply_command(d, &mut scope, reg)?;
     }
@@ -1362,6 +1546,8 @@ pub(crate) fn parse_server_with(
         proxy_pass,
         proxy_timeout: proxy_timeout_over,
         keepalive_timeout,
+        resolver,
+        resolver_timeout,
     })
 }
 
@@ -1461,6 +1647,8 @@ pub(crate) fn parse_location_with(
     let mut proxy_timeout_over = ProxyTimeoutOverride::default();
     let mut keepalive_timeout: Option<Duration> = None;
     let mut ims_mode: Option<ImsMode> = None;
+    let mut resolver: Option<ResolverConfig> = None;
+    let mut resolver_timeout: Option<Duration> = None;
     if let Some(block) = &d.block {
         // 指令注册表分派（对照 ngx_command_t LOC_CONF 集合）
         for inner in block {
@@ -1486,6 +1674,8 @@ pub(crate) fn parse_location_with(
                 proxy_timeout: &mut proxy_timeout_over,
                 keepalive_timeout: &mut keepalive_timeout,
                 if_modified_since: &mut ims_mode,
+                resolver: &mut resolver,
+                resolver_timeout: &mut resolver_timeout,
             });
             m.apply_command(inner, &mut scope, reg)?;
         }
@@ -1522,6 +1712,8 @@ pub(crate) fn parse_location_with(
         proxy_timeout: proxy_timeout_over,
         keepalive_timeout,
         if_modified_since: ims_mode,
+        resolver,
+        resolver_timeout,
     })
 }
 
@@ -1931,6 +2123,101 @@ mod tests {
         // 非法 flag → 错误
         let block = http_block("server { listen 80; etag yes; }");
         assert!(parse_http(&block).is_err());
+    }
+
+    /// resolver 指令组（对照 ngx_http_core_module resolver +
+    /// ngx_resolver_create 参数扫描）：地址/端口/valid/ipv6 解析、
+    /// 三级继承、duplicate 报错、非法参数报错。
+    #[test]
+    fn resolver_directive_group() {
+        // 缺省：无 resolver；resolver_timeout 缺省 30s（对照
+        // ngx_conf_set_msec_slot 30000ms 初值）
+        let block = http_block("server { listen 80; }");
+        let cfg = parse_http(&block).unwrap();
+        assert!(cfg.resolver.is_none());
+        let s = &cfg.servers[0];
+        assert_eq!(cfg.effective_resolver(s, None), None);
+        assert_eq!(
+            cfg.effective_resolver_timeout(s, None),
+            std::time::Duration::from_secs(30)
+        );
+
+        // http 级：多地址 + valid + ipv6 参数
+        let block = http_block(
+            "resolver 127.0.0.1 10.0.0.2:5353 valid=60s ipv6=off; server { listen 80; }",
+        );
+        let cfg = parse_http(&block).unwrap();
+        let r = cfg.resolver.as_ref().unwrap();
+        assert_eq!(r.servers.len(), 2);
+        assert_eq!(r.servers[0].addr.to_string(), "127.0.0.1");
+        assert_eq!(r.servers[0].port, 53, "缺省端口 53");
+        assert_eq!(r.servers[1].port, 5353);
+        assert_eq!(r.valid, Some(std::time::Duration::from_secs(60)));
+        assert!(!r.ipv6 && r.ipv4, "ipv6=off → 仅 A 查询");
+
+        // server 级覆盖 + location 继承（对照 ngx_conf_merge）
+        let block = http_block(
+            r#"
+            server {
+                listen 80;
+                resolver 192.0.2.53 valid=30s;
+                resolver_timeout 10s;
+                location /a { }
+                location /b { resolver 198.51.100.53; }
+            }
+        "#,
+        );
+        let cfg = parse_http(&block).unwrap();
+        let s = &cfg.servers[0];
+        let a = cfg.find_location(s, "/a/x").unwrap();
+        let b = cfg.find_location(s, "/b/x").unwrap();
+        let ra = cfg.effective_resolver(s, Some(a)).unwrap();
+        assert_eq!(
+            ra.servers[0].addr.to_string(),
+            "192.0.2.53",
+            "location 继承 server"
+        );
+        assert_eq!(
+            cfg.effective_resolver_timeout(s, Some(a)),
+            std::time::Duration::from_secs(10)
+        );
+        let rb = cfg.effective_resolver(s, Some(b)).unwrap();
+        assert_eq!(
+            rb.servers[0].addr.to_string(),
+            "198.51.100.53",
+            "location 覆盖"
+        );
+
+        // bracketed IPv6 形式 [::1]:5353
+        let block = http_block("resolver [::1]:5353; server { listen 80; }");
+        let cfg = parse_http(&block).unwrap();
+        let r = cfg.resolver.unwrap();
+        assert_eq!(r.servers[0].addr.to_string(), "::1");
+        assert_eq!(r.servers[0].port, 5353);
+
+        // duplicate → 报错（对照 ngx_http_core_resolver "is duplicate"）
+        let block = http_block("resolver 127.0.0.1; resolver 10.0.0.1; server { listen 80; }");
+        let e = parse_http(&block).unwrap_err();
+        assert!(matches!(e, ConfigError::ResolverDuplicate), "{:?}", e);
+        let block = http_block("server { listen 80; resolver 127.0.0.1; resolver 10.0.0.1; }");
+        let e = parse_http(&block).unwrap_err();
+        assert!(matches!(e, ConfigError::ResolverDuplicate), "{:?}", e);
+
+        // 非法参数 / 地址 → 配置期报错（对照 EMERG "invalid
+        // parameter" / ngx_parse_url 失败路径）
+        let block = http_block("resolver 127.0.0.1 ipv6=yes; server { listen 80; }");
+        let e = parse_http(&block).unwrap_err();
+        assert!(matches!(e, ConfigError::ResolverInvalidParam(_)), "{:?}", e);
+        let block = http_block("resolver 127.0.0.1 ipv4=off ipv6=off; server { listen 80; }");
+        let e = parse_http(&block).unwrap_err();
+        assert!(matches!(e, ConfigError::ResolverInvalidParam(_)), "{:?}", e);
+        let block = http_block("resolver not-an-ip; server { listen 80; }");
+        let e = parse_http(&block).unwrap_err();
+        assert!(
+            matches!(e, ConfigError::ResolverAddressInvalid(_)),
+            "{:?}",
+            e
+        );
     }
 
     #[test]
