@@ -128,6 +128,8 @@ impl HttpModule for CoreModule {
             }
             "server_name" => {
                 let s = scope.server.as_mut().expect("server_name 仅 server 上下文");
+                // 配置期校验（对照 ngx_http_core_server_name EMERG）
+                config::validate_server_names(&d.args)?;
                 *s.server_name = d.args.clone();
                 Ok(())
             }

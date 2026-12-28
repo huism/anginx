@@ -114,7 +114,7 @@ server 级（对照 nginx 合并语义；gzip/client_max_body_size/error_page
 | `listen` | `addr[:port] [ssl]` | 监听地址；ssl 标志启用 TLS（须配证书指令）。单 listener（M3 决策） |
 | `ssl_certificate` | `path` | PEM 证书链（rustls + ring；bind 期加载，失败宽容回退明文——§8） |
 | `ssl_certificate_key` | `path` | PEM 私钥 |
-| `server_name` | `name...` | TLS SNI 证书选择参与（精确/首段通配，§8）；HTTP Host 路由不参与（单 server 模型） |
+| `server_name` | `name...` | Host 路由参与（对照 ngx_http_find_virtual_server：精确 > 前导通配 `*.suffix` > 尾通配 `prefix.*` > 正则 `~pat` > 默认 server；大小写不敏感；配置期校验 EMERG）。TLS SNI 证书选择参与（精确/首段通配，§8）；偏差：`default_server` 标志未解析（默认 = 第一个 server）；TLS 连接 server 选择按 Host（nginx 以 SNI 优先） |
 | `root` | `path`，缺省 **html** | 静态根 |
 | `index` | `file...`，缺省 **index.html** | 目录默认文件 |
 | `etag` | `on\|off`，缺省 off | ETag（"%xT-%xO" 格式对照 nginx） |
@@ -223,7 +223,7 @@ PING 回显、WINDOW_UPDATE 消费回补、RST/GOAWAY 错误路径；
 | worker_connections | 已强制 | 缺省 1024（nginx 512/768/1024 随构建——偏差）；accept_mutex 不需要（共享 listen fd + 内核分发） |
 | pipelining | 已实现 | CL 与 chunked 终止块后的超出字节均留存重喂（对照 keepalive handler） |
 | location 匹配 | 精确/^~/正则已实现（M9） | 命名 location `@name`、正则捕获变量（alias `$1`）未实现 |
-| server_name 路由 | 未实现 | 解析存储但不参与路由 |
+| server_name 路由 | 已实现 | 精确/通配/正则/默认全语义（对照 ngx_hash_find_combined 序）；偏差：`default_server` 标志、TLS SNI 优先选 server、跨 server 正则全局声明序（本项目按 server 序展平） |
 | upstream weight | 已调度 | 加权轮询（rr_pick 忠实移植 ngx_http_upstream_get_round_robin_peer；等权 = 严格交替）；偏差：least_conn/hash 等其它算法未实现 |
 | DNS | 异步解析（后台线程） | 对照 ngx_resolver 简化：getaddrinfo 线程池 + 心跳轮询收集（通知延迟 ≤100ms——偏差）；首地址语义；无 resolver TTL/多地址轮询 |
 | h2 流控 | 已实现（连接级） | 发送侧 DATA 受 send_window 约束（超窗挂起，WINDOW_UPDATE 续发）；接收侧对端守窗强制（超窗 → FLOW_CONTROL_ERROR）；偏差：无流级窗口、MAX_FRAME_SIZE 按 16384 切块；PRIORITY 受理不调度（无请求队列） |

@@ -20,9 +20,11 @@
 //! 分派到属主模块的 `apply_command`；结构块（server/location）由 core
 //! 模块递归解析。自定义注册表入口：[`parse_http_with`]。
 
+use std::collections::HashMap;
 use std::fmt;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use ngx_conf::Directive;
@@ -391,16 +393,68 @@ impl HttpConfig {
 }
 
 impl HttpConfig {
-    /// server 选择（对照 ngx_http_find_virtual_server，M3 简化）：
-    /// Host 精确匹配优先；否则第一个 server（默认 server）。
+    /// server 选择（对照 ngx_http_find_virtual_server + ngx_hash_
+    /// find_combined + ngx_http_core_server_name）：
+    /// 精确（大小写不敏感）> 前导通配 `*.suffix`（suffix 本身与子域）
+    /// > 尾通配 `prefix.*`（至少一个子域标签）> 正则 `~pat`（声明序）
+    /// > 默认 server（第一个——nginx default_server 标志未解析，偏差）。
     pub fn find_server(&self, host: Option<&str>) -> &ServerConfig {
-        if let Some(h) = host {
+        let h = match host {
+            Some(h) => h.to_lowercase(),
+            None => return &self.servers[0],
+        };
+        if h.is_empty() {
+            return &self.servers[0];
+        }
+        // 1. 精确匹配（nginx ngx_strlow 大小写不敏感）
+        for s in &self.servers {
+            if s.server_name.iter().any(|n| n.to_lowercase() == h) {
+                return s;
+            }
+        }
+        // 2/3. 通配（nginx ngx_hash_find_combined 序：wc_head 先于
+        // wc_tail）。`*.suffix` 匹配 suffix 本身与任意子域；
+        // `prefix.*` 要求至少一个尾标签（对照 ngx_hash_find_wc_tail
+        // i==len → NULL）
+        for head in [true, false] {
             for s in &self.servers {
-                if s.server_name.iter().any(|n| n == h) {
-                    return s;
+                for n in &s.server_name {
+                    let nl = n.to_lowercase();
+                    if head {
+                        if let Some(suffix) = nl.strip_prefix("*.") {
+                            if h == suffix
+                                || h.len() > suffix.len()
+                                    && h.ends_with(&format!(".{suffix}"))
+                            {
+                                return s;
+                            }
+                        }
+                    } else if let Some(prefix) = nl.strip_suffix(".*") {
+                        if h.len() > prefix.len()
+                            && h.starts_with(&format!("{prefix}."))
+                        {
+                            return s;
+                        }
+                    }
                 }
             }
         }
+        // 4. 正则 server_name（`~pat`；nginx 声明序——本项目按 server
+        // 声明序展平近似。大小写：模式含大写 → caseless，对照
+        // ngx_http_core_server_name 的 NGX_REGEX_CASELESS 判定）
+        for s in &self.servers {
+            for n in &s.server_name {
+                let Some(pat) = n.strip_prefix('~') else {
+                    continue;
+                };
+                if let Some(re) = server_name_regex(pat) {
+                    if re.is_match(&h) {
+                        return s;
+                    }
+                }
+            }
+        }
+        // 5. 默认 server
         &self.servers[0]
     }
 
@@ -484,6 +538,9 @@ pub enum ConfigError {
     /// 未知指令（对照 nginx EMERG "unknown directive \"%V\", in %V"——
     /// 模块增删后其指令即成为未知指令：注册表分派的直接后果）
     UnknownDirective(String),
+    /// 非法 server_name（对照 ngx_http_core_server_name EMERG
+    /// "server name \"%V\" is invalid"）
+    ServerNameInvalid(String),
 }
 
 impl fmt::Display for ConfigError {
@@ -508,6 +565,9 @@ impl fmt::Display for ConfigError {
             ConfigError::UpstreamInvalid(s) => write!(f, "invalid upstream: {}", s),
             ConfigError::TimeInvalid(s) => write!(f, "invalid time value: {}", s),
             ConfigError::UnknownDirective(s) => write!(f, "unknown directive {}", s),
+            ConfigError::ServerNameInvalid(s) => {
+                write!(f, "server name \"{}\" is invalid", s)
+            }
         }
     }
 }
@@ -1110,6 +1170,54 @@ pub(crate) fn compile_regex(
         .map_err(|e| ConfigError::LocationInvalid(format!("invalid regex '{}': {}", pat, e)))
 }
 
+/// server_name 正则缓存（对照 ngx_http_core_server_name 的配置期
+/// PCRE 编译：非法模式配置期 EMERG——validate_server_names；运行期
+/// 命中缓存免重复编译。大小写规则对照 nginx：模式含大写 →
+/// NGX_REGEX_CASELESS）。
+fn server_name_regex(pat: &str) -> Option<CompiledRegex> {
+    static CACHE: OnceLock<Mutex<HashMap<String, CompiledRegex>>> =
+        OnceLock::new();
+    let cache = CACHE.get_or_init(Default::default);
+    {
+        let c = cache.lock().expect("sn regex cache");
+        if let Some(re) = c.get(pat) {
+            return Some(re.clone());
+        }
+    }
+    let caseless = pat.chars().any(|c| c.is_uppercase());
+    let re = compile_regex(pat, caseless).ok()?;
+    cache
+        .lock()
+        .expect("sn regex cache")
+        .insert(pat.to_string(), re.clone());
+    Some(re)
+}
+
+/// server_name 配置期校验（对照 ngx_http_core_server_name：前导 `*`
+/// 要求 len ≥ 3 且次字符 `.`；前导 `.` 要求 len ≥ 2；`~` 正则非空且
+/// 可编译——非法 → EMERG）。
+pub(crate) fn validate_server_names(names: &[String]) -> Result<(), ConfigError> {
+    for n in names {
+        let b = n.as_bytes();
+        if !b.is_empty() && b[0] == b'*' && (n.len() < 3 || b[1] != b'.') {
+            return Err(ConfigError::ServerNameInvalid(n.clone()));
+        }
+        if !b.is_empty() && b[0] == b'.' && n.len() < 2 {
+            return Err(ConfigError::ServerNameInvalid(n.clone()));
+        }
+        if let Some(pat) = n.strip_prefix('~') {
+            if pat.is_empty() {
+                return Err(ConfigError::ServerNameInvalid(n.clone()));
+            }
+            let caseless = pat.chars().any(|c| c.is_uppercase());
+            if compile_regex(pat, caseless).is_err() {
+                return Err(ConfigError::ServerNameInvalid(n.clone()));
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1261,6 +1369,95 @@ mod tests {
             vec!["first.example"],
             "无 Host → 默认 server"
         );
+    }
+
+    /// server_name 完整匹配语义（对照 ngx_http_find_virtual_server +
+    /// ngx_hash_find_combined）：精确 > 前导通配 > 尾通配 > 正则 >
+    /// 默认；大小写不敏感。
+    #[test]
+    fn server_name_wildcard_regex_priority() {
+        let block = http_block(
+            r#"
+            server {
+                listen 80;
+                server_name default.srv;
+            }
+            server {
+                listen 80;
+                server_name "*.wild.example";
+            }
+            server {
+                listen 80;
+                server_name "tail.*";
+            }
+            server {
+                listen 80;
+                server_name exact.wild.example;
+            }
+            server {
+                listen 80;
+                server_name "~^reg\.example$";
+            }
+        "#,
+        );
+        let cfg = parse_http(&block).unwrap();
+        let names = |h: &str| cfg.find_server(Some(h)).server_name.clone();
+
+        // 精确胜过通配（同后缀）
+        assert_eq!(names("exact.wild.example"), vec!["exact.wild.example"]);
+        // 前导通配：子域匹配 + 本体匹配（对照 wc_head "both" 位）
+        assert_eq!(names("www.wild.example"), vec!["*.wild.example"]);
+        assert_eq!(names("a.b.wild.example"), vec!["*.wild.example"]);
+        assert_eq!(names("wild.example"), vec!["*.wild.example"]);
+        // 尾通配：至少一个尾标签
+        assert_eq!(names("tail.anything"), vec!["tail.*"]);
+        assert_eq!(
+            names("tail"),
+            vec!["default.srv"],
+            "尾通配不匹配裸前缀（对照 ngx_hash_find_wc_tail i==len → NULL）"
+        );
+        // 正则（声明序；锚定模式）
+        assert_eq!(names("reg.example"), vec![r"~^reg\.example$"]);
+        assert_eq!(names("xreg.example"), vec!["default.srv"], "锚定不匹配");
+        // 大小写不敏感（对照 ngx_strlow）
+        assert_eq!(names("WWW.WILD.EXAMPLE"), vec!["*.wild.example"]);
+        assert_eq!(names("Exact.Wild.Example"), vec!["exact.wild.example"]);
+        // 未匹配 → 默认（第一个）
+        assert_eq!(names("nope.other"), vec!["default.srv"]);
+    }
+
+    /// server_name 配置期校验（对照 ngx_http_core_server_name EMERG）：
+    /// 前导 `*` 要求 `*.` 且 len ≥ 3；前导 `.` 要求 len ≥ 2；`~` 正则
+    /// 非空且可编译。
+    #[test]
+    fn server_name_validation() {
+        let ok = |names: &str| {
+            let block = format!(
+                "server {{ listen 80; server_name {names}; }}\n\
+                 server {{ listen 80; }}"
+            );
+            parse_http(&http_block(&block))
+        };
+        assert!(ok("*.example").is_ok(), "`*.example` 合法");
+        assert!(ok("example.*").is_ok(), "`example.*` 合法");
+        assert!(ok("~^www\\.").is_ok(), "合法正则");
+        assert!(ok("~(WwW)\\.").is_ok(), "含大写 → caseless 编译");
+        // 非法：前导 * 但次字符非 .
+        assert!(matches!(
+            ok("*example"),
+            Err(ConfigError::ServerNameInvalid(_))
+        ));
+        // 非法：裸 *
+        assert!(matches!(ok("*"), Err(ConfigError::ServerNameInvalid(_))));
+        // 非法：裸 .（len < 2——对照 nginx 仅拒 len<2，".example" 合法）
+        assert!(matches!(ok("."), Err(ConfigError::ServerNameInvalid(_))));
+        assert!(ok(".example").is_ok(), "`.example` 合法（len ≥ 2）");
+        // 非法：空正则 / 不可编译正则
+        assert!(matches!(ok("~"), Err(ConfigError::ServerNameInvalid(_))));
+        assert!(matches!(
+            ok("~(["),
+            Err(ConfigError::ServerNameInvalid(_))
+        ));
     }
 
     #[test]

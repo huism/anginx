@@ -2163,10 +2163,15 @@ impl HttpServer {
             },
             headers: hdrs,
         };
+        // server 选择先行（对照 ngx_http_v2：头齐 → 虚拟 server 选择
+        // → 请求处理；错误页用选定 server 的 error_page 继承）
+        let host = req
+            .header("host")
+            .map(|v| String::from_utf8_lossy(v).into_owned());
+        let server = self.config.find_server(host.as_deref());
         let err_resp = |status| -> HttpResponse {
             let mut resp = error_page(version, status, false);
             if !self.config.error_pages.is_empty() {
-                let server = &self.config.servers[0];
                 resp = self.apply_error_page(&self.config.error_pages, resp, version, server);
             }
             resp
@@ -2178,10 +2183,6 @@ impl HttpServer {
             Err(_) => return H2ReqOutcome::Response(err_resp(400), req),
         };
         let path_str = String::from_utf8_lossy(&normalized).into_owned();
-        let host = req
-            .header("host")
-            .map(|v| String::from_utf8_lossy(v).into_owned());
-        let server = self.config.find_server(host.as_deref());
         let loc = self.config.find_location(server, &path_str);
 
         // 语义校验（对照 HTTP/1 路径时序）
@@ -2362,15 +2363,22 @@ impl HttpServer {
     }
 
     /// chunked body 错误响应（413/400；对照 request body 错误路径）。
+    /// 请求头已解析 → 用选定 server 的 error_page 继承（对照
+    /// ngx_http_find_virtual_server 先行于 body 阶段）。
     fn chunked_body_error(&mut self, conn: HttpConn, status: u16) {
         let version = conn
             .pending_request
             .as_ref()
             .map(|r| r.line.version)
             .unwrap_or(HttpVersion::HTTP_1_1);
+        let host = conn
+            .pending_request
+            .as_ref()
+            .and_then(|r| r.header("host"))
+            .map(|v| String::from_utf8_lossy(v).into_owned());
+        let server = self.config.find_server(host.as_deref());
         let mut resp = error_page(version, status, false);
         if !self.config.error_pages.is_empty() {
-            let server = &self.config.servers[0];
             resp = self.apply_error_page(&self.config.error_pages, resp, version, server);
         }
         self.apply_response(conn, &resp, false, None);
@@ -4031,10 +4039,13 @@ impl HttpServer {
         // keepalive：客户端连接决策（对照 r->keepalive；M5.1 上游恒
         // close，不影响客户端相位）
         resp.keep_alive = req.map(decide_keep_alive).unwrap_or(false);
-        // error_page 后处理（对照 ngx_http_special_response；M5.1：
-        // server 默认级）
+        // error_page 后处理（对照 ngx_http_special_response；请求头
+        // 已解析 → 选定 server 的继承链）
         if !self.config.error_pages.is_empty() {
-            let server = &self.config.servers[0];
+            let host = req
+                .and_then(|r| r.header("host"))
+                .map(|v| String::from_utf8_lossy(v).into_owned());
+            let server = self.config.find_server(host.as_deref());
             resp = self.apply_error_page(&self.config.error_pages, resp, pc.version, server);
         }
         // LOG 阶段（对照 NGX_HTTP_LOG_PHASE；模块未配置 → None）
@@ -4054,7 +4065,10 @@ impl HttpServer {
         let ka = req.map(decide_keep_alive).unwrap_or(false);
         let mut resp = error_page(version, status, ka);
         if !self.config.error_pages.is_empty() {
-            let server = &self.config.servers[0];
+            let host = req
+                .and_then(|r| r.header("host"))
+                .map(|v| String::from_utf8_lossy(v).into_owned());
+            let server = self.config.find_server(host.as_deref());
             resp = self.apply_error_page(&self.config.error_pages, resp, version, server);
         }
         // LOG 阶段（对照 NGX_HTTP_LOG_PHASE；模块未配置 → None）
@@ -6980,6 +6994,71 @@ mod tests {
 
         handle.stop();
         jh.join().unwrap();
+    }
+
+    /// server_name Host 路由 e2e（对照 ngx_http_find_virtual_server）：
+    /// 精确命中 / 前导通配 / 默认 server（第一个）。单 listener 共享
+    /// （M3 决策——多 listener 另任务）。
+    #[test]
+    fn server_name_host_routing() {
+        let root_a = test_root("srv_exact");
+        let root_w = test_root("srv_wild");
+        let root_d = test_root("srv_default");
+        fs::write(root_a.join("who.txt"), b"EXACT").unwrap();
+        fs::write(root_w.join("who.txt"), b"WILD").unwrap();
+        fs::write(root_d.join("who.txt"), b"DEFAULT").unwrap();
+        let srv = |names: &[&str], root: &Path| ServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            server_name: names.iter().map(|s| s.to_string()).collect(),
+            root: root.to_path_buf(),
+            index: vec!["index.html".into()],
+            locations: vec![],
+            etag: false,
+            autoindex: false,
+            error_pages: None,
+            client_max_body_size: None,
+            gzip: crate::config::GzipOverride::default(),
+            proxy_pass: None,
+            proxy_timeout: Default::default(),
+            ssl: false,
+            ssl_certificate: None,
+            ssl_certificate_key: None,
+        };
+        // 默认 server = 第一个（无 server_name）
+        let config = Arc::new(HttpConfig {
+            servers: vec![
+                srv(&[], &root_d),
+                srv(&["exact.test"], &root_a),
+                srv(&["*.wild.test"], &root_w),
+            ],
+            access_log: None,
+            error_pages: vec![],
+            client_max_body_size: crate::config::DEFAULT_CLIENT_MAX_BODY_SIZE,
+            gzip: crate::gzip::GzipConfig::default(),
+            upstreams: vec![],
+            module_kv: Vec::new(),
+        });
+        let (jh, handle, addr) = spawn_config(config);
+
+        let get = |host: &str| -> Vec<u8> {
+            let mut s = connect(addr);
+            let req = format!("GET /who.txt HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+            s.write_all(req.as_bytes()).unwrap();
+            let mut r = BufReader::new(s);
+            read_message(&mut r).body
+        };
+
+        assert_eq!(get("exact.test"), b"EXACT", "精确命中");
+        assert_eq!(get("EXACT.TEST"), b"EXACT", "大小写不敏感");
+        assert_eq!(get("x.wild.test"), b"WILD", "前导通配子域");
+        assert_eq!(get("wild.test"), b"WILD", "前导通配本体");
+        assert_eq!(get("other.test"), b"DEFAULT", "未匹配 → 默认 server");
+
+        handle.stop();
+        jh.join().unwrap();
+        let _ = fs::remove_dir_all(&root_a);
+        let _ = fs::remove_dir_all(&root_w);
+        let _ = fs::remove_dir_all(&root_d);
     }
 
     // ---- M5.x chunked 请求体 e2e ----
