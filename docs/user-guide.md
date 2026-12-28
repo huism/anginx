@@ -107,6 +107,9 @@ server 级（对照 nginx 合并语义；gzip/client_max_body_size/error_page
 | `gzip_min_length` | `size`，缺省 **20** | 小于此长度不压缩 |
 | `gzip_comp_level` | `1..9`，缺省 **1** | flate2 压缩级别 |
 | `gzip_vary` | `on\|off`，缺省 **off** | 压缩响应附加 `Vary: Accept-Encoding`（对照 ngx_http_header_filter 的 gzip_vary；未压缩响应不附加） |
+| `sub_filter` | `string replacement;`（可多条，声明序应用） | 响应体文本替换（对照 ngx_http_sub_filter_module；三级继承） |
+| `sub_filter_types` | `type...`，缺省 **text/html** | 参与替换的 MIME 列表；`*` = 全类型 |
+| `sub_filter_once` | `on\|off`，缺省 **on** | on = 仅替换首处；off = 全部替换 |
 | `upstream` | `upstream name { server addr[:port] [weight=N]; keepalive N; }` | 上游组；加权轮询调度（对照 ngx_http_upstream_get_round_robin_peer）；keepalive 空闲连接池 |
 | `keepalive_timeout` | `time`，缺省 **75s** | 空闲 keepalive 连接超时关闭（对照 ngx_http_keepalive idle 定时器；三级继承 location→server→http——§8 偏差行） |
 
@@ -123,7 +126,7 @@ server 级（对照 nginx 合并语义；gzip/client_max_body_size/error_page
 | `etag` | `on\|off`，缺省 off | ETag（"%xT-%xO" 格式对照 nginx） |
 | `autoindex` | `on\|off`，缺省 off | 目录列表 |
 | `error_page` | 见下 | server 级错误页 |
-| `client_max_body_size` / `gzip*` | 同 http 级 | 继承覆盖 |
+| `client_max_body_size` / `gzip*` / `sub_filter*` | 同 http 级 | 继承覆盖 |
 | `proxy_pass` | `URL`（`http://host[:port][/uri]` 或 `http://upstream名[/uri]`） | 反向代理；带 URI 时 location 前缀替换（对照 plcf->uri 语义）；h2c 已支持（scoped——§8）；TLS-h2 → 501 |
 | `proxy_connect_timeout` / `proxy_read_timeout` / `proxy_send_timeout` | `time`，缺省 **60s** | 代理超时（s/m/h/ms/裸数秒）；超时 → 504 |
 
@@ -150,7 +153,7 @@ ngx_http_core_location：`location = /x` 与 `location =/x` 等价；
 | `root` / `index` / `etag` / `autoindex` | 同 server 级语义 |
 | `alias` | 路径映射（前缀替换：location 前缀 → alias 目录） |
 | `try_files` | `file... [=/uri\|=code]`：按序 stat（`$uri`/`$uri/` 变量），末位参数不 stat；全失 → fallback（内部 URI 或状态码；对照 try_files handler 循环） |
-| `error_page` / `client_max_body_size` / `gzip*` | 同 server 级语义 |
+| `error_page` / `client_max_body_size` / `gzip*` / `sub_filter*` | 同 server 级语义 |
 | `proxy_pass` + `proxy_*_timeout` | 同 server 级语义 |
 
 ### error_page 语义（对照 ngx_http_error_page）
@@ -197,8 +200,8 @@ ngx_http_keepalive_handler；CL 超出字节与 chunked 终止块后超出字节
 413/400）、条件请求全组（If-Modified-Since / If-None-Match / If-Range /
 If-Unmodified-Since → 304/412）、Last-Modified、ETag、Range 单区间
 （206/416）、目录无尾斜杠 301、autoindex、alias、try_files、
-error_page、gzip（AE q 值决策链）、access log（combined，4k 缓冲 +
-心跳 flush）、HEAD、HTTP/0.9。
+error_page、gzip（AE q 值决策链）、sub_filter（响应体替换）、access
+log（combined，4k 缓冲 + 心跳 flush）、HEAD、HTTP/0.9。
 
 **反向代理**：**流式回传**（CL 透传 / chunked 增量解码重编码 /
 UntilClose EOF 定界——ping-pong 分块直送；**全状态码**——≥300
@@ -240,11 +243,12 @@ PING 回显、WINDOW_UPDATE 消费回补、RST/GOAWAY 错误路径；
 | PQ 加密套件 | 无 | ring 后端（aws-lc 需 cmake，未引入） |
 | keepalive_timeout | 已实现 | 空闲超时关闭已执行（对照 ngx_http_keepalive 的 idle 定时器；io_uring Timeout SQE + shutdown 发 FIN）。三级继承（location→server→http，缺省 75s 对照 nginx）。偏差：超时值按 accept 时 listener 默认 server 取值（Host 路由的 server/location 级覆盖不参与）；h2 连接不适用（多路复用空闲语义不同）；`0` 值（nginx 禁 keepalive）不强制 |
 | 模块自定义 conf | `module_kv` 扩展槽 | nginx `void*` conf 槽的过渡替代（`docs/modules.md` D2） |
+| sub_filter | 已实现（scoped） | 对照 ngx_http_sub_filter_module：types/once/声明序逐对替换、HEAD 不替换（header_only）、Content-Type 媒体段匹配。偏差：流式文件响应物化全量再替换（同步读——nginx 为输出过滤链全缓冲）；替换串不递归重扫（与 nginx 一致）；变量替换（`sub_filter $var`）不支持 |
 
 ## 9. 测试与基准
 
 ```bash
-scripts/dev.sh test            # VM 内全量测试（当前基线 432）
+scripts/dev.sh test            # VM 内全量测试（当前基线 465）
 scripts/ci.sh                  # 本地 CI：build/test/clippy -D warnings/fmt/release
 scripts/bench-m9.sh            # 基准（VM 内；nginx 对比报告见
                                # docs/benchmarks/m9-report.md）
