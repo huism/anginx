@@ -52,8 +52,19 @@
    - 所有测试必须在 Linux 内通过；非 Linux 平台无法运行 io_uring 相关测试
 3. **文档**：随开发同步完善。改动公共 API / 架构决策时更新 `docs/architecture.md`；
    每个会话结束更新 `docs/PROGRESS.md`。
-4. **代码风格**：`cargo fmt`；尽量 `cargo clippy` 无警告。
-5. **对照 nginx**：复刻某 nginx 模块/行为时，在代码注释中注明对应的 nginx 源文件
+4. **文档中英双版同步**（用户定，2026-12-28）：所有文档均有中英文
+   两版——英文占规范路径（默认）、中文 `<name>.zh.md` 同级并存
+   （文首语言横幅互链）。**任何文档更新必须在同一 commit 内同步
+   两版**，内容与结构保持一致。
+   - 链接纪律：英文文档只链英文同级；中文文档只链 `.zh.md` 目标
+     （横幅互链除外）
+   - 新增文档时两版一起创建（参考 `CONTRIBUTING.md` /
+     `CONTRIBUTING.zh.md`）
+   - 例外：本文件（`CLAUDE.md`）按设计仅中文；
+     `CLAUDE.local.md` / `docs/development-local.md` 本地不入库，
+     不设双语版
+5. **代码风格**：`cargo fmt`；尽量 `cargo clippy` 无警告。
+6. **对照 nginx**：复刻某 nginx 模块/行为时，在代码注释中注明对应的 nginx 源文件
    （如 `// 对照: nginx src/http/ngx_http_request.c ngx_http_process_request_line`）。
 
 ## 构建与测试（Linux 直接运行）
