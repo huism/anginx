@@ -767,4 +767,59 @@ mod e2e {
         env.wait_exit(Duration::from_secs(5));
         env.cleanup();
     }
+
+    /// daemon 模式（对照 ngx_daemon）：命令立即返回（原始进程 fork
+    /// 后退出）；daemon 进程正常服务；TERM 后干净退出（pid 文件删除）。
+    #[test]
+    fn daemon_mode_detaches_and_serves() {
+        let dir =
+            std::env::temp_dir().join(format!("ioring-master-e2e-{}-daemon", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let www = dir.join("www");
+        fs::create_dir_all(&www).unwrap();
+        fs::write(www.join("hello.txt"), b"hello world").unwrap();
+        let pid_path = dir.join("nginx.pid");
+        let port = free_port();
+        let conf = dir.join("nginx.conf");
+        write_conf_events(&conf, &www, port, "1", None, &pid_path, "events { }\n");
+
+        let mut child = Command::new(BIN)
+            .args(["-d", "-c", conf.to_str().unwrap()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn -d");
+        // 原始进程应立即退出（daemonize 首段 fork 后 _exit）
+        let status = child.wait().expect("wait");
+        assert!(
+            status.success(),
+            "daemonize 后原始进程应成功退出: {:?}",
+            status
+        );
+
+        // daemon 进程就绪：pid 文件 + 端口
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if pid_path.exists() && TcpStream::connect(("127.0.0.1", port)).is_ok() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "daemon 未就绪");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(curl_get(port, "/hello.txt").contains("hello world"));
+
+        // TERM 停止（对照 ngx_term_handler → 干净退出 + pid 删除）
+        let pid: u32 = fs::read_to_string(&pid_path)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        signal_pid(pid as i32, "TERM");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while pid_path.exists() {
+            assert!(Instant::now() < deadline, "TERM 后 pid 文件应删除");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

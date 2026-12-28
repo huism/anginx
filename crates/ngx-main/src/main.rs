@@ -132,6 +132,13 @@ fn run_http(opts: &Options, cfg: &config::LoadedConfig) -> Result<i32, String> {
     let max_conns = config::parse_worker_connections(&cfg.directives)?;
     let pid_path = config::resolve_pid_path(&cfg.directives, opts.prefix.as_deref());
     let built = master::build_config(cfg, opts.prefix.as_deref())?;
+    // daemon 化（对照 nginx main：init_cycle/signals 后、master cycle 前
+    // ngx_daemon；-t/-s 路径已在前面早退——时序一致。偏差：nginx 在
+    // daemonize 前已绑定 listen（错误前台可见）——本项目 bind 在
+    // daemon 内，失败静默退出）
+    if opts.daemon {
+        daemonize()?;
+    }
     master::run(master::MasterParams {
         config: built.config,
         listen_addr: built.listen,
@@ -141,6 +148,50 @@ fn run_http(opts: &Options, cfg: &config::LoadedConfig) -> Result<i32, String> {
         conf_path: cfg.path.clone(),
         prefix: opts.prefix.clone(),
     })
+}
+
+/// daemon 化（对照 ngx_daemon，src/os/unix/ngx_daemon.c）：
+/// fork → setsid（新会话脱离终端）→ 忽略 SIGHUP → 二次 fork
+/// （确保非会话首领）→ stdio 重定向 /dev/null。调用时进程内
+/// 无并发线程（logger 无后台线程）——fork 安全。
+#[cfg(target_os = "linux")]
+fn daemonize() -> Result<(), String> {
+    unsafe {
+        // 第一次 fork：原始进程立即退出（对照 default 分支 _exit）
+        match libc::fork() {
+            -1 => {
+                return Err(format!(
+                    "daemon fork() failed: {}",
+                    std::io::Error::last_os_error()
+                ))
+            }
+            0 => {}
+            _ => std::process::exit(0),
+        }
+        if libc::setsid() == -1 {
+            std::process::exit(1);
+        }
+        // 对照 signal(SIGHUP, SIG_IGN)
+        libc::signal(libc::SIGHUP, libc::SIG_IGN);
+        // 二次 fork：确保非会话首领（对照 ngx_daemon 第二段）
+        match libc::fork() {
+            -1 => std::process::exit(1),
+            0 => {}
+            _ => std::process::exit(0),
+        }
+        // stdio → /dev/null（对照 open("/dev/null", O_RDWR) + dup2）
+        let path = b"/dev/null\0";
+        let fd = libc::open(path.as_ptr() as *const libc::c_char, libc::O_RDWR, 0);
+        if fd >= 0 {
+            libc::dup2(fd, 0);
+            libc::dup2(fd, 1);
+            libc::dup2(fd, 2);
+            if fd > 2 {
+                libc::close(fd);
+            }
+        }
+        Ok(())
+    }
 }
 
 /// -s 模式：向 master 进程发信号（对照 ngx_signal_process →

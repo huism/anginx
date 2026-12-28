@@ -29,7 +29,7 @@ prefix/conf/nginx.conf——简化记录）。
 
 ## 3. 命令行
 
-对照 nginx.c getopt（选项串 `hv?Vtqe:c:p:s:`；暂不支持合并短选项）：
+对照 nginx.c getopt（选项串 `hv?Vtqde:c:p:s:`；暂不支持合并短选项）：
 
 | 选项 | 说明 |
 |---|---|
@@ -39,6 +39,7 @@ prefix/conf/nginx.conf——简化记录）。
 | `-t` | 测试配置（语法 + 加载），不启动 |
 | `-q` | 测试时抑制非错误消息 |
 | `-v` / `-V` | 版本 / 版本与构建信息 |
+| `-d` | daemon 模式：fork → setsid → 二次 fork → stdio 重定向 /dev/null（对照 ngx_daemon） |
 | `-h` / `-?` | 帮助 |
 | `-s signal` | 向运行中的 master 发信号：`stop`\|`quit`\|`reopen`\|`reload`（对照 ngx_signal_process：读 pid 文件 → kill） |
 
@@ -175,8 +176,9 @@ ngx_http_core_location：`location = /x` 与 `location =/x` 等价；
 | `USR2` | 二进制升级：**未实现**（告警忽略——§8） |
 | `WINCH` | noaccept：**未实现**（告警忽略——§8） |
 
-- **前台运行**：无 daemonize/setsid（对照 ngx_daemon；`-d`/daemon
-  指令未实现——§8）。容器/systemd 托管场景天然适配。
+- **运行形态**：默认前台运行（容器/systemd 托管友好）；`-d` 提供
+  daemon 模式（对照 ngx_daemon）。偏差：nginx 在 daemonize 前已绑定
+  listen（bind 错误前台可见）——本项目 bind 在 daemon 进程内。
 - **worker 异常退出**：非停止期的干净退出（exit 0）自动 respawn；
   非零退出/崩溃不重生（防崩溃循环——与 nginx RESPAWN 的差异记录）。
 
@@ -214,7 +216,7 @@ PING 回显、WINDOW_UPDATE 消费回补、RST/GOAWAY 错误路径。
 | h2 × proxy | 501 | 多路复用与按连接上游状态机冲突，留后续设计 |
 | SNI 多证书 | 已实现 | 精确 + 首段通配 `*.name` + default 回退（对照 ngx_http_ssl_module）；偏差：正则 server_name / 最长后缀优先未实现 |
 | close_notify 送达 | best-effort | 连接销毁前发 alert；非阻塞 fd EAGAIN/短写容忍（对照 nginx 亦不保证送达） |
-| daemon 模式 | 未实现 | 前台运行（容器友好） |
+| daemon 模式 | 已实现（-d） | 对照 ngx_daemon 双 fork/setsid/stdio 重定向；bind 错误在 daemon 内静默退出（偏差） |
 | USR2 / WINCH | 未实现 | 告警忽略 |
 | QUIT 排空 | 已实现 | h2 空闲连接不单独回收（对照 v2 stream 级 idle 判定） |
 | worker_connections | 已强制 | 缺省 1024（nginx 512/768/1024 随构建——偏差）；accept_mutex 不需要（共享 listen fd + 内核分发） |

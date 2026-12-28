@@ -25,6 +25,8 @@ pub struct Options {
     pub help: bool,
     /// -s：向 master 进程发的信号名（stop/quit/reopen/reload）
     pub signal: Option<String>,
+    /// -d：daemon 模式（对照 ngx_daemon）
+    pub daemon: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -79,6 +81,7 @@ pub fn parse(args: &[String]) -> Result<Options, CliError> {
             "-v" => opts.version = true,
             "-V" => opts.version_full = true,
             "-h" | "-?" => opts.help = true,
+            "-d" => opts.daemon = true,
             "-s" => {
                 let sig = next_arg!("-s");
                 // 对照 ngx_os_signal_process signals 表的 -s 可用名
@@ -101,9 +104,10 @@ pub fn parse(args: &[String]) -> Result<Options, CliError> {
 /// 帮助文本（对照 nginx -h 输出风格）。
 pub fn help_text() -> String {
     concat!(
-        "nginx: usage: iouring-nginx [-?hvVtq] [-s signal] [-e file] [-c file] [-p prefix]\n",
+        "nginx: usage: iouring-nginx [-?hvVtqde] [-s signal] [-e file] [-c file] [-p prefix]\n",
         "\n",
         "Options:\n",
+        "  -d: run in daemon mode (fork, setsid, stdio to /dev/null)\n",
         "  -s signal: send signal to a master process: stop, quit, reopen, reload\n",
         "  -v: show version and exit\n",
         "  -V: show version and build info, then exit\n",
@@ -119,6 +123,14 @@ pub fn help_text() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn daemon_flag() {
+        let o = parse(&["-d".to_string()]).unwrap();
+        assert!(o.daemon);
+        let h = help_text();
+        assert!(h.contains("-d:"), "help 应含 -d 说明");
+    }
 
     fn args(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()
