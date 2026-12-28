@@ -15,7 +15,7 @@ use super::{
 };
 use crate::config::{
     self, parse_access_log, parse_bool_flag, parse_error_page, parse_listen, parse_proxy_pass,
-    parse_size, parse_try_files, parse_upstream, ConfigError, ServerConfig,
+    parse_size, parse_try_files, parse_upstream, ConfigError, LocationKind, ServerConfig,
 };
 use crate::parse::Method;
 use crate::response::{error_page, HttpResponse};
@@ -521,10 +521,36 @@ fn try_files_handler(ctx: &PhaseCtx<'_>) -> PhaseOutcome {
                 let status: u16 = code.parse().unwrap_or(500);
                 return PhaseOutcome::Response(error_page(version, status, ctx.keep_alive));
             }
-            if item.starts_with('@') {
-                // M4：命名 location 不支持
-                ngx_core::ngx_warn!("try_files: named location '{}' unsupported (M4)", item);
-                return PhaseOutcome::Next;
+            if let Some(name) = item.strip_prefix('@') {
+                // 命名 location fallback（对照 ngx_http_named_location：
+                // 保留原 URI 换 loc_conf 静态服务）。偏差：无
+                // uri_changes 环保护（单次交付）
+                let nloc = ctx
+                    .server
+                    .locations
+                    .iter()
+                    .find(|l| matches!(l.kind, LocationKind::Named) && l.prefix == name);
+                return match nloc {
+                    Some(l) => {
+                        let root = ctx.server.effective_root(Some(l));
+                        let index = ctx.server.effective_index(Some(l));
+                        let mut sreq_n = static_request_of(ctx, version);
+                        sreq_n.autoindex = ctx.server.effective_autoindex(Some(l));
+                        sreq_n.etag_enabled = ctx.server.effective_etag(Some(l));
+                        PhaseOutcome::Response(crate::static_mod::serve_file(
+                            &root,
+                            &index,
+                            ctx.normalized,
+                            &sreq_n,
+                        ))
+                    }
+                    None => {
+                        // 找不到命名 location → 500（对照
+                        // ngx_http_named_location "could not find"）
+                        ngx_core::ngx_warn!("try_files: named location '{}' not found", item);
+                        PhaseOutcome::Response(error_page(version, 500, ctx.keep_alive))
+                    }
+                };
             }
             if item.starts_with('/') {
                 return PhaseOutcome::Response(try_files_fallback(

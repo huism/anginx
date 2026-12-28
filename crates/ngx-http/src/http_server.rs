@@ -47,7 +47,8 @@ use ngx_event::timer::{one_shot, timespec};
 
 use crate::chunked::{decode_chunked, ChunkDecoder, ChunkedError};
 use crate::config::{
-    ErrorPageConfig, HttpConfig, ProxyPassConfig, ProxyTimeouts, ServerConfig, UpstreamServer,
+    ErrorPageConfig, HttpConfig, LocationKind, ProxyPassConfig, ProxyTimeouts, ServerConfig,
+    UpstreamServer,
 };
 use crate::h2::{H2Conn, H2Event, PREFACE};
 use crate::modules::{
@@ -1881,11 +1882,13 @@ impl HttpServer {
                         let mut resp = error_page(req.line.version, 400, false);
                         if !self.config.error_pages.is_empty() {
                             let server = &self.config.servers[0];
+                            let orig = String::from_utf8_lossy(&req.line.uri).into_owned();
                             resp = self.apply_error_page(
                                 &self.config.error_pages,
                                 resp,
                                 req.line.version,
                                 server,
+                                Some(&orig),
                             );
                         }
                         self.apply_response(conn, &resp, false, None);
@@ -1905,7 +1908,13 @@ impl HttpServer {
                 if let Err(mut resp) = self.validate_request(&req, server, loc) {
                     let err_pages = self.config.effective_error_pages(server, loc);
                     if !err_pages.is_empty() {
-                        resp = self.apply_error_page(err_pages, resp, req.line.version, server);
+                        resp = self.apply_error_page(
+                            err_pages,
+                            resp,
+                            req.line.version,
+                            server,
+                            Some(&path_str),
+                        );
                     }
                     // LOG 阶段（对照 finalize：校验失败也记录）
                     let log_line = self.run_log_phase(&conn, &req, &resp);
@@ -2019,6 +2028,7 @@ impl HttpServer {
                         resp,
                         HttpVersion::HTTP_1_1,
                         server,
+                        None, // 解析失败：原 URI 未知 → @name 回退内置页
                     );
                 }
                 self.apply_response(conn, &resp, false, None);
@@ -2272,10 +2282,17 @@ impl HttpServer {
         let server = self
             .config
             .find_server_for(host.as_deref(), self.default_idx_for(conn));
+        let orig_uri = String::from_utf8_lossy(&req.line.uri).into_owned();
         let err_resp = |status| -> HttpResponse {
             let mut resp = error_page(version, status, false);
             if !self.config.error_pages.is_empty() {
-                resp = self.apply_error_page(&self.config.error_pages, resp, version, server);
+                resp = self.apply_error_page(
+                    &self.config.error_pages,
+                    resp,
+                    version,
+                    server,
+                    Some(&orig_uri),
+                );
             }
             resp
         };
@@ -2481,9 +2498,19 @@ impl HttpServer {
             .map(|v| String::from_utf8_lossy(v).into_owned());
         let default_idx = self.default_idx_for(&conn);
         let server = self.config.find_server_for(host.as_deref(), default_idx);
+        let orig = conn
+            .pending_request
+            .as_ref()
+            .map(|r| String::from_utf8_lossy(&r.line.uri).into_owned());
         let mut resp = error_page(version, status, false);
         if !self.config.error_pages.is_empty() {
-            resp = self.apply_error_page(&self.config.error_pages, resp, version, server);
+            resp = self.apply_error_page(
+                &self.config.error_pages,
+                resp,
+                version,
+                server,
+                orig.as_deref(),
+            );
         }
         self.apply_response(conn, &resp, false, None);
     }
@@ -4151,7 +4178,14 @@ impl HttpServer {
                 .map(|v| String::from_utf8_lossy(v).into_owned());
             let default_idx = self.default_idx_for(&conn);
             let server = self.config.find_server_for(host.as_deref(), default_idx);
-            resp = self.apply_error_page(&self.config.error_pages, resp, pc.version, server);
+            let orig = req.map(|r| String::from_utf8_lossy(&r.line.uri).into_owned());
+            resp = self.apply_error_page(
+                &self.config.error_pages,
+                resp,
+                pc.version,
+                server,
+                orig.as_deref(),
+            );
         }
         // LOG 阶段（对照 NGX_HTTP_LOG_PHASE；模块未配置 → None）
         let log_line = match req {
@@ -4175,7 +4209,14 @@ impl HttpServer {
                 .map(|v| String::from_utf8_lossy(v).into_owned());
             let default_idx = self.default_idx_for(&conn);
             let server = self.config.find_server_for(host.as_deref(), default_idx);
-            resp = self.apply_error_page(&self.config.error_pages, resp, version, server);
+            let orig = req.map(|r| String::from_utf8_lossy(&r.line.uri).into_owned());
+            resp = self.apply_error_page(
+                &self.config.error_pages,
+                resp,
+                version,
+                server,
+                orig.as_deref(),
+            );
         }
         // LOG 阶段（对照 NGX_HTTP_LOG_PHASE；模块未配置 → None）
         let log_line = match req {
@@ -4302,7 +4343,7 @@ impl HttpServer {
         if resp.status >= 400 {
             let err_pages = self.config.effective_error_pages(server, loc);
             if !err_pages.is_empty() {
-                resp = self.apply_error_page(err_pages, resp, version, server);
+                resp = self.apply_error_page(err_pages, resp, version, server, Some(&path_str));
             }
         }
 
@@ -4595,12 +4636,52 @@ impl HttpServer {
         resp: HttpResponse,
         version: HttpVersion,
         server: &ServerConfig,
+        orig_uri: Option<&str>,
     ) -> HttpResponse {
         let ep = match err_pages.iter().find(|e| e.codes.contains(&resp.status)) {
             Some(e) => e,
             None => return resp,
         };
         let final_status = ep.overwrite.unwrap_or(resp.status);
+
+        if let Some(name) = ep.target.strip_prefix('@') {
+            // 命名 location（对照 ngx_http_named_location：保留原
+            // URI 换 loc_conf 静态服务）。偏差：无 uri_changes 环保护
+            let nloc = server
+                .locations
+                .iter()
+                .find(|l| matches!(l.kind, LocationKind::Named) && l.prefix == name);
+            let (Some(orig), Some(l)) = (orig_uri, nloc) else {
+                // 原 URI 未知（解析错误路径）或命名 location 缺失 →
+                // 内置页（对照 "could not find named location" → 500；
+                // 此处回退内置页——对照递归防护语义）
+                return error_page(version, final_status, resp.keep_alive);
+            };
+            let root = server.effective_root(Some(l));
+            let index = server.effective_index(Some(l));
+            let sreq = static_mod::StaticRequest {
+                method: Method::Get,
+                version,
+                keep_alive: resp.keep_alive,
+                etag_enabled: false,
+                autoindex: server.effective_autoindex(Some(l)),
+                args: None,
+                range: None,
+                if_modified_since: None,
+                if_none_match: None,
+                if_match: None,
+                if_unmodified_since: None,
+            };
+            let served = static_mod::serve_file(&root, &index, orig.as_bytes(), &sreq);
+            if served.status == 200 {
+                let mut r = served;
+                r.status = final_status;
+                r.keep_alive = resp.keep_alive;
+                return r;
+            }
+            // 目标自身出错 → 内置页（递归防护）
+            return error_page(version, final_status, resp.keep_alive);
+        }
 
         if ep.target.starts_with('/') {
             // 内部错误页目标（可带 ?args——对照 split_args）
@@ -6387,6 +6468,102 @@ mod tests {
             .unwrap();
         let mut r2 = BufReader::new(s2);
         assert_eq!(read_message(&mut r2).status, 404);
+
+        handle.stop();
+        jh.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// 命名 location e2e（对照 ngx_http_named_location：保留原 URI
+    /// 换 loc_conf）：try_files @fallback 与 error_page 404 @notfound
+    /// 均以命名 loc 的 root 服务原请求 URI。
+    #[test]
+    fn named_location_try_files_and_error_page() {
+        let root = test_root("named_loc");
+        let fb = root.join("fb");
+        let nf = root.join("nf");
+        fs::create_dir_all(&fb).unwrap();
+        fs::create_dir_all(&nf).unwrap();
+        fs::write(fb.join("x"), b"FALLBACK").unwrap();
+        fs::write(nf.join("missing.html"), b"NF-PAGE").unwrap();
+
+        let loc = |kind: LocationKind,
+                   prefix: &str,
+                   root: Option<&Path>,
+                   try_files: Option<Vec<String>>| LocationConfig {
+            kind,
+            regex: None,
+            prefix: prefix.into(),
+            root: root.map(|p| p.to_path_buf()),
+            index: None,
+            etag: None,
+            autoindex: None,
+            error_pages: None,
+            client_max_body_size: None,
+            alias: None,
+            try_files,
+            gzip: crate::config::GzipOverride::default(),
+            proxy_pass: None,
+            proxy_timeout: Default::default(),
+        };
+        let config = Arc::new(HttpConfig {
+            servers: vec![ServerConfig {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                server_name: vec![],
+                root: root.to_path_buf(),
+                index: vec!["index.html".into()],
+                locations: vec![
+                    loc(
+                        LocationKind::Prefix,
+                        "/",
+                        None,
+                        Some(vec!["$uri".into(), "@fallback".into()]),
+                    ),
+                    loc(LocationKind::Named, "fallback", Some(&fb), None),
+                    loc(LocationKind::Named, "notfound", Some(&nf), None),
+                ],
+                etag: false,
+                autoindex: false,
+                error_pages: Some(vec![ErrorPageConfig {
+                    codes: vec![404],
+                    overwrite: None,
+                    target: "@notfound".into(),
+                }]),
+                client_max_body_size: None,
+                gzip: crate::config::GzipOverride::default(),
+                proxy_pass: None,
+                proxy_timeout: Default::default(),
+                ssl: false,
+                ssl_certificate: None,
+                ssl_certificate_key: None,
+            }],
+            access_log: None,
+            error_pages: vec![],
+            client_max_body_size: crate::config::DEFAULT_CLIENT_MAX_BODY_SIZE,
+            gzip: crate::gzip::GzipConfig::default(),
+            upstreams: vec![],
+            module_kv: Vec::new(),
+        });
+        let (jh, handle, addr) = spawn_config(config);
+
+        // try_files @fallback：/x 主 root miss → 命名 loc root 服务原 URI
+        let mut s = connect(addr);
+        s.write_all(b"GET /x HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut r = BufReader::new(s);
+        let resp = read_message(&mut r);
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body, b"FALLBACK");
+
+        // error_page 404 @notfound：/missing.html → try_files 兜底 404
+        // → 命名 loc 服务原 URI（状态 404 恒覆盖）
+        let mut s2 = connect(addr);
+        s2.write_all(b"GET /missing.html HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut r2 = BufReader::new(s2);
+        let resp2 = read_message(&mut r2);
+        assert_eq!(resp2.status, 404);
+        assert_eq!(resp2.body, b"NF-PAGE");
 
         handle.stop();
         jh.join().unwrap();

@@ -77,7 +77,8 @@
 - [x] gzip（flate2；gzip/gzip_types/min_length/comp_level 指令组，
       三级合并；通配 types/gzip_vary 留后续）
 - [x] autoindex（简化列表）、alias（前缀替换）、try_files
-      （$uri/$uri/ =CODE /uri fallback；@name 留后续）
+      （$uri/$uri/ =CODE /uri fallback；@name **已完成——远期
+      backlog 批次**：error_page/try_files 内部重定向）
 - [x] 错误页（`error_page`：内部页/状态覆盖/外部重定向；三级继承）
 - [x] **里程碑出口：CI workflow 已编写（.github/workflows/ci.yml，
       ubuntu-latest x86_64 双架构验证）；仓库推送 GitHub 后生效
@@ -171,8 +172,9 @@
   git remote）；基准换 wrk/wrk2（外部仓库构建受安全策略限制，
   维持 ab）
 - h2 PRIORITY 调度（无请求队列——受理不调度）；h2 流级窗口
-- 多 listener/多 server 路由（server_name Host 路由）、
-  命名 location `@name`、正则捕获变量
+- 正则捕获变量（alias `$1` 等）
+- ~~多 listener/多 server 路由~~、~~命名 location `@name`~~——
+  **已完成（远期 backlog 批次）**
 - HTTP/3（quiche）
 - sub_filter、concat 等第三方模块等价物
 - 动态模块加载

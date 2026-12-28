@@ -235,6 +235,10 @@ pub enum LocationKind {
     Regex,
     /// `location ~* pattern`——正则（大小写不敏感）
     RegexCaseInsensitive,
+    /// `location @name`——命名 location（对照 clcf->named：URI 永不
+    /// 匹配；仅内部重定向到达——error_page @name / try_files @name，
+    /// 对照 ngx_http_named_location：保留原 URI 换 loc_conf）
+    Named,
 }
 
 /// 编译后正则包装（regex::Regex 本身不 impl PartialEq/Eq——手工
@@ -500,6 +504,10 @@ impl HttpConfig {
                 }
                 LocationKind::Regex | LocationKind::RegexCaseInsensitive => {
                     // 正则延后评估（前缀/精确先行）
+                }
+                LocationKind::Named => {
+                    // 命名 location 永不参与 URI 匹配（对照
+                    // ngx_http_named_location 仅内部重定向到达）
                 }
             }
         }
@@ -1046,6 +1054,11 @@ pub(crate) fn parse_location_with(
             (LocationKind::RegexCaseInsensitive, rest.to_string())
         } else if let Some(rest) = token.strip_prefix('~') {
             (LocationKind::Regex, rest.to_string())
+        } else if let Some(rest) = token.strip_prefix('@') {
+            // 命名 location（对照 ngx_http_core_location 的 '@' 分支：
+            // clcf->named = 1；双参 `= @x` 形式不识别——对照 nginx
+            // 修饰符分支无 '@' 检查）
+            (LocationKind::Named, rest.to_string())
         } else {
             (LocationKind::Prefix, token.to_string())
         }
@@ -1373,6 +1386,31 @@ mod tests {
             vec!["first.example"],
             "无 Host → 默认 server"
         );
+    }
+
+    /// 命名 location：`location @name` 解析为 Named（prefix 去 '@'）；
+    /// find_location 永不匹配命名 location（对照 ngx_http_named_location
+    /// 仅内部重定向到达）。
+    #[test]
+    fn named_location_parse_and_skip() {
+        let block = http_block(
+            r#"
+            server {
+                listen 80;
+                location / { }
+                location @fallback { root /err; }
+            }
+        "#,
+        );
+        let cfg = parse_http(&block).unwrap();
+        let s = &cfg.servers[0];
+        assert_eq!(s.locations.len(), 2);
+        assert_eq!(s.locations[1].kind, LocationKind::Named);
+        assert_eq!(s.locations[1].prefix, "fallback");
+        // URI 匹配永不返回命名 location（前缀 / 兜底命中）
+        let l = cfg.find_location(s, "/zzz").unwrap();
+        assert!(!matches!(l.kind, LocationKind::Named));
+        assert_eq!(l.prefix, "/");
     }
 
     /// server_name 完整匹配语义（对照 ngx_http_find_virtual_server +
