@@ -4010,4 +4010,42 @@ mod tests {
         assert_eq!(loc.kind, LocationKind::Regex);
         assert!(loc.proxy_pass.as_ref().unwrap().uri.is_none());
     }
+
+    #[test]
+    fn proxy_pass_uri_variables() {
+        // 变量 URI 合法形态（对照 proxy_pass 文档：URI 支持变量）
+        let block =
+            http_block("server { listen 127.0.0.1:80; proxy_pass http://backend/$uri?$args; }");
+        let cfg = parse_http(&block).unwrap();
+        let pp = cfg.servers[0].proxy_pass.as_ref().unwrap();
+        assert_eq!(pp.uri.as_deref(), Some("/$uri?$args"));
+
+        // 未知变量 → 配置期拒绝（对照 ngx_http_script 编译期
+        // unknown variable EMERG）
+        let block = http_block("server { listen 127.0.0.1:80; proxy_pass http://b/$nope; }");
+        let err = parse_http(&block).unwrap_err();
+        match err {
+            ConfigError::ProxyPassInvalid(msg) => {
+                assert!(msg.contains("$nope"), "{}", msg);
+            }
+            other => panic!("{:?}", other),
+        }
+
+        // ${name} 大括号形态同样校验（对照 nginx conf 词法：{ 为
+        // 词内特殊字符——大括号形态需引号，对照 ngx_conf_read_token）
+        let block =
+            http_block("server { listen 127.0.0.1:80; proxy_pass \"http://b/${alsono}\"; }");
+        assert!(matches!(
+            parse_http(&block),
+            Err(ConfigError::ProxyPassInvalid(_))
+        ));
+
+        // $$ 转义不算变量
+        let block = http_block("server { listen 127.0.0.1:80; proxy_pass http://b/$$lit; }");
+        let cfg = parse_http(&block).unwrap();
+        assert_eq!(
+            cfg.servers[0].proxy_pass.as_ref().unwrap().uri.as_deref(),
+            Some("/$$lit")
+        );
+    }
 }

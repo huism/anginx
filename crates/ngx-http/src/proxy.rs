@@ -135,8 +135,10 @@ pub fn build_proxy_request(
     out.extend_from_slice(method.as_str().as_bytes());
     out.push(b' ');
     out.extend_from_slice(upstream_uri);
+    // 对照 proxy_pass 文档语义：URI 自带 ?（含变量展开产物）时
+    // 原始请求参数不再透传
     if let Some(args) = args {
-        if !args.is_empty() {
+        if !args.is_empty() && !upstream_uri.contains(&b'?') {
             out.push(b'?');
             out.extend_from_slice(args);
         }

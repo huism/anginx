@@ -102,7 +102,7 @@ server 级（对照 nginx 合并语义；gzip/client_max_body_size/error_page
 | 指令 | 语法 / 缺省 | 说明 |
 |---|---|---|
 | `access_log` | `path [format]\|off`，缺省 **关闭**（nginx 默认开 logs/access.log combined） | 日志目的地；`format` 引用 `log_format` 名（未知名/"combined" → 内置 combined 布局）；4k 缓冲 + 心跳 flush |
-| `log_format` | `log_format name [escape=default\|json\|none] "fmt"...;` | 自定义访问日志格式（对照 ngx_http_log_module；已知变量子集：`$remote_addr` `$remote_user` `$time_local` `$time_iso8601` `$request` `$request_method` `$request_uri` `$status` `$body_bytes_sent` `$http_referer` `$http_user_agent`——未知变量 → 配置期报错；多格式串直接拼接；`escape=json` 仅转义特殊字符（不加引号）；重名 → 报错；通用变量层为独立任务） |
+| `log_format` | `log_format name [escape=default\|json\|none] "fmt"...;` | 自定义访问日志格式（对照 ngx_http_log_module；已知变量子集：`$remote_addr` `$remote_user` `$time_local` `$time_iso8601` `$request` `$request_method` `$request_uri` `$status` `$body_bytes_sent` `$http_referer` `$http_user_agent`——未知变量 → 配置期报错；多格式串直接拼接；`escape=json` 仅转义特殊字符（不加引号）；重名 → 报错；日志变量由 log 模块自行解析——通用 `variables` 层服务于 proxy_pass URI 模板） |
 | `error_page` | `codes... target;`（target 见下） | 全局错误页（三级继承） |
 | `client_max_body_size` | `size`，缺省 **1m** | k/m 后缀；超限 413 |
 | `gzip` | `on\|off`，缺省 **off** | 响应压缩开关 |
@@ -133,7 +133,7 @@ server 级（对照 nginx 合并语义；gzip/client_max_body_size/error_page
 | `autoindex` | `on\|off`，缺省 off | 目录列表（nginx `<pre>` 格式：条目补齐 32 列 + `dd-Mon-yyyy hh:mm` 日期（UTC）与人类可读尺寸列；`autoindex_localtime`/`exact_size` 未实现） |
 | `error_page` | 见下 | server 级错误页 |
 | `client_max_body_size` / `gzip*` / `sub_filter*` | 同 http 级 | 继承覆盖 |
-| `proxy_pass` | `URL`（`http://host[:port][/uri]` 或 `http://upstream名[/uri]`） | 反向代理；带 URI 时 location 前缀替换（对照 plcf->uri 语义）；h2c 已支持（scoped——§8）；TLS-h2 → 501 |
+| `proxy_pass` | `URL`（`http://host[:port][/uri]` 或 `http://upstream名[/uri]`） | 反向代理；带 URI 时 location 前缀替换（对照 plcf->uri 语义）；**URI 部分支持变量**（已知子集：`$uri` `$document_uri` `$request_uri` `$host` `$request_method` `$args` `$query_string` `$remote_addr` `$server_name` `$scheme` `$http_<名>`；`$$` 转义；未知变量配置期报错——对照 ngx_http_script 编译期查找；URI 自带 `?` 时原始查询串不透传，对照 proxy_pass 文档语义）；h2c 已支持（scoped——§8）；TLS-h2 → 501 |
 | `proxy_connect_timeout` / `proxy_read_timeout` / `proxy_send_timeout` | `time`，缺省 **60s** | 代理超时（s/m/h/ms/裸数秒）；超时 → 504 |
 | `proxy_next_upstream` | `error\|timeout\|invalid_header\|http_500\|http_502\|http_503\|http_504\|http_403\|http_404\|non_idempotent\|off ...`，缺省 **error timeout** | 触发换对等重试的失败类别（对照 ngx_http_upstream_module；重复指令 OR 累积；`off` 禁用重试）。状态码类仅在响应未送客户端前重试；`non_idempotent` 允许 POST/LOCK/PATCH 全发后重试 |
 | `proxy_next_upstream_tries` | `number`，缺省 **0**（无限 → peer 预算） | 单请求最大重试次数 |

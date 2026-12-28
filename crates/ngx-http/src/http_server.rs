@@ -2326,6 +2326,7 @@ impl HttpServer {
                 let keep_alive = decide_keep_alive(&req)
                     && self.config.effective_keepalive_timeout(server, loc)
                         > std::time::Duration::ZERO;
+                let remote_addr = conn.peer.ip().to_string();
                 let phase_ctx = PhaseCtx {
                     req: &req,
                     normalized: &normalized,
@@ -2333,6 +2334,7 @@ impl HttpServer {
                     server,
                     loc,
                     keep_alive,
+                    remote_addr: &remote_addr,
                     root: server.effective_root(loc),
                     index: server.effective_index(loc),
                     etag: server.effective_etag(loc),
@@ -2718,6 +2720,7 @@ impl HttpServer {
         // 阶段引擎（对照 HTTP/1 时序；proxy 计划 → 流任务接管
         // ——独立 slab 流任务承载）
         let keep_alive = decide_keep_alive(&req);
+        let remote_addr = conn.peer.ip().to_string();
         let phase_ctx = PhaseCtx {
             req: &req,
             normalized: &normalized,
@@ -2725,6 +2728,7 @@ impl HttpServer {
             server,
             loc,
             keep_alive,
+            remote_addr: &remote_addr,
             root: server.effective_root(loc),
             index: server.effective_index(loc),
             etag: server.effective_etag(loc),
@@ -8978,6 +8982,70 @@ mod tests {
         );
         assert!(fwd.contains("Connection: close\r\n"));
 
+        handle.stop();
+        jh.join().unwrap();
+    }
+
+    #[test]
+    fn proxy_pass_variable_uri_expansion() {
+        // 变量模板展开（对照 ngx_http_script 的 proxy_pass 编译段
+        // 求值）：$uri/$request_method/$host/$http_*/$scheme/
+        // $remote_addr 全形态
+        let (backend_addr, backend_rx) = spawn_backend(|req| {
+            let s = String::from_utf8_lossy(req).into_owned();
+            assert!(
+                s.starts_with(
+                    "GET /p/abc?m=GET&h=example.com&u=curl/8&s=http&r=127.0.0.1 HTTP/1.1\r\n"
+                ),
+                "{}",
+                s
+            );
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec()
+        });
+        let cfg = proxy_config(
+            Some(pp(
+                "127.0.0.1",
+                backend_addr.port(),
+                Some(
+                    "/p$uri?m=$request_method&h=$host&u=$http_user_agent&s=$scheme&r=$remote_addr",
+                ),
+            )),
+            vec![],
+        );
+        let (jh, handle, addr) = spawn_config(cfg);
+        let mut s = connect(addr);
+        s.write_all(b"GET /abc HTTP/1.1\r\nHost: Example.com\r\nUser-Agent: curl/8\r\n\r\n")
+            .unwrap();
+        let mut r = BufReader::new(s);
+        let resp = read_message(&mut r);
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body, b"ok");
+        backend_rx.recv().unwrap();
+        handle.stop();
+        jh.join().unwrap();
+    }
+
+    #[test]
+    fn proxy_pass_variable_uri_args_passthrough() {
+        // 模板无 ? 时原始参数照旧透传（对照 proxy_pass 文档语义：
+        // URI 含 ? 才截断参数）
+        let (backend_addr, backend_rx) = spawn_backend(|req| {
+            let s = String::from_utf8_lossy(req).into_owned();
+            assert!(s.starts_with("GET /v/abc?q=1 HTTP/1.1\r\n"), "{}", s);
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec()
+        });
+        let cfg = proxy_config(
+            Some(pp("127.0.0.1", backend_addr.port(), Some("/v$uri"))),
+            vec![],
+        );
+        let (jh, handle, addr) = spawn_config(cfg);
+        let mut s = connect(addr);
+        s.write_all(b"GET /abc?q=1 HTTP/1.1\r\nHost: t\r\n\r\n")
+            .unwrap();
+        let mut r = BufReader::new(s);
+        let resp = read_message(&mut r);
+        assert_eq!(resp.status, 200);
+        backend_rx.recv().unwrap();
         handle.stop();
         jh.join().unwrap();
     }

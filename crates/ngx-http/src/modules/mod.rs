@@ -131,6 +131,9 @@ pub struct PhaseCtx<'a> {
     pub loc: Option<&'a LocationConfig>,
     /// Keepalive intent.
     pub keep_alive: bool,
+    /// Client address string (variable layer `$remote_addr`——对照
+    /// ngx_http_variable_remote_addr 的 r->connection->addr_text).
+    pub remote_addr: &'a str,
     /// Effective root (after core inheritance resolution).
     pub root: PathBuf,
     /// Effective index.

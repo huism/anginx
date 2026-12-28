@@ -49,6 +49,7 @@ pub mod proxy;
 pub mod response;
 pub mod static_mod;
 pub mod uri;
+pub mod variables;
 
 #[cfg(target_os = "linux")]
 pub mod http_server;

@@ -1058,6 +1058,17 @@ impl HttpModule for ProxyModule {
         match d.name.as_str() {
             "proxy_pass" => {
                 let pp = parse_proxy_pass(d)?;
+                // 变量校验（对照 ngx_http_script 编译期 unknown
+                // variable → EMERG；proxy_pass URI 支持变量——
+                // sub_filter 不支持，对照 vendor
+                // ngx_http_sub_filter_module.c 无 script 编译）
+                if let Some(u) = pp.uri.as_ref() {
+                    if let Some(name) = crate::variables::first_unknown_variable(u) {
+                        return Err(ConfigError::ProxyPassInvalid(format!(
+                            "unknown variable \"${name}\""
+                        )));
+                    }
+                }
                 if let Some(s) = scope.server.as_mut() {
                     *s.proxy_pass = Some(pp);
                 } else if let Some(l) = scope.location.as_mut() {
@@ -1111,12 +1122,39 @@ fn proxy_content_handler(ctx: &PhaseCtx<'_>) -> PhaseOutcome {
         return PhaseOutcome::Next;
     };
     let upstream_uri = match (pp.uri.as_ref(), ctx.loc) {
-        (Some(u), Some(l)) => {
-            let mut v = u.as_bytes().to_vec();
-            v.extend_from_slice(ctx.normalized.get(l.prefix.len()..).unwrap_or(b""));
+        (Some(u), l) => {
+            // 变量展开（对照 ngx_http_script 的 proxy_pass 编译段
+            // 求值；模板含 $ 时才构建上下文——常见字面路径零开销）
+            let expanded = if u.contains('$') {
+                let hdr = |name: &str| ctx.req.header(name);
+                let host_hdr = ctx.req.header("host").map(|v| String::from_utf8_lossy(v));
+                let server_name = ctx
+                    .server
+                    .server_name
+                    .iter()
+                    .find(|n| !n.starts_with('*') && !n.starts_with('~'))
+                    .map(String::as_str);
+                let vctx = crate::variables::VarCtx {
+                    uri: ctx.normalized,
+                    raw_uri: &ctx.req.line.uri,
+                    args: ctx.req.line.args.as_deref(),
+                    method: ctx.req.line.method.as_str(),
+                    host_header: host_hdr.as_deref(),
+                    server_name,
+                    remote_addr: ctx.remote_addr,
+                    scheme: if ctx.server.ssl { "https" } else { "http" },
+                    header: &hdr,
+                };
+                crate::variables::expand(u.as_bytes(), &vctx)
+            } else {
+                u.as_bytes().to_vec()
+            };
+            let mut v = expanded;
+            if let Some(l) = l {
+                v.extend_from_slice(ctx.normalized.get(l.prefix.len()..).unwrap_or(b""));
+            }
             v
         }
-        (Some(u), None) => u.as_bytes().to_vec(),
         (None, _) => ctx.normalized.to_vec(),
     };
     let timeouts = ctx.server.effective_proxy_timeouts(ctx.loc);
