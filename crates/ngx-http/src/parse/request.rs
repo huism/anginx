@@ -161,8 +161,8 @@ impl RequestParser {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::super::request_line::{HttpVersion, Method};
+    use super::*;
 
     fn parse_all(data: &[u8]) -> ParsedRequest {
         let mut p = RequestParser::new();
@@ -175,9 +175,8 @@ mod tests {
     #[test]
     fn single_chunk_full_request() {
         // 请求行 + header + 空行全在一个 chunk（消费进度衔接验证）
-        let req = parse_all(
-            b"GET /index.html HTTP/1.1\r\nHost: example.com\r\nAccept: */*\r\n\r\n",
-        );
+        let req =
+            parse_all(b"GET /index.html HTTP/1.1\r\nHost: example.com\r\nAccept: */*\r\n\r\n");
         assert_eq!(req.line.method, Method::Get);
         assert_eq!(req.line.uri, b"/index.html");
         assert_eq!(req.line.version, HttpVersion::HTTP_1_1);

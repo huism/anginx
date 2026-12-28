@@ -92,7 +92,9 @@ impl HttpResponse {
     }
 
     fn has_header(&self, name: &str) -> bool {
-        self.headers.iter().any(|(n, _)| n.eq_ignore_ascii_case(name))
+        self.headers
+            .iter()
+            .any(|(n, _)| n.eq_ignore_ascii_case(name))
     }
 
     /// 序列化为字节流：状态行 + 头 + CRLF + body。
@@ -133,7 +135,11 @@ impl HttpResponse {
         }
         // Connection（对照 nginx keepalive 决策：keep-alive / close）
         if !self.has_header("Connection") {
-            let conn = if self.keep_alive { "keep-alive" } else { "close" };
+            let conn = if self.keep_alive {
+                "keep-alive"
+            } else {
+                "close"
+            };
             out.extend_from_slice(format!("Connection: {}\r\n", conn).as_bytes());
         }
         // 空行
@@ -154,7 +160,11 @@ pub fn error_page(version: HttpVersion, status: u16, keep_alive: bool) -> HttpRe
         "<!DOCTYPE html>\r\n<html>\r\n<head><title>{} {}</title></head>\r\n\
          <body>\r\n<center><h1>{} {}</h1></center>\r\n\
          <hr><center>{}</center>\r\n</body>\r\n</html>\r\n",
-        status, reason, status, reason, server_string()
+        status,
+        reason,
+        status,
+        reason,
+        server_string()
     );
     let mut resp = HttpResponse::new(version, status);
     resp.headers
@@ -202,10 +212,7 @@ mod tests {
 
     #[test]
     fn http_date_epoch() {
-        assert_eq!(
-            format_http_date(0),
-            "Thu, 01 Jan 1970 00:00:00 GMT"
-        );
+        assert_eq!(format_http_date(0), "Thu, 01 Jan 1970 00:00:00 GMT");
     }
 
     #[test]

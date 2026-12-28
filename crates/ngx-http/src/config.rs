@@ -50,11 +50,13 @@ pub struct LocationConfig {
 impl ServerConfig {
     /// 解析 location 继承后的有效 root/index。
     pub fn effective_root(&self, loc: Option<&LocationConfig>) -> PathBuf {
-        loc.and_then(|l| l.root.clone()).unwrap_or_else(|| self.root.clone())
+        loc.and_then(|l| l.root.clone())
+            .unwrap_or_else(|| self.root.clone())
     }
 
     pub fn effective_index(&self, loc: Option<&LocationConfig>) -> Vec<String> {
-        loc.and_then(|l| l.index.clone()).unwrap_or_else(|| self.index.clone())
+        loc.and_then(|l| l.index.clone())
+            .unwrap_or_else(|| self.index.clone())
     }
 }
 
@@ -193,7 +195,8 @@ fn parse_listen(d: &Directive) -> Result<SocketAddr, ConfigError> {
     if let Ok(port) = s.parse::<u16>() {
         return Ok(SocketAddr::from(([0, 0, 0, 0], port)));
     }
-    s.parse::<SocketAddr>().map_err(|_| ConfigError::ListenInvalid(s))
+    s.parse::<SocketAddr>()
+        .map_err(|_| ConfigError::ListenInvalid(s))
 }
 
 fn parse_location(d: &Directive) -> Result<LocationConfig, ConfigError> {
@@ -215,7 +218,11 @@ fn parse_location(d: &Directive) -> Result<LocationConfig, ConfigError> {
             }
         }
     }
-    Ok(LocationConfig { prefix, root, index })
+    Ok(LocationConfig {
+        prefix,
+        root,
+        index,
+    })
 }
 
 fn first_arg(d: &Directive, what: &str) -> Result<String, ConfigError> {

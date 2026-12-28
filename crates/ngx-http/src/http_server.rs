@@ -273,13 +273,9 @@ impl HttpServer {
             _ => return,
         };
         drop(task);
-        let sqe = opcode::Read::new(
-            Fd(fd),
-            info_ptr,
-            mem::size_of::<signalfd_siginfo>() as u32,
-        )
-        .build()
-        .user_data(cookie);
+        let sqe = opcode::Read::new(Fd(fd), info_ptr, mem::size_of::<signalfd_siginfo>() as u32)
+            .build()
+            .user_data(cookie);
         // SAFETY: info 缓冲位于 slab Arc 堆对象；no-alias：Read 在途期间
         // 状态机不访问 info（on_signal 在 CQE 后才读）。
         unsafe {
@@ -413,10 +409,7 @@ impl HttpServer {
             // SAFETY: Read 已完成（CQE 收到），内核不再写 info 缓冲
             let si = unsafe { &*sig_task.info.get() };
             let signo = si.ssi_signo as libc::c_int;
-            ngx_core::ngx_notice!(
-                "signal received: {}",
-                ngx_event::signal::signal_name(signo)
-            );
+            ngx_core::ngx_notice!("signal received: {}", ngx_event::signal::signal_name(signo));
             // 对照 ngx_signal_process：QUIT/TERM/INT → 退出
             if signo == libc::SIGQUIT || signo == libc::SIGTERM || signo == libc::SIGINT {
                 self.stop.store(true, Ordering::Relaxed);
@@ -820,7 +813,8 @@ mod tests {
         let (jh, handle, addr) = spawn(&root);
 
         let mut s = connect(addr);
-        s.write_all(b"GET /hello.txt HTTP/1.1\r\nHost: t\r\n\r\n").unwrap();
+        s.write_all(b"GET /hello.txt HTTP/1.1\r\nHost: t\r\n\r\n")
+            .unwrap();
         let mut r = BufReader::new(s.try_clone().unwrap());
         let resp = read_message(&mut r);
         assert_eq!(resp.status, 200);
@@ -847,7 +841,8 @@ mod tests {
         let (jh, handle, addr) = spawn(&root);
 
         let mut s = connect(addr);
-        s.write_all(b"GET /nope.txt HTTP/1.1\r\nHost: t\r\n\r\n").unwrap();
+        s.write_all(b"GET /nope.txt HTTP/1.1\r\nHost: t\r\n\r\n")
+            .unwrap();
         let mut r = BufReader::new(s);
         let resp = read_message(&mut r);
         assert_eq!(resp.status, 404);
@@ -864,7 +859,8 @@ mod tests {
         let (jh, handle, addr) = spawn(&root);
 
         let mut s = connect(addr);
-        s.write_all(b"HEAD /hello.txt HTTP/1.1\r\nHost: t\r\n\r\n").unwrap();
+        s.write_all(b"HEAD /hello.txt HTTP/1.1\r\nHost: t\r\n\r\n")
+            .unwrap();
         let mut r = BufReader::new(s);
         // HEAD：读状态行+头即完（Content-Length 声明大小但无 body 字节）
         let (status, headers) = read_head(&mut r);
@@ -886,7 +882,8 @@ mod tests {
         let (jh, handle, addr) = spawn(&root);
 
         let mut s = connect(addr);
-        s.write_all(b"POST /hello.txt HTTP/1.1\r\nHost: t\r\nContent-Length: 0\r\n\r\n").unwrap();
+        s.write_all(b"POST /hello.txt HTTP/1.1\r\nHost: t\r\nContent-Length: 0\r\n\r\n")
+            .unwrap();
         let mut r = BufReader::new(s);
         assert_eq!(read_message(&mut r).status, 405);
 
@@ -901,7 +898,8 @@ mod tests {
         let (jh, handle, addr) = spawn(&root);
 
         let mut s = connect(addr);
-        s.write_all(b"BADDOWN / HTTP/1.1\r\nHost: t\r\n\r\n").unwrap();
+        s.write_all(b"BADDOWN / HTTP/1.1\r\nHost: t\r\n\r\n")
+            .unwrap();
         let mut r = BufReader::new(s);
         let resp = read_message(&mut r);
         assert_eq!(resp.status, 400);
@@ -919,11 +917,13 @@ mod tests {
 
         // 同一连接两个顺序请求（1.1 默认 keep-alive）
         let mut s = connect(addr);
-        s.write_all(b"GET /hello.txt HTTP/1.1\r\nHost: t\r\n\r\n").unwrap();
+        s.write_all(b"GET /hello.txt HTTP/1.1\r\nHost: t\r\n\r\n")
+            .unwrap();
         let mut r = BufReader::new(s.try_clone().unwrap());
         assert_eq!(read_message(&mut r).status, 200);
 
-        s.write_all(b"GET /index.html HTTP/1.1\r\nHost: t\r\n\r\n").unwrap();
+        s.write_all(b"GET /index.html HTTP/1.1\r\nHost: t\r\n\r\n")
+            .unwrap();
         let resp = read_message(&mut r);
         assert_eq!(resp.status, 200);
         assert_eq!(resp.body, b"<h1>index</h1>");
@@ -964,7 +964,8 @@ mod tests {
 
         let mut s = connect(addr);
         // 无 Host 头的 1.1 请求
-        s.write_all(b"GET /hello.txt HTTP/1.1\r\nAccept: */*\r\n\r\n").unwrap();
+        s.write_all(b"GET /hello.txt HTTP/1.1\r\nAccept: */*\r\n\r\n")
+            .unwrap();
         let mut r = BufReader::new(s);
         assert_eq!(read_message(&mut r).status, 400);
 
@@ -1047,10 +1048,8 @@ mod tests {
         let (jh, handle, addr) = spawn(&root);
 
         let mut s = connect(addr);
-        s.write_all(
-            b"POST /hello.txt HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n",
-        )
-        .unwrap();
+        s.write_all(b"POST /hello.txt HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n")
+            .unwrap();
         let mut r = BufReader::new(s);
         assert_eq!(read_message(&mut r).status, 501);
 
@@ -1088,7 +1087,8 @@ mod tests {
         let (jh, handle, addr) = spawn(&root);
         for i in 0..10 {
             let mut s = connect(addr);
-            s.write_all(b"GET /hello.txt HTTP/1.1\r\nHost: t\r\n\r\n").unwrap();
+            s.write_all(b"GET /hello.txt HTTP/1.1\r\nHost: t\r\n\r\n")
+                .unwrap();
             let mut r = BufReader::new(s.try_clone().unwrap());
             let resp = read_message(&mut r);
             assert_eq!(resp.status, 200, "conn {}", i);

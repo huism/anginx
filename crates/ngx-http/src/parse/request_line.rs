@@ -374,9 +374,7 @@ impl RequestLineParser {
                         StepResult::Continue
                     }
                     b'\n' => self.done_09(),
-                    c if c < 0x20 || c == 0x7f => {
-                        StepResult::Err(ParseError::InvalidRequest)
-                    }
+                    c if c < 0x20 || c == 0x7f => StepResult::Err(ParseError::InvalidRequest),
                     _ => {
                         self.args.get_or_insert_with(Vec::new).push(ch);
                         StepResult::Continue
@@ -469,17 +467,15 @@ impl RequestLineParser {
                     _ => StepResult::Err(ParseError::InvalidRequest),
                 }
             }
-            State::SpacesAfterDigit => {
-                match ch {
-                    b' ' => StepResult::Continue,
-                    b'\r' => {
-                        self.state = State::Cr;
-                        StepResult::Continue
-                    }
-                    b'\n' => self.done_version(),
-                    _ => StepResult::Err(ParseError::InvalidRequest),
+            State::SpacesAfterDigit => match ch {
+                b' ' => StepResult::Continue,
+                b'\r' => {
+                    self.state = State::Cr;
+                    StepResult::Continue
                 }
-            }
+                b'\n' => self.done_version(),
+                _ => StepResult::Err(ParseError::InvalidRequest),
+            },
             State::Cr => {
                 // 对照 sw_almost_done：CR 后必须 LF
                 if ch == b'\n' {
@@ -549,10 +545,22 @@ mod tests {
     #[test]
     fn all_16_methods() {
         for m in [
-            Method::Get, Method::Put, Method::Post, Method::Head, Method::Copy,
-            Method::Move, Method::Lock, Method::Mkcol, Method::Patch, Method::Trace,
-            Method::Delete, Method::Unlock, Method::Options, Method::Connect,
-            Method::Propfind, Method::Proppatch,
+            Method::Get,
+            Method::Put,
+            Method::Post,
+            Method::Head,
+            Method::Copy,
+            Method::Move,
+            Method::Lock,
+            Method::Mkcol,
+            Method::Patch,
+            Method::Trace,
+            Method::Delete,
+            Method::Unlock,
+            Method::Options,
+            Method::Connect,
+            Method::Propfind,
+            Method::Proppatch,
         ] {
             let line = format!("{} / HTTP/1.1\r\n", m.as_str());
             let l = parse_line(&line).unwrap();
@@ -663,17 +671,26 @@ mod tests {
 
     #[test]
     fn err_lowercase_method() {
-        assert_eq!(parse_line("get / HTTP/1.1\r\n"), Err(ParseError::InvalidMethod));
+        assert_eq!(
+            parse_line("get / HTTP/1.1\r\n"),
+            Err(ParseError::InvalidMethod)
+        );
     }
 
     #[test]
     fn err_unknown_method() {
-        assert_eq!(parse_line("FOO / HTTP/1.1\r\n"), Err(ParseError::InvalidMethod));
+        assert_eq!(
+            parse_line("FOO / HTTP/1.1\r\n"),
+            Err(ParseError::InvalidMethod)
+        );
     }
 
     #[test]
     fn err_short_method() {
-        assert_eq!(parse_line("GE / HTTP/1.1\r\n"), Err(ParseError::InvalidMethod));
+        assert_eq!(
+            parse_line("GE / HTTP/1.1\r\n"),
+            Err(ParseError::InvalidMethod)
+        );
     }
 
     #[test]
@@ -749,7 +766,7 @@ mod tests {
     fn err_too_long_line_414() {
         // 8192 上限（对照 large_client_header_buffers.size）
         let mut line = b"GET /".to_vec();
-        line.extend(std::iter::repeat(b'a').take(MAX_HEADER_LINE));
+        line.extend(std::iter::repeat_n(b'a', MAX_HEADER_LINE));
         line.extend_from_slice(b" HTTP/1.1\r\n");
         let mut p = RequestLineParser::new();
         assert_eq!(p.feed(&line), FeedResult::Error(ParseError::TooLongLine));
@@ -758,7 +775,10 @@ mod tests {
     #[test]
     fn feed_after_done_is_defensive_error() {
         let mut p = RequestLineParser::new();
-        assert!(matches!(p.feed(b"GET / HTTP/1.1\r\n"), FeedResult::Complete(_)));
+        assert!(matches!(
+            p.feed(b"GET / HTTP/1.1\r\n"),
+            FeedResult::Complete(_)
+        ));
         assert_eq!(p.feed(b"x"), FeedResult::Error(ParseError::InvalidRequest));
     }
 

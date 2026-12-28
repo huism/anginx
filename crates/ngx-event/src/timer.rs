@@ -112,7 +112,7 @@ mod tests {
         let mut got_ack = false;
         l.wait(2, |res, ud| match ud {
             1 => {
-                assert_eq!(res, -(libc::ECANCELED as i32));
+                assert_eq!(res, -libc::ECANCELED);
                 got_cancel = true;
             }
             2 => got_ack = true,

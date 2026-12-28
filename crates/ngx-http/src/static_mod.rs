@@ -167,7 +167,13 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("hello.html"), b"<h1>hi</h1>").unwrap();
 
-        match serve(&dir, &["index.html".into()], b"/hello.html", HttpVersion::HTTP_1_1, true) {
+        match serve(
+            &dir,
+            &["index.html".into()],
+            b"/hello.html",
+            HttpVersion::HTTP_1_1,
+            true,
+        ) {
             ServeOutcome::File(resp) => {
                 assert_eq!(resp.status, 200);
                 assert_eq!(resp.body, b"<h1>hi</h1>");
@@ -189,14 +195,26 @@ mod tests {
         fs::write(dir.join("sub").join("index.html"), b"idx").unwrap();
 
         // 目录 → index 命中
-        match serve(&dir, &["index.html".into()], b"/sub", HttpVersion::HTTP_1_1, true) {
+        match serve(
+            &dir,
+            &["index.html".into()],
+            b"/sub",
+            HttpVersion::HTTP_1_1,
+            true,
+        ) {
             ServeOutcome::File(resp) => assert_eq!(resp.body, b"idx"),
             other => panic!("意外: {:?}", matches!(other, ServeOutcome::File(_))),
         }
         // 无 index 的目录 → 403（autoindex off 默认）
         fs::remove_file(dir.join("sub").join("index.html")).unwrap();
         assert!(matches!(
-            serve(&dir, &["index.html".into()], b"/sub", HttpVersion::HTTP_1_1, true),
+            serve(
+                &dir,
+                &["index.html".into()],
+                b"/sub",
+                HttpVersion::HTTP_1_1,
+                true
+            ),
             ServeOutcome::Forbidden
         ));
         let _ = fs::remove_dir_all(&dir);
@@ -208,7 +226,13 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         assert!(matches!(
-            serve(&dir, &["index.html".into()], b"/nope.txt", HttpVersion::HTTP_1_1, true),
+            serve(
+                &dir,
+                &["index.html".into()],
+                b"/nope.txt",
+                HttpVersion::HTTP_1_1,
+                true
+            ),
             ServeOutcome::NotFound
         ));
         let _ = fs::remove_dir_all(&dir);

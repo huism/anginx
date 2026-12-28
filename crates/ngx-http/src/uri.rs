@@ -132,7 +132,11 @@ mod tests {
     use super::*;
 
     fn flags(complex: bool, quoted: bool) -> UriFlags {
-        UriFlags { complex, quoted, plus: false }
+        UriFlags {
+            complex,
+            quoted,
+            plus: false,
+        }
     }
 
     #[test]
@@ -258,7 +262,15 @@ mod tests {
     fn plus_preserved_as_is() {
         // plus 标记不触发处理（对照 nginx：URI 中 + 原样保留）
         let uri = b"/a+b";
-        let out = normalize(uri, UriFlags { complex: false, quoted: false, plus: true }).unwrap();
+        let out = normalize(
+            uri,
+            UriFlags {
+                complex: false,
+                quoted: false,
+                plus: true,
+            },
+        )
+        .unwrap();
         assert!(matches!(out, Cow::Borrowed(_)));
         assert_eq!(&out[..], b"/a+b");
     }

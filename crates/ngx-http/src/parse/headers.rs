@@ -294,7 +294,11 @@ impl HeadersParser {
         let mut value = self.value.clone();
         // 首尾空白 trim（对照 header_start/header_end 机制）
         let start = value.iter().position(|&b| b != b' ').unwrap_or(value.len());
-        let end = value.iter().rposition(|&b| b != b' ').map(|p| p + 1).unwrap_or(0);
+        let end = value
+            .iter()
+            .rposition(|&b| b != b' ')
+            .map(|p| p + 1)
+            .unwrap_or(0);
         value.truncate(end);
         value.drain(..start.min(end));
         ParsedHeader {
@@ -344,10 +348,10 @@ mod tests {
         match p.feed(b"Host: example.com\r\nAccept: text/html\r\n\r\n") {
             HeadersFeed::Progress { headers, done } => {
                 assert!(done);
-                assert_eq!(headers, vec![
-                    h("host", "example.com"),
-                    h("accept", "text/html"),
-                ]);
+                assert_eq!(
+                    headers,
+                    vec![h("host", "example.com"), h("accept", "text/html"),]
+                );
             }
             other => panic!("意外: {:?}", other),
         }
@@ -419,21 +423,33 @@ mod tests {
     #[test]
     fn control_char_error() {
         let mut p = HeadersParser::new();
-        assert_eq!(p.feed(b"A\x01B: v\r\n"), HeadersFeed::Error(HeaderError::InvalidHeader));
+        assert_eq!(
+            p.feed(b"A\x01B: v\r\n"),
+            HeadersFeed::Error(HeaderError::InvalidHeader)
+        );
         let mut p2 = HeadersParser::new();
-        assert_eq!(p2.feed(b"A\x7f: v\r\n"), HeadersFeed::Error(HeaderError::InvalidHeader));
+        assert_eq!(
+            p2.feed(b"A\x7f: v\r\n"),
+            HeadersFeed::Error(HeaderError::InvalidHeader)
+        );
     }
 
     #[test]
     fn null_byte_error() {
         let mut p = HeadersParser::new();
-        assert_eq!(p.feed(b"A: v\0x\r\n"), HeadersFeed::Error(HeaderError::InvalidHeader));
+        assert_eq!(
+            p.feed(b"A: v\0x\r\n"),
+            HeadersFeed::Error(HeaderError::InvalidHeader)
+        );
     }
 
     #[test]
     fn cr_without_lf_error() {
         let mut p = HeadersParser::new();
-        assert_eq!(p.feed(b"A: v\rX"), HeadersFeed::Error(HeaderError::InvalidHeader));
+        assert_eq!(
+            p.feed(b"A: v\rX"),
+            HeadersFeed::Error(HeaderError::InvalidHeader)
+        );
     }
 
     #[test]
@@ -452,7 +468,7 @@ mod tests {
     fn too_long_line() {
         let mut p = HeadersParser::new();
         let mut line = b"A: ".to_vec();
-        line.extend(std::iter::repeat(b'v').take(MAX_HEADER_LINE));
+        line.extend(std::iter::repeat_n(b'v', MAX_HEADER_LINE));
         line.extend_from_slice(b"\r\n");
         assert_eq!(p.feed(&line), HeadersFeed::Error(HeaderError::TooLongLine));
     }

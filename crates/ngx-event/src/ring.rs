@@ -151,7 +151,7 @@ mod tests {
             // 取消路径为 -ECANCELED；设 ETIME_SUCCESS flag 则到期为 0。
             assert_eq!(
                 res,
-                -(libc::ETIME as i32),
+                -libc::ETIME,
                 "到期 Timeout 的 res 应为 -ETIME"
             );
             fired = true;
