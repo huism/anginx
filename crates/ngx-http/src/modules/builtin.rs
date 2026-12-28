@@ -76,6 +76,18 @@ const CORE_COMMANDS: &[CommandDef] = &[
         contexts: &[CmdContext::Http, CmdContext::Server, CmdContext::Location],
     },
     CommandDef {
+        name: "proxy_next_upstream",
+        contexts: &[CmdContext::Http, CmdContext::Server, CmdContext::Location],
+    },
+    CommandDef {
+        name: "proxy_next_upstream_tries",
+        contexts: &[CmdContext::Http, CmdContext::Server, CmdContext::Location],
+    },
+    CommandDef {
+        name: "proxy_next_upstream_timeout",
+        contexts: &[CmdContext::Http, CmdContext::Server, CmdContext::Location],
+    },
+    CommandDef {
         name: "autoindex",
         contexts: &[CmdContext::Server, CmdContext::Location],
     },
@@ -262,6 +274,65 @@ impl HttpModule for CoreModule {
                     *s.max_ranges = Some(n);
                 } else if let Some(l) = scope.location.as_mut() {
                     *l.max_ranges = Some(n);
+                }
+                Ok(())
+            }
+            "proxy_next_upstream" => {
+                // 对照 ngx_http_upstream_module：FT 位累积（重复指令
+                // OR 合并；off → 清零—— ngx_http_upstream 的
+                // next_upstream |= flags 语义子集）
+                let mut bits = 0u32;
+                let mut off = false;
+                for a in &d.args {
+                    let b = config::parse_next_upstream_flag(a)?;
+                    if b == 0 {
+                        off = true;
+                    } else {
+                        bits |= b;
+                    }
+                }
+                if let Some(h) = scope.http.as_mut() {
+                    // off → 清零替换（对照 ngx_http_upstream 的
+                    // off 分支）；否则 OR 累积
+                    if off {
+                        *h.next_upstream = 0;
+                    } else {
+                        *h.next_upstream |= bits;
+                    }
+                } else if let Some(s) = scope.server.as_mut() {
+                    let cur = s.next_upstream.unwrap_or_default();
+                    *s.next_upstream = Some(if off { 0 } else { cur | bits });
+                } else if let Some(l) = scope.location.as_mut() {
+                    let cur = l.next_upstream.unwrap_or_default();
+                    *l.next_upstream = Some(if off { 0 } else { cur | bits });
+                }
+                Ok(())
+            }
+            "proxy_next_upstream_tries" => {
+                // 对照 ngx_conf_set_num_slot（0 = 无限 → peer 预算）
+                let v = config::first_arg(d, "proxy_next_upstream_tries")?;
+                let n: u32 = v
+                    .parse()
+                    .map_err(|_| ConfigError::UpstreamInvalid(format!("invalid tries '{}'", v)))?;
+                if let Some(h) = scope.http.as_mut() {
+                    *h.next_upstream_tries = n;
+                } else if let Some(s) = scope.server.as_mut() {
+                    *s.next_upstream_tries = Some(n);
+                } else if let Some(l) = scope.location.as_mut() {
+                    *l.next_upstream_tries = Some(n);
+                }
+                Ok(())
+            }
+            "proxy_next_upstream_timeout" => {
+                // 对照 ngx_conf_set_msec_slot（0 = 无限）
+                let v = config::first_arg(d, "proxy_next_upstream_timeout")?;
+                let dur = config::parse_time_value(&v, "proxy_next_upstream_timeout")?;
+                if let Some(h) = scope.http.as_mut() {
+                    *h.next_upstream_timeout = dur;
+                } else if let Some(s) = scope.server.as_mut() {
+                    *s.next_upstream_timeout = Some(dur);
+                } else if let Some(l) = scope.location.as_mut() {
+                    *l.next_upstream_timeout = Some(dur);
                 }
                 Ok(())
             }
@@ -1014,10 +1085,12 @@ fn proxy_content_handler(ctx: &PhaseCtx<'_>) -> PhaseOutcome {
         (None, _) => ctx.normalized.to_vec(),
     };
     let timeouts = ctx.server.effective_proxy_timeouts(ctx.loc);
+    let retry = ctx.http.effective_next_upstream(ctx.server, ctx.loc);
     PhaseOutcome::Proxy(ProxyPlan {
         pass: pp.clone(),
         upstream_uri,
         timeouts,
+        retry,
     })
 }
 
@@ -1293,6 +1366,9 @@ mod tests {
             resolver: None,
             resolver_timeout: None,
             max_ranges: crate::config::DEFAULT_MAX_RANGES,
+            next_upstream: crate::config::DEFAULT_NEXT_UPSTREAM,
+            next_upstream_tries: 0,
+            next_upstream_timeout: std::time::Duration::ZERO,
         }
     }
 
@@ -1328,6 +1404,9 @@ mod tests {
             resolver: None,
             resolver_timeout: None,
             max_ranges: None,
+            next_upstream: None,
+            next_upstream_tries: None,
+            next_upstream_timeout: None,
         }
     }
 
@@ -1576,6 +1655,9 @@ mod tests {
             resolver: None,
             resolver_timeout: None,
             max_ranges: None,
+            next_upstream: None,
+            next_upstream_tries: None,
+            next_upstream_timeout: None,
         }
     }
 

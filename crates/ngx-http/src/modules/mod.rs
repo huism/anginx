@@ -96,6 +96,10 @@ pub struct ProxyPlan {
     pub upstream_uri: Vec<u8>,
     /// Merged timeout triple.
     pub timeouts: ProxyTimeouts,
+    /// Resolved retry policy (mirrors the
+    /// ngx_http_upstream_next_upstream decision inputs —
+    /// proxy_next_upstream/_tries/_timeout merged).
+    pub retry: crate::config::NextUpstreamPolicy,
 }
 
 /// Phase handler output (the NGX_DECLINED/NGX_OK/NGX_ERROR/NGX_DONE
@@ -228,6 +232,13 @@ pub struct HttpScope<'a> {
     /// `max_ranges` (accumulated at http level; default
     /// DEFAULT_MAX_RANGES)
     pub max_ranges: &'a mut u64,
+    /// `proxy_next_upstream` FT bitmask (accumulated at http level;
+    /// default error|timeout)
+    pub next_upstream: &'a mut u32,
+    /// `proxy_next_upstream_tries` (accumulated at http level)
+    pub next_upstream_tries: &'a mut u32,
+    /// `proxy_next_upstream_timeout` (accumulated at http level)
+    pub next_upstream_timeout: &'a mut std::time::Duration,
 }
 
 /// `server`-level config scope: a mutable view over the
@@ -261,6 +272,12 @@ pub struct ServerScope<'a> {
     pub max_ranges: &'a mut Option<u64>,
     /// `default_server` flag of server_name (server level)
     pub default_server: &'a mut bool,
+    /// `proxy_next_upstream` override (server level)
+    pub next_upstream: &'a mut Option<u32>,
+    /// `proxy_next_upstream_tries` override (server level)
+    pub next_upstream_tries: &'a mut Option<u32>,
+    /// `proxy_next_upstream_timeout` override (server level)
+    pub next_upstream_timeout: &'a mut Option<std::time::Duration>,
 }
 
 /// `location`-level config scope (structural fields are pre-filled by
@@ -299,6 +316,12 @@ pub struct LocationScope<'a> {
     pub resolver_timeout: &'a mut Option<std::time::Duration>,
     /// `max_ranges` override (location level)
     pub max_ranges: &'a mut Option<u64>,
+    /// `proxy_next_upstream` override (location level)
+    pub next_upstream: &'a mut Option<u32>,
+    /// `proxy_next_upstream_tries` override (location level)
+    pub next_upstream_tries: &'a mut Option<u32>,
+    /// `proxy_next_upstream_timeout` override (location level)
+    pub next_upstream_timeout: &'a mut Option<std::time::Duration>,
 }
 
 /// Directive scope handle (an `apply_command` argument: exactly one
@@ -723,6 +746,9 @@ mod tests {
             resolver: None,
             resolver_timeout: None,
             max_ranges: None,
+            next_upstream: None,
+            next_upstream_tries: None,
+            next_upstream_timeout: None,
         }
     }
 

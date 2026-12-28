@@ -108,6 +108,13 @@ pub struct HttpConfig {
     /// max_ranges; default NGX_MAX_INT32_VALUE —
     /// [DEFAULT_MAX_RANGES]; 0 disables range processing)
     pub max_ranges: u64,
+    /// http-level `proxy_next_upstream` FT bitmask (default
+    /// error|timeout — mirrors nginx's default)
+    pub next_upstream: u32,
+    /// http-level `proxy_next_upstream_tries` (0 = unlimited)
+    pub next_upstream_tries: u32,
+    /// http-level `proxy_next_upstream_timeout` (0 = unlimited)
+    pub next_upstream_timeout: Duration,
 }
 
 /// Level-wise partial override of the sub_filter directive group
@@ -271,11 +278,36 @@ pub struct ProxyPassConfig {
 /// `ngx_http_upstream_server_t`). `weight`: weighted round-robin
 /// scheduling weight (http_server's `rr_pick`, mirrors
 /// ngx_http_upstream_round_robin_peer_t.weight; must be >= 1).
+/// Health-marking fields mirror ngx_http_upstream_round_robin
+/// (max_fails default 1 / fail_timeout default 10s —
+/// ngx_http_upstream_round_robin.c:405-406; `down` = permanently
+/// unavailable).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpstreamServer {
     pub host: String,
     pub port: u16,
     pub weight: u32,
+    /// `max_fails=N` (default 1 — consecutive failures before the
+    /// peer is marked unavailable)
+    pub max_fails: u32,
+    /// `fail_timeout=T` (default 10s — unavailability window; the
+    /// peer is retried after it expires)
+    pub fail_timeout: Duration,
+    /// `down` flag (permanently unavailable)
+    pub down: bool,
+}
+
+impl Default for UpstreamServer {
+    fn default() -> Self {
+        UpstreamServer {
+            host: String::new(),
+            port: 0,
+            weight: 1,
+            max_fails: 1,
+            fail_timeout: Duration::from_secs(10),
+            down: false,
+        }
+    }
 }
 
 /// An `upstream` block (mirrors the ngx_http_upstream_module.c
@@ -294,6 +326,66 @@ pub struct UpstreamConfig {
 /// Proxy timeout defaults (mirrors ngx_http_proxy_module's
 /// proxy_*_timeout default of 60s).
 pub const DEFAULT_PROXY_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// `proxy_next_upstream` failure-type flags (mirror
+/// NGX_HTTP_UPSTREAM_FT_* — ngx_http_upstream.h:20-33).
+pub const FT_ERROR: u32 = 0x02;
+pub const FT_TIMEOUT: u32 = 0x04;
+pub const FT_INVALID_HEADER: u32 = 0x08;
+pub const FT_HTTP_500: u32 = 0x10;
+pub const FT_HTTP_502: u32 = 0x20;
+pub const FT_HTTP_503: u32 = 0x40;
+pub const FT_HTTP_504: u32 = 0x80;
+pub const FT_HTTP_403: u32 = 0x100;
+pub const FT_HTTP_404: u32 = 0x200;
+pub const FT_NON_IDEMPOTENT: u32 = 0x4000;
+
+/// `proxy_next_upstream` default (nginx: `error timeout`).
+pub const DEFAULT_NEXT_UPSTREAM: u32 = FT_ERROR | FT_TIMEOUT;
+
+/// Resolved retry policy (after server/location merge — mirrors
+/// the ngx_http_upstream_next_upstream decision inputs).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NextUpstreamPolicy {
+    /// FT bitmask (0 = retries disabled — `off`)
+    pub flags: u32,
+    /// `proxy_next_upstream_tries` (0 = unlimited → peer budget)
+    pub tries: u32,
+    /// `proxy_next_upstream_timeout` (0 = unlimited)
+    pub timeout: Duration,
+}
+
+impl Default for NextUpstreamPolicy {
+    fn default() -> Self {
+        NextUpstreamPolicy {
+            flags: DEFAULT_NEXT_UPSTREAM,
+            tries: 0,
+            timeout: Duration::ZERO,
+        }
+    }
+}
+
+/// `proxy_next_upstream` flag token → FT bit (mirrors
+/// ngx_http_upstream_module's flag table; `off` = 0).
+pub(crate) fn parse_next_upstream_flag(tok: &str) -> Result<u32, ConfigError> {
+    match tok {
+        "error" => Ok(FT_ERROR),
+        "timeout" => Ok(FT_TIMEOUT),
+        "invalid_header" => Ok(FT_INVALID_HEADER),
+        "http_500" => Ok(FT_HTTP_500),
+        "http_502" => Ok(FT_HTTP_502),
+        "http_503" => Ok(FT_HTTP_503),
+        "http_504" => Ok(FT_HTTP_504),
+        "http_403" => Ok(FT_HTTP_403),
+        "http_404" => Ok(FT_HTTP_404),
+        "non_idempotent" => Ok(FT_NON_IDEMPOTENT),
+        "off" => Ok(0),
+        other => Err(ConfigError::UpstreamInvalid(format!(
+            "invalid value \"{}\" in \"proxy_next_upstream\"",
+            other
+        ))),
+    }
+}
 
 /// Resolved proxy timeout triple (after server/location merge).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -516,6 +608,14 @@ pub struct ServerConfig {
     pub resolver_timeout: Option<Duration>,
     /// Server-level `max_ranges` (`None` = inherit)
     pub max_ranges: Option<u64>,
+    /// Server-level `proxy_next_upstream` FT bitmask (`None` =
+    /// inherit; repeated directives OR-accumulate — mirrors
+    /// ngx_http_upstream_module)
+    pub next_upstream: Option<u32>,
+    /// Server-level `proxy_next_upstream_tries` (`None` = inherit)
+    pub next_upstream_tries: Option<u32>,
+    /// Server-level `proxy_next_upstream_timeout` (`None` = inherit)
+    pub next_upstream_timeout: Option<Duration>,
 }
 
 /// Location match kind (mirrors nginx's
@@ -658,6 +758,14 @@ pub struct LocationConfig {
     pub resolver_timeout: Option<Duration>,
     /// Location-level `max_ranges` (`None` = inherit)
     pub max_ranges: Option<u64>,
+    /// Location-level `proxy_next_upstream` FT bitmask (`None` =
+    /// inherit)
+    pub next_upstream: Option<u32>,
+    /// Location-level `proxy_next_upstream_tries` (`None` = inherit)
+    pub next_upstream_tries: Option<u32>,
+    /// Location-level `proxy_next_upstream_timeout` (`None` =
+    /// inherit)
+    pub next_upstream_timeout: Option<Duration>,
     /// Location-level concat directive group (mirrors
     /// ngx_http_concat_module; location level only — see
     /// ConcatOverride for the deviation)
@@ -831,6 +939,40 @@ impl HttpConfig {
         loc.and_then(|l| l.max_ranges)
             .or(server.max_ranges)
             .unwrap_or(self.max_ranges)
+    }
+
+    /// Three-level retry-policy resolution (location → server →
+    /// http; defaults: error|timeout flags, unlimited tries/timeout
+    /// — mirrors ngx_http_upstream_module).
+    pub fn effective_next_upstream(
+        &self,
+        server: &ServerConfig,
+        loc: Option<&LocationConfig>,
+    ) -> NextUpstreamPolicy {
+        NextUpstreamPolicy {
+            flags: loc
+                .and_then(|l| l.next_upstream)
+                .or(server.next_upstream)
+                .unwrap_or(self.next_upstream),
+            tries: loc
+                .and_then(|l| l.next_upstream_tries)
+                .or(server.next_upstream_tries)
+                .or(self.next_upstream_tries_some())
+                .unwrap_or(0),
+            timeout: loc
+                .and_then(|l| l.next_upstream_timeout)
+                .or(server.next_upstream_timeout)
+                .or(self.next_upstream_timeout_some())
+                .unwrap_or(Duration::ZERO),
+        }
+    }
+
+    fn next_upstream_tries_some(&self) -> Option<u32> {
+        (self.next_upstream_tries != 0).then_some(self.next_upstream_tries)
+    }
+
+    fn next_upstream_timeout_some(&self) -> Option<Duration> {
+        (self.next_upstream_timeout != Duration::ZERO).then_some(self.next_upstream_timeout)
     }
 
     /// Three-level `keepalive_timeout` resolution (ngx_conf_merge:
@@ -1128,6 +1270,9 @@ pub fn parse_http_with(
     let mut resolver: Option<ResolverConfig> = None;
     let mut resolver_timeout: Option<Duration> = None;
     let mut max_ranges = DEFAULT_MAX_RANGES;
+    let mut next_upstream = DEFAULT_NEXT_UPSTREAM;
+    let mut next_upstream_tries = 0u32;
+    let mut next_upstream_timeout = Duration::ZERO;
     // 指令注册表分派（对照 ngx_conf_file 按 ngx_command_t 注册表分派；
     // 未知指令 → 报错，对照 nginx EMERG "unknown directive"）
     for d in block {
@@ -1148,6 +1293,9 @@ pub fn parse_http_with(
             resolver: &mut resolver,
             resolver_timeout: &mut resolver_timeout,
             max_ranges: &mut max_ranges,
+            next_upstream: &mut next_upstream,
+            next_upstream_tries: &mut next_upstream_tries,
+            next_upstream_timeout: &mut next_upstream_timeout,
         });
         m.apply_command(d, &mut scope, reg)?;
     }
@@ -1183,6 +1331,9 @@ pub fn parse_http_with(
         resolver,
         resolver_timeout,
         max_ranges,
+        next_upstream,
+        next_upstream_tries,
+        next_upstream_timeout,
     })
 }
 
@@ -1451,6 +1602,11 @@ pub(crate) fn parse_upstream(
                 let arg = first_arg(d, "server")?;
                 let (host, port) = split_hostport(&arg, &format!("upstream {} {}", name, arg))?;
                 let mut weight = 1u32;
+                // 健康标记参数（对照 ngx_http_upstream_round_robin
+                // 405-406 缺省：max_fails=1 / fail_timeout=10s）
+                let mut max_fails = 1u32;
+                let mut fail_timeout = Duration::from_secs(10);
+                let mut down = false;
                 for a in &d.args[1..] {
                     if let Some(w) = a.strip_prefix("weight=") {
                         weight = w.parse::<u32>().map_err(|_| {
@@ -1459,10 +1615,25 @@ pub(crate) fn parse_upstream(
                         if weight == 0 {
                             return Err(ConfigError::UpstreamInvalid("weight must be >= 1".into()));
                         }
+                    } else if let Some(v) = a.strip_prefix("max_fails=") {
+                        max_fails = v.parse().map_err(|_| {
+                            ConfigError::UpstreamInvalid(format!("invalid max_fails '{}'", v))
+                        })?;
+                    } else if let Some(v) = a.strip_prefix("fail_timeout=") {
+                        fail_timeout = parse_time_value(v, "fail_timeout")?;
+                    } else if a == "down" {
+                        down = true;
                     }
-                    // max_fails/fail_timeout/backups：解析但不用
+                    // backups：解析但不使用（对照 backup 语义留后续）
                 }
-                servers.push(UpstreamServer { host, port, weight });
+                servers.push(UpstreamServer {
+                    host,
+                    port,
+                    weight,
+                    max_fails,
+                    fail_timeout,
+                    down,
+                });
             }
             // 对照 ngx_http_upstream_keepalive_module 的 keepalive 指令
             "keepalive" => {
@@ -1554,6 +1725,9 @@ pub(crate) fn parse_server_with(
     let mut resolver_timeout: Option<Duration> = None;
     let mut max_ranges: Option<u64> = None;
     let mut default_server = false;
+    let mut next_upstream: Option<u32> = None;
+    let mut next_upstream_tries: Option<u32> = None;
+    let mut next_upstream_timeout: Option<Duration> = None;
 
     for d in block {
         let m = reg
@@ -1581,6 +1755,9 @@ pub(crate) fn parse_server_with(
             resolver_timeout: &mut resolver_timeout,
             max_ranges: &mut max_ranges,
             default_server: &mut default_server,
+            next_upstream: &mut next_upstream,
+            next_upstream_tries: &mut next_upstream_tries,
+            next_upstream_timeout: &mut next_upstream_timeout,
         });
         m.apply_command(d, &mut scope, reg)?;
     }
@@ -1609,6 +1786,9 @@ pub(crate) fn parse_server_with(
         resolver_timeout,
         max_ranges,
         default_server,
+        next_upstream,
+        next_upstream_tries,
+        next_upstream_timeout,
     })
 }
 
@@ -1711,6 +1891,9 @@ pub(crate) fn parse_location_with(
     let mut resolver: Option<ResolverConfig> = None;
     let mut resolver_timeout: Option<Duration> = None;
     let mut max_ranges: Option<u64> = None;
+    let mut next_upstream: Option<u32> = None;
+    let mut next_upstream_tries: Option<u32> = None;
+    let mut next_upstream_timeout: Option<Duration> = None;
     if let Some(block) = &d.block {
         // 指令注册表分派（对照 ngx_command_t LOC_CONF 集合）
         for inner in block {
@@ -1739,6 +1922,9 @@ pub(crate) fn parse_location_with(
                 resolver: &mut resolver,
                 resolver_timeout: &mut resolver_timeout,
                 max_ranges: &mut max_ranges,
+                next_upstream: &mut next_upstream,
+                next_upstream_tries: &mut next_upstream_tries,
+                next_upstream_timeout: &mut next_upstream_timeout,
             });
             m.apply_command(inner, &mut scope, reg)?;
         }
@@ -1778,6 +1964,9 @@ pub(crate) fn parse_location_with(
         resolver,
         resolver_timeout,
         max_ranges,
+        next_upstream,
+        next_upstream_tries,
+        next_upstream_timeout,
     })
 }
 
@@ -2251,6 +2440,92 @@ mod tests {
         // 非法 flag → 错误
         let block = http_block("server { listen 80; etag yes; }");
         assert!(parse_http(&block).is_err());
+    }
+
+    /// proxy_next_upstream 指令组（对照 ngx_http_upstream_module：
+    /// FT 位累积 + off 清零；tries/timeout 三级继承；非法值报错）。
+    #[test]
+    fn proxy_next_upstream_directive_group() {
+        // 缺省 error|timeout（对照 nginx 文档缺省）
+        let block = http_block("server { listen 80; }");
+        let cfg = parse_http(&block).unwrap();
+        let s = &cfg.servers[0];
+        let p = cfg.effective_next_upstream(s, None);
+        assert_eq!(p.flags, FT_ERROR | FT_TIMEOUT);
+        assert_eq!(p.tries, 0);
+        assert_eq!(p.timeout, Duration::ZERO);
+
+        // http 级累积（OR 叠加缺省）
+        let block = http_block("proxy_next_upstream http_502; server { listen 80; }");
+        let cfg = parse_http(&block).unwrap();
+        let s = &cfg.servers[0];
+        assert_eq!(
+            cfg.effective_next_upstream(s, None).flags,
+            FT_ERROR | FT_TIMEOUT | FT_HTTP_502
+        );
+
+        // off → 清零（对照 ngx_http_upstream 的 off 分支）
+        let block = http_block("proxy_next_upstream off; server { listen 80; }");
+        let cfg = parse_http(&block).unwrap();
+        let s = &cfg.servers[0];
+        assert_eq!(cfg.effective_next_upstream(s, None).flags, 0);
+
+        // tries/timeout + server 级继承
+        let block = http_block(
+            r#"
+            proxy_next_upstream_tries 3;
+            proxy_next_upstream_timeout 5s;
+            server {
+                listen 80;
+                location /a { }
+                location /b { proxy_next_upstream_tries 1; }
+            }
+        "#,
+        );
+        let cfg = parse_http(&block).unwrap();
+        let s = &cfg.servers[0];
+        let a = cfg.find_location(s, "/a/x").unwrap();
+        let b = cfg.find_location(s, "/b/x").unwrap();
+        let pa = cfg.effective_next_upstream(s, Some(a));
+        assert_eq!(pa.tries, 3, "location 继承 http");
+        assert_eq!(pa.timeout, Duration::from_secs(5));
+        let pb = cfg.effective_next_upstream(s, Some(b));
+        assert_eq!(pb.tries, 1, "location 覆盖");
+
+        // 非法值 → 配置期报错
+        let block = http_block("proxy_next_upstream bogus; server { listen 80; }");
+        let e = parse_http(&block).unwrap_err();
+        assert!(matches!(e, ConfigError::UpstreamInvalid(_)), "{:?}", e);
+    }
+
+    /// upstream server 健康参数（对照 ngx_http_upstream_round_robin
+    /// 405-406 缺省：max_fails=1 / fail_timeout=10s；down 标志）。
+    #[test]
+    fn upstream_server_health_params() {
+        let block = http_block(
+            r#"
+            server {
+                listen 80;
+            }
+            upstream grp {
+                server 10.0.0.1:8001 max_fails=3 fail_timeout=5s;
+                server 10.0.0.2:8002 down;
+                server 10.0.0.3:8003;
+            }
+        "#,
+        );
+        let cfg = parse_http(&block).unwrap();
+        let u = &cfg.upstreams[0];
+        assert_eq!(u.servers[0].max_fails, 3);
+        assert_eq!(u.servers[0].fail_timeout, Duration::from_secs(5));
+        assert!(!u.servers[0].down);
+        assert!(u.servers[1].down);
+        assert_eq!(u.servers[2].max_fails, 1, "缺省 max_fails=1");
+        assert_eq!(
+            u.servers[2].fail_timeout,
+            Duration::from_secs(10),
+            "缺省 10s"
+        );
     }
 
     /// max_ranges 指令（对照 ngx_conf_set_num_slot + merge 缺省

@@ -55,6 +55,7 @@ use ngx_event::signal::SignalWatcher;
 use ngx_event::timer::{one_shot, timespec};
 
 use crate::chunked::{decode_chunked, ChunkDecoder, ChunkedError};
+use crate::config;
 use crate::config::{
     ErrorPageConfig, HttpConfig, LocationKind, ProxyPassConfig, ProxyTimeouts, ServerConfig,
     UpstreamServer,
@@ -470,6 +471,41 @@ struct PeerMeta {
     attempts: u32,
     /// 解析后目标（对照 u->peer 的 host 形态；重试重连基准）
     target: (String, u16),
+    /// 重试策略（对照 ngx_http_upstream_next_upstream 判定输入——
+    /// proxy_next_upstream/_tries/_timeout 合并产物）
+    retry: config::NextUpstreamPolicy,
+    /// 选中组内服务器下标（健康标记载体——None = 字面 host/未选）
+    server_idx: Option<usize>,
+    /// 首次可重试失败时刻（proxy_next_upstream_timeout 预算基准）
+    retry_start: Option<std::time::Instant>,
+}
+
+/// 对等健康状态（对照 ngx_http_upstream_round_robin_peer 的
+/// fails/available——max_fails/fail_timeout 健康标记；down_since =
+/// 最近失败时刻（对照 peer->checked））。
+#[derive(Clone, Default)]
+struct PeerHealth {
+    /// 窗口内连续失败计数（对照 peer->fails）
+    fails: u32,
+    /// 最近失败时刻（None = 无失败记录；对照 peer->checked）
+    down_since: Option<std::time::Instant>,
+}
+
+/// 剔除判定（对照 get_peer：`peer->down` 恒剔除；
+/// `fails >= max_fails && now - checked <= fail_timeout` 窗口剔除；
+/// 窗口过期即恢复入选——fails 保留对照 nginx 语义）。
+fn peer_excluded(h: &PeerHealth, s: &UpstreamServer) -> bool {
+    if s.down {
+        return true;
+    }
+    if h.fails >= s.max_fails {
+        if let Some(t) = h.down_since {
+            if t.elapsed() < s.fail_timeout {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 struct ProxySession {
@@ -891,6 +927,9 @@ impl ProxySession {
                 peer_tries: 1,
                 attempts: 1,
                 target: (String::new(), 0),
+                retry: Default::default(),
+                server_idx: None,
+                retry_start: None,
             },
             reused: false,
         })
@@ -1026,6 +1065,10 @@ pub struct HttpServer {
     /// 对照 ngx_http_upstream_round_robin_t。单 worker 线程 →
     /// 非原子可变状态，与 nginx 每周期 RR 结构一致）
     rr_state: Vec<RrGroup>,
+    /// 对等健康状态（[upstream_idx][server_idx]——max_fails/
+    /// fail_timeout 健康标记；对照 ngx_http_upstream_round_robin
+    /// 的 peer fails/available）
+    peer_health: Vec<Vec<PeerHealth>>,
     /// upstream 空闲连接池（键 (host, port)；对照
     /// ngx_http_upstream_keepalive_module 的队列。陈旧死连接复用
     /// 失败 → proxy_can_retry/proxy_retry_next 静默重连——对照
@@ -1234,6 +1277,13 @@ impl HttpServer {
             .iter()
             .map(|u| RrGroup::new(&u.servers))
             .collect();
+        // 对等健康状态初始化（全可用起点——对照 round_robin peer
+        // fails=0/available=1）
+        let peer_health: Vec<Vec<PeerHealth>> = config
+            .upstreams
+            .iter()
+            .map(|u| vec![PeerHealth::default(); u.servers.len()])
+            .collect();
 
         // TLS server 配置（对照 ngx_http_ssl_module：SNI 多证书选择
         // 经 [`build_sni_tls_config`]——server_name 精确/通配匹配 +
@@ -1297,6 +1347,7 @@ impl HttpServer {
             log_file,
             log_buf: Vec::new(),
             rr_state,
+            peer_health,
             upstream_pool: HashMap::new(),
             tls_listeners,
             default_server_idx,
@@ -3091,6 +3142,9 @@ impl HttpServer {
                                     peer_tries: 1,
                                     attempts: 1,
                                     target: (target_host.clone(), target_port),
+                                    retry: Default::default(),
+                                    server_idx: None,
+                                    retry_start: None,
                                 },
                                 reused: false,
                             }),
@@ -3735,6 +3789,7 @@ impl HttpServer {
         pp: ProxyPassConfig,
         upstream_uri: Vec<u8>,
         timeouts: ProxyTimeouts,
+        retry: config::NextUpstreamPolicy,
     ) {
         let req = conn
             .pending_request
@@ -3749,11 +3804,23 @@ impl HttpServer {
         // 目标解析：命名 upstream → 加权轮询选择组内服务器（对照
         // ngx_http_upstream_get_round_robin_peer）；字面 host → DNS
         // resolve（偏差：阻塞、取首地址，异步 c-ares 留后续）。
+        let mut chosen_idx: Option<usize> = None;
         let (target_host, target_port): (String, u16) = match self.config.find_upstream(&pp.host) {
             Some(idx) => {
-                let i = self.rr_pick(idx);
-                let srv = &self.config.upstreams[idx].servers[i];
-                (srv.host.clone(), srv.port)
+                // 健康过滤选取（对照 round_robin down/max_fails 剔除；
+                // 全不可用 → 502 "no live upstreams"）
+                match self.rr_pick_live(idx) {
+                    Some(i) => {
+                        let srv = &self.config.upstreams[idx].servers[i];
+                        chosen_idx = Some(i);
+                        (srv.host.clone(), srv.port)
+                    }
+                    None => {
+                        ngx_core::ngx_warn!("no live upstreams");
+                        self.proxy_upstream_failed(conn, 502);
+                        return;
+                    }
+                }
             }
             None => (pp.host.clone(), pp.port),
         };
@@ -3782,6 +3849,9 @@ impl HttpServer {
                 .unwrap_or(1),
             attempts: 1,
             target: (target_host, target_port),
+            retry,
+            server_idx: chosen_idx,
+            retry_start: None,
         };
         // 空闲连接复用（对照 keepalive 模块取池路径；陈旧死连接
         // 失败 → proxy_next_retry 静默重连）
@@ -4030,21 +4100,95 @@ impl HttpServer {
     }
 
     /// 死连接/失败对等重试谓词（对照 ngx_http_upstream_test_next
-    /// 2571 行的门槛子集——nginx 默认 proxy_next_upstream =
-    /// error timeout）：
+    /// 2571 行门槛 + ngx_http_upstream_next_upstream 的类别位判定）：
+    /// → class 位未在 proxy_next_upstream 标志集 → 不重试
+    ///   （对照 flags & class 判定；缺省 error|timeout）
     /// → 响应头未达（status is None——客户端响应不可改写）
-    /// → attempts < peer_tries（预算门槛——对照 test_next 2596 行
-    ///   tries > 1 判定；attempts 初值 1 = 首次对等选择已消耗）
-    /// → 非幂等方法（POST/LOCK/PATCH）请求全发后不重试（对照
-    ///   FT_NON_IDEMPOTENT 门槛）
-    fn proxy_can_retry(sess: &ProxySession) -> bool {
+    /// → 预算门槛（attempts < tries 指令值或 peer 预算 + reused；
+    ///   对照 test_next 2596 行 tries > 1 判定）
+    /// → 总时长预算（proxy_next_upstream_timeout；0 = 无限）
+    /// → 非幂等方法（POST/LOCK/PATCH）请求全发后不重试，除非
+    ///   non_idempotent 标志（对照 FT_NON_IDEMPOTENT）
+    fn proxy_can_retry(sess: &ProxySession, class: u32) -> bool {
+        sess.status.is_none()
+            && sess.meta.retry.flags & class != 0
+            && Self::proxy_retry_budget_ok(sess)
+    }
+
+    /// 重试预算判定（类别无关——状态码类重试共用）：预算 + 总时长 +
+    /// 非幂等门槛。
+    fn proxy_retry_budget_ok(sess: &ProxySession) -> bool {
         let sent = sess.req_off >= sess.req_buf.len();
-        let non_idem = sent && matches!(sess.method, Method::Post | Method::Lock | Method::Patch);
+        let non_idem = sent
+            && matches!(sess.method, Method::Post | Method::Lock | Method::Patch)
+            && sess.meta.retry.flags & config::FT_NON_IDEMPOTENT == 0;
+        if non_idem {
+            return false;
+        }
         let m = &sess.meta;
-        // 对照 ngx_http_upstream_next 4413 行：复用 cached 连接失败
-        // → tries++（陈旧死连接静默重试——单服务器组也获一次机会）
-        let peer_tries = m.peer_tries + usize::from(sess.reused);
-        sess.status.is_none() && !non_idem && m.attempts < peer_tries as u32
+        // 预算：tries 指令优先（0 = 无限 → peer 预算）；对照
+        // ngx_http_upstream_next 4413 行复用 cached → tries++
+        let budget = if m.retry.tries > 0 {
+            m.retry.tries as usize
+        } else {
+            m.peer_tries + usize::from(sess.reused)
+        };
+        if m.attempts >= budget as u32 {
+            return false;
+        }
+        // 总时长预算（proxy_next_upstream_timeout；0 = 无限）
+        if m.retry.timeout > std::time::Duration::ZERO {
+            if let Some(t0) = m.retry_start {
+                if t0.elapsed() >= m.retry.timeout {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// 状态码类重试判定（对照 ngx_http_upstream_next 的 FT_HTTP_xxx
+    /// 路径：响应未送客户端 → 换对等重试；标志集含该状态码且预算
+    /// 允许）。
+    fn proxy_status_retry_ok(sess: &ProxySession, status: u16) -> bool {
+        let bit = match status {
+            500 => config::FT_HTTP_500,
+            502 => config::FT_HTTP_502,
+            503 => config::FT_HTTP_503,
+            504 => config::FT_HTTP_504,
+            403 => config::FT_HTTP_403,
+            404 => config::FT_HTTP_404,
+            _ => return false,
+        };
+        sess.meta.retry.flags & bit != 0 && Self::proxy_retry_budget_ok(sess)
+    }
+
+    /// 失败健康计数（对照 ngx_http_upstream_free_round_robin_peer：
+    /// FT_ERROR/TIMEOUT/INVALID_HEADER → peer->fails++ + checked =
+    /// now；剔除条件 fails >= max_fails && now - checked <=
+    /// fail_timeout（get_peer））。**单服务器组不计失败**（对照
+    /// single 分支 fails 恒复位——陈旧 keepalive 重试不受健康标记
+    /// 影响）。http_xxx 状态码类不计失败（服务器存活）。
+    fn proxy_mark_failure(&mut self, sess: &ProxySession) {
+        if let (Some(ui), Some(si)) = (sess.meta.upstream_idx, sess.meta.server_idx) {
+            if self.config.upstreams[ui].servers.len() <= 1 {
+                return; // single：对照 free 的 fails 复位分支
+            }
+            let h = &mut self.peer_health[ui][si];
+            h.fails += 1;
+            // 窗口自最近失败滑动（对照 checked = now）
+            h.down_since = Some(std::time::Instant::now());
+        }
+    }
+
+    /// 成功/非失败结局健康复位（对照 free_round_robin_peer 的
+    /// else 分支：fails = 0 + available 恢复）。
+    fn proxy_mark_success(&mut self, sess: &ProxySession) {
+        if let (Some(ui), Some(si)) = (sess.meta.upstream_idx, sess.meta.server_idx) {
+            let h = &mut self.peer_health[ui][si];
+            h.fails = 0;
+            h.down_since = None;
+        }
     }
 
     /// 执行重试（前置 proxy_can_retry 谓词）：消耗 sess（Drop 关死
@@ -4057,17 +4201,30 @@ impl HttpServer {
         // 下一对等：组内再轮询（对照 round_robin peer.get 推进）；
         // 字面 host → 同主机重连（新连接；字面无池——pool_key 恒
         // None）
+        let mut chosen: Option<usize> = None;
         let (target, pool_key) = match meta0.upstream_idx {
             Some(idx) => {
-                let i = self.rr_pick(idx);
-                let srv = &self.config.upstreams[idx].servers[i];
-                let keepalive = self.config.upstreams[idx].keepalive;
-                let pk = if keepalive > 0 {
-                    Some((srv.host.clone(), srv.port, keepalive))
-                } else {
-                    None
-                };
-                ((srv.host.clone(), srv.port), pk)
+                // 健康过滤轮询（对照 round_robin down/max_fails 剔除；
+                // 全不可用 → 502 "no live upstreams"）
+                match self.rr_pick_live(idx) {
+                    Some(i) => {
+                        let srv = &self.config.upstreams[idx].servers[i];
+                        let keepalive = self.config.upstreams[idx].keepalive;
+                        let pk = if keepalive > 0 {
+                            Some((srv.host.clone(), srv.port, keepalive))
+                        } else {
+                            None
+                        };
+                        chosen = Some(i);
+                        ((srv.host.clone(), srv.port), pk)
+                    }
+                    None => {
+                        ngx_core::ngx_warn!("no live upstreams");
+                        drop(sess);
+                        self.proxy_upstream_failed(conn, 502);
+                        return;
+                    }
+                }
             }
             None => (meta0.target.clone(), None),
         };
@@ -4078,6 +4235,13 @@ impl HttpServer {
             peer_tries,
             attempts,
             target,
+            retry: meta0.retry,
+            server_idx: chosen,
+            // 总时长预算基准：首次可重试失败时刻（对照
+            // proxy_next_upstream_timeout 的 ngx_current_msec 起点）
+            retry_start: meta0
+                .retry_start
+                .or_else(|| Some(std::time::Instant::now())),
         };
         drop(sess); // 关死 fd（对照 ngx_close_connection）
         ngx_core::ngx_warn!("upstream retry: attempt {}", attempts);
@@ -4107,7 +4271,8 @@ impl HttpServer {
             // 连接超时（对照 proxy_connect_timeout → FT_TIMEOUT
             // 可重试；预算耗尽 → 504）
             ngx_core::ngx_warn!("proxy connect timeout");
-            if Self::proxy_can_retry(&sess) {
+            if Self::proxy_can_retry(&sess, config::FT_TIMEOUT) {
+                self.proxy_mark_failure(&sess);
                 self.proxy_retry_next(conn, sess);
                 return;
             }
@@ -4116,7 +4281,8 @@ impl HttpServer {
         } else {
             // 连接失败（对照 FT_ERROR 可重试；预算耗尽 → 502）
             ngx_core::ngx_warn!("proxy connect failed: {}", res);
-            if Self::proxy_can_retry(&sess) {
+            if Self::proxy_can_retry(&sess, config::FT_ERROR) {
+                self.proxy_mark_failure(&sess);
                 self.proxy_retry_next(conn, sess);
                 return;
             }
@@ -4160,7 +4326,8 @@ impl HttpServer {
             // 写超时（对照 proxy_send_timeout → FT_TIMEOUT 可重试；
             // 预算耗尽 → 504）
             ngx_core::ngx_warn!("proxy send timeout");
-            if Self::proxy_can_retry(&sess) {
+            if Self::proxy_can_retry(&sess, config::FT_TIMEOUT) {
+                self.proxy_mark_failure(&sess);
                 self.proxy_retry_next(conn, sess);
                 return;
             }
@@ -4170,7 +4337,8 @@ impl HttpServer {
             // 写错误（对照 FT_ERROR——含复用死连接的 RST/EPIPE；
             // 预算耗尽 → 502）
             ngx_core::ngx_warn!("proxy write error: {}", res);
-            if Self::proxy_can_retry(&sess) {
+            if Self::proxy_can_retry(&sess, config::FT_ERROR) {
+                self.proxy_mark_failure(&sess);
                 self.proxy_retry_next(conn, sess);
                 return;
             }
@@ -4318,7 +4486,13 @@ impl HttpServer {
             } else {
                 ngx_core::ngx_warn!("proxy read error: {}", res);
             }
-            if Self::proxy_can_retry(&sess) {
+            let class = if timeout {
+                config::FT_TIMEOUT
+            } else {
+                config::FT_ERROR
+            };
+            if Self::proxy_can_retry(&sess, class) {
+                self.proxy_mark_failure(&sess);
                 self.proxy_retry_next(conn, sess);
                 return;
             }
@@ -4329,7 +4503,8 @@ impl HttpServer {
         // eof（res==0）且响应头未达 → 上游提前关闭（对照
         // process_header "upstream prematurely closed connection" →
         // FT_ERROR；复用死连接的典型陈旧竞态——可重试则静默重连）
-        if res == 0 && sess.status.is_none() && Self::proxy_can_retry(&sess) {
+        if res == 0 && sess.status.is_none() && Self::proxy_can_retry(&sess, config::FT_ERROR) {
+            self.proxy_mark_failure(&sess);
             self.proxy_retry_next(conn, sess);
             return;
         }
@@ -4354,6 +4529,9 @@ impl HttpServer {
                         .map(|s| !s.version.is_09())
                         .unwrap_or(false);
                 if eligible {
+                    // 流式送达开始 = 上游健康（对照 free_round_robin
+                    // 成功分支 fails 复位）
+                    self.proxy_mark_success(&sess);
                     let sl = sess.status.as_ref().expect("状态行已解析");
                     let framing = match sess.body_expect {
                         Some(BodyFraming::Length(n)) => StreamFraming::Length { total: n },
@@ -4437,6 +4615,20 @@ impl HttpServer {
                 self.register_proxy_read(nc);
             }
             ProxyParseOutcome::Complete(pc) => {
+                // 状态码类重试（对照 ngx_http_upstream_next 的
+                // FT_HTTP_xxx 路径：响应未送客户端 → 换对等重试；
+                // http_xxx 不计失败——健康复位对照 free_round_robin
+                // 的 else 分支）
+                if let Some(st) = sess.status.as_ref() {
+                    if Self::proxy_status_retry_ok(&sess, st.status) {
+                        self.proxy_mark_success(&sess);
+                        self.proxy_retry_next(conn, sess);
+                        return;
+                    }
+                }
+                // 响应完整送达 = 上游健康（对照 free_round_robin
+                // 成功分支 fails 复位）
+                self.proxy_mark_success(&sess);
                 // upstream keepalive 入池（对照 keepalive 模块：可池
                 // 条件 = 帧完整（非 UntilClose）+ 上游未 close +
                 // 队列未满）；fd 移交池后 sess.fd = -1（Drop 不关）
@@ -4460,6 +4652,13 @@ impl HttpServer {
                 self.finish_proxy(conn, pc);
             }
             ProxyParseOutcome::BadGateway => {
+                // 响应头畸形（对照 FT_INVALID_HEADER——缺省不在
+                // error|timeout 集，仅标志开启时重试）
+                if Self::proxy_can_retry(&sess, config::FT_INVALID_HEADER) {
+                    self.proxy_mark_failure(&sess);
+                    self.proxy_retry_next(conn, sess);
+                    return;
+                }
                 drop(sess);
                 self.proxy_upstream_failed(conn, 502);
             }
@@ -4795,7 +4994,13 @@ impl HttpServer {
     fn body_complete(&mut self, mut conn: HttpConn) {
         let (plan, resp) = (conn.pending_plan.take(), conn.pending_resp.take());
         match (plan, resp) {
-            (Some(plan), _) => self.start_proxy(conn, plan.pass, plan.upstream_uri, plan.timeouts),
+            (Some(plan), _) => self.start_proxy(
+                conn,
+                plan.pass,
+                plan.upstream_uri,
+                plan.timeouts,
+                plan.retry,
+            ),
             (None, Some(resp)) => {
                 let req = conn.pending_request.take().expect("body 阶段有暂存请求");
                 self.finalize_response(conn, &req, resp);
@@ -5012,6 +5217,36 @@ impl HttpServer {
             .map(|s| s.weight)
             .collect();
         rr_pick(&weights, &mut self.rr_state[idx])
+    }
+
+    /// 健康过滤轮询选取（对照 round_robin 的 down/max_fails 剔除：
+    /// down 标志恒不可用；fail_timeout 窗口过期自动恢复——fails
+    /// 惰性复位，对照 ngx_time 过期判定）；全不可用 → None（调用方
+    /// 502 "no live upstreams"）。偏差：存在不可用对等时按简单取模
+    /// 轮转（加权状态不参与——down 场景选取序简化）。
+    fn rr_pick_live(&mut self, idx: usize) -> Option<usize> {
+        let avail: Vec<usize> = {
+            let servers = &self.config.upstreams[idx].servers;
+            let health = &mut self.peer_health[idx];
+            let mut avail = Vec::with_capacity(servers.len());
+            for (i, s) in servers.iter().enumerate() {
+                if !peer_excluded(&health[i], s) {
+                    avail.push(i);
+                }
+            }
+            avail
+        };
+        if avail.is_empty() {
+            return None;
+        }
+        if avail.len() == self.config.upstreams[idx].servers.len() {
+            return Some(self.rr_pick(idx));
+        }
+        // 存在不可用对等：简单取模轮转（游标共用 last）
+        let n = avail.len();
+        let i = avail[self.rr_state[idx].last % n];
+        self.rr_state[idx].last = (self.rr_state[idx].last + 1) % n;
+        Some(i)
     }
 
     /// 阶段引擎推进（对照 ngx_http_core_run_phases）：
@@ -5510,6 +5745,9 @@ mod tests {
                 resolver: None,
                 resolver_timeout: None,
                 max_ranges: None,
+                next_upstream: None,
+                next_upstream_tries: None,
+                next_upstream_timeout: None,
             }],
             access_log,
             error_pages: vec![],
@@ -5521,6 +5759,9 @@ mod tests {
             resolver: None,
             resolver_timeout: None,
             max_ranges: crate::config::DEFAULT_MAX_RANGES,
+            next_upstream: crate::config::DEFAULT_NEXT_UPSTREAM,
+            next_upstream_tries: 0,
+            next_upstream_timeout: std::time::Duration::ZERO,
         })
     }
 
@@ -5810,6 +6051,9 @@ mod tests {
                 resolver: None,
                 resolver_timeout: None,
                 max_ranges: None,
+                next_upstream: None,
+                next_upstream_tries: None,
+                next_upstream_timeout: None,
             }],
             access_log: None,
             error_pages: vec![],
@@ -5821,6 +6065,9 @@ mod tests {
             resolver: None,
             resolver_timeout: None,
             max_ranges: crate::config::DEFAULT_MAX_RANGES,
+            next_upstream: crate::config::DEFAULT_NEXT_UPSTREAM,
+            next_upstream_tries: 0,
+            next_upstream_timeout: std::time::Duration::ZERO,
         });
         let (jh, handle, addr) = spawn_config(config);
 
@@ -5872,6 +6119,9 @@ mod tests {
                 resolver: None,
                 resolver_timeout: None,
                 max_ranges: None,
+                next_upstream: None,
+                next_upstream_tries: None,
+                next_upstream_timeout: None,
             }],
             access_log: None,
             error_pages: vec![],
@@ -5883,6 +6133,9 @@ mod tests {
             resolver: None,
             resolver_timeout: None,
             max_ranges: crate::config::DEFAULT_MAX_RANGES,
+            next_upstream: crate::config::DEFAULT_NEXT_UPSTREAM,
+            next_upstream_tries: 0,
+            next_upstream_timeout: std::time::Duration::ZERO,
         });
         let (jh, handle, addr) = spawn_config(config);
 
@@ -6400,6 +6653,9 @@ mod tests {
                 resolver: None,
                 resolver_timeout: None,
                 max_ranges: None,
+                next_upstream: None,
+                next_upstream_tries: None,
+                next_upstream_timeout: None,
             }],
             access_log: None,
             error_pages: http_level,
@@ -6411,6 +6667,9 @@ mod tests {
             resolver: None,
             resolver_timeout: None,
             max_ranges: crate::config::DEFAULT_MAX_RANGES,
+            next_upstream: crate::config::DEFAULT_NEXT_UPSTREAM,
+            next_upstream_tries: 0,
+            next_upstream_timeout: std::time::Duration::ZERO,
         })
     }
 
@@ -6588,6 +6847,9 @@ mod tests {
                 resolver: None,
                 resolver_timeout: None,
                 max_ranges: None,
+                next_upstream: None,
+                next_upstream_tries: None,
+                next_upstream_timeout: None,
             }],
             access_log: None,
             error_pages: vec![],
@@ -6599,6 +6861,9 @@ mod tests {
             resolver: None,
             resolver_timeout: None,
             max_ranges: crate::config::DEFAULT_MAX_RANGES,
+            next_upstream: crate::config::DEFAULT_NEXT_UPSTREAM,
+            next_upstream_tries: 0,
+            next_upstream_timeout: std::time::Duration::ZERO,
         })
     }
 
@@ -6729,6 +6994,9 @@ mod tests {
                     resolver: None,
                     resolver_timeout: None,
                     max_ranges: None,
+                    next_upstream: None,
+                    next_upstream_tries: None,
+                    next_upstream_timeout: None,
                 }],
                 etag: false,
                 autoindex: false,
@@ -6744,6 +7012,9 @@ mod tests {
                 resolver: None,
                 resolver_timeout: None,
                 max_ranges: None,
+                next_upstream: None,
+                next_upstream_tries: None,
+                next_upstream_timeout: None,
             }],
             access_log: None,
             error_pages: vec![],
@@ -6755,6 +7026,9 @@ mod tests {
             resolver: None,
             resolver_timeout: None,
             max_ranges: crate::config::DEFAULT_MAX_RANGES,
+            next_upstream: crate::config::DEFAULT_NEXT_UPSTREAM,
+            next_upstream_tries: 0,
+            next_upstream_timeout: std::time::Duration::ZERO,
         });
         let (jh, handle, addr) = spawn_config(config);
 
@@ -6834,6 +7108,9 @@ mod tests {
                     resolver: None,
                     resolver_timeout: None,
                     max_ranges: None,
+                    next_upstream: None,
+                    next_upstream_tries: None,
+                    next_upstream_timeout: None,
                 }],
                 etag: false,
                 autoindex: false,
@@ -6849,6 +7126,9 @@ mod tests {
                 resolver: None,
                 resolver_timeout: None,
                 max_ranges: None,
+                next_upstream: None,
+                next_upstream_tries: None,
+                next_upstream_timeout: None,
             }],
             access_log: None,
             error_pages: vec![],
@@ -6860,6 +7140,9 @@ mod tests {
             resolver: None,
             resolver_timeout: None,
             max_ranges: crate::config::DEFAULT_MAX_RANGES,
+            next_upstream: crate::config::DEFAULT_NEXT_UPSTREAM,
+            next_upstream_tries: 0,
+            next_upstream_timeout: std::time::Duration::ZERO,
         });
         let (jh, handle, addr) = spawn_config(config);
 
@@ -6925,6 +7208,9 @@ mod tests {
                 resolver: None,
                 resolver_timeout: None,
                 max_ranges: None,
+                next_upstream: None,
+                next_upstream_tries: None,
+                next_upstream_timeout: None,
             }
         };
         let config = Arc::new(HttpConfig {
@@ -6962,6 +7248,9 @@ mod tests {
                 resolver: None,
                 resolver_timeout: None,
                 max_ranges: None,
+                next_upstream: None,
+                next_upstream_tries: None,
+                next_upstream_timeout: None,
             }],
             access_log: None,
             error_pages: vec![],
@@ -6973,6 +7262,9 @@ mod tests {
             resolver: None,
             resolver_timeout: None,
             max_ranges: crate::config::DEFAULT_MAX_RANGES,
+            next_upstream: crate::config::DEFAULT_NEXT_UPSTREAM,
+            next_upstream_tries: 0,
+            next_upstream_timeout: std::time::Duration::ZERO,
         });
         let (jh, handle, addr) = spawn_config(config);
 
@@ -7057,6 +7349,9 @@ mod tests {
                         resolver: None,
                         resolver_timeout: None,
                         max_ranges: None,
+                        next_upstream: None,
+                        next_upstream_tries: None,
+                        next_upstream_timeout: None,
                     },
                     LocationConfig {
                         concat: Default::default(),
@@ -7080,6 +7375,9 @@ mod tests {
                         resolver: None,
                         resolver_timeout: None,
                         max_ranges: None,
+                        next_upstream: None,
+                        next_upstream_tries: None,
+                        next_upstream_timeout: None,
                     },
                 ],
                 etag: false,
@@ -7096,6 +7394,9 @@ mod tests {
                 resolver: None,
                 resolver_timeout: None,
                 max_ranges: None,
+                next_upstream: None,
+                next_upstream_tries: None,
+                next_upstream_timeout: None,
             }],
             access_log: None,
             error_pages: vec![],
@@ -7107,6 +7408,9 @@ mod tests {
             resolver: None,
             resolver_timeout: None,
             max_ranges: crate::config::DEFAULT_MAX_RANGES,
+            next_upstream: crate::config::DEFAULT_NEXT_UPSTREAM,
+            next_upstream_tries: 0,
+            next_upstream_timeout: std::time::Duration::ZERO,
         });
         let (jh, handle, addr) = spawn_config(config);
 
@@ -7265,6 +7569,9 @@ mod tests {
                     resolver: None,
                     resolver_timeout: None,
                     max_ranges: None,
+                    next_upstream: None,
+                    next_upstream_tries: None,
+                    next_upstream_timeout: None,
                 }],
                 etag: false,
                 autoindex: false,
@@ -7280,6 +7587,9 @@ mod tests {
                 resolver: None,
                 resolver_timeout: None,
                 max_ranges: None,
+                next_upstream: None,
+                next_upstream_tries: None,
+                next_upstream_timeout: None,
             }],
             access_log: None,
             error_pages: vec![],
@@ -7291,6 +7601,9 @@ mod tests {
             resolver: None,
             resolver_timeout: None,
             max_ranges: crate::config::DEFAULT_MAX_RANGES,
+            next_upstream: crate::config::DEFAULT_NEXT_UPSTREAM,
+            next_upstream_tries: 0,
+            next_upstream_timeout: std::time::Duration::ZERO,
         })
     }
 
@@ -7435,6 +7748,9 @@ mod tests {
             resolver: None,
             resolver_timeout: None,
             max_ranges: None,
+            next_upstream: None,
+            next_upstream_tries: None,
+            next_upstream_timeout: None,
         };
         let config = Arc::new(HttpConfig {
             sub_filter: Default::default(),
@@ -7475,6 +7791,9 @@ mod tests {
                 resolver: None,
                 resolver_timeout: None,
                 max_ranges: None,
+                next_upstream: None,
+                next_upstream_tries: None,
+                next_upstream_timeout: None,
             }],
             access_log: None,
             error_pages: vec![],
@@ -7486,6 +7805,9 @@ mod tests {
             resolver: None,
             resolver_timeout: None,
             max_ranges: crate::config::DEFAULT_MAX_RANGES,
+            next_upstream: crate::config::DEFAULT_NEXT_UPSTREAM,
+            next_upstream_tries: 0,
+            next_upstream_timeout: std::time::Duration::ZERO,
         });
         let (jh, handle, addr) = spawn_config(config);
 
@@ -7552,6 +7874,9 @@ mod tests {
                 resolver: None,
                 resolver_timeout: None,
                 max_ranges: None,
+                next_upstream: None,
+                next_upstream_tries: None,
+                next_upstream_timeout: None,
             }],
             access_log: None,
             error_pages: vec![],
@@ -7563,6 +7888,9 @@ mod tests {
             resolver: None,
             resolver_timeout: None,
             max_ranges: crate::config::DEFAULT_MAX_RANGES,
+            next_upstream: crate::config::DEFAULT_NEXT_UPSTREAM,
+            next_upstream_tries: 0,
+            next_upstream_timeout: std::time::Duration::ZERO,
         });
         let (jh, handle, addr) = spawn_config(config);
 
@@ -7653,6 +7981,9 @@ mod tests {
                 resolver: None,
                 resolver_timeout: None,
                 max_ranges: None,
+                next_upstream: None,
+                next_upstream_tries: None,
+                next_upstream_timeout: None,
             }],
             access_log: None,
             error_pages: vec![],
@@ -7664,6 +7995,9 @@ mod tests {
             resolver: None,
             resolver_timeout: None,
             max_ranges: crate::config::DEFAULT_MAX_RANGES,
+            next_upstream: crate::config::DEFAULT_NEXT_UPSTREAM,
+            next_upstream_tries: 0,
+            next_upstream_timeout: std::time::Duration::ZERO,
         });
         let (jh, handle, addr) = spawn_config(config);
 
@@ -7724,6 +8058,9 @@ mod tests {
                 resolver: None,
                 resolver_timeout: None,
                 max_ranges: None,
+                next_upstream: None,
+                next_upstream_tries: None,
+                next_upstream_timeout: None,
             }
         }
         let one = || Some(vec![("foo".to_string(), "foobar".to_string())]);
@@ -7745,6 +8082,9 @@ mod tests {
                 resolver: None,
                 resolver_timeout: None,
                 max_ranges: crate::config::DEFAULT_MAX_RANGES,
+                next_upstream: crate::config::DEFAULT_NEXT_UPSTREAM,
+                next_upstream_tries: 0,
+                next_upstream_timeout: std::time::Duration::ZERO,
             });
             spawn_config(config)
         };
@@ -7868,6 +8208,9 @@ mod tests {
                         resolver: None,
                         resolver_timeout: None,
                         max_ranges: None,
+                        next_upstream: None,
+                        next_upstream_tries: None,
+                        next_upstream_timeout: None,
                     }],
                     etag: false,
                     autoindex: false,
@@ -7883,6 +8226,9 @@ mod tests {
                     resolver: None,
                     resolver_timeout: None,
                     max_ranges: None,
+                    next_upstream: None,
+                    next_upstream_tries: None,
+                    next_upstream_timeout: None,
                 }],
                 access_log: None,
                 error_pages: vec![],
@@ -7894,6 +8240,9 @@ mod tests {
                 resolver: None,
                 resolver_timeout: None,
                 max_ranges: crate::config::DEFAULT_MAX_RANGES,
+                next_upstream: crate::config::DEFAULT_NEXT_UPSTREAM,
+                next_upstream_tries: 0,
+                next_upstream_timeout: std::time::Duration::ZERO,
             })
         }
         let fetch = |addr: SocketAddr, req: &[u8]| -> Resp {
@@ -8173,6 +8522,9 @@ mod tests {
                         resolver: None,
                         resolver_timeout: None,
                         max_ranges: None,
+                        next_upstream: None,
+                        next_upstream_tries: None,
+                        next_upstream_timeout: None,
                     })
                     .collect(),
                 etag: false,
@@ -8189,6 +8541,9 @@ mod tests {
                 resolver: None,
                 resolver_timeout: None,
                 max_ranges: None,
+                next_upstream: None,
+                next_upstream_tries: None,
+                next_upstream_timeout: None,
             }],
             access_log: None,
             error_pages: vec![],
@@ -8200,6 +8555,9 @@ mod tests {
             resolver: None,
             resolver_timeout: None,
             max_ranges: crate::config::DEFAULT_MAX_RANGES,
+            next_upstream: crate::config::DEFAULT_NEXT_UPSTREAM,
+            next_upstream_tries: 0,
+            next_upstream_timeout: std::time::Duration::ZERO,
         })
     }
 
@@ -8583,6 +8941,9 @@ mod tests {
                 resolver: None,
                 resolver_timeout: None,
                 max_ranges: None,
+                next_upstream: None,
+                next_upstream_tries: None,
+                next_upstream_timeout: None,
             }
         }
         // 无标志 → 声明序首个
@@ -8605,6 +8966,168 @@ mod tests {
         // :0 ephemeral → 每声明独立槽位
         let servers = vec![sc("127.0.0.1:0", false), sc("127.0.0.1:0", true)];
         assert_eq!(compute_default_server_idx(&servers), vec![0, 1]);
+    }
+
+    /// peer_excluded 剔除判定（对照 get_peer：down 恒剔除；
+    /// fails >= max_fails 且窗口内剔除；窗口过期恢复）。
+    #[test]
+    fn peer_excluded_window_semantics() {
+        use crate::config::UpstreamServer;
+        let srv = UpstreamServer {
+            host: "h".into(),
+            port: 1,
+            weight: 1,
+            max_fails: 2,
+            fail_timeout: std::time::Duration::from_secs(10),
+            down: false,
+        };
+        // 无失败记录 → 入选
+        assert!(!peer_excluded(&PeerHealth::default(), &srv));
+        // fails < max_fails → 入选
+        let h = PeerHealth {
+            fails: 1,
+            down_since: Some(std::time::Instant::now()),
+        };
+        assert!(!peer_excluded(&h, &srv));
+        // fails >= max_fails 且窗口内 → 剔除
+        let h = PeerHealth {
+            fails: 2,
+            down_since: Some(std::time::Instant::now()),
+        };
+        assert!(peer_excluded(&h, &srv));
+        // 窗口过期（checked 早于 fail_timeout）→ 恢复入选
+        let old = std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_secs(20))
+            .unwrap();
+        let h = PeerHealth {
+            fails: 2,
+            down_since: Some(old),
+        };
+        assert!(!peer_excluded(&h, &srv));
+        // down 标志恒剔除（即便无失败）
+        let srv_down = UpstreamServer {
+            down: true,
+            ..srv.clone()
+        };
+        assert!(peer_excluded(&PeerHealth::default(), &srv_down));
+    }
+
+    /// upstream down 标志剔除（对照 get_peer 的 peer->down 分支）：
+    /// 组 [A down, B 存活] → 请求全部达 B；A 端口不可达亦不被选。
+    #[test]
+    fn upstream_down_flag_excluded() {
+        // 不可达端口（bind 即弃——连接拒绝）
+        let dead = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let alive = spawn_backend_n(
+            |_| b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec(),
+            2,
+        );
+        let cfg = Arc::new(HttpConfig {
+            sub_filter: Default::default(),
+            if_modified_since: Default::default(),
+            servers: vec![ServerConfig {
+                sub_filter: Default::default(),
+                if_modified_since: None,
+                listen: "127.0.0.1:0".parse().unwrap(),
+                server_name: vec![],
+                default_server: false,
+                root: PathBuf::from("/nonexistent-proxy-test"),
+                index: vec!["index.html".into()],
+                locations: vec![LocationConfig {
+                    concat: Default::default(),
+                    sub_filter: Default::default(),
+                    kind: LocationKind::Prefix,
+                    regex: None,
+                    if_modified_since: None,
+                    prefix: "/".to_string(),
+                    root: None,
+                    index: None,
+                    etag: None,
+                    autoindex: None,
+                    error_pages: None,
+                    client_max_body_size: None,
+                    alias: None,
+                    try_files: None,
+                    gzip: crate::config::GzipOverride::default(),
+                    proxy_pass: Some(pp("grp", 0, None)),
+                    proxy_timeout: Default::default(),
+                    keepalive_timeout: None,
+                    resolver: None,
+                    resolver_timeout: None,
+                    max_ranges: None,
+                    next_upstream: None,
+                    next_upstream_tries: None,
+                    next_upstream_timeout: None,
+                }],
+                etag: false,
+                autoindex: false,
+                error_pages: None,
+                client_max_body_size: None,
+                gzip: crate::config::GzipOverride::default(),
+                proxy_pass: None,
+                proxy_timeout: Default::default(),
+                ssl: false,
+                ssl_certificate: None,
+                ssl_certificate_key: None,
+                keepalive_timeout: None,
+                resolver: None,
+                resolver_timeout: None,
+                max_ranges: None,
+                next_upstream: None,
+                next_upstream_tries: None,
+                next_upstream_timeout: None,
+            }],
+            access_log: None,
+            error_pages: vec![],
+            client_max_body_size: crate::config::DEFAULT_CLIENT_MAX_BODY_SIZE,
+            gzip: crate::gzip::GzipConfig::default(),
+            upstreams: vec![crate::config::UpstreamConfig {
+                name: "grp".into(),
+                servers: vec![
+                    crate::config::UpstreamServer {
+                        host: "127.0.0.1".into(),
+                        port: dead,
+                        weight: 1,
+                        max_fails: 1,
+                        fail_timeout: std::time::Duration::from_secs(10),
+                        down: true, // 恒剔除
+                    },
+                    crate::config::UpstreamServer {
+                        host: "127.0.0.1".into(),
+                        port: alive.port(),
+                        weight: 1,
+                        max_fails: 1,
+                        fail_timeout: std::time::Duration::from_secs(10),
+                        down: false,
+                    },
+                ],
+                keepalive: 0,
+            }],
+            module_kv: Vec::new(),
+            keepalive_timeout: None,
+            resolver: None,
+            resolver_timeout: None,
+            max_ranges: crate::config::DEFAULT_MAX_RANGES,
+            next_upstream: crate::config::DEFAULT_NEXT_UPSTREAM,
+            next_upstream_tries: 0,
+            next_upstream_timeout: std::time::Duration::ZERO,
+        });
+        let (jh, handle, addr) = spawn_config(cfg);
+        let mut s = TcpStream::connect(addr).unwrap();
+        // 两请求均达存活 B（down 的 A 永不被选——无重试延迟）
+        for _ in 0..2 {
+            s.write_all(b"GET /a HTTP/1.1\r\nHost: t\r\n\r\n").unwrap();
+            let mut r = BufReader::new(s.try_clone().unwrap());
+            let resp = read_message(&mut r);
+            assert_eq!(resp.status, 200);
+            assert_eq!(resp.body, b"ok");
+        }
+        handle.stop();
+        jh.join().unwrap();
     }
 
     /// 主机名代理（DNS 缓存 + 多地址轮询 + 地址级失败切换）：
@@ -8758,6 +9281,9 @@ mod tests {
             host: "h".into(),
             port: 1,
             weight: w,
+            max_fails: 1,
+            fail_timeout: std::time::Duration::from_secs(10),
+            down: false,
         };
         // 等权 → 严格交替（保持原取模轮询行为）
         let w2 = [1u32, 1];
@@ -8797,11 +9323,17 @@ mod tests {
                         host: "127.0.0.1".into(),
                         port: addr_a.port(),
                         weight: 1,
+                        max_fails: 1,
+                        fail_timeout: std::time::Duration::from_secs(10),
+                        down: false,
                     },
                     crate::config::UpstreamServer {
                         host: "127.0.0.1".into(),
                         port: addr_b.port(),
                         weight: 1,
+                        max_fails: 1,
+                        fail_timeout: std::time::Duration::from_secs(10),
+                        down: false,
                     },
                 ],
                 keepalive: 0,
@@ -8867,6 +9399,9 @@ mod tests {
             resolver: None,
             resolver_timeout: None,
             max_ranges: None,
+            next_upstream: None,
+            next_upstream_tries: None,
+            next_upstream_timeout: None,
         };
         // 默认 server = 第一个（无 server_name）
         let config = Arc::new(HttpConfig {
@@ -8888,6 +9423,9 @@ mod tests {
             resolver: None,
             resolver_timeout: None,
             max_ranges: crate::config::DEFAULT_MAX_RANGES,
+            next_upstream: crate::config::DEFAULT_NEXT_UPSTREAM,
+            next_upstream_tries: 0,
+            next_upstream_timeout: std::time::Duration::ZERO,
         });
         let (jh, handle, addr) = spawn_config(config);
 
@@ -8945,6 +9483,9 @@ mod tests {
             resolver: None,
             resolver_timeout: None,
             max_ranges: None,
+            next_upstream: None,
+            next_upstream_tries: None,
+            next_upstream_timeout: None,
         };
         let config = Arc::new(HttpConfig {
             sub_filter: Default::default(),
@@ -8961,6 +9502,9 @@ mod tests {
             resolver: None,
             resolver_timeout: None,
             max_ranges: crate::config::DEFAULT_MAX_RANGES,
+            next_upstream: crate::config::DEFAULT_NEXT_UPSTREAM,
+            next_upstream_tries: 0,
+            next_upstream_timeout: std::time::Duration::ZERO,
         });
         let mut server = HttpServer::bind(config).unwrap();
         let addrs = server.local_addrs();
@@ -9081,6 +9625,9 @@ mod tests {
                 resolver: None,
                 resolver_timeout: None,
                 max_ranges: None,
+                next_upstream: None,
+                next_upstream_tries: None,
+                next_upstream_timeout: None,
             }],
             access_log: None,
             error_pages: vec![],
@@ -9092,6 +9639,9 @@ mod tests {
             resolver: None,
             resolver_timeout: None,
             max_ranges: crate::config::DEFAULT_MAX_RANGES,
+            next_upstream: crate::config::DEFAULT_NEXT_UPSTREAM,
+            next_upstream_tries: 0,
+            next_upstream_timeout: std::time::Duration::ZERO,
         });
         let (jh, handle, addr) = spawn_config(config);
         let mut s = connect(addr);
@@ -9144,6 +9694,9 @@ mod tests {
                 resolver: None,
                 resolver_timeout: None,
                 max_ranges: None,
+                next_upstream: None,
+                next_upstream_tries: None,
+                next_upstream_timeout: None,
             }],
             access_log: None,
             error_pages: vec![],
@@ -9155,6 +9708,9 @@ mod tests {
             resolver: None,
             resolver_timeout: None,
             max_ranges: crate::config::DEFAULT_MAX_RANGES,
+            next_upstream: crate::config::DEFAULT_NEXT_UPSTREAM,
+            next_upstream_tries: 0,
+            next_upstream_timeout: std::time::Duration::ZERO,
         });
         let (jh, handle, addr) = spawn_config(config);
         let mut s = connect(addr);
@@ -9180,6 +9736,9 @@ mod tests {
                     host: "127.0.0.1".into(),
                     port: backend_addr.port(),
                     weight: 1,
+                    max_fails: 1,
+                    fail_timeout: std::time::Duration::from_secs(10),
+                    down: false,
                 }],
                 keepalive: 4,
             }],
@@ -9248,6 +9807,9 @@ mod tests {
                     host: "127.0.0.1".into(),
                     port: addr.port(),
                     weight: 1,
+                    max_fails: 1,
+                    fail_timeout: std::time::Duration::from_secs(10),
+                    down: false,
                 }],
                 keepalive: 4,
             }],
@@ -9307,11 +9869,17 @@ mod tests {
                         host: "127.0.0.1".into(),
                         port: dead_port,
                         weight: 1,
+                        max_fails: 1,
+                        fail_timeout: std::time::Duration::from_secs(10),
+                        down: false,
                     },
                     crate::config::UpstreamServer {
                         host: "127.0.0.1".into(),
                         port: ok_port,
                         weight: 1,
+                        max_fails: 1,
+                        fail_timeout: std::time::Duration::from_secs(10),
+                        down: false,
                     },
                 ],
                 keepalive: 0,
@@ -9411,6 +9979,9 @@ mod tests {
                 resolver: None,
                 resolver_timeout: None,
                 max_ranges: None,
+                next_upstream: None,
+                next_upstream_tries: None,
+                next_upstream_timeout: None,
             }],
             access_log: None,
             error_pages: vec![],
@@ -9422,6 +9993,9 @@ mod tests {
             resolver: None,
             resolver_timeout: None,
             max_ranges: crate::config::DEFAULT_MAX_RANGES,
+            next_upstream: crate::config::DEFAULT_NEXT_UPSTREAM,
+            next_upstream_tries: 0,
+            next_upstream_timeout: std::time::Duration::ZERO,
         });
         spawn_config(config)
     }
@@ -9878,6 +10452,9 @@ mod tests {
             resolver: None,
             resolver_timeout: None,
             max_ranges: None,
+            next_upstream: None,
+            next_upstream_tries: None,
+            next_upstream_timeout: None,
         };
         let config = Arc::new(HttpConfig {
             sub_filter: Default::default(),
@@ -9898,6 +10475,9 @@ mod tests {
             resolver: None,
             resolver_timeout: None,
             max_ranges: crate::config::DEFAULT_MAX_RANGES,
+            next_upstream: crate::config::DEFAULT_NEXT_UPSTREAM,
+            next_upstream_tries: 0,
+            next_upstream_timeout: std::time::Duration::ZERO,
         });
         let (jh, handle, addr) = spawn_config(config);
 

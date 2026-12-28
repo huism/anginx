@@ -112,7 +112,7 @@ server 级（对照 nginx 合并语义；gzip/client_max_body_size/error_page
 | `sub_filter` | `string replacement;`（可多条，声明序应用） | 响应体文本替换（对照 ngx_http_sub_filter_module；三级继承） |
 | `sub_filter_types` | `type...`，缺省 **text/html** | 参与替换的 MIME 列表；`*` = 全类型 |
 | `sub_filter_once` | `on\|off`，缺省 **on** | on = 仅替换首处；off = 全部替换 |
-| `upstream` | `upstream name { server addr[:port] [weight=N]; keepalive N; }` | 上游组；加权轮询调度（对照 ngx_http_upstream_get_round_robin_peer）；keepalive 空闲连接池 |
+| `upstream` | `upstream name { server addr[:port] [weight=N] [max_fails=N] [fail_timeout=T] [down]; keepalive N; }` | 上游组；加权轮询调度（对照 ngx_http_upstream_get_round_robin_peer）；keepalive 空闲连接池；健康标记：`max_fails`（缺省 **1**）连续失败达阈值且处于 `fail_timeout`（缺省 **10s**）窗口内剔除该对等（窗口过期自动恢复）；`down` = 恒不可用；全不可用 → 502 "no live upstreams"（单服务器组不计失败——对照 nginx single 分支） |
 | `keepalive_timeout` | `time`，缺省 **75s** | 空闲 keepalive 连接超时关闭（对照 ngx_http_keepalive idle 定时器；三级继承 location→server→http——§8 偏差行） |
 | `resolver` | `address[:port] [valid=time] [ipv4=on\|off] [ipv6=on\|off];`（可多地址；每级至多一条指令） | 动态 `proxy_pass` 主机名的 DNS nameserver（对照 ngx_resolver；地址为 IP 字面量，缺省端口 53；`valid=` 覆盖缓存 TTL，缺省 = 响应记录 TTL；UDP 查询由后台线程承载）。偏差：执行采用 http(main) 级配置（nginx per-conf 创建 resolver 实例）；未配置 `resolver` 时动态名回退系统解析器（nginx 报错） |
 | `resolver_timeout` | `time`，缺省 **30s** | 单次查询 UDP 超时（对照 ngx_conf_set_msec_slot 30000ms 缺省；三级继承） |
@@ -134,6 +134,9 @@ server 级（对照 nginx 合并语义；gzip/client_max_body_size/error_page
 | `client_max_body_size` / `gzip*` / `sub_filter*` | 同 http 级 | 继承覆盖 |
 | `proxy_pass` | `URL`（`http://host[:port][/uri]` 或 `http://upstream名[/uri]`） | 反向代理；带 URI 时 location 前缀替换（对照 plcf->uri 语义）；h2c 已支持（scoped——§8）；TLS-h2 → 501 |
 | `proxy_connect_timeout` / `proxy_read_timeout` / `proxy_send_timeout` | `time`，缺省 **60s** | 代理超时（s/m/h/ms/裸数秒）；超时 → 504 |
+| `proxy_next_upstream` | `error\|timeout\|invalid_header\|http_500\|http_502\|http_503\|http_504\|http_403\|http_404\|non_idempotent\|off ...`，缺省 **error timeout** | 触发换对等重试的失败类别（对照 ngx_http_upstream_module；重复指令 OR 累积；`off` 禁用重试）。状态码类仅在响应未送客户端前重试；`non_idempotent` 允许 POST/LOCK/PATCH 全发后重试 |
+| `proxy_next_upstream_tries` | `number`，缺省 **0**（无限 → peer 预算） | 单请求最大重试次数 |
+| `proxy_next_upstream_timeout` | `time`，缺省 **0**（无限） | 重试总时长预算（自首次可重试失败起算） |
 
 ### location 上下文
 
@@ -245,7 +248,7 @@ PING 回显、WINDOW_UPDATE 消费回补、RST/GOAWAY 错误路径；
 | location 匹配 | 精确/^~/正则/命名已实现 | 命名 location `@name`（error_page/try_files 内部重定向）与正则捕获变量（alias `$1..$9`）已实现；偏差：捕获变量仅 alias（proxy_pass 正则 URI 本禁）；多字符形式支持连续数字（`$10`）与花括号（`${1}`）——字母名变量（`${host}` 等）需变量解析层，暂不支持 |
 | server_name 路由 | 已实现 | 精确/通配/正则/默认全语义（对照 ngx_hash_find_combined 序），含 `default_server` 标志（标志 server 优先于声明序缺省；重复 → EMERG）；偏差：TLS SNI 优先选 server、跨 server 正则全局声明序（本项目按 server 序展平） |
 | upstream weight | 已调度 | 加权轮询（rr_pick 忠实移植 ngx_http_upstream_get_round_robin_peer；等权 = 严格交替）；偏差：least_conn/hash 等其它算法未实现 |
-| upstream 死连接重试 | 已实现 | 对照 ngx_http_upstream_test_next/next：响应头未达前的 error/timeout → 换下一对等（组内轮询推进）或同主机重连（陈旧 keepalive 静默重试——cached → tries 递增）；POST/LOCK/PATCH 全发后不重试。偏差：`proxy_next_upstream`/`_tries`/`_timeout` 指令未实现（固定 error+timeout 语义与预算 = 服务器数）；max_fails/down 健康标记未实现 |
+| upstream 死连接重试 | 已实现 | 对照 ngx_http_upstream_test_next/next：响应头未达前的 error/timeout → 换下一对等（组内轮询推进）或同主机重连（陈旧 keepalive 静默重试——cached → tries 递增）；POST/LOCK/PATCH 全发后不重试（除非 `non_idempotent`）。`proxy_next_upstream`/`_tries`/`_timeout` 指令组已实现（FT 位标志；状态码类在响应未送客户端前重试）；健康标记已实现（`max_fails`/`fail_timeout` 窗口剔除 + 自动恢复、`down` 标志、全不可用 → 502；单服务器组不计失败——对照 nginx single 分支）。偏差：无 `backup` 角色；h2 流任务不参与健康标记；存在不可用对等时按简单取模轮转（加权状态不参与） |
 | DNS | 异步解析 + TTL 缓存 + 多地址轮询 | 对照 ngx_resolver 简化：后台解析线程 + 心跳轮询收集（通知延迟 ≤100ms——偏差）；**`resolver`/`resolver_timeout` 指令已实现**（UDP A/AAAA 查询，响应记录 TTL + `valid=` 覆盖驱动缓存；缺省 TTL 30s）；**TTL 缓存 + 多地址轮询 + 地址级失败切换**（对照 round_robin naddrs 对等预算——connect 失败重试轮至下一地址）；偏差：执行采用 http(main) 级 resolver 列表（nginx per-conf 创建实例）；未配置 resolver → 系统解析器兜底（nginx 报错）；无 TCP 回退/负缓存/重发队列；h2 流任务仍同步首地址 resolve |
 | h2 流控 | 已实现（连接级+流级） | 发送侧 DATA 受 min(连接窗, 流窗) 约束（超窗挂起，WINDOW_UPDATE 续发）；接收侧守窗强制：连接超窗 → CONNECTION_FLOW_CONTROL_ERROR + GOAWAY、流超窗 → RST_STREAM(FLOW_CONTROL_ERROR)（连接继续）；INITIAL_WINDOW_SIZE 设置生效（新流初值 + 开放流增量调整）。偏差：MAX_FRAME_SIZE 按 16384 切块；PRIORITY 为 scoped 调度（串行 proxy 队列按依赖满足 + 权重大优先——无 nginx 优先级树带宽分配、无 priority_limit 限速） |
 | 错误日志 reload/USR1 | 已实现 | reload 重应用 error_log 指令（对照 ngx_init_cycle：多条指令 → 多路输出 sink、逐路级别过滤；同路径保留 writer / 路径变化切换——`log::reconfigure_sinks`；打开失败保留旧输出集）；USR1 master 自身 error_log 亦按路径重开（对照 ngx_reopen_logs）；worker fork 继承。偏差：无 `memory`/`syslog` 目标；级别缺省 notice |
