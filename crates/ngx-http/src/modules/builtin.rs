@@ -342,7 +342,7 @@ fn log_handler(ctx: &LogCtx<'_>) -> Option<String> {
             status: ctx.resp.status,
             // 已发送字节（对照 r->sent）：流式提示 > 流式文件计划
             // 长度 > body 长度
-            body_bytes_sent: ctx.resp.sent_bytes.unwrap_or_else(|| match &ctx.resp.file {
+            body_bytes_sent: ctx.resp.sent_bytes.unwrap_or(match &ctx.resp.file {
                 Some(f) => f.len as usize,
                 None => ctx.resp.body.len(),
             }),

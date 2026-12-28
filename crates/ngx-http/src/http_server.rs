@@ -2514,17 +2514,21 @@ impl HttpServer {
                 let data: &[u8] =
                     unsafe { std::slice::from_raw_parts(conn.read_buf.get() as *const u8, n) };
                 sess.resp_buf.extend_from_slice(data);
-                let take = {
-                    let st = sess.stream.as_ref().expect("流态");
-                    let body_start = sess.hdr_end;
-                    let avail = sess.resp_buf.len().saturating_sub(body_start);
-                    avail.min(n).min(st.total - st.sent)
+                let take = match sess.stream.as_ref() {
+                    Some(st) => {
+                        let body_start = sess.hdr_end;
+                        let avail = sess.resp_buf.len().saturating_sub(body_start);
+                        avail.min(n).min(st.total - st.sent)
+                    }
+                    None => 0,
                 };
                 if take > 0 {
                     let body_start = sess.hdr_end;
                     let chunk = sess.resp_buf[body_start..body_start + take].to_vec();
                     sess.resp_buf.drain(..body_start + take);
-                    sess.stream.as_mut().expect("流态").sent += take;
+                    if let Some(st) = sess.stream.as_mut() {
+                        st.sent += take;
+                    }
                     conn.write_buf = chunk;
                     conn.write_off = 0;
                     conn.proxy = Some(sess);
