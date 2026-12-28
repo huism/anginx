@@ -371,7 +371,7 @@ server {
 }
 ```
 
-自签证书生成（需 openssl；VM 内 `sudo apt-get install openssl`）：
+自签证书生成（需 openssl；`sudo apt-get install openssl`）：
 
 ```bash
 openssl req -x509 -newkey rsa:2048 -nodes -days 365 \
@@ -535,7 +535,7 @@ let reg = ModuleRegistry::new(
 );
 ```
 
-验证：`scripts/dev.sh test -p ngx-http --test modules_assembly`
+验证：`cargo test -p ngx-http --test modules_assembly`
 （6 测试：自定义指令/过滤器生效、Access 503 短路、移除后果、顺序语义）。
 
 ---

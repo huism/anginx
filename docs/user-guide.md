@@ -253,11 +253,11 @@ PING 回显、WINDOW_UPDATE 消费回补、RST/GOAWAY 错误路径；
 ## 9. 测试与基准
 
 ```bash
-scripts/dev.sh test            # VM 内全量测试（当前基线 480）
+cargo test --workspace         # Linux 全量测试（当前基线 480）
 scripts/ci.sh                  # 本地 CI：build/test/clippy -D warnings/fmt/release
-scripts/bench-m9.sh            # 基准（VM 内；nginx 对比报告见
+bash scripts/bench-m9.sh       # 基准（Linux；nginx 对比报告见
                                # docs/benchmarks/m9-report.md）
-scripts/dev.sh llvm-cov --workspace   # 覆盖率（cargo-llvm-cov，VM 内）
+cargo llvm-cov --workspace     # 覆盖率（cargo-llvm-cov）
 ```
 
 测试体系（单元 / 集成 e2e / 模糊测试）与覆盖率工作流详见

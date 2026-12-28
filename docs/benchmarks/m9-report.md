@@ -9,8 +9,8 @@
 
 | 项 | 值 |
 |---|---|
-| 宿主机 | macOS（Darwin 25.6），Linux VM：4 CPU / 4GB / aarch64 |
-| VM 内核 | Ubuntu 24.04，6.8.0（io_uring 完整支持） |
+| 宿主机 | macOS（Darwin 25.6），Linux 环境：4 CPU / 4GB / aarch64 |
+| Linux 内核 | Ubuntu 24.04，6.8.0（io_uring 完整支持） |
 | 被测 A | nginx 1.27.4（vendor 源码，`./configure` 默认模块，gcc -O，epoll） |
 | 被测 B | iouring-nginx（rustc 1.101.0，`--release` opt-level 3 + LTO，io_uring） |
 | 压测器 | ab 2.3（单线程，回环 127.0.0.1） |
@@ -28,7 +28,7 @@ origin；被测 nginx :8082、被测 iouring-nginx :8083（同 root 静态资源
 | C 静态大文件（1MB） | -n 2000 -c 20 | 5,988 | 5,022 | **83.9%** | 3.340 | 3.982 | 6.13 GB/s | 5.14 GB/s |
 | D 代理小文件（→origin），keep-alive | -k -n 20000 -c 50 | 79,850 | 76,240 | **95.5%** | 0.626 | 0.656 | 19.3 MB/s | 18.9 MB/s |
 
-原始 ab 输出：VM `/tmp/bench-m9/results/`（脚本执行后保留）。
+原始 ab 输出：`/tmp/bench-m9/results/`（脚本执行后保留）。
 
 ## 分析
 
@@ -93,7 +93,7 @@ HTTP/1.1 静态与代理主路径达到 nginx 同机 **84%–98%** 吞吐；差�
 | F sub_filter 对比 | 97.6% | 96.6% | 97.3% | **稳定 ~97%** |
 
 （比值 = ours/nginx RPS；当日 nginx 侧绝对值全面低于 12-27 基线
-——如 B nginx 325k→~205k——宿主机/VM 条件变化，非单侧回归。）
+——如 B nginx 325k→~205k——宿主机条件变化，非单侧回归。）
 
 ### 方差核查（bisect）
 

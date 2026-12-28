@@ -198,7 +198,7 @@ mod e2e {
             .args(["-s", "--max-time", "5"])
             .arg(format!("http://127.0.0.1:{}{}", port, path))
             .output()
-            .expect("curl 不可用（VM 内运行）");
+            .expect("curl 不可用（Linux 环境）");
         String::from_utf8_lossy(&out.stdout).into_owned()
     }
 

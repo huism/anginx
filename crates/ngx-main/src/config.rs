@@ -83,7 +83,7 @@ pub fn load_with_param(path: &Path, param: Option<&str>) -> Result<LoadedConfig,
 
 // 以下三个函数仅被 Linux 运行路径（run_http / signal_process）调用；
 // 非 Linux 平台只有单元测试引用它们，按平台静默 dead_code，保持
-// 宿主机与 VM 双侧零警告（函数本身平台无关，测试跨平台有效）。
+// 跨平台零警告（函数本身平台无关，测试跨平台有效）。
 
 /// 主上下文指令首个参数（对照 ngx_core_module 的 worker_processes/pid
 /// 条目——M8 进程模型指令）。

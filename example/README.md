@@ -75,7 +75,7 @@ example/
 |---|---|
 | 18080 | 主站（HTTP + h2c；Host: alt.local → alternate 站点） |
 | 18081 | 第二 listener（多端口监听演示） |
-| 18082 | 后端 API（python3，仅 VM 内 127.0.0.1） |
+| 18082 | 后端 API（python3，仅本机 127.0.0.1） |
 | 18085 | keepalive_timeout 2s 演示 |
 | 18443 | TLS（自签证书；ALPN 协商 h2） |
 

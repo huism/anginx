@@ -17,7 +17,7 @@
   原 `crates/ioring-nginx` 已更名 `crates/ngx-main`；产物二进制名即
   产品名 **`iouring-nginx`**（2026-12-27 用户要求全局更名；版本横幅 /
   Server 头 / 文档一致；仓库目录名不变）
-- **测试基线**：VM 内 **480 测试全过**（conf 24+5fuzz、core 22+2
+- **测试基线**：Linux 内 **480 测试全过**（conf 24+5fuzz、core 22+2
   集成、event 26、http 单元+fuzz+组装集成、main e2e 等）；
   宿主机纯逻辑子集跨平台；clippy --all-targets -D warnings 双侧
   零警告；cargo fmt 通过；**行覆盖率 92.34%（会话 10 复测——
@@ -151,14 +151,14 @@
   唤醒自然分发）
 - 测试：e2e x5（fork 计数 pgrep/QUIT/TERM/`-s stop`/HUP reload 新
   配置生效/USR1 日志轮转）+ pid x5 + cli/config/log reopen 单元 +
-  signal 映射 x2——VM 全量 326 通过
+  signal 映射 x2——Linux 全量 326 通过
 
 ## M9 完成记录（2026-12-27，会话 4 续）
 
-- **基准测试**（a3fbea6）：scripts/bench-m9.sh（VM 内一键：origin
+- **基准测试**（a3fbea6）：scripts/bench-m9.sh（Linux 内一键：origin
   8081 + 双被测 8082/8083 同构）；ab 2.3 压测（wrk/wrk2 路线因
   外部克隆仓库构建被安全策略阻止——Ubuntu 官方 apache2-utils
-  替代，安装记录追加宿主机 Desktop/README.md）；nginx 1.27.4 VM 内
+  替代，安装记录追加宿主机 Desktop/README.md）；nginx 1.27.4 Linux 内
   构建对照。**结果：A 静态小文件无 keep-alive 98.3% / B keep-alive
   86.1% / C 1MB 大文件 83.9% / D 代理 95.5%**（0 失败）；报告
   docs/benchmarks/m9-report.md（差距归因：sendfile 缺位、热连接
@@ -184,7 +184,7 @@
     body_buf 截断至 CL 防污染）→ keepalive 转换重喂（对照
     ngx_http_keepalive_handler）；e2e x2（同段双 GET、POST(CL)+GET
     上游 body 纯净断言）；偏差：chunked 终止块后超出字节仍丢弃
-- 测试增长：VM 326 → 336（http 230 → 240）；宿主机纯逻辑 179
+- 测试增长：Linux 326 → 336（http 230 → 240）；宿主机纯逻辑 179
 
 ## 会话 10 记录（2026-12-28，测试补强 + 压测 + 环境解构）
 
@@ -209,7 +209,7 @@
   重编）；当日 3 次完整运行 + bisect 核查：
   - **B 场景 86.1%→~53% 排查**：会话 8 起点与 HEAD 双二进制
     对照（old ≈ new，单轮可达 189k）——**无热路径回归**，
-    差异为宿主机/VM 调度方差（ab 单线程 + 共享 4 vCPU，
+    差异为宿主机调度方差（ab 单线程 + 共享 4 vCPU，
     run 间摆动 ±50%）
   - F sub_filter 三次运行稳定 **~97%**；E concat 28.5k RPS
     与静态小文件同档（物化合并开销不显著）
@@ -218,10 +218,14 @@
     ——对照构建须独立 target 目录或事后 clean 重建
 - **环境解构**（1ab2cb1，用户决策）：项目所有脚本/测试/压测
   改为 **Linux 直接运行**（cargo 原生）；本地宿主机辅助
-  （VM 包装脚本/详解文档）**不入 git**——脚本 git rm --cached
+  （本地包装脚本/详解文档）**不入 git**——脚本 git rm --cached
   + gitignore（本地保留）；ci.sh 去包装直跑 cargo；example
-  deploy/stop/test 去 VM ssh 层（deploy 修复 stop.sh TERM 异步
-  的 bind 竞态：后端就绪等待 + 冒烟重试）；全链文档措辞同步。**验证**：VM 内原生 ci.sh 五步全过 +
+  deploy/stop/test 去本地 ssh 包装层（deploy 修复 stop.sh TERM 异步
+  的 bind 竞态：后端就绪等待 + 冒烟重试）；全链文档措辞同步。
+  后续追加（用户要求）：CLAUDE.md 增"平台能力判定"节——Linux
+  原生一切直跑、无 VM 概念干扰；非 Linux 查 CLAUDE.local.md
+  （可能不存在，不臆造）；全库文档 VM 字样中性化（历史记录
+  改述为 Linux 环境/验证）。**验证**：Linux 内原生 ci.sh 五步全过 +
   deploy → test 53/53 → stop 全链路
 
 ## 会话 9 记录（2026-12-28，长期 backlog 第三批·收官）
@@ -417,7 +421,7 @@
     + 组装集成 `tests/modules_assembly.rs` x6（DemoModule 范例：
     指令→module_kv→过滤器头/Access 短路 503/移除 static→404/
     移除模块→unknown directive/未组装指令不可用/顺序语义）；
-    基线 VM 391 → **404** 全过；clippy/fmt 双侧零警告
+    基线 Linux 391 → **404** 全过；clippy/fmt 双侧零警告
   - **文档**：`docs/modules.md` 新增（对照映射表 + 编写指南 +
     组装/增删操作 + 偏差记录 D1–D6）；architecture.md 模块系统
     决策落地；user-guide 偏差表补 2 行；README 链接
@@ -482,10 +486,10 @@
     不重生/USR2-WINCH deferred/reload 端口重绑与失败保留旧代/pid
     创新删旧，cde39a8）
   - **覆盖率工具链与基线**：llvm-tools-preview + cargo-llvm-cov
-    （VM 内安装，记录追加宿主机 ~/Desktop/README.md）；
+    （Linux 内安装，记录追加宿主机 ~/Desktop/README.md）；
     **TOTAL 93.28% 行 / 92.66% 区域 / 95.27% 函数；全部文件
     ≥85%**（最低 buf.rs 86.77%；残余为不可注入 OS 错误分支与
-    防御性死代码）。测试基线 VM 337 → **391**
+    防御性死代码）。测试基线 Linux 337 → **391**
   - 语义核对产出：HTTP/0.9 三形态（无版本串合法/非 GET 拒绝/显式
     HTTP/0.9 拒绝——vendor sw_first_major_digit 仅 '1'-'9'）；
     header 值 trim 仅空格（vendor sw_space_after_value）；行首空格
@@ -501,7 +505,7 @@
 
 ## 会话 4 日志（2026-12-27）
 
-- M5.1–M5.5 五个 commit（见上）；每步 VM 全量测试 + clippy -D warnings
+- M5.1–M5.5 五个 commit（见上）；每步 Linux 全量测试 + clippy -D warnings
 - 语义核对：vendor ngx_http_proxy_module.c（create_request/set_vars/
   eval 1141 行）、ngx_http_upstream.c（connect/keepalive 模块）
 - 修复：keepalive 请求周期残留（pending_request 未清 → 第二请求误入
@@ -536,7 +540,7 @@
 - **解析层**（纯逻辑，宿主机可测）：请求行状态机（26 测试）、header 行
   状态机（14）、复合管线（8）、URI 归一化（15）、响应构造（8）、
   HTTP 配置（8）、静态模块（5）——语义全部对照 vendor/nginx-1.27.4 源码
-- **http_server**（仅 Linux，VM 验证 15 集成测试）：accept/read/parse/
+- **http_server**（仅 Linux，Linux 验证 15 集成测试）：accept/read/parse/
   校验/respond/keepalive 全管线 + signalfd 停止信号；bin Run 模式集成
   （http 块解析 → HttpServer → 事件循环）
 - **会话内修复的语义 bug**：
@@ -546,7 +550,7 @@
      handler 期的方法 405（POST+CL:5 → 400 而非 405）
 - **M3 简化决策**（移入 M4/M5）：chunked 收发、请求体读取、pipelining、
   异步文件读、location 完整匹配、多 listener
-- 端到端冒烟（VM 内 bash /dev/tcp）：GET/HEAD/404/0.9/SIGTERM 优雅停止
+- 端到端冒烟（Linux 内 bash /dev/tcp）：GET/HEAD/404/0.9/SIGTERM 优雅停止
 
 ## M2 完成记录（2026-12-27）
 
@@ -563,8 +567,8 @@
 
 - [x] M0：git 仓库、文档体系、脚本（fetch-nginx/vm-setup/dev）
 - [x] M0：cargo workspace 骨架（5 crate）
-- [x] M0：Linux VM 创建成功（aarch64 Ubuntu 24.04、内核 6.8.0）
-      ——VM 辅助配置记录于本地文档（不入库）与宿主机 Desktop/README.md
+- [x] M0：Linux 环境搭建成功（aarch64 Ubuntu 24.04、内核 6.8.0）
+      ——环境配置要点记录于本地文档（不入库）与宿主机 Desktop/README.md
 - [x] M1：ngx-core buffer/chain（Buf/WritableBuf/Chain/ReadChain，11 测试）
 - [x] M1：ngx-core 日志系统（级别对照 ngx_log.h、时间戳/行格式、宏）
 - [x] M1：ngx-conf 词法 + 指令树解析（21 测试）
@@ -574,9 +578,9 @@
       per-task Timeout、signalfd 方案（architecture.md）
 - [x] M1：ngx-core slab（cookie 对象表：索引+世代号，6 测试）
 - [x] M2 预备：listener.rs（bind/accept/非阻塞/回显，5 测试）+ 设计文档
-- [x] M0：VM 工具链初始化完成（build-essential + rustup 1.101.0 + io_uring 探测通过）
-- [x] **M1 验证：VM 内全量 cargo test 通过（74 测试）**，修复见
-      commit `fix: ngx-event VM 验证修复`（push unsafe 契约、
+- [x] M0：Linux 工具链初始化完成（build-essential + rustup 1.101.0 + io_uring 探测通过）
+- [x] **M1 验证：Linux 内全量 cargo test 通过（74 测试）**，修复见
+      commit `fix: ngx-event Linux 验证修复`（push unsafe 契约、
       Timeout 到期 res=-ETIME 语义、AsRawFd、listener 语法）
 - [x] M3 调研：docs/research/nginx-http-parsing.md（nginx HTTP 层设计要点）
 
@@ -584,21 +588,21 @@
 
 ### 2026-12-27 会话 1（初始化）
 
-- 环境调研：macOS 26.7 arm64，无 Docker/VM 工具；确认 io_uring 为 Linux 专属
-- 用户决策：语言选 **Rust + io-uring crate**；开发环境选 **本地 Linux VM**
+- 环境调研：macOS 26.7 arm64，无 Docker 工具；确认 io_uring 为 Linux 专属
+- 用户决策：语言选 **Rust + io-uring crate**；开发环境选 **本地 Linux 环境**
 - 下载 nginx 1.27.4 参考源码至 `vendor/nginx-1.27.4/`（gitignored）
 - git 仓库初始化（main 分支）
 - 建立文档体系：README、CLAUDE.md、docs/{ROADMAP,PROGRESS,architecture,development}.md
 - 提交：`docs: 项目初始化...`、`build: workspace 骨架...`（见 git log）
-- VM 工具安装中，初始化待下个会话完成
+- Linux 工具安装中，初始化待下个会话完成
 
-### 2026-12-27 会话 1（续：VM 搭建与 M1 验证）
+### 2026-12-27 会话 1（续：Linux 环境搭建与 M1 验证）
 
-- Linux VM 创建成功；VM 辅助配置要点记录于本地文档（不入库）与
+- Linux 环境搭建成功；配置要点记录于本地文档（不入库）与
   宿主机 Desktop/README.md
-- VM 内工具链：内核 6.8.0-117、rustup stable 1.101.0、io_uring 探测通过
+- Linux 内工具链：内核 6.8.0-117、rustup stable 1.101.0、io_uring 探测通过
 - dev.sh 修复：cargo 包装器（`dev.sh test` 曾命中 bash 内建 test 命令）
-- **M1 全量验证通过：VM 内 74 测试全过**。修复：
+- **M1 全量验证通过：Linux 内 74 测试全过**。修复：
   - `EventLoop::push` → unsafe fn（io_uring 安全契约文档化）
   - Timeout 到期 CQE res = -ETIME（非 0）；取消 = -ECANCELED
   - ring_fd 用 IoUring AsRawFd；listener 语法/cast 修正
@@ -607,7 +611,7 @@
 
 ### 2026-12-27 会话 1（续二：M2 echo server 与 ABI 坑攻坚）
 
-- echo server 框架完成并 VM 验证（79 测试全过）：
+- echo server 框架完成并 Linux 验证（79 测试全过）：
   single-shot 链式 accept、Connection 状态机、keepalive 回显、
   50 并发、256KB 大数据、优雅停止
 - **kernel 6.8 accept ABI 坑**：诊断路径 = echo 挂起 → 线程 wchan
@@ -625,7 +629,7 @@
   URI 归一化/响应/配置/静态模块；语义逐条对照 vendor/nginx-1.27.4
 - http_server 完成（仅 Linux）：HTTP 连接全管线 + signalfd 停止信号；
   bin Run 模式集成（http 块 → HttpServer → run；-p prefix root 解析）
-- VM 验证 180 测试全过 + clippy 零警告 + bash /dev/tcp 端到端冒烟
+- Linux 验证 180 测试全过 + clippy 零警告 + bash /dev/tcp 端到端冒烟
   （GET/HEAD/404/0.9/SIGTERM）
 - 会话内修复：0.9 无 header 阶段（复合解析器永等 bug）、校验顺序
   （header 期语义错误先于 handler 期 405）、read_buf Box 化、
@@ -646,7 +650,7 @@
 - 会话内语义修复：etag 格式含引号（对照 "%xT-%xO"）、AE q=0 解析、
   $uri/ 双斜杠逃逸、try_files 末位参数不 stat（vendor handler 循环
   逐行核对）、HEAD 统一处理推广（304 例外）
-- 测试增长：VM 180 → 235（http 101 → 156）；clippy --all-targets
+- 测试增长：Linux 180 → 235（http 101 → 156）；clippy --all-targets
   零警告基线确立
 - M4 收尾：剩余项（chunked 收发/异步文件读/pipelining/radix tree）
   移入 M5 与流式架构一并设计
@@ -666,14 +670,14 @@
   accept-ranges/content-location——与常见 RFC 记忆差异已核实）；
   TLS ALPN 失败根因 = preface 未剥离直接喂 feed → GOAWAY（新增
   feed_h2_tls 累积剥离路径）
-- 测试增长：VM 282 → 309（http 200 → 230）；clippy/fmt 干净；
+- 测试增长：Linux 282 → 309（http 200 → 230）；clippy/fmt 干净；
   scripts/ci.sh 本地 CI 全过
 - M8（`ef00128`）：master/worker fork 模型 + 信号控制（QUIT/TERM/
   HUP reload/USR1 reopen）+ pid 文件 + `-s` 选项；worker 信号语义
   分流；e2e x5（pgrep 计数/reload 生效/日志轮转）
-- 测试增长：VM 309 → 326
+- 测试增长：Linux 309 → 326
 - M9（`a3fbea6`/`5cae1bf`/`77054d2`/`5318676`/`39467bd`/`8044c36`）：
   基准测试（ab vs nginx 1.27.4：84%–98%）、用户手册、CI 完善
   （release 产物步骤）、close_notify、location =/~/~*/^~ 匹配、
   pipelining——**里程碑 M0–M9 全部完成**；架构性遗留移长期 backlog
-- 测试增长：VM 326 → 336（http 240）；宿主机纯逻辑 179
+- 测试增长：Linux 326 → 336（http 240）；宿主机纯逻辑 179

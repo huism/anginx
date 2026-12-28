@@ -9143,7 +9143,7 @@ mod tests {
         let _ = fs::remove_dir_all(std::env::temp_dir().join("ioring-http-test-tlscn"));
     }
 
-    // ---- M7 HTTP/2 e2e（curl --http2 驱动；VM 内 curl 8.5 + nghttp2） ----
+    // ---- M7 HTTP/2 e2e（curl --http2 驱动；Linux curl + nghttp2） ----
 
     fn curl_h2(args: &[&str], url: &str) -> String {
         let out = std::process::Command::new("curl")
@@ -9152,7 +9152,7 @@ mod tests {
             .args(args)
             .arg(url)
             .output()
-            .expect("curl 不可用（VM 内运行）");
+            .expect("curl 不可用（Linux 环境）");
         String::from_utf8_lossy(&out.stdout).into_owned()
     }
 

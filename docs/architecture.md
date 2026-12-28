@@ -148,7 +148,7 @@ crate 适配 multishot 后切回。
 ### M2 验证目标：echo server
 
 - bin 示例：解析 `listen` 指令 → Listener → accept → read → write 回显
-- 集成测试（VM 内）：
+- 集成测试（Linux 内）：
   1. 单客户端回显往返
   2. 并发多客户端（≥ 100 连接）
   3. 大数据传输（> 64KB，验证多段读写与部分写重提交）

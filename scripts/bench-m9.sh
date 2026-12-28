@@ -4,7 +4,7 @@
 # 前提（见 docs/PROGRESS.md M9 记录与宿主机 ~/Desktop/README.md 安装记录）：
 # - nginx 1.27.4 已构建：vendor/nginx-1.27.4 内
 #   `./configure --prefix=/tmp/nginx-bench && make -j4`（objs/nginx 存在）
-# - release 二进制：宿主机 `scripts/dev.sh build --release -p ngx-main`
+# - release 二进制：`cargo build --release -p ngx-main`
 #   （产物 target/release/iouring-nginx，二进制名保持产品名）
 # - ab 已装：`sudo apt-get install apache2-utils`
 #   （wrk/wrk2 路线因外部仓库构建安全策略受阻——用官方仓库 ab 替代；

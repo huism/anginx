@@ -4,7 +4,7 @@
 
 > **当前状态**：里程碑 M0–M9 与长期 backlog 全部完成
 > （模块插件化 / 流式架构 / h2c proxy_pass / USR2 升级链等）；
-> VM 内 432 测试全过。进度与偏差详见
+> Linux 内 480 测试全过。进度与偏差详见
 > [docs/PROGRESS.md](docs/PROGRESS.md) 与
 > [docs/user-guide.md](docs/user-guide.md) §8。
 

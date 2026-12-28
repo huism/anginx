@@ -16,13 +16,27 @@
 | 参考源码 | nginx 1.27.4（stable），位于 `vendor/nginx-1.27.4/`，gitignored，用 `scripts/fetch-nginx.sh` 获取 |
 | CI | 本地 CI（`scripts/ci.sh` 五步：build/test/clippy/fmt/release）；GitHub Actions workflow 已备（`.github/workflows/ci.yml`，配置 remote 后生效） |
 
+## 平台能力判定（开发第一步）
+
+开始开发前先 `uname -s` 判定运行平台，按平台选择工作流：
+
+- **Linux**：一切原生直接执行——构建/测试/压测/演示站全部 cargo 与
+  shell 直跑。**不存在也不需要任何虚拟机概念**（本仓库刻意不含
+  VM 相关内容）。
+- **非 Linux 宿主机**（如 macOS）：仓库内仅纯逻辑子集可测
+  （`cargo test -p ngx-core -p ngx-conf -p ngx-http -p ngx-main`）；
+  完整构建/测试流程查阅本机辅助指引 `CLAUDE.local.md`——该文件
+  **可能不存在**（各宿主机自行配置、不入库；Linux 机器上没有也
+  不应有），不存在时不要臆造，只按仓库内 Linux 工作流操作并说明
+  限制。
+
 ## 当前状态速查
 
 - 里程碑：**M0–M9 全部 ✅ + 长期 backlog 完成**（会话 6/7/8：模块
   插件化、流式三件套、h2c proxy_pass、USR2 升级链、死连接重试、
   multipart range、h2 双层流控/PRIORITY scoped 等），详见
   `docs/ROADMAP.md`
-- 测试基线：VM 内 480 测试全过；覆盖率 92.34%（会话 10 后测）
+- 测试基线：Linux 内 480 测试全过；覆盖率 92.34%（会话 10 后测）
 - 进度日志：`docs/PROGRESS.md`（每次开发结束必须更新）
 - 下一步：见 `docs/PROGRESS.md` 顶部"下一步"一节（仅剩外部依赖项：
   CI remote 化、wrk 基准）

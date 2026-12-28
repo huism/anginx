@@ -5,15 +5,15 @@
 
 ## M0 环境与骨架 ✅（2026-12-27 完成）
 
-- [x] 调研环境，确定技术方案（Rust + io_uring + Linux VM）
+- [x] 调研环境，确定技术方案（Rust + io_uring + Linux）
 - [x] git 仓库初始化
 - [x] nginx 参考源码下载（vendor/nginx-1.27.4）
 - [x] 文档体系建立（CLAUDE.md / ROADMAP / PROGRESS / architecture / development）
-- [x] Linux VM 安装与初始化（内核 6.8.0 ≥ 5.10 ✓、rustup 1.101.0、io_uring 探测通过）
-- [x] cargo workspace 骨架，VM 内 `cargo build`/`cargo test` 通过
-- [x] `scripts/dev.sh` 开发助手脚本可用（cargo 包装器）
+- [x] Linux 环境安装与初始化（内核 6.8.0 ≥ 5.10 ✓、rustup 1.101.0、io_uring 探测通过）
+- [x] cargo workspace 骨架，Linux 内 `cargo build`/`cargo test` 通过
+- [x] 开发助手脚本可用（历史产物，现已不入库；入库脚本均 Linux 直接运行）
 
-## M1 核心基础设施 ✅（2026-12-27 VM 验证通过，74 测试全过）
+## M1 核心基础设施 ✅（2026-12-27 Linux 验证通过，74 测试全过）
 
 对照 nginx `src/core/` + `src/event/`：
 
@@ -23,20 +23,20 @@
 - [x] **slab**：`ngx-core::slab`（cookie 对象表：索引+世代号，替代 nginx
       epoll_data 指针直存）
 - [x] **io_uring 事件循环**：`ngx-event::ring`（EventLoop：push/flush/wait/CQE 分发；
-      push 为 unsafe fn，安全契约文档化）——VM 验证通过
+      push 为 unsafe fn，安全契约文档化）——Linux 验证通过
 - [x] **定时器**：`ngx-event::timer`（决策：per-task IORING_OP_TIMEOUT + TimeoutRemove，
-      对照 ngx_add_timer/ngx_del_timer；到期 res=-ETIME、取消 -ECANCELED）——VM 验证通过
+      对照 ngx_add_timer/ngx_del_timer；到期 res=-ETIME、取消 -ECANCELED）——Linux 验证通过
 - [x] **信号处理**：`ngx-event::signal`（决策：signalfd 替代 nginx 信号管道，
-      master/worker 信号集对照 ngx_signal.c）——VM 验证通过
+      master/worker 信号集对照 ngx_signal.c）——Linux 验证通过
 - [x] **配置解析**：`ngx-conf`（词法对照 ngx_conf_read_token + Directive 树解析）；
       主程序 `-t/-c/-v/-V/-h` 完成；指令语义分派（worker_processes/events/http）
       移入 M2/M3
-- [x] 单元测试：VM 内 74 个全过（core 17 + conf 21 + event 16 + bin 20）
+- [x] 单元测试：Linux 内 74 个全过（core 17 + conf 21 + event 16 + bin 20）
 
-## M2 TCP 层 ✅（2026-12-27 VM 验证，79 测试全过）
+## M2 TCP 层 ✅（2026-12-27 Linux 验证，79 测试全过）
 
 - [x] listen socket 创建（`ngx-event::listener`：SO_REUSEADDR/backlog=511/非阻塞，
-      对照 ngx_open_listen；VM 验证通过）
+      对照 ngx_open_listen；Linux 验证通过）
 - [x] io_uring accept（**决策变更：single-shot 链式**——kernel 6.8 ABI 变更
       致 crate/liburing 的 multi-shot 布局 EINVAL，纯 liburing C 实证；
       坑记录见 architecture.md；对照 ngx_event_accept 流程）
@@ -46,7 +46,7 @@
 - [x] TCP echo server 示例 + 集成测试（单客户端/同连接多轮 keepalive/
       50 并发/256KB 大数据/slab 槽位复用，5 测试全过）
 
-## M3 HTTP/1.1 基础 ✅（2026-12-27 完成，VM 验证 180 测试全过）
+## M3 HTTP/1.1 基础 ✅（2026-12-27 完成，Linux 验证 180 测试全过）
 
 对照 nginx `src/http/ngx_http_request.c`：
 
@@ -67,7 +67,7 @@
 - [x] 集成测试：200/404/405/400/501/505、HEAD、keepalive、
       Connection: close、HTTP/0.9、分片请求、路径遍历、多连接轮转（15 测试）
 
-## M4 HTTP 进阶功能 ✅（2026-12-27 完成，VM 全量测试通过）
+## M4 HTTP 进阶功能 ✅（2026-12-27 完成，Linux 全量测试通过）
 
 - [x] 请求体读取/discard（CL body 阶段 + consumed 偏移区分 header/body）
 - [x] client_max_body_size（三级继承，缺省 1m，k/m 后缀；超限 413）
@@ -92,7 +92,7 @@
       文件读（随 proxy 流式架构一并设计）、pipelining、location
       完整匹配（radix tree/正则，随 M7 HTTP/2 需求评估）
 
-## M5 反向代理与 upstream ✅（2026-12-27 完成，VM 全量测试通过）
+## M5 反向代理与 upstream ✅（2026-12-27 完成，Linux 全量测试通过）
 
 对照 `src/http/modules/ngx_http_proxy_module.c`、`ngx_http_upstream*.c`：
 
