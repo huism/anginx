@@ -26,6 +26,17 @@ pub const DEFAULT_INDEX: &str = "index.html";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HttpConfig {
     pub servers: Vec<ServerConfig>,
+    /// access log（对照 ngx_http_log_module；M4：仅 http 级指令，
+    /// None = 关闭）。nginx 默认开启（logs/access.log combined）——
+    /// M4 简化为显式配置才开启，默认行为对齐留后续。
+    pub access_log: Option<AccessLogConfig>,
+}
+
+/// access log 配置（对照 `access_log path [format];` / `off`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccessLogConfig {
+    pub path: PathBuf,
+    pub format: crate::access_log::AccessLogFormat,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -103,6 +114,7 @@ pub enum ConfigError {
     ListenInvalid(String),
     LocationNoPrefix,
     LocationNoBlockArg(String),
+    AccessLogNoPath,
 }
 
 impl fmt::Display for ConfigError {
@@ -116,6 +128,7 @@ impl fmt::Display for ConfigError {
             ConfigError::LocationNoBlockArg(s) => {
                 write!(f, "invalid directive argument in location: {}", s)
             }
+            ConfigError::AccessLogNoPath => write!(f, "access_log requires a path argument"),
         }
     }
 }
@@ -125,11 +138,16 @@ impl std::error::Error for ConfigError {}
 /// 解析 http 块内容（调用方负责从顶层树找到 `http` 指令并传入其块）。
 pub fn parse_http(block: &[Directive]) -> Result<HttpConfig, ConfigError> {
     let mut servers = Vec::new();
+    let mut access_log = None;
     for d in block {
         match d.name.as_str() {
             "server" => {
                 let dirs = d.block.as_ref().ok_or(ConfigError::ServerNoBlock)?;
                 servers.push(parse_server(dirs)?);
+            }
+            // 对照 ngx_http_log_module 的 access_log 指令
+            "access_log" => {
+                access_log = parse_access_log(d)?;
             }
             _ => {
                 // M3：warn 并忽略（对照 nginx 未知指令报错）
@@ -140,7 +158,39 @@ pub fn parse_http(block: &[Directive]) -> Result<HttpConfig, ConfigError> {
     if servers.is_empty() {
         return Err(ConfigError::NoServer);
     }
-    Ok(HttpConfig { servers })
+    Ok(HttpConfig {
+        servers,
+        access_log,
+    })
+}
+
+/// access_log 指令解析（对照 ngx_http_log_module）：
+/// - `access_log off;` → None
+/// - `access_log path;` → combined（缺省格式）
+/// - `access_log path combined;` → Combined（M4 仅此一格式；
+///   未知格式名 warn 并回退 combined）
+fn parse_access_log(d: &Directive) -> Result<Option<AccessLogConfig>, ConfigError> {
+    let first = d.args.first().map(String::as_str);
+    match first {
+        None => Err(ConfigError::AccessLogNoPath),
+        Some("off") => Ok(None),
+        Some(path) => {
+            let format = match d.args.get(1).map(String::as_str) {
+                None | Some("combined") => crate::access_log::AccessLogFormat::Combined,
+                Some(other) => {
+                    ngx_core::ngx_warn!(
+                        "access_log: unknown format '{}' (M4 only supports 'combined')",
+                        other
+                    );
+                    crate::access_log::AccessLogFormat::Combined
+                }
+            };
+            Ok(Some(AccessLogConfig {
+                path: PathBuf::from(path),
+                format,
+            }))
+        }
+    }
 }
 
 fn parse_server(block: &[Directive]) -> Result<ServerConfig, ConfigError> {
@@ -389,6 +439,41 @@ mod tests {
     fn no_server_error() {
         let block = http_block("keepalive_timeout 65;");
         assert_eq!(parse_http(&block), Err(ConfigError::NoServer));
+    }
+
+    #[test]
+    fn access_log_directive() {
+        // 缺省（无指令）→ None（M4 简化：显式配置才开启）
+        let block = http_block("server { listen 80; }");
+        assert_eq!(parse_http(&block).unwrap().access_log, None);
+
+        // off → None
+        let block = http_block("access_log off; server { listen 80; }");
+        assert_eq!(parse_http(&block).unwrap().access_log, None);
+
+        // path → combined 缺省格式
+        let block = http_block("access_log logs/access.log; server { listen 80; }");
+        let cfg = parse_http(&block).unwrap();
+        assert_eq!(
+            cfg.access_log,
+            Some(AccessLogConfig {
+                path: PathBuf::from("logs/access.log"),
+                format: crate::access_log::AccessLogFormat::Combined,
+            })
+        );
+
+        // 显式 combined
+        let block =
+            http_block("access_log /var/log/nginx/access.log combined; server { listen 80; }");
+        let cfg = parse_http(&block).unwrap();
+        assert_eq!(
+            cfg.access_log.unwrap().path,
+            PathBuf::from("/var/log/nginx/access.log")
+        );
+
+        // 无参数 → 错误
+        let block = http_block("access_log; server { listen 80; }");
+        assert_eq!(parse_http(&block), Err(ConfigError::AccessLogNoPath));
     }
 
     #[test]

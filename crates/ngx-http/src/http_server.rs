@@ -99,7 +99,6 @@ enum ConnState {
 /// 的最小子集）。
 struct HttpConn {
     fd: RawFd,
-    #[allow(dead_code)] // M4 access log 使用
     peer: SocketAddr,
     state: ConnState,
     /// 读目标缓冲。no-alias 纪律：Read SQE 在途期间状态机不访问。
@@ -111,6 +110,9 @@ struct HttpConn {
     /// 响应发送完成后的连接去留（build_response 决策，对照 keepalive
     /// 语义：写完后复用还是关闭）。
     keep_alive: bool,
+    /// access log 行（apply_response 构造；写完成后落日志，对照
+    /// ngx_http_log_handler 在 finalize 阶段记录的语义）。
+    log_line: Option<String>,
 }
 
 impl HttpConn {
@@ -124,6 +126,7 @@ impl HttpConn {
             write_buf: Vec::new(),
             write_off: 0,
             keep_alive: false,
+            log_line: None,
         }
     }
 }
@@ -162,7 +165,16 @@ pub struct HttpServer {
     accept_cookie: Cookie,
     heartbeat_cookie: Cookie,
     signal_cookie: Cookie,
+    /// access log 文件（对照 ngx_http_log_module 的打开日志；
+    /// None = 未配置或打开失败）。
+    log_file: Option<std::fs::File>,
+    /// 日志缓冲（对照 nginx buffer=4k/64k：满即写；心跳兜底 flush）。
+    log_buf: Vec<u8>,
 }
+
+/// access log 缓冲阈值（对照 ngx_http_log_module 缺省 buffer 4k/64k
+/// 的 4k 起步语义）。
+const LOG_BUFFER_CAP: usize = 4096;
 
 impl HttpServer {
     /// 绑定 M3 决策：使用 config 的第一个 server（单 listener）。
@@ -187,6 +199,27 @@ impl HttpServer {
             info: UnsafeCell::new(unsafe { mem::zeroed() }),
         }));
 
+        // access log 打开（对照 ngx_http_log_module 的 log 打开；
+        // 失败宽容：warn 并禁用，服务器继续运转）
+        let log_file = match &config.access_log {
+            Some(cfg) => match std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&cfg.path)
+            {
+                Ok(f) => Some(f),
+                Err(e) => {
+                    ngx_core::ngx_warn!(
+                        "access_log: cannot open '{}': {} (disabled)",
+                        cfg.path.display(),
+                        e
+                    );
+                    None
+                }
+            },
+            None => None,
+        };
+
         let mut srv = HttpServer {
             ring,
             slab,
@@ -202,6 +235,8 @@ impl HttpServer {
             accept_cookie,
             heartbeat_cookie,
             signal_cookie,
+            log_file,
+            log_buf: Vec::new(),
         };
 
         srv.register_accept();
@@ -233,7 +268,35 @@ impl HttpServer {
                 self.dispatch(res, ud);
             }
         }
+        self.flush_log();
         Ok(())
+    }
+
+    // ---- access log（对照 ngx_http_log_module 缓冲写语义） ----
+
+    /// 缓冲满即写（对照 ngx_http_log_module 的 buffer/flush）。
+    fn log_line_to_buf(&mut self, line: &str) {
+        if self.log_file.is_none() {
+            return;
+        }
+        self.log_buf.extend_from_slice(line.as_bytes());
+        self.log_buf.push(b'\n');
+        if self.log_buf.len() >= LOG_BUFFER_CAP {
+            self.flush_log();
+        }
+    }
+
+    fn flush_log(&mut self) {
+        if self.log_buf.is_empty() {
+            return;
+        }
+        if let Some(f) = &mut self.log_file {
+            use std::io::Write;
+            if let Err(e) = f.write_all(&self.log_buf).and_then(|_| f.flush()) {
+                ngx_core::ngx_warn!("access_log write failed: {}", e);
+            }
+        }
+        self.log_buf.clear();
     }
 
     // ---- SQE 注册 ----
@@ -389,6 +452,8 @@ impl HttpServer {
         if res < 0 && res != -libc::ETIME {
             ngx_core::ngx_error!("heartbeat error: {}", res);
         }
+        // 日志缓冲兜底 flush（对照 ngx_http_log_module 的周期 flush 语义）
+        self.flush_log();
         if self.stop.load(Ordering::Relaxed) {
             self.running = false;
         }
@@ -449,12 +514,19 @@ impl HttpServer {
                 RequestFeed::Done(req) => {
                     let body_only = req.line.version.is_09();
                     let resp = self.build_response(&req);
-                    self.apply_response(conn, &resp, body_only);
+                    // access log 行（对照 ngx_http_log_handler finalize 记录；
+                    // M4 简化：解析失败的请求不记——原始行字节不可得）
+                    let log_line = if self.config.access_log.is_some() {
+                        Some(self.format_log_line(&conn, &req, &resp))
+                    } else {
+                        None
+                    };
+                    self.apply_response(conn, &resp, body_only, log_line);
                 }
                 RequestFeed::Err(e) => {
                     ngx_core::ngx_warn!("request parse error: {:?}", e);
                     let resp = self.parse_error_response(&e);
-                    self.apply_response(conn, &resp, false);
+                    self.apply_response(conn, &resp, false, None);
                 }
             }
         } else if res == 0 {
@@ -478,6 +550,11 @@ impl HttpServer {
         if res >= 0 {
             conn.write_off += res as usize;
             if conn.write_off >= conn.write_buf.len() {
+                // 响应完整发出 → access log（对照 ngx_http_log_handler
+                // 在请求 finalize 阶段记录的时机）
+                if let Some(line) = conn.log_line.take() {
+                    self.log_line_to_buf(&line);
+                }
                 // 写完成 → keepalive 决策（对照 ngx_http_keepalive_handler）
                 if conn.keep_alive {
                     conn.write_buf.clear();
@@ -509,7 +586,13 @@ impl HttpServer {
     ///
     /// take-out-modify-reinsert：conn 已在 on_read 中移出 slab（旧 cookie
     /// 失效），修改后以新 cookie 重插入。
-    fn apply_response(&mut self, mut conn: HttpConn, resp: &HttpResponse, body_only: bool) {
+    fn apply_response(
+        &mut self,
+        mut conn: HttpConn,
+        resp: &HttpResponse,
+        body_only: bool,
+        log_line: Option<String>,
+    ) {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -523,8 +606,46 @@ impl HttpServer {
         // 0.9 无 keepalive 概念（对照 nginx：0.9 响应后关闭）
         conn.keep_alive = resp.keep_alive && !body_only;
         conn.state = ConnState::Writing;
+        conn.log_line = log_line;
         let nc = self.slab.insert(Task::Conn(conn));
         self.register_write(nc);
+    }
+
+    /// access log 行构造（对照 ngx_http_log_request 的 combined 布局；
+    /// `$request` 由解析结果重组，0.9 无版本段）。
+    fn format_log_line(&self, conn: &HttpConn, req: &ParsedRequest, resp: &HttpResponse) -> String {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let uri = String::from_utf8_lossy(&req.line.uri);
+        let request = if req.line.version.is_09() {
+            format!("{} {}", req.line.method.as_str(), uri)
+        } else {
+            format!(
+                "{} {} HTTP/{}.{}",
+                req.line.method.as_str(),
+                uri,
+                req.line.version.major,
+                req.line.version.minor
+            )
+        };
+        let referer = req
+            .header("referer")
+            .map(|v| String::from_utf8_lossy(v).into_owned());
+        let user_agent = req
+            .header("user-agent")
+            .map(|v| String::from_utf8_lossy(v).into_owned());
+        let remote = conn.peer.ip().to_string();
+        crate::access_log::format_combined(&crate::access_log::LogFields {
+            remote_addr: &remote,
+            time_secs: now,
+            request: &request,
+            status: resp.status,
+            body_bytes_sent: resp.body.len(),
+            referer: referer.as_deref(),
+            user_agent: user_agent.as_deref(),
+        })
     }
 
     /// 构造响应（对照 process_request_* 语义校验链 + static handler）。
@@ -693,6 +814,7 @@ fn set_nodelay(fd: RawFd) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::AccessLogConfig;
     use std::fs;
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpStream;
@@ -709,6 +831,10 @@ mod tests {
     }
 
     fn test_config(root: &Path) -> Arc<HttpConfig> {
+        test_config_with_log(root, None)
+    }
+
+    fn test_config_with_log(root: &Path, access_log: Option<AccessLogConfig>) -> Arc<HttpConfig> {
         Arc::new(HttpConfig {
             servers: vec![ServerConfig {
                 listen: "127.0.0.1:0".parse().unwrap(),
@@ -717,6 +843,7 @@ mod tests {
                 index: vec!["index.html".into()],
                 locations: vec![],
             }],
+            access_log,
         })
     }
 
@@ -1095,6 +1222,88 @@ mod tests {
             drop(r);
             drop(s); // 触发对端关闭路径（res==0）
         }
+        handle.stop();
+        jh.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn access_log_combined_lines() {
+        let root = test_root("accesslog");
+        let log_path = root.join("access.log");
+        let config = test_config_with_log(
+            &root,
+            Some(AccessLogConfig {
+                path: log_path.clone(),
+                format: crate::access_log::AccessLogFormat::Combined,
+            }),
+        );
+        let mut server = HttpServer::bind(config).unwrap();
+        let addr = server.local_addr();
+        let handle = server.handle();
+        let jh = std::thread::spawn(move || {
+            server.run().expect("server run failed");
+        });
+
+        // 两个请求（200 + 404），带 referer/UA
+        let mut s = connect(addr);
+        s.write_all(b"GET /hello.txt HTTP/1.1\r\nHost: t\r\nReferer: http://ref.example/\r\nUser-Agent: test-agent/1.0\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut r = BufReader::new(s.try_clone().unwrap());
+        assert_eq!(read_message(&mut r).status, 200);
+
+        let mut s2 = connect(addr);
+        s2.write_all(b"GET /nope.txt HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut r2 = BufReader::new(s2);
+        assert_eq!(read_message(&mut r2).status, 404);
+
+        handle.stop();
+        jh.join().unwrap(); // run() 退出前 flush_log
+
+        let content = fs::read_to_string(&log_path).unwrap();
+        let lines: Vec<&str> = content.lines().collect();
+        assert_eq!(lines.len(), 2, "日志行数: {:?}", lines);
+
+        // 第一行：200 + referer/UA + body_bytes=11
+        let l0 = lines[0];
+        assert!(l0.contains(r#""GET /hello.txt HTTP/1.1" 200 11"#), "{}", l0);
+        assert!(l0.contains(r#""http://ref.example/""#), "{}", l0);
+        assert!(l0.contains(r#""test-agent/1.0""#), "{}", l0);
+        assert!(l0.starts_with("127.0.0.1 - - ["), "{}", l0);
+
+        // 第二行：404 + 缺失头 → "-"
+        let l1 = lines[1];
+        assert!(l1.contains(r#""GET /nope.txt HTTP/1.1" 404"#), "{}", l1);
+        assert!(l1.contains(r#""-" "-""#), "{}", l1);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn access_log_unopenable_disabled() {
+        // 日志路径不可打开（目录不存在）→ warn 并禁用，服务器照常服务
+        let root = test_root("accesslog-bad");
+        let config = test_config_with_log(
+            &root,
+            Some(AccessLogConfig {
+                path: root.join("no-such-dir").join("access.log"),
+                format: crate::access_log::AccessLogFormat::Combined,
+            }),
+        );
+        let mut server = HttpServer::bind(config).unwrap();
+        let addr = server.local_addr();
+        let handle = server.handle();
+        let jh = std::thread::spawn(move || {
+            server.run().expect("server run failed");
+        });
+
+        let mut s = connect(addr);
+        s.write_all(b"GET /hello.txt HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut r = BufReader::new(s);
+        assert_eq!(read_message(&mut r).status, 200, "日志禁用不影响服务");
+
         handle.stop();
         jh.join().unwrap();
         let _ = fs::remove_dir_all(&root);

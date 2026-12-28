@@ -149,11 +149,7 @@ mod tests {
             assert_eq!(ud, 99);
             // 到期 Timeout 的 CQE res 默认为 -ETIME（内核语义）；
             // 取消路径为 -ECANCELED；设 ETIME_SUCCESS flag 则到期为 0。
-            assert_eq!(
-                res,
-                -libc::ETIME,
-                "到期 Timeout 的 res 应为 -ETIME"
-            );
+            assert_eq!(res, -libc::ETIME, "到期 Timeout 的 res 应为 -ETIME");
             fired = true;
         })
         .unwrap();
