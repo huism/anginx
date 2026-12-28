@@ -231,6 +231,23 @@
 - **基线**：444 → 459；本地 CI 五步全过（含 release）；文档同步
   （ROADMAP M4/M5/M7/M8 注记 + 余留清单、user-guide §5/§8、
   modules 无涉）
+- **演示站 example/**（会话 8 追加——用户要求"示例网站/API +
+  一键部署 + 功能测试"）：
+  - example/deploy.sh 一键部署（colima 确保 → release 构建 →
+    自签证书/1MiB 大文件 → python3 后端 → -t 检查 → -d 启动 →
+    就绪自检）；stop.sh 幂等停止；test.sh **53 项断言全过**
+    （A-H：静态缓存/Range+multipart 下载/gzip/路由与 location/
+    代理与 upstream 池/超时/限制/h2c+TLS/连接与并发/access_log
+    + USR1/HUP）；README 功能地图（特性 → 体验方式 → 预期）
+  - 演示发现并修复两处真 bug：**HEAD 响应重复 Content-Length**
+    （c05e723——静态路径已推 CL，HEAD 分支再推）；**正则 location
+    alias 配置期拒绝与已实现的捕获展开矛盾**（47b4ec8——M9 遗留
+    校验未随 bc54219 特性更新）
+  - 排障记录：colima ssh 后台进程须全 fd 脱离（`cd && nohup … &`
+    复合命令后台化会令子 shell 持有 ssh 管道挂起——nohup 单独
+    后台行 + stdin/out/err 全重定向）；`pkill -f` 自匹配本 shell
+    命令行（[x] 括号规避）；macOS bash 3.2 变量名后紧跟多字节
+    字符须 `${var}` 括起
 
 ## 会话 7 记录（2026-12-28）
 
