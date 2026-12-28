@@ -15,21 +15,25 @@
   原 `crates/ioring-nginx` 已更名 `crates/ngx-main`；产物二进制名即
   产品名 **`iouring-nginx`**（2026-12-27 用户要求全局更名；版本横幅 /
   Server 头 / 文档一致；仓库目录名不变）
-- **测试基线**：VM 内 **404 测试全过**（conf 24+5fuzz、core 18、
-  event 26、http 249 单元+32fuzz+6 组装集成、main 34+10e2e）；
-  **行覆盖率 93.13%（全部文件 ≥85%，会话 6 重测；最低
-  modules/builtin.rs 85.99%）**；宿主机纯逻辑子集跨平台；clippy
-  --all-targets -D warnings 双侧零警告；cargo fmt 通过
+- **测试基线**：VM 内 **420 测试全过**（conf 24+5fuzz、core 18、
+  event 26、http 261 单元+32fuzz+6 组装集成、main 34+12e2e 等）；
+  宿主机纯逻辑子集跨平台；clippy --all-targets -D warnings 双侧
+  零警告；cargo fmt 通过（覆盖率最近全量重测 93.13%，会话 6
+  backlog 批次后待重测）
 
 ## 下一步（里程碑已全部完成——长期 backlog，不承诺时间）
 
 1. **流式架构三件套**：io_uring 异步文件读/写、流式 proxy 回传、
    chunked 响应发送（基准：大文件 84% nginx——sendfile 缺位）
 2. **h2 下 proxy_pass**：每流独立上游状态机设计（M7 偏差 501）
-3. 小项清理：SNI 多证书、daemon 模式、USR2/WINCH、QUIT 在途排空、
-   chunked pipelining 超出字节、upstream 加权轮询、异步 DNS、
-   h2 发送侧流控/PRIORITY、worker_connections 强制
-4. CI remote 化（GitHub Actions 生效）；基准换 wrk/wrk2（外部仓库
+3. ~~小项清理~~ **已完成（会话 6 backlog 批次）**：SNI 多证书、
+   daemon 模式、WINCH noaccept、QUIT 在途排空、chunked
+   pipelining 超出字节、upstream 加权轮询、异步 DNS、h2 发送侧
+   流控、worker_connections 强制。余留：USR2 二进制升级（告警
+   忽略）、h2 PRIORITY 调度（无队列——受理不调度）
+4. **流式三件套余量**：流式 proxy 回传（CL framing 范围）+
+   chunked 响应发送；h2 proxy_pass
+5. CI remote 化（GitHub Actions 生效）；基准换 wrk/wrk2（外部仓库
    构建受安全策略限制时维持 ab）
 
 ## M5 完成记录（2026-12-27，会话 4）
@@ -210,6 +214,29 @@
   - 排障记录：`req.map(|r| run_log_phase(...))` 双重 Option——
     map 闭包返回 Option 时需 flatten/match 直返（E0308 排查绕弯，
     教训：替换内层函数返回类型时检查外层组合子语义）
+- **backlog 小项批次**（用户"继续下一步直到全部完成"；提交序列
+  7ef2252..709b073）：
+  - upstream 加权轮询（rr_pick 忠实移植 ngx_http_upstream_get_
+    round_robin_peer；等权 = 原取模行为）
+  - chunked 请求终止块后超出字节留存重喂（M9 pipelining 偏差修复；
+    decode_chunked 消费位后续接 pipeline_buf）
+  - QUIT 在途排空（draining：停止接受 + ngx_close_idle_connections
+    对应空闲关闭 + 请求完成不复用 + slab 清空退出；Slab::remove_if）
+  - worker_connections 强制（events 块解析；accept 后超限关闭 +
+    告警，对照 ngx_get_connection）
+  - SNI 多证书（SniResolver：精确/首段通配/default 回退；rcgen
+    三证书 DER 断言测试）
+  - -d daemon 模式（ngx_daemon 双 fork/setsid/stdio 重定向）
+  - WINCH noaccept（worker 停止接受在途照常；master 广播；USR2
+    升级让位语义；USR2 本体留偏差）
+  - 异步 DNS（dns-resolver 线程 + dns_waiters 挂起队列 + 心跳轮询
+    收集——M5.1 阻塞偏差修复；偏差：非事件唤醒 ≤100ms）
+  - h2 连接级流控（send_window 切块挂起续发 + recv 守窗强制 +
+    MAX_FRAME 16384；PRIORITY 受理不调度偏差）
+  - **流式静态文件**（io_uring 异步读分块发送——M4 同步读偏差
+    修复：StreamedFile + FileReading 状态机 ping-pong + Range SQE
+    尾界 + gzip 互斥回退 + h2 物化 + HEAD 仅头 + log r->sent 语义）
+  - 测试基线 404 → **420**（新增 e2e x4 + 单元/集成若干）
 - **产品更名**（用户要求）：`ioring-nginx` → **`iouring-nginx`**
   全局替换——产物二进制名（`[[bin]] name`）、版本横幅、Server 响应头、
   README/CLAUDE.md/docs/scripts/conf 全部同步；历史记录中旧 crate 名
