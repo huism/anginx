@@ -13,7 +13,9 @@
 # 拓扑：origin(8081, nginx 静态源站) ← 两被测服务器 /p/ 代理至 origin；
 #       nginx 被测(8082) vs iouring-nginx 被测(8083)；两侧 worker_processes 4。
 # 场景：A 静态小文件（无 keep-alive）/ B 静态小文件（keep-alive）/
-#       C 静态大文件 1MB / D 代理小文件（keep-alive）
+#       C 静态大文件 1MB / D 代理小文件（keep-alive）/
+#       E concat 合并交付（会话 9 特性——vendor 快照无 concat 模块，
+#       仅被测侧绝对值）/ F sub_filter 替换（会话 9 特性，两侧对比）
 # 公平性说明：同机回环、同压测器、同 worker 数；顺序执行（先 nginx 后
 #       被测），未做温度/调度对冲——报告注明。
 #
@@ -37,6 +39,10 @@ rm -rf "$BENCH"
 mkdir -p "$WWW" "$RESULTS" "$BENCH/logs"
 printf 'hello world\n' > "$WWW/hello.txt"
 dd if=/dev/urandom of="$WWW/big.bin" bs=1M count=1 2>/dev/null
+# E/F 场景素材（concat 源文件 + sub_filter 页面）
+printf 'part-a-content\n' > "$WWW/a.txt"
+printf 'part-b-content\n' > "$WWW/b.txt"
+printf '<html><body>hello sub_filter target page for bench</body></html>\n' > "$WWW/page.html"
 
 # ---- 配置（两侧同构：worker_processes 4 + /p/ 代理 origin） ----
 
@@ -65,6 +71,11 @@ http {
         listen 127.0.0.1:8082;
         root $WWW;
         location /p/ { proxy_pass http://127.0.0.1:8081/; }
+        # 注：vendor 快照裁剪无 concat 模块——E 场景仅被测侧绝对值
+        location /s/ {
+            sub_filter hello world;
+            sub_filter_once off;
+        }
     }
 }
 EOF
@@ -79,6 +90,14 @@ http {
         listen 127.0.0.1:8083;
         root $WWW;
         location /p/ { proxy_pass http://127.0.0.1:8081/; }
+        location /c/ {
+            concat on;
+            concat_files /a.txt /b.txt;
+        }
+        location /s/ {
+            sub_filter hello world;
+            sub_filter_once off;
+        }
     }
 }
 EOF
@@ -130,6 +149,9 @@ run_ab C-nginx-big          http://127.0.0.1:8082/big.bin   -n 2000  -c 20
 run_ab C-our-big            http://127.0.0.1:8083/big.bin   -n 2000  -c 20
 run_ab D-nginx-proxy-keep   http://127.0.0.1:8082/p/hello.txt -k -n 20000 -c 50
 run_ab D-our-proxy-keep     http://127.0.0.1:8083/p/hello.txt -k -n 20000 -c 50
+run_ab E-our-concat         http://127.0.0.1:8083/c/merged.txt -n 30000 -c 50
+run_ab F-nginx-subfilter    http://127.0.0.1:8082/s/page.html -n 50000 -c 50
+run_ab F-our-subfilter      http://127.0.0.1:8083/s/page.html -n 50000 -c 50
 
 # ---- 汇总 ----
 
