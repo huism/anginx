@@ -1,0 +1,229 @@
+# ioring-nginx 用户手册
+
+> 版本对应：仓库 main（M0–M9 开发中）。对照 nginx 1.27.4 语义；
+> 偏差与限制见 [§8](#8-已知偏差与限制)。
+
+## 1. 概述
+
+ioring-nginx 是用 Rust + io_uring（Linux 专属）复刻 nginx 的异步
+HTTP 服务器：master/worker 多进程模型、HTTP/1.1 与 HTTP/2
+（h2c prior-knowledge + TLS ALPN）、静态文件服务、反向代理与
+upstream、TLS（rustls）。
+
+**平台要求**：Linux（内核 ≥ 5.x，io_uring；开发验证于 6.8）。
+macOS 宿主机仅可跑纯逻辑测试（h2 帧/HPACK/解析器），服务器主体
+须在 Linux 内构建运行（开发流程：colima VM，见
+`docs/development.md`）。
+
+## 2. 构建与运行
+
+```bash
+# Linux 内（或 colima VM：scripts/dev.sh <cargo 命令>）
+cargo build --release          # 产物 target/release/ioring-nginx
+./target/release/ioring-nginx -t -c conf/nginx.conf   # 配置测试
+./target/release/ioring-nginx -c conf/nginx.conf      # 前台启动
+```
+
+默认配置文件 `conf/nginx.conf`（相对当前目录；nginx 为
+prefix/conf/nginx.conf——简化记录）。
+
+## 3. 命令行
+
+对照 nginx.c getopt（选项串 `hv?Vtqe:c:p:s:`；暂不支持合并短选项）：
+
+| 选项 | 说明 |
+|---|---|
+| `-c file` | 指定配置文件 |
+| `-p prefix` | 指定 prefix（相对 root 以此为基） |
+| `-e file` | 指定错误日志文件（缺省 stderr） |
+| `-t` | 测试配置（语法 + 加载），不启动 |
+| `-q` | 测试时抑制非错误消息 |
+| `-v` / `-V` | 版本 / 版本与构建信息 |
+| `-h` / `-?` | 帮助 |
+| `-s signal` | 向运行中的 master 发信号：`stop`\|`quit`\|`reopen`\|`reload`（对照 ngx_signal_process：读 pid 文件 → kill） |
+
+## 4. 配置文件结构
+
+```nginx
+worker_processes 4;            # main：worker 数（缺省 1；auto = CPU 数）
+pid logs/nginx.pid;            # main：pid 文件（缺省 logs/nginx.pid，相对 prefix）
+
+events { }                     # main：占位（worker_connections 不强制——§8）
+
+http {
+    access_log logs/access.log combined;   # http：访问日志（off 关闭）
+    error_page 502 503 504 /5x.html;       # http：全局错误页
+
+    upstream backend {
+        server 127.0.0.1:9001;
+        server 127.0.0.1:9002 weight=2;
+        keepalive 32;
+    }
+
+    server {
+        listen 127.0.0.1:8080;
+        # listen 443 ssl;  + 证书指令 → TLS
+        root html;
+        index index.html;
+
+        location /api/ {
+            proxy_pass http://backend/;    # 前缀替换语义
+            proxy_read_timeout 30s;
+        }
+
+        location /assets/ {
+            alias /var/www/assets;
+            autoindex off;
+        }
+    }
+}
+```
+
+指令继承：server 级未配置时继承 http 级，location 级未配置时继承
+server 级（对照 nginx 合并语义；gzip/client_max_body_size/error_page
+等支持三级合并）。
+
+## 5. 指令参考
+
+### main 上下文
+
+| 指令 | 语法 / 缺省 | 说明 |
+|---|---|---|
+| `worker_processes` | `n\|auto`，缺省 **1** | worker 进程数；auto = CPU 并行度；n ≥ 1（对照 ngx_core_module） |
+| `pid` | `path`，缺省 **logs/nginx.pid** | master pid 文件（写入/删除/`-s` 读取；对照 ngx_create_pidfile） |
+| `events` | `events { ... }` | 占位块。`worker_connections` 解析但不强制（io_uring 决策记录，§8） |
+
+### http 上下文
+
+| 指令 | 语法 / 缺省 | 说明 |
+|---|---|---|
+| `access_log` | `path [combined]\|off`，缺省 **关闭**（nginx 默认开 logs/access.log combined） | 仅 combined 格式；未知格式名 warn 回退 |
+| `error_page` | `codes... target;`（target 见下） | 全局错误页（三级继承） |
+| `client_max_body_size` | `size`，缺省 **1m** | k/m 后缀；超限 413 |
+| `gzip` | `on\|off`，缺省 **off** | 响应压缩开关 |
+| `gzip_types` | `type...`，缺省 **text/html** | 压缩 MIME 列表 |
+| `gzip_min_length` | `size`，缺省 **20** | 小于此长度不压缩 |
+| `gzip_comp_level` | `1..9`，缺省 **1** | flate2 压缩级别 |
+| `upstream` | `upstream name { server addr[:port] [weight=N]; keepalive N; }` | 上游组；轮询调度（weight 已解析未参与调度——§8）；keepalive 空闲连接池 |
+
+### server 上下文
+
+| 指令 | 语法 / 缺省 | 说明 |
+|---|---|---|
+| `listen` | `addr[:port] [ssl]` | 监听地址；ssl 标志启用 TLS（须配证书指令）。单 listener（M3 决策） |
+| `ssl_certificate` | `path` | PEM 证书链（rustls + ring；bind 期加载，失败宽容回退明文——§8） |
+| `ssl_certificate_key` | `path` | PEM 私钥 |
+| `server_name` | `name...` | 解析存储；**不参与路由**（单 server 模型；SNI 未实现——§8） |
+| `root` | `path`，缺省 **html** | 静态根 |
+| `index` | `file...`，缺省 **index.html** | 目录默认文件 |
+| `etag` | `on\|off`，缺省 off | ETag（"%xT-%xO" 格式对照 nginx） |
+| `autoindex` | `on\|off`，缺省 off | 目录列表 |
+| `error_page` | 见下 | server 级错误页 |
+| `client_max_body_size` / `gzip*` | 同 http 级 | 继承覆盖 |
+| `proxy_pass` | `URL`（`http://host[:port][/uri]` 或 `http://upstream名[/uri]`） | 反向代理；带 URI 时 location 前缀替换（对照 plcf->uri 语义）；**h2 连接下不支持（501）** |
+| `proxy_connect_timeout` / `proxy_read_timeout` / `proxy_send_timeout` | `time`，缺省 **60s** | 代理超时（s/m/h/ms/裸数秒）；超时 → 504 |
+
+### location 上下文
+
+匹配：**仅前缀匹配，最长优先**（对照 find_static 语义核心；正则/
+精确/命名 location 未实现——§8）。块内指令：
+
+| 指令 | 说明 |
+|---|---|
+| `root` / `index` / `etag` / `autoindex` | 同 server 级语义 |
+| `alias` | 路径映射（前缀替换：location 前缀 → alias 目录） |
+| `try_files` | `file... [=/uri\|=code]`：按序 stat（`$uri`/`$uri/` 变量），末位参数不 stat；全失 → fallback（内部 URI 或状态码；对照 try_files handler 循环） |
+| `error_page` / `client_max_body_size` / `gzip*` | 同 server 级语义 |
+| `proxy_pass` + `proxy_*_timeout` | 同 server 级语义 |
+
+### error_page 语义（对照 ngx_http_error_page）
+
+- `error_page 404 /404.html;` → 内部页（err_status 恒覆盖语义：响应
+  状态 = 配置的目标码……对照 M4 记录）
+- `error_page 500 502 503 504 =503 /err.html;` → 状态覆盖
+- `error_page 403 https://err.example/403;` → 外部重定向（302）
+- `@name` 命名 location：**不支持**，回退内置页
+- 递归防护（recursive_error_pages off 对照）；三级继承（http →
+  server → location）
+
+## 6. 进程模型与运维
+
+对照 ngx_master_process_cycle / ngx_worker_process_cycle（M8）：
+
+- **master**：绑定 listen（fd 由 worker 继承）、写 pid 文件、fork
+  `worker_processes` 个 worker、信号主循环（阻塞 signalfd）。
+- **worker**：独立 io_uring 事件循环；信号语义：`QUIT` 优雅停止、
+  `TERM`/`INT` 即时终止、`USR1` 重开日志。
+- **信号控制**：
+
+| 信号 / `-s` | 行为 |
+|---|---|
+| `TERM` / `stop` | 快速停止：worker 即时退出，master 收尸后删 pid 文件退出 |
+| `QUIT` / `quit` | 优雅停止：master 关监听 fd，worker 停止接受后退出（在途连接不排空——§8） |
+| `HUP` / `reload` | 平滑重启：重读配置（失败保留旧 worker 并报错）→ fork 新一代 → 100ms → 旧代 QUIT；listen 地址不变复用 fd、变化重绑；pid 路径变化创新删旧 |
+| `USR1` / `reopen` | 重开日志：access/error log 按路径 close+open（轮转场景旧内容留存改名文件） |
+| `USR2` | 二进制升级：**未实现**（告警忽略——§8） |
+| `WINCH` | noaccept：**未实现**（告警忽略——§8） |
+
+- **前台运行**：无 daemonize/setsid（对照 ngx_daemon；`-d`/daemon
+  指令未实现——§8）。容器/systemd 托管场景天然适配。
+- **worker 异常退出**：非停止期的干净退出（exit 0）自动 respawn；
+  非零退出/崩溃不重生（防崩溃循环——与 nginx RESPAWN 的差异记录）。
+
+## 7. 协议功能范围
+
+**HTTP/1.1**：keep-alive（HTTP/1.0 须显式 `Connection: keep-alive`，
+对照 nginx）、请求体（Content-Length / chunked，client_max_body_size
+413/400）、条件请求全组（If-Modified-Since / If-None-Match / If-Range /
+If-Unmodified-Since → 304/412）、Last-Modified、ETag、Range 单区间
+（206/416）、目录无尾斜杠 301、autoindex、alias、try_files、
+error_page、gzip（AE q 值决策链）、access log（combined，4k 缓冲 +
+心跳 flush）、HEAD、HTTP/0.9。
+
+**反向代理**：缓冲转发（请求/响应全缓冲）、upstream 轮询 +
+keepalive 连接池、代理超时组（504）、502 失败路径 + error_page、
+请求头过滤（hop-by-hop / hide）、`$proxy_host` 语义（对照
+proxy_create_request set_vars）。
+
+**TLS**：rustls（ring 后端）TLS 1.2/1.3；io_uring 非阻塞握手；
+ALPN（h2）。
+
+**HTTP/2**：h2c prior-knowledge（`curl --http2-prior-knowledge`）+
+TLS ALPN h2（`curl --http2`）；多路复用；自研 HPACK（静态表对照
+ngx_http_v2_table.c；Huffman 解码复用 hpack crate）；SETTINGS 首帧、
+PING 回显、WINDOW_UPDATE 消费回补、RST/GOAWAY 错误路径。
+**h2 下 proxy_pass 返回 501**（上游状态机按连接组织——§8）。
+
+## 8. 已知偏差与限制
+
+| 项 | 状态 | 说明 |
+|---|---|---|
+| 流式架构 | 未实现 | 静态同步读、代理缓冲转发、响应恒 CL——缓冲架构无功能缺口；性能差距见 `docs/benchmarks/m9-report.md`（大文件 84%） |
+| h2 × proxy | 501 | 多路复用与按连接上游状态机冲突，留后续设计 |
+| SNI 多证书 | 未实现 | 单证书模型 |
+| close_notify | 未实现 | TLS 连接直接关闭 |
+| daemon 模式 | 未实现 | 前台运行（容器友好） |
+| USR2 / WINCH | 未实现 | 告警忽略 |
+| QUIT 排空 | 未实现 | 在途连接随 worker 退出关闭 |
+| worker_connections | 不强制 | accept_mutex 不需要（共享 listen fd + 内核分发） |
+| pipelining | 未实现 | keep-alive 串行 |
+| location 匹配 | 仅前缀 | 正则/精确/命名 location 未实现 |
+| server_name 路由 | 未实现 | 解析存储但不参与路由 |
+| upstream weight | 未调度 | 解析存储，轮询等权 |
+| DNS | 阻塞解析首地址 | 异步 resolve 留后续 |
+| h2 发送侧流控 / PRIORITY | 不约束 / 忽略 | 记录偏差 |
+| 错误日志 reload | 不重开 | logger 进程级 OnceLock（access_log 可重开） |
+| TLS 证书加载失败 | 宽容回退明文 | nginx 为配置期报错 |
+| PQ 加密套件 | 无 | ring 后端（aws-lc 需 cmake，未引入） |
+
+## 9. 测试与基准
+
+```bash
+scripts/dev.sh test            # VM 内全量测试（当前基线 326+）
+scripts/ci.sh                  # 本地 CI：build/test/clippy -D warnings/fmt
+scripts/bench-m9.sh            # 基准（VM 内；nginx 对比报告见
+                               # docs/benchmarks/m9-report.md）
+```
+
+测试须在 colima VM（Linux）内运行；宿主机可跑纯逻辑子集
+（`cargo test -p ngx-http --lib h2::`）。
