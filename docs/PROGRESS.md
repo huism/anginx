@@ -1,0 +1,968 @@
+# Development progress log
+
+> 🌐 **English** (default) | [中文](PROGRESS.zh.md)
+
+> **This file must be updated at the end of every development
+> session.** When continuing work, read the "current status" and
+> "next steps" sections first.
+
+## Current status
+
+- **Milestones**: **M0–M8 all ✅**; **M9 ✅** (quality & performance:
+  CI completion / benchmarks / user manual + extras close_notify,
+  location exact/^~/regex matching, HTTP/1.1 pipelining).
+  Architectural leftovers (streaming trio, h2 proxy_pass, etc.) moved
+  to the long-term backlog — rationale in the benchmark report
+  (no functional gap under the buffered architecture, throughput
+  reaches 84%–98% of nginx)
+- **Last updated**: 2026-12-28 (session 12, `docs` branch: **program
+  unified under the name `anginx`** — binary/banner/Server header/
+  scripts/docs synced. Session 11: **rustdoc fully in English** — 5
+  crates' public API docs in English + 41 runnable doctests; fixed
+  the $time_local separator real bug. Session 10: test hardening +
+  benchmarking + environment deconstruction — coverage
+  91.64%→92.34%, 13 new tests; bench-m9 extended with E/F scenarios
+  and re-measured (no hot-path regression); **scripts/tests/
+  benchmarks now run directly on Linux, local helpers untracked**)
+- **Crate naming**: internal crates use uniform `ngx-*` functional
+  domain names — the former `crates/ioring-nginx` was renamed
+  `crates/ngx-main`; the built binary name is the unified program
+  name **`anginx`** (user-decided 2026-12-28; version banner / Server
+  header / docs consistent; repo directory name unchanged. History:
+  `ioring-nginx` → `iouring-nginx` (12-27) → `anginx` (12-28))
+- **Test baseline**: all **480 tests pass** on Linux (conf 24+5 fuzz,
+  core 22+2 integration, event 26, http unit+fuzz+assembly
+  integration, main e2e, etc.); host-side pure-logic subset
+  cross-platform; clippy --all-targets -D warnings zero warnings on
+  both sides; cargo fmt passes; **line coverage 92.34% (re-measured
+  in session 10 — lowest master.rs 81.56% / main.rs 85.57%, the
+  remainder being non-injectable fork/kill/signal error branches)**
+
+## Next steps (awaiting user confirmation — candidate task pool organized)
+
+> **The candidate development task pool + priority analysis is
+> organized in the [ROADMAP.md](ROADMAP.md) "Candidate development
+> task pool" section** (P0 quick cleanup → P1 production readiness →
+> P2 unlocks & performance → P3 engineering; HTTP/3 awaits
+> re-evaluation; dynamic modules/kqueue won't do, CI remote/wrk/PQ
+> excluded). **Development does not start without user
+> confirmation.**
+
+Below are historical "next steps" records (all completed/closed):
+
+1. ~~Streaming architecture trio~~ **completed (sessions 6/7)**:
+   io_uring async file reads, streaming proxy relay (CL/chunked/
+   UntilClose), chunked response send (benchmark: large files 84% of
+   nginx — sendfile absence remains)
+2. ~~proxy_pass under h2~~ **h2c scoped implementation (session 7)**:
+   dedicated stream task + single active stream + queued serialization;
+   deviations in user-guide §8 (TLS-h2 → 501, no pool reuse,
+   synchronous resolve). ~~No stream-level window enforcement~~
+   **completed (session 8)**: connection/stream dual-layer windows +
+   INITIAL_WINDOW_SIZE taking effect; ~~PRIORITY accepted but not
+   scheduled~~ **scoped completed (session 8)**: queue dependency/
+   weight ordering
+3. ~~Small-item cleanup~~ **completed (session 6 backlog batch)**:
+   SNI multi-certificates, daemon mode, WINCH noaccept, QUIT
+   in-flight drain, chunked pipelining surplus bytes, upstream
+   weighted round-robin, async DNS, h2 send-side flow control,
+   worker_connections enforcement; USR2 binary upgrade (session 7 —
+   execv + listen fd inheritance + .oldbin yield). Remaining: h2
+   PRIORITY scheduling (scoped completed in session 8)
+4. CI remote-ization (GitHub Actions activation — awaiting git
+   remote configuration, excluded by the user); switching benchmarks
+   to wrk/wrk2 (external repo builds restricted by the security
+   policy, ab retained)
+5. Remaining long-term backlog items **assessed and closed (session
+   9)**: h2 PRIORITY tree / alias variables / DNS TTL / sub_filter /
+   concat completed; structured module configuration keeps the status
+   quo (modules.md §4.1); dynamic module loading / kqueue / HTTP/3
+   deferral analysis in ROADMAP "Deferred-item analysis"
+
+## M5 completion record (2026-12-27, session 4)
+
+- **M5.1 proxy_pass buffered relay** (88955d6): proxy.rs pure-logic
+  layer (build_proxy_request mirrors proxy_create_request: $proxy_host
+  port rules, excluded-header set, empty-value header skipping;
+  response header filtering mirrors hide_headers + hop-by-hop; body
+  framing decision); http_server proxy state machine
+  (ProxyConnecting/Sending/Receiving + io_uring Connect/Read/Write;
+  incremental upstream response parsing: status line + header block
+  line scan + chunked decode/CL/UntilClose; 502 failure path +
+  error_page post-processing); e2e ×8
+- **M5.2 upstream block + round-robin** (ed61632): upstream directive
+  group (server addr[:port] [weight=N], IPv6); modulo round-robin;
+  $proxy_host = group name (verified against vendor line 1141
+  set_vars(&url)); keepalive residue-cleanup fix
+- **M5.3 chunked request body receive** (531db15): TE: chunked
+  admitted; fully buffered accumulation + decode_chunked completion;
+  proxy relays decoded CL (mirrors proxy_request_buffering on);
+  413/400 paths
+- **M5.4 proxy timeout directive group** (ba95f15):
+  proxy_connect/read/send_timeout (per-directive inheritance, default
+  60s); Timeout SQE re-armed per operation (generation invalidation
+  avoids cancellation); -ETIME → 504
+- **M5.5 upstream keepalive** (87c2077): keepalive N directive; idle
+  connection pool (pooling conditions: complete frame + upstream not
+  closed + queue not full); reuse path skips connect;
+  Connection: keep-alive request header
+- **Deviation record (deferred to the M9 performance phase)**: the
+  streaming trio — io_uring async file reads (static synchronous
+  reads retained), streaming proxy relay (buffered relay retained),
+  chunked send (buffered responses always CL, no functional gap); no
+  retry on stale idle connection reuse; blocking DNS resolve (first
+  address); weighted round-robin (weight parsed but not scheduled);
+  pipelining; full location matching (radix tree/regex)
+
+## M6 completion record (2026-12-27, session 4 cont.)
+
+- **TLS (29baef3)**: rustls 0.23 (ring backend) + io_uring
+  integration — `listen ... ssl` argument + ssl_certificate/
+  ssl_certificate_key directives (PEM, loaded at bind time);
+  TlsSession + ConnState::TlsHandshake dedicated handshake state
+  machine (read/write SQEs share user_data, disambiguated by
+  expecting_write); handshake completion switches to the plaintext
+  pipeline (decrypted reads / encrypted writes reuse write_buf;
+  mirrors ngx_ssl_read decrypting then feeding the same handler)
+- **Semantics solidified during debugging** (recorded in code
+  comments): pump exits on empty in_buf (wants_read idle deadlock);
+  rustls may already cache the first request's plaintext at handshake
+  completion (Finished arriving in the same packet) — drain
+  immediately; read_plain tolerates WouldBlock; application data
+  enters the writer() queue before write_tls encrypts and emits
+- Tests ×2: TLS GET 200 (rcgen self-signed + AcceptAny), two
+  keepalive requests on the same connection
+- **Deviation record**: single certificate without SNI multi-cert
+  selection; no close_notify; proxy_pass https upstream deferred;
+  ring backend (PQ suites need aws-lc/cmake)
+
+## M7 completion record (2026-12-27, session 4 cont.)
+
+- **M7.1 frame layer + connection state machine (230edaf, pure logic,
+  host-testable ×18)**: frame.rs 9-byte frame header parse/build +
+  padding stripping + SETTINGS/WINDOW_UPDATE payloads; conn.rs H2Conn
+  — preface check, SETTINGS ACK, PING echo, HEADERS/CONTINUATION
+  block accumulation, stream completion detection, pseudo-header
+  decomposition, response frame construction
+- **M7.2 http_server integration (ad883ee)**: h2c prior-knowledge
+  detection (first-block preface prefix accumulation) + TLS ALPN h2
+  (post-handshake alpn_protocol check; preface spanning record
+  fragments — feed_h2_tls accumulate-and-strip); serve_h2_request
+  reuses the HTTP/1 validation/static pipeline; write_h2_frames
+  encrypts output under TLS; server SETTINGS as the first frame
+  (RFC 7540 §6.5)
+- **Self-contained HPACK (h2/hpack.rs)**: the hpack 0.3 crate encoder
+  is not interoperable with nghttp2 (static table entry 15 error +
+  name-index collisions) — self-built decoder/encoder; static table
+  verified item-by-item against vendor ngx_http_v2_table.c (61
+  entries); **key fix**: integer escape continuation-byte weight
+  starts at 2^0 (mirrors ngx_http_v2_parse_int shift=0) — previously
+  wrongly starting at 2^7, causing curl POST header-block index
+  explosion (InvalidIndex) and POST timeouts; Huffman decoding still
+  reuses the crate's HuffmanDecoder (public API, verified with real
+  input)
+- Tests: e2e ×4 (h2c GET/multiplexing/POST + TLS ALPN h2, curl 8.5 +
+  nghttp2 driven); hpack regressions ×5 (real curl POST block /
+  escaped indices / dynamic table / roundtrip); pure logic 23 total
+- **Deviation record**: proxy_pass under h2 → 501 (upstream state
+  machine is connection-organized, conflicting with multiplexing —
+  deferred); access log logged immediately (vs. HTTP/1 after write
+  completion); send-side flow control not constrained;
+  PRIORITY/ENABLE_PUSH ignored; encoder without Huffman/dynamic
+  table (interop-correct, slightly lower compression)
+
+## M8 completion record (2026-12-27, session 4 cont.)
+
+- **master/worker process model (ef00128)**: mirrors
+  ngx_master_process_cycle / ngx_worker_process_cycle /
+  ngx_start_worker_processes / ngx_signal_process /
+  ngx_create_pidfile —
+  - master: listen binding (fds inherited across fork) → pid file
+    ("%P%N" semantics) → fork worker_processes workers → blocking
+    signalfd main loop (mirrors sigsuspend; the master has no event
+    loop)
+  - worker: reset the signal mask (inherits the master's blocked set →
+    worker set — mirrors ngx_worker_process_init) → build HttpServer
+    from inherited fds (own io_uring, created after fork) → event
+    loop → exit
+  - signal branches: CHLD reaping (clean exit of the current
+    generation respawns — mirrors RESPAWN; non-zero exits don't
+    respawn to prevent crash loops), TERM/INT termination (workers
+    exit immediately), QUIT graceful (master closes listening fds —
+    mirrors ngx_close_listening_sockets), HUP reload (re-read failure
+    keeps the old generation; success forks the new generation +
+    ngx_msleep(100) + old generation QUIT; unchanged listen addresses
+    reuse fds / changed ones rebind; pid path change creates new /
+    removes old), USR1 reopen (worker access logs close+open by path
+    + error log reopened via ngx_core::log::reopen preserving the
+    path)
+  - worker signal semantics upgraded: QUIT graceful stop / TERM/INT
+    immediate termination / USR1 log reopen (previously QUIT/TERM/INT
+    shared one semantics)
+  - cli `-s stop|quit|reopen|reload` (mirrors the ngx_os_signal_process
+    signals table); worker_processes (default 1 / auto / <1 errors) +
+    pid directive (default logs/nginx.pid relative to prefix)
+- **Deviation record**: foreground operation (no daemonize/setsid,
+  -d/-g deferred); USR2 binary upgrade, WINCH noaccept deferred; no
+  SIGALRM 50ms escalation/KILL (workers respond to TERM immediately);
+  QUIT does not drain in-flight connections (deferred to the M9
+  streaming phase); reload does not re-initialize error_log (logger
+  is a process-level OnceLock); worker_connections not enforced,
+  accept_mutex not needed (single-shot chained accept + multiple
+  workers sharing the listen fd — kernel io_uring wakeups distribute
+  naturally)
+- Tests: e2e ×5 (fork counting via pgrep / QUIT / TERM / `-s stop` /
+  HUP reload applying new config / USR1 log rotation) + pid ×5 +
+  cli/config/log-reopen units + signal mapping ×2 — Linux full suite
+  326 passing
+
+## M9 completion record (2026-12-27, session 4 cont.)
+
+- **Benchmarks** (a3fbea6): scripts/bench-m9.sh (one-shot on Linux:
+  origin 8081 + two subjects 8082/8083 isomorphic); ab 2.3 load test
+  (the wrk/wrk2 route blocked by the security policy on building
+  externally cloned repos — Ubuntu official apache2-utils
+  substituted, installation recorded appended to the host's
+  Desktop/README.md); nginx 1.27.4 built on Linux for comparison.
+  **Results: A static small files without keep-alive 98.3% / B
+  keep-alive 86.1% / C 1MB large files 83.9% / D proxy 95.5%** (0
+  failures); report docs/benchmarks/m9-report.md (gap attribution:
+  missing sendfile, hot-connection constant overhead; limitations:
+  single-threaded load generator, single runs)
+- **User manual** (5cae1bf): docs/user-guide.md — build/command line/
+  config structure/full directive reference (four context levels,
+  syntax/default/nginx contrast)/error_page semantics/process model
+  and signal table/protocol feature scope/deviation-limit table/test
+  entry points; sample configs smoke-verified with -t
+- **CI completion** (77054d2): scripts/ci.sh five steps (build/test/
+  clippy/fmt/release artifact build) + workflow mirror
+- **Extra features**:
+  - TLS close_notify (5318676): send_close_notify before HttpConn
+    Drop + best-effort write (mirrors ngx_ssl_shutdown); rustls
+    client IoState::peer_has_closed sticky-flag assertion
+  - location matching enhancements (39467bd): `=exact / ^~ / ~regex /
+    ~*case-insensitive` (regex crate — PCRE equivalent); find_location
+    mirrors the ngx_http_core_find_location algorithm (exact > ^~ >
+    first regex in declaration order > longest prefix); nginx-contrast
+    parse-time validation (regex locations forbid proxy_pass URI —
+    ngx_http_proxy_module 4427-4446 EMERG semantics; alias capture
+    variables unsupported errors; invalid regex errors at parse time)
+    — units ×5 + e2e ×2
+  - HTTP/1.1 pipelining (8044c36): same-segment batched request
+    trailing bytes kept in pipeline_buf (three storage points: no
+    body / CL surplus / body-phase continuation reads; proxy body_buf
+    truncated to CL to prevent pollution) → re-fed on keepalive
+    transition (mirrors ngx_http_keepalive_handler); e2e ×2 (two GETs
+    in one segment, POST(CL)+GET with upstream body purity
+    assertion); deviation: surplus bytes after the chunked terminator
+    still dropped
+- Test growth: Linux 326 → 336 (http 230 → 240); host-side pure
+  logic 179
+
+## Session 12 record (2026-12-28, `docs` branch: program unified as anginx)
+
+- **Rename** (user request): cargo build artifacts unified under the
+  name **`anginx`** — history `ioring-nginx` → `iouring-nginx` →
+  `anginx`; the repo directory name and internal crate names (`ngx-*`)
+  unchanged
+- **Sync scope**:
+  - `[[bin]] name = "anginx"` (CARGO_BIN_EXE_anginx synced); crate
+    description prefixes
+  - user-visible strings: version banner `anginx version:
+    anginx/x.y.z`, message prefix `anginx:` (config test / startup
+    notice), `-h` usage line, **Server header `anginx/x.y.z`**
+    (response.rs + built-in error-page signature + test assertions)
+  - scripts/demo site: deploy/stop/test/bench-m9, example/www page
+    copy, example/conf and conf comments, backend/api.py docstring
+  - docs: README/CLAUDE.md/user-guide/examples/m9-report fully
+    renamed; PROGRESS historical records keep the old names (history
+    traceable)
+- **Verification**: ci.sh five steps all pass; demo-site copy
+  assertions synced with the rename (test.sh expect items)
+
+## Session 11 record (2026-12-28, `docs` branch: rustdoc fully in English)
+
+- **Task** (user request): analyze and tidy the whole project, polish
+  docs — rustdoc content must be **English** and **include
+  examples**, and be complete; all changes on the **`docs` branch**
+- **Scope & output** (one commit batch per crate; public API docs in
+  English + runnable doctests; private implementation comments stay
+  Chinese; nginx contrasts kept as "Mirrors nginx ..."):
+  - ngx-core (9788249): lib/buf/log/slab, 21 doctests
+  - ngx-conf (75b4212): lib/lexer/parser (Token Display added),
+    8 doctests
+  - ngx-event (416a8cd): lib/ring/listener/timer/signal/echo,
+    15 doctests
+  - ngx-http six batches (3eccef5 / 2313921 / 15f4166 / 743750a /
+    e8f04a3 / 5615f43 / b371e82): the whole parse family (uri/
+    http_date/response/chunked/request_line etc.) → gzip/access_log
+    (**real bug fixed: $time_local used `.` as separator, nginx uses
+    `/` — `27/Dec/2026`**) → proxy/static_mod/modules (incl. the
+    public CompiledRegex::new constructor) → builtin + h2 layer
+    (frame/hpack/conn state machine) → config.rs public surface
+    (HttpConfig/ServerConfig/LocationConfig/ConfigError/parse_http
+    example) → http_server.rs public surface (ServerHandle/HttpServer
+    constructors and run, etc.)
+  - ngx-main (0343b54): cli/config/pid/master/main public surface
+    (bin crate without a lib target — examples not applicable)
+- **Doctest baseline**: 41 runnable workspace doctests all pass
+  (incl. the tokenize→parse→parse_http full chain, HpackDecoder
+  roundtrip, H2Conn preface/SETTINGS, CompiledRegex,
+  expand_alias_captures, read_range, etc.)
+- **Verification**: `scripts/ci.sh` five steps all pass (build/test/
+  clippy -D warnings/fmt/release); ngx-http 307 unit tests + 41
+  doctests; the workspace-wide 480-test baseline unchanged
+- **Branch state**: `docs` ahead of main by 12 commits; merge back
+  after user confirmation
+
+## Session 10 record (2026-12-28, test hardening + benchmarking + environment deconstruction)
+
+- **Coverage-driven test additions** (8152e47 / 1b838e8 / 5e51791):
+  located uncovered regions via `llvm-cov --json` segments and added
+  tests item by item —
+  - **fix**: `WritableBuf::clear` only zeroed written without clearing
+    the Vec — put_slice append semantics caused misaligned writes
+    after reuse (clear the Vec, keep capacity)
+  - ngx-core: buf conversions/views/Chain iteration/ReadChain partial
+    commits; log level_name all arms + reconfigure edges (open failure
+    keeps the old writer / Some→None / (None,None) early return)
+  - ngx-http: builtin unit-test module (gzip_filter buffered direct
+    path + Vary, sub_filter guard branch group, access_log 0.9
+    format); config location-level root/index/cmb/keepalive
+    inheritance; try_files literal-path stat + named-missing 500 e2e;
+    request-line control chars / malformed version; header
+    SpaceBeforeValue NUL / feed_progress post-done semantics;
+    content_type all arms
+  - baseline 467 → **480**; coverage 91.64% → **92.34%** (the
+    remainder is mostly master/main's non-injectable
+    fork/kill/signal branches)
+- **Benchmark re-measurement + scenario extension** (eccd28e /
+  4b8e81f): bench-m9 added E concat (subject side only — vendor
+  snapshot lacks the concat module source) / F sub_filter (both sides
+  — the snapshot defaults HTTP_SUB=NO, needs a
+  --with-http_sub_module rebuild); 3 full runs that day + bisect
+  check:
+  - **Scenario B 86.1%→~53% investigation**: session-8 starting point
+    vs HEAD dual-binary comparison (old ≈ new, a single round reached
+    189k) — **no hot-path regression**; the difference is host
+    scheduling variance (ab single-threaded + shared 4 vCPU, ±50%
+    run-to-run swing)
+  - F sub_filter stable at **~97%** across three runs; E concat
+    28.5k RPS on par with static small files (materialized merge
+    overhead not significant)
+  - troubleshooting record: worktree builds sharing CARGO_TARGET_DIR
+    pollute the main target cache (old binaries judged fresh by cargo
+    fingerprints and not rebuilt) — comparison builds need an
+    independent target directory or a clean rebuild afterwards
+- **Environment deconstruction** (1ab2cb1, user decision): all
+  project scripts/tests/benchmarks switched to **running directly on
+  Linux** (native cargo); local-host helpers (wrapper scripts/detail
+  docs) **untracked in git** — scripts git rm --cached + gitignore
+  (kept locally); ci.sh sheds the wrapper and runs cargo directly;
+  example deploy/stop/test shed the local ssh wrapper layer (deploy
+  fixed the bind race from stop.sh's async TERM: backend readiness
+  wait + smoke retry); all-chain doc wording synced. Follow-up
+  additions (user request): CLAUDE.md gained the "platform capability
+  check" section — Linux runs everything natively with no VM concept
+  interference; non-Linux consults CLAUDE.local.md (may not exist, do
+  not invent); repo-wide doc VM wording neutralized (historical
+  records rephrased as Linux environment/verification).
+  **Verification**: native ci.sh five steps all pass on Linux +
+  deploy → test 53/53 → stop full chain
+
+## Session 9 record (2026-12-28, long-term backlog third batch — closing)
+
+- **h2 PRIORITY priority tree** (a9c7e74): `StreamPriority` extended
+  (rank/rel_weight) + `stream_priority(id)` — dependency chain walks
+  upward (cycle guard 64 levels + unknown dep → ROOT fallback,
+  mirrors ngx_http_v2 set_dependency 4799/4806); rel folds down from
+  the root `(parent.rel/256)*weight` per level; serial queue ordering
+  upgraded (rank ascending + rel_weight descending within a rank —
+  mirrors the waiting_queue order); tests ×2 (chained rank/rel,
+  cyclic dependency)
+- **alias multi-char / brace capture variables** (fb4e03a):
+  `expand_alias_captures` upgraded — consecutive digits (`$12` →
+  variable 12, not `$1`+"2"), `${N}`/`${NN}` brace forms, `${name}`
+  letter names kept literal (no variable-resolution layer yet),
+  out-of-range / `$0` → empty; test ×1
+- **DNS TTL cache + multi-address rotation** (7cd5df4): `DnsCache`
+  (fixed 30s TTL — mirrors resolver valid= semantics; rotation rr +
+  expiry eviction + empty-result ignored); the resolver collects all
+  addresses (mirrors full getaddrinfo); cache hit connects directly +
+  `peer_tries = max(naddrs)` (address-level failover budget — mirrors
+  round_robin naddrs); drain picks on cache insert; deviations:
+  notification delay ≤100ms (heartbeat polling), h2 stream tasks
+  still synchronously resolve the first address; tests ×2 (rotation+
+  TTL, hostname cache switch)
+- **sub_filter** (e33b2d8 + 3affec3 docs): directive group
+  sub_filter/sub_filter_types/sub_filter_once (three-level inheritance
+  SubFilterOverride + effective merge, defaults text/html / once on);
+  SubFilterModule filter (registered before gzip): Content-Type
+  media-range matching (`*` all types), pairwise replacement in
+  declaration order, streaming file materialization + CL recompute,
+  HEAD not replaced (header_only); tests ×2 + assembly tests updated;
+  deviations: materialized synchronous reads, no variable replacement
+  (user-guide §8)
+- **concat** (32b862d + fee95d6 docs): directive group concat/
+  concat_files/concat_unique/concat_delimiter (location level only —
+  deviation); ConcatModule CONTENT handler (registration order proxy
+  → concat → static): root-relative concatenation (leading `/`
+  stripped — the Path::join absolute-path pitfall), unique dedup,
+  delimiter spacing, missing 404, CT from the first file / LM newest;
+  tests ×2 + assembly tests updated; deviations: materialized merge,
+  no ETag (user-guide §8)
+- **Long-term backlog assessment closed** (20227ee): structured
+  module configuration — keep the "typed fields + module_kv" two-layer
+  (modules.md §4.1: Any-slot/GAT analysis); dynamic module loading —
+  won't do (Rust has no stable ABI; ModuleRegistry runtime assembly is
+  equivalent); kqueue — won't do (io_uring deep coupling,
+  refactor-level); HTTP/3 quiche — deferred (UDP transport + QUIC TLS
+  + QPACK/h3 milestone-level, ROADMAP with the path forward)
+- **Baseline**: 463 → 467; local CI five steps all pass (incl.
+  release); troubleshooting record: Vec\<u8\> has no replace_range (a
+  String method — splice substitutes); `static_mod::` short paths
+  unresolvable (modules submodules need `crate::` full paths)
+
+## Session 8 record (2026-12-28, long-term backlog second batch)
+
+- **upstream dead-connection retry** (9b133f5): `PeerMeta` (attempts /
+  peer_tries budget + cached increment — mirrors ngx_http_upstream_next
+  line 4413); `proxy_can_retry`/`proxy_retry_next` (error/timeout
+  before response headers → rotate to the next peer in the group or
+  reconnect the same host; POST/LOCK/PATCH not retried after full
+  send — mirrors FT_NON_IDEMPOTENT); start_proxy tail extracted into
+  `proxy_begin` (shared dispatch for first try/retry); e2e ×2 (stale
+  keepalive silent retry, in-group peer switch on failure).
+  Troubleshooting: the first failover test hung — the test's own
+  backend thread never sent the signal (not a server defect)
+- **multipart range** (82fd8e8): multiple valid ranges → 206
+  multipart/byteranges (byte-level against
+  ngx_http_range_multipart_header/body: decimal-serial boundaries +
+  per-part Content-Type/Content-Range + closing boundary); deviations:
+  materialized body (synchronous seek/read) instead of in-file
+  segmentation, max_ranges directive not implemented; tests ×2
+- **h2 stream-level windows** (856c56a): connection/stream dual-layer
+  flow control — sent DATA constrained by min(conn window, stream
+  window); receive side: connection overrun → GOAWAY, stream overrun
+  → RST_STREAM(FLOW_CONTROL_ERROR) (connection continues);
+  INITIAL_WINDOW_SIZE takes effect (new-stream initial value +
+  open-stream delta adjustment — mirrors update_stream_window_size);
+  tests ×2 + existing cases adapted to dual-window credit
+- **h2 PRIORITY scoped scheduling** (cc392fb): PRIORITY frame parsing
+  (mirrors the ngx_http_v2_state_priority byte layout: dependency
+  bit31 = exclusive, weight = payload[4] + 1; sid 0 / self-loop /
+  length validation); H2Shared::take_next_queued serial queue with
+  dependency satisfaction + weight preference (cyclic dependency FIFO
+  fallback); deviations: no priority-tree bandwidth allocation, no
+  priority_limit throttling; tests ×2
+- **-g global directives** (19d5201): two cli forms (`-g "v"` /
+  `-g"v"` — mirrors getopt if (*p)); `load_with_param` (string
+  parsed first — mirrors ngx_conf_param precedence; directives merged
+  after the file tree — first-hit lookup → same-named scalar file
+  values win, consistent with nginx's later-parse-wins semantics);
+  reused on reload (carried by MasterParams/MasterState); tests ×3
+- **error_log reload/USR1 reopen** (d91e832): `log::reconfigure`
+  (path switch / level update; same path does not reopen); error_log
+  directive parsing (path + optional level); startup directive takes
+  precedence over -e; reload re-applies (inherited by worker fork);
+  master USR1 reopens its own error_log by path (mirrors
+  ngx_reopen_logs); deviation: multiple directives — only the first
+  takes effect; tests ×2
+- **≥300 status streaming relay** (8ba2f7e): streaming eligibility
+  drops the status < 300 gate (mirrors the copy loop not checking
+  status codes; proxy_intercept_errors default off — upstream error
+  bodies pass through); buffered fallback retained for bodyless
+  statuses / 0.9; e2e ×1
+- **terminate escalation** (c4b976f): MASTER_SIGNALS gains SIGALRM
+  (signalfd carries setitimer(ITIMER_REAL) → the ngx_sigalrm
+  mechanism); TERM first activation arms 50ms backoff → SIGALRM tick
+  delay *= 2 re-sends TERM → delay > 1000 one-shot SIGKILL fallback;
+  deviation: no sigio count cap; test ×1
+- **Baseline**: 444 → 459; local CI five steps all pass (incl.
+  release); docs synced (ROADMAP M4/M5/M7/M8 notes + remaining list,
+  user-guide §5/§8, modules untouched)
+- **Demo site example/** (session 8 addition — user request "sample
+  website/API + one-click deploy + feature tests"):
+  - example/deploy.sh one-click deploy (environment check → release
+    build → self-signed certs / 1MiB large file → python3 backend →
+    -t check → -d start → readiness self-check); stop.sh idempotent
+    stop; test.sh **all 53 assertions pass** (A–H: static caching /
+    Range+multipart download / gzip / routing & location / proxy &
+    upstream pool / timeouts / limits / h2c+TLS / connections &
+    concurrency / access_log + USR1 / HUP); README feature map
+    (feature → how to try → expectation)
+  - Two real bugs found and fixed by the demo: **duplicate
+    Content-Length on HEAD responses** (c05e723 — the static path
+    already pushed CL, the HEAD branch pushed it again); **regex
+    location alias rejected at config time contradicting the
+    implemented capture expansion** (47b4ec8 — the M9 leftover
+    validation was not updated with feature bc54219)
+  - Troubleshooting: ssh background processes need full fd detachment
+    (`cd && nohup … &` compound-command backgrounding makes the sub
+    shell hold the ssh pipe and hang — nohup on its own background
+    line + stdin/out/err fully redirected); `pkill -f` self-matching
+    this shell's command line ([x] bracket avoidance); macOS bash 3.2
+    requires `${var}` braces when a multi-byte character follows a
+    variable name
+
+## Session 7 record (2026-12-28)
+
+- **Chunked response send** (commit 5867840, closing the streaming
+  trio):
+  - `ChunkDecoder` (chunked.rs): Size/Data/Crlf/Done incremental
+    state machine + CRLF cross-feed tail accumulator (≤2-byte
+    truncation — two troubleshooting episodes: CRLF split deadlock /
+    tail accumulation overrun misjudged as InvalidDelimiter);
+    `StreamFraming` enum {Length/Chunked/UntilClose} unifies streaming
+    proxy delimiting
+  - proxy streaming relay extended: upstream chunked → incremental
+    decode re-encoded as client chunked; UntilClose → EOF-delimited +
+    client chunked trailer
+  - Tests: proxy_streamed_chunked_upstream,
+    proxy_streamed_until_close_large + decoder unit tests (properties
+    against decode_chunked); baseline 429
+- **h2c proxy_pass** (M7 501 deviation fix — dedicated stream task
+  architecture):
+  - **Architecture**: `Task::H2Stream` dedicated slab task carries the
+    per-stream upstream state machine (mirrors the ngx_http_v2 stream
+    → ngx_http_upstream binding); `H2Shared{busy, active, queue,
+    abort}` single active stream + queued serialization;
+    single-writer discipline — while busy, conn-task frames enter
+    pending_frames flushed by the stream task; **SETTINGS lead
+    channel** (lead_frames: first-feed frames flushed by the stream
+    task before its first write — RFC 7540 §6.5)
+  - **State machine**: Connect → UpstreamWrite → UpstreamRead →
+    ClientWrite ping-pong; Complete single-read fast path (small
+    response in one HEADERS+DATA — troubleshooting: proxy_parse's
+    Complete arm takes status and must be handled before the hdr_done
+    branch); h2_error_frames / RST_STREAM abort (new
+    H2Event::StreamReset) / GOAWAY semantics
+  - **Deviations** (recorded in user-guide §8): h2c only (TLS-h2
+    proxy → 501, the rustls writer belongs to the conn task);
+    per-stream dedicated upstream connection (no pool reuse);
+    synchronous resolve; DATA without stream-level window
+    enforcement; single active stream (concurrent requests queued)
+  - Troubleshooting: e2e empty-response root cause = SETTINGS delayed
+    past stream frames by the busy branch (nghttp2 requires SETTINGS
+    as the first frame) — lead_frames channel + dispatch-deferred
+    spawn fix; test assertion `:status: 200` should be `HTTP/2 200`
+    (curl -i presentation difference); the two-stream test needs a
+    multi-connection backend (spawn_backend_n — per-stream dedicated
+    upstream connections)
+  - Tests: h2c_proxy_pass, h2c_proxy_queued_streams;
+    rst_stream_closes_stream adapted to the StreamReset event;
+    baseline 429 → **431** all pass; clippy/fmt zero warnings
+- **USR2 binary upgrade** (M8 deviation fix — mirrors
+  ngx_exec_new_binary + ngx_add_inherited_sockets):
+  - master USR2 → rename pid file to `.oldbin` → fork → child sets
+    `NGINX=<fd>;` environment → exec self (full argv); the new master
+    detects the NGINX environment → inherits listen fds (no rebind —
+    old and new generations share the same open file description,
+    kernel distributes accept) → forks its own workers + rewrites the
+    pid file
+  - Reaping: the new binary exiting early → `.oldbin` rename rolled
+    back (mirrors the ngx_reap_children reaping branch); old
+    generation exits → `.oldbin` cleaned
+  - Upgrade-chain e2e: USR2 → new pid takes over → service
+    continues → old generation WINCH+QUIT → `.oldbin` cleanup → new
+    generation keeps serving (usr2_binary_upgrade_handoff)
+  - Troubleshooting: execv EFAULT — argv[0]'s OsStr::as_bytes has no
+    NUL terminator (kernel over-read); switched to std Command::exec
+    (argv/env construction handled by std)
+  - Deviations (user-guide §8): single listener; no upgrade lock;
+    argv[0] not PATH-resolved
+- Remaining backlog: h2 PRIORITY scheduling, CI remote-ization, wrk
+  benchmarks (security policy limits, ab retained)
+
+## Session 6 record (2026-12-27)
+
+- **Module plug-in refactor** (aligning with nginx's core strength;
+  commits 9910a11 + 139f678 + docs commit):
+  - **Module infrastructure** (`modules/mod.rs`, mirrors
+    ngx_module_t/ngx_command_t/ngx_modules[]/phase engine): the
+    `HttpModule` trait (command table + phase handlers +
+    apply_command + method-support declaration), `CommandDef{name,
+    contexts}` (Http/Server/Location three context levels),
+    `ModuleRegistry` (order preserved = same-phase execution order),
+    phases `Phase{PreAccess, Access, Content}` + `PhaseOutcome{Next,
+    Response, Proxy}` + filter chain `FilterHandler` + LOG chain
+    `LogHandler`; `PhaseCtx/FilterCtx/LogCtx` read-only contexts
+  - **Built-in module split** (`modules/builtin.rs`): 7 modules in
+    assembly order core→ssl→access_log→gzip→try_files→proxy→static;
+    `default_modules()`/`default_registry()` assembly entry points;
+    proxy decision/transport split — `ProxyPlan` (pass/uri/timeouts)
+    executed by the http_server io_uring state machine
+  - **Config-layer registry dispatch** (`config.rs`): unknown
+    directive → `ConfigError::UnknownDirective` (mirrors the nginx
+    EMERG; the former "warn and ignore" retired);
+    `parse_http_with`/`parse_server_with`/`parse_location_with`
+    custom-registry entry points; `HttpConfig.module_kv` custom conf
+    extension slot (void* slot transitional stand-in, deviation D2)
+  - **http_server phase engine**: `run_phases` resolved at header
+    completion (PreAccess→Access→Content progression, first non-Next
+    terminates; all Next → 404); resolution products stored on the
+    conn (pending_plan/pending_resp), body exhaustion `body_complete`
+    dispatches proxy/finalize; method validation via
+    `accepts_any_method_for` (no proxy → 405); the LOG phase's three
+    paths (finalize/validation failure/upstream failure) unified in
+    `run_log_phase`
+  - **Tests**: module units (registry contract / context dispatch /
+    phase order / removal behavior) + assembly integration
+    `tests/modules_assembly.rs` ×6 (DemoModule example:
+    directive→module_kv→filter header / Access short-circuit 503 /
+    removing static→404 / removing a module→unknown directive /
+    unassembled directives unavailable / ordering semantics);
+    baseline Linux 391 → **404** all pass; clippy/fmt zero warnings
+    on both sides
+  - **Docs**: `docs/modules.md` added (mapping table + authoring
+    guide + assembly/removal operations + deviation record D1–D6);
+    architecture.md module-system decision landed; user-guide
+    deviation table +2 rows; README link
+  - Troubleshooting: `req.map(|r| run_log_phase(...))` double Option
+    — when the map closure returns an Option, flatten/match direct
+    return is needed (E0308 detour; lesson: when changing an inner
+    function's return type, check the outer combinator semantics)
+- **Backlog small-item batch** (user: "keep going to the next step
+  until everything is done"; commit sequence 7ef2252..709b073):
+  - upstream weighted round-robin (rr_pick faithfully ports
+    ngx_http_upstream_get_round_robin_peer; equal weights = the
+    original modulo behavior)
+  - chunked request surplus bytes after the terminator kept and
+    re-fed (M9 pipelining deviation fix; decode_chunked consumption
+    position continues into pipeline_buf)
+  - QUIT in-flight drain (draining: stop accepting + idle closes
+    corresponding to ngx_close_idle_connections + no reuse after
+    request completion + exit when the slab empties; Slab::remove_if)
+  - worker_connections enforcement (events block parsing; over-limit
+    close after accept + warning, mirrors ngx_get_connection)
+  - SNI multi-certificates (SniResolver: exact / first-label wildcard
+    / default fallback; rcgen three-cert DER assertion test)
+  - -d daemon mode (ngx_daemon double fork/setsid/stdio redirection)
+  - WINCH noaccept (workers stop accepting, in-flight served; master
+    broadcast; USR2 upgrade handover semantics; the USR2 body itself
+    left as a deviation)
+  - async DNS (dns-resolver thread + dns_waiters pending queue +
+    heartbeat-polled collection — M5.1 blocking deviation fix;
+    deviation: non-event wakeup ≤100ms)
+  - h2 connection-level flow control (send_window chunking/holding/
+    resuming + recv window enforcement + MAX_FRAME 16384; PRIORITY
+    accepted-but-unscheduled deviation)
+  - **streaming proxy relay** (CL framing scope, mirrors
+    ngx_http_upstream copy: chunk direct delivery to the client
+    ping-pong; chunked/UntilClose/≥300/0.9 buffered fallback;
+    upstream fd pooling conditions retained; r->sent via the
+    sent_bytes hint)
+  - **streaming static files** (io_uring async reads with chunked
+    delivery — M4 synchronous-read deviation fix: StreamedFile +
+    FileReading state machine ping-pong + Range SQE tail bound + gzip
+    mutual-exclusion fallback + h2 materialization + HEAD headers
+    only + log r->sent semantics)
+  - test baseline 404 → **421** (new e2e/integration/unit tests)
+- **Product rename** (user request): `ioring-nginx` →
+  **`iouring-nginx`** global replacement — built binary name
+  (`[[bin]] name`), version banner, Server response header,
+  README/CLAUDE.md/docs/scripts/conf all synced; historical records'
+  old crate names replaced as well; the rename record appended to the
+  host's ~/Desktop/README.md (append-only constraint)
+
+## Session 5 record (2026-12-27)
+
+- **Crate rename & warning zeroing**: `crates/iouring-nginx` →
+  `crates/ngx-main` (4974bf5, product binary name iouring-nginx
+  retained); host-side dead_code silenced per platform (c98961c);
+  background code review (three-commit correctness verification:
+  location faithful to ngx_http_core_location, rename references
+  consistent, cfg_attr doesn't affect the Linux baseline) + trailing
+  newline nit (2e45757)
+- **Test system completion** (this session's main body):
+  - **Fuzz testing** (stable PRNG, no nightly dependency): ngx-conf
+    `tests/fuzz.rs` (5 tests × 6 seeds × 4 generators: random text /
+    semi-structured / adversarial / arbitrary-bytes lossy-UTF8;
+    4ad1842); ngx-http `tests/fuzz_parsers.rs` (16) +
+    `tests/fuzz_protocol.rs` (16): random parser feeding / property
+    regressions / round-trip consistency / decision matrices (7281f19)
+  - **Fuzz found and fixed 2 real bugs**:
+    ① ngx-conf recursive-descent deep-nesting stack overflow →
+    `MAX_NESTING_DEPTH=512` + `ParseError::NestingTooDeep` (680d330;
+    deviation record: nginx's iterative state machine has no such
+    limit)
+    ② ngx-http h2 frame R-bit check used the wrong byte bit (checked
+    buf[8]'s top bit; should be the Stream Identifier's first-byte
+    MSB) → legal stream_id ≥ 0x80 wrongly rejected; fixed to mask
+    semantics against vendor `ngx_http_v2.h:333 parse_sid` (ffdccfc)
+  - **Coverage reinforcement**: signal ×3 (mask_only / all signal-name
+    arms / empty-mask signalfd, 6906f08); status_line boundary shapes
+    ×1 (major>99 / space between code / no-text LF / EOF, 0733520);
+    master units ×5 + e2e ×5 (prefix correction / defensive paths /
+    reload early exit and three failure paths / respawn & crash no-
+    respawn / USR2-WINCH deferred / reload port rebind and
+    keep-old-on-failure / pid create-new-remove-old, cde39a8)
+  - **Coverage toolchain & baseline**: llvm-tools-preview +
+    cargo-llvm-cov (installed on Linux, record appended to the host's
+    ~/Desktop/README.md); **TOTAL 93.28% lines / 92.66% regions /
+    95.27% functions; all files ≥85%** (lowest buf.rs 86.77%; the
+    remainder is non-injectable OS error branches and defensive dead
+    code). Test baseline Linux 337 → **391**
+  - Semantics verification output: HTTP/0.9 three shapes (no version
+    string legal / non-GET rejected / explicit HTTP/0.9 rejected —
+    vendor sw_first_major_digit only '1'-'9'); header value trim is
+    spaces only (vendor sw_space_after_value); leading line space →
+    INVALID_HEADER (vendor sw_start ch<=0x20)
+- **Docs**: `docs/examples.md` added (14 feature example groups:
+  config + verification commands + nginx source contrast; §3 location
+  precedence smoke-verified on a real server — all five match levels
+  hit expectations); development.md testing section + platform-limit
+  correction (4 host-testable crates); README tree/doc links
+  completed; user-guide §9 baseline update
+- Example-doc self-corrections: h2c is preface auto-detection (no
+  listen http2 flag); `~*` only affects location matching — file
+  lookup stays case-sensitive (against nginx; the first smoke run's
+  404 was caused by lowercase example filenames — not an
+  implementation bug)
+
+## Session 4 log (2026-12-27)
+
+- M5.1–M5.5 five commits (see above); each step ran the full Linux
+  test suite + clippy -D warnings
+- Semantics verification: vendor ngx_http_proxy_module.c
+  (create_request/set_vars/eval line 1141), ngx_http_upstream.c
+  (connect/keepalive modules)
+- Fixes: keepalive request-cycle residue (pending_request not cleared
+  → the second request wrongly entered the body phase); validate
+  method 405 vs proxy admission ordering
+
+Reference research doc: **docs/research/nginx-http-parsing.md**
+(parsing semantics fully verified)
+
+## M4 completion record (2026-12-27)
+
+- **Request bodies**: CL body phase (consume offset distinguishes
+  header/body; discard semantics counts without storing) +
+  client_max_body_size (three-level inheritance, k/m suffixes, 413)
+- **access log**: combined format (mirrors ngx_http_log_request), 4k
+  buffering, heartbeat fallback flush, logged after response written
+- **Static enhancements**: full conditional-request group (IMS
+  exact/INM/IM/IUS → 304/412), Last-Modified always sent, ETag
+  ("%xT-%xO" format), single-range Range (206/416, ngx_http_range_parse
+  rules checked one by one), directory-without-trailing-slash 301,
+  autoindex, alias (prefix replacement), try_files ($uri/$uri/ =CODE
+  /uri)
+- **error_page**: internal page (err_status always-override
+  semantics) / status override / external redirect, three-level
+  inheritance, recursion guard (mirrors recursive_error_pages off)
+- **gzip**: decision chain (AE q-value / type / length) + flate2
+  execution + three-level directive-group merge
+- **http_date.rs**: IMF-fixdate parsing (inverse of ngx-core
+  civil_from_days)
+- **Parsing pipeline extensions**: HeadersParser/RequestParser
+  feed_progress (consumption progress — the body phase depends on
+  it); build_response split into validate_request/serve_response/
+  finish_request (mirrors nginx's header-phase / handler-phase
+  timing)
+- **CI**: .github/workflows/ci.yml (ubuntu-latest x86_64 and dev
+  environment aarch64 dual-arch; build/test/clippy -D warnings/fmt);
+  awaiting remote configuration
+- **Moved to M5**: chunked send/receive, io_uring async file reads,
+  pipelining, full location matching
+
+## M3 completion record (2026-12-27)
+
+- **Parsing layer** (pure logic, host-testable): request-line state
+  machine (26 tests), header-line state machine (14), composite
+  pipeline (8), URI normalization (15), response construction (8),
+  HTTP config (8), static module (5) — semantics all verified
+  against vendor/nginx-1.27.4 source
+- **http_server** (Linux only, 15 Linux-verified integration tests):
+  accept/read/parse/validate/respond/keepalive full pipeline +
+  signalfd stop signals; bin Run-mode integration (http block parsing
+  → HttpServer → event loop)
+- **Semantics bugs fixed within the session**:
+  1. HTTP/0.9 request-line completion = request completion (no header
+     phase) — the composite parser once waited forever for a header
+     blank line on 0.9 (commit `04620da`)
+  2. Validation order: in nginx Host/TE/CL are decided during header
+     processing, before the handler-phase method 405 (POST+CL:5 → 400
+     not 405)
+- **M3 simplification decisions** (moved to M4/M5): chunked
+  send/receive, request body reads, pipelining, async file reads,
+  full location matching, multi-listener
+- End-to-end smoke (bash /dev/tcp on Linux): GET/HEAD/404/0.9/SIGTERM
+  graceful stop
+
+## M2 completion record (2026-12-27)
+
+- echo server framework: single-shot chained accept + getpeername +
+  Connection state machine (Reading/Writing) + take-out-modify-
+  reinsert + heartbeat stop mechanism
+- **Major pitfall discovery & fix** (details in architecture.md
+  decision record):
+  1. kernel 6.8 accept ABI change (multishot flag moved to ioprio) →
+     crate/liburing old layout EINVAL → switched to single-shot
+     chained
+  2. timer API dangling pointer (local Timespec) → explicit
+     &Timespec + heap-object discipline
+  3. UnsafeCell no-alias discipline + thread confinement Send/Sync
+- 5 integration tests: single client / multi-round same connection /
+  50 concurrent / 256KB / slot reuse
+
+## Completed (session 1)
+
+- [x] M0: git repo, doc system, scripts (fetch-nginx/vm-setup/dev)
+- [x] M0: cargo workspace skeleton (5 crates)
+- [x] M0: Linux environment set up successfully (aarch64 Ubuntu
+      24.04, kernel 6.8.0) — environment setup notes recorded in
+      local docs (untracked) and the host's Desktop/README.md
+- [x] M1: ngx-core buffer/chain (Buf/WritableBuf/Chain/ReadChain, 11
+      tests)
+- [x] M1: ngx-core logging (levels mirror ngx_log.h, timestamp/line
+      format, macros)
+- [x] M1: ngx-conf lexing + directive-tree parsing (21 tests)
+- [x] M1: bin command line (-c/-p/-e/-t/-q/-v/-V/-h) + config loading
+      (20 tests)
+- [x] M1: ngx-event ring/timer/signal code (io-uring crate API via
+      source research)
+- [x] Decision record: io-uring crate (tokio-rs 0.7.x), Bytes+Vec
+      chain design, per-task Timeout, signalfd approach
+      (architecture.md)
+- [x] M1: ngx-core slab (cookie object table: index+generation, 6
+      tests)
+- [x] M2 prep: listener.rs (bind/accept/non-blocking/echo, 5 tests) +
+      design doc
+- [x] M0: Linux toolchain initialization complete (build-essential +
+      rustup 1.101.0 + io_uring probe passed)
+- [x] **M1 verification: full cargo test on Linux passed (74
+      tests)**, fixes in commit `fix: ngx-event Linux verification
+      fixes` (push unsafe contract, Timeout expiry res=-ETIME
+      semantics, AsRawFd, listener syntax)
+- [x] M3 research: docs/research/nginx-http-parsing.md (nginx HTTP
+      layer design essentials)
+
+## Session log
+
+### 2026-12-27 session 1 (initialization)
+
+- Environment survey: macOS 26.7 arm64, no Docker tooling; confirmed
+  io_uring is Linux-only
+- User decisions: language **Rust + io-uring crate**; dev environment
+  **local Linux environment**
+- Downloaded nginx 1.27.4 reference source into
+  `vendor/nginx-1.27.4/` (gitignored)
+- Initialized the git repository (main branch)
+- Established the doc system: README, CLAUDE.md,
+  docs/{ROADMAP,PROGRESS,architecture,development}.md
+- Commits: `docs: project initialization...`, `build: workspace
+  skeleton...` (see git log)
+- Linux tools being installed; initialization continues next session
+
+### 2026-12-27 session 1 (cont.: Linux environment setup & M1 verification)
+
+- Linux environment set up successfully; setup notes recorded in
+  local docs (untracked) and the host's Desktop/README.md
+- Toolchain on Linux: kernel 6.8.0-117, rustup stable 1.101.0,
+  io_uring probe passed
+- dev.sh fix: cargo wrapper (`dev.sh test` once hit the bash builtin
+  test command)
+- **M1 full verification passed: all 74 tests on Linux**. Fixes:
+  - `EventLoop::push` → unsafe fn (io_uring safety contract
+    documented)
+  - Timeout expiry CQE res = -ETIME (not 0); cancel = -ECANCELED
+  - ring_fd uses IoUring AsRawFd; listener syntax/cast fixes
+- M2 prep complete: slab (cookie table), listener (bind/accept
+  verified), M2 design doc, M3 research report
+  (docs/research/nginx-http-parsing.md)
+
+### 2026-12-27 session 1 (cont. 2: M2 echo server & the ABI pitfall)
+
+- echo server framework completed and Linux-verified (all 79 tests
+  pass): single-shot chained accept, Connection state machine,
+  keepalive echo, 50 concurrent, 256KB large transfer, graceful stop
+- **kernel 6.8 accept ABI pitfall**: diagnostic path = echo hang →
+  thread wchan (io_cqring_wait) → liburing C control experiment
+  (ruling out the crate) → downloaded mainline v6.8
+  io_uring/net.c, found the io_accept_prep validation → confirmed the
+  multishot flag moved to ioprio while crate/liburing 2.5 kept the
+  old layout → switched to single-shot chained
+- **timer dangling-pointer pitfall**: local Timespec destructed
+  before submission → API changed to explicit &Timespec + heartbeat
+  timespec moved to a Box heap object
+- Architecture doc updated: decision record table +4 entries
+  (single-shot, take-out-modify-reinsert, UnsafeCell discipline,
+  thread confinement)
+
+### 2026-12-27 session 2 (M3 complete: runnable HTTP/1.1 static serving)
+
+- ngx-http parsing layer complete (pure logic, 86 tests): request
+  line/headers/composite pipeline/URI normalization/response/config/
+  static module; semantics checked item by item against
+  vendor/nginx-1.27.4
+- http_server complete (Linux only): full HTTP connection pipeline +
+  signalfd stop signals; bin Run-mode integration (http block →
+  HttpServer → run; -p prefix root resolution)
+- Linux verification: 180 tests all pass + clippy zero warnings +
+  bash /dev/tcp end-to-end smoke (GET/HEAD/404/0.9/SIGTERM)
+- Fixed within the session: 0.9 without a header phase (composite
+  parser wait-forever bug), validation order (header-phase semantic
+  errors before handler-phase 405), read_buf boxing, request_line
+  ASCII-check idiom, ngx-conf unused dependency removal
+- Commits: `04620da` (0.9 fix), `21e42ef` (http_server feat),
+  `fb47a93` (chore cleanup) + this docs commit
+
+### 2026-12-27 session 3 (M4 complete: all advanced HTTP features)
+
+- Committed feature by feature (each verified against
+  vendor/nginx-1.27.4 source):
+  - `ef4cdc8` access log (combined + 4k buffered writes)
+  - `6b2eb0e` static enhancements (full conditional-request group /
+    Range / directory 301 / autoindex / etag)
+  - `bbd6464` error_page (internal page / override / external
+    redirect + three-level inheritance)
+  - `e865cfa` request body discard (body phase +
+    client_max_body_size)
+  - `1e61fba` alias (prefix-replacement mapping)
+  - `c617742` try_files ($uri/$uri/ =CODE /uri fallback)
+  - `200b917` gzip (decision chain + flate2 + three-level
+    directive-group merge)
+  - `2ebcc49`/`890d14c` fmt cleanup + CI workflow
+- Semantics fixes within the session: etag format includes quotes
+  (mirrors "%xT-%xO"), AE q=0 parsing, $uri/ double-slash escape,
+  try_files last argument not stat-ed (vendor handler loop checked
+  line by line), HEAD unified handling extended (304 exception)
+- Test growth: Linux 180 → 235 (http 101 → 156); clippy
+  --all-targets zero-warning baseline established
+- M4 wrap-up: remaining items (chunked send/receive / async file
+  reads / pipelining / radix tree) moved to M5 to be designed with
+  the streaming architecture
+
+### 2026-12-27 session 4 (cont.: M6 TLS, M7 HTTP/2, M8 process model)
+
+- M6 TLS (`29baef3`): rustls + io_uring handshake state machine;
+  three semantics solidified during debugging (pump exits on empty
+  in_buf / Finished same-packet plaintext drained immediately /
+  writer() queues before write_tls); TLS e2e ×2
+- M7.1 (`230edaf`): h2 frame layer + H2Conn pure logic ×18
+  (host-testable)
+- M7.2 (`ad883ee`): http_server h2 integration — h2c detection + TLS
+  ALPN h2 + self-contained HPACK; e2e ×4 (curl driven)
+- **HPACK deep-dive record**: the hpack 0.3 crate encoder not
+  interoperable (table entry 15 error + index collisions) →
+  self-built; curl POST timeout root cause = integer escape
+  continuation-byte weight wrongly starting at 2^7 (confirmed
+  shift=0 against vendor ngx_http_v2_parse_int); static table checked
+  item by item against ngx_http_v2_table.c (61 entries, no :status
+  503, includes accept-ranges/content-location — differences from
+  common RFC recollections verified); TLS ALPN failure root cause =
+  preface fed to feed without stripping → GOAWAY (new feed_h2_tls
+  accumulate-and-strip path added)
+- Test growth: Linux 282 → 309 (http 200 → 230); clippy/fmt clean;
+  scripts/ci.sh local CI all pass
+- M8 (`ef00128`): master/worker fork model + signal control
+  (QUIT/TERM/HUP reload/USR1 reopen) + pid file + `-s` option; worker
+  signal semantics split; e2e ×5 (pgrep counting / reload taking
+  effect / log rotation)
+- Test growth: Linux 309 → 326
+- M9 (`a3fbea6`/`5cae1bf`/`77054d2`/`5318676`/`39467bd`/`8044c36`):
+  benchmarks (ab vs nginx 1.27.4: 84%–98%), user manual, CI
+  completion (release artifact step), close_notify, location
+  =/~/~*/^~ matching, pipelining — **milestones M0–M9 all
+  complete**; architectural leftovers moved to the long-term backlog
+- Test growth: Linux 326 → 336 (http 240); host-side pure logic 179
