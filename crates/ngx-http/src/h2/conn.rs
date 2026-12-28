@@ -18,7 +18,10 @@
 //!   ngx_http_v2 流错误路径，连接继续）。INITIAL_WINDOW_SIZE 设置
 //!   生效（新流初值 + 开放流增量调整——对照
 //!   ngx_http_v2_update_stream_window_size）
-//! - PRIORITY：帧受理但调度不生效（无请求队列——即时处理；偏差记录）；
+//! - PRIORITY：帧解析受理（dependency/weight/exclusive——对照
+//!   ngx_http_v2_state_priority 字节布局）；调度为 scoped 简化——
+//!   http_server 串行队列按依赖满足 + 权重大优先排序（无 nginx
+//!   优先级树的带宽分配；无 priority_limit 限速）；
 //!   ENABLE_PUSH 忽略（无 server push）
 //! - 连接特定头（Connection/Keep-Alive/Transfer-Encoding/Upgrade）
 //!   宽容丢弃（对照 RFC 7540 §8.1.2.2 应为 stream error）
@@ -84,6 +87,21 @@ pub enum H2Event {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InvalidPreface;
 
+/// 流优先级要素（对照 ngx_http_v2_node_t 的 weight/dependency——
+/// PRIORITY 帧解析产物；http_server 队列调度的输入）。
+///
+/// 解析对照 ngx_http_v2_state_priority：dependency = payload 首
+/// u32（bit 31 = exclusive）；weight = payload[4] + 1（1..256）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct StreamPriority {
+    /// 依赖流 id（0 = 无依赖/根）
+    pub dependency: u32,
+    /// 权重（1..256）
+    pub weight: u32,
+    /// exclusive 标志（对照 dependency bit 31）
+    pub exclusive: bool,
+}
+
 /// h2 连接状态机。
 pub struct H2Conn {
     decoder: HpackDecoder,
@@ -106,6 +124,10 @@ pub struct H2Conn {
     /// 流级窗口初值（对端 SETTINGS INITIAL_WINDOW_SIZE；对照
     /// ngx_http_v2 的 stream window size 缺省——RFC §6.9.2 65535）
     initial_window: i32,
+    /// 流优先级表（PRIORITY 帧解析产物——对照 ngx_http_v2_node_t
+    /// weight/dependency；http_server 队列调度输入。偏差：无
+    /// priority_limit 限速（对照 ENHANCE_YOUR_CALM 门槛））
+    priorities: HashMap<u32, StreamPriority>,
     /// 超窗待发的 DATA（(stream_id, 余量)；END_STREAM 随末块——
     /// WINDOW_UPDATE 后续发，对照 ngx_http_v2_send_chain 窗口判定）
     pending_data: Vec<(u32, Vec<u8>)>,
@@ -131,6 +153,7 @@ impl H2Conn {
             recv_window: DEFAULT_WINDOW,
             send_windows: HashMap::new(),
             initial_window: DEFAULT_WINDOW,
+            priorities: HashMap::new(),
             pending_data: Vec::new(),
             settings_acked: false,
             closed: false,
@@ -242,7 +265,8 @@ impl H2Conn {
                 FrameType::GoAway => {
                     self.closed = true;
                 }
-                FrameType::Priority | FrameType::PushPromise => {}
+                FrameType::Priority => self.on_priority(&frame, &mut events, out),
+                FrameType::PushPromise => {}
             }
         }
         // 批量 WINDOW_UPDATE（连接级消费回补；接收窗口同步回补）
@@ -298,6 +322,52 @@ impl H2Conn {
             );
         }
         self.pending_data.retain(|(_, d)| !d.is_empty());
+    }
+
+    /// 流优先级查询（对照 ngx_http_v2_node_t 的调度输入——
+    /// http_server 队列排序用；无记录 = 缺省根/权重 1）。
+    pub fn stream_priority(&self, id: u32) -> Option<StreamPriority> {
+        self.priorities.get(&id).copied()
+    }
+
+    /// PRIORITY 帧（对照 ngx_http_v2_state_priority 逐条校验）：
+    /// 长度 ≠ 8 → SIZE_ERROR；sid == 0 / 依赖自环 → PROTOCOL
+    /// _ERROR；解析 dependency（bit 31 = exclusive）与 weight
+    /// （payload[4] + 1——对照 nginx 字节布局）。偏差：无
+    /// priority_limit 限速。
+    fn on_priority(&mut self, frame: &Frame, events: &mut Vec<H2Event>, out: &mut Vec<u8>) {
+        if frame.payload.len() != 8 {
+            events.push(H2Event::ProtocolError("frame size error"));
+            self.send_goaway(out);
+            return;
+        }
+        if frame.stream_id == 0 {
+            events.push(H2Event::ProtocolError("PRIORITY on stream 0"));
+            self.send_goaway(out);
+            return;
+        }
+        let dep_raw = u32::from_be_bytes([
+            frame.payload[0],
+            frame.payload[1],
+            frame.payload[2],
+            frame.payload[3],
+        ]);
+        let depend = dep_raw & 0x7fff_ffff;
+        let excl = dep_raw >> 31 != 0;
+        let weight = frame.payload[4] as u32 + 1;
+        if depend == frame.stream_id {
+            events.push(H2Event::ProtocolError("PRIORITY self dependency"));
+            self.send_goaway(out);
+            return;
+        }
+        self.priorities.insert(
+            frame.stream_id,
+            StreamPriority {
+                dependency: depend,
+                weight,
+                exclusive: excl,
+            },
+        );
     }
 
     fn on_settings(&mut self, frame: &Frame, events: &mut Vec<H2Event>, out: &mut Vec<u8>) {
@@ -1057,6 +1127,79 @@ mod tests {
         }
         assert!(found_rst, "应有 RST_STREAM 帧");
         assert!(!c.is_closed(), "流错误不应关闭连接");
+    }
+
+    /// PRIORITY 帧解析（对照 ngx_http_v2_state_priority 字节布局：
+    /// dependency bit31 = exclusive；weight = payload[4] + 1）+
+    /// 校验错误路径。
+    #[test]
+    fn priority_frame_parsing() {
+        let mut c = H2Conn::new();
+        c.preface_seen = true;
+        let mut out = Vec::new();
+        let mut data = Vec::new();
+        // dep = 3；weight 字节 = 7 → 8
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&3u32.to_be_bytes());
+        payload.push(7);
+        payload.extend_from_slice(&[0, 0, 0]);
+        write_frame(FrameType::Priority, 0, 5, &payload, &mut data);
+        let events = c.feed(&data, &mut out);
+        assert!(events.is_empty(), "{:?}", events);
+        let p = c.stream_priority(5).expect("优先级记录");
+        assert_eq!(p.dependency, 3);
+        assert_eq!(p.weight, 8);
+        assert!(!p.exclusive);
+
+        // exclusive：dependency bit 31
+        let mut data2 = Vec::new();
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&0x8000_0003u32.to_be_bytes());
+        payload.push(0);
+        payload.extend_from_slice(&[0, 0, 0]);
+        write_frame(FrameType::Priority, 0, 6, &payload, &mut data2);
+        let mut out2 = Vec::new();
+        c.feed(&data2, &mut out2);
+        let p = c.stream_priority(6).expect("优先级记录");
+        assert_eq!(p.dependency, 3);
+        assert!(p.exclusive);
+        assert_eq!(p.weight, 1);
+
+        // 错误路径：sid == 0 / 依赖自环 / 长度 ≠ 8 → 协议错误 + GOAWAY
+        for bad in [
+            // sid 0
+            {
+                let mut d = Vec::new();
+                write_frame(FrameType::Priority, 0, 0, &payload, &mut d);
+                d
+            },
+            // 依赖自环（sid 7 dep 7）
+            {
+                let mut d = Vec::new();
+                let mut pl = Vec::new();
+                pl.extend_from_slice(&7u32.to_be_bytes());
+                pl.extend_from_slice(&[0, 0, 0, 0]);
+                write_frame(FrameType::Priority, 0, 7, &pl, &mut d);
+                d
+            },
+            // 长度 ≠ 8
+            {
+                let mut d = Vec::new();
+                write_frame(FrameType::Priority, 0, 8, b"short", &mut d);
+                d
+            },
+        ] {
+            let mut c2 = H2Conn::new();
+            c2.preface_seen = true;
+            let mut o = Vec::new();
+            let ev = c2.feed(&bad, &mut o);
+            assert!(
+                ev.iter().any(|e| matches!(e, H2Event::ProtocolError(_))),
+                "应报协议错误: {:?}",
+                ev
+            );
+            assert!(c2.is_closed());
+        }
     }
 
     /// RST_STREAM 丢弃该流挂起 DATA（对照流重置语义）。

@@ -232,7 +232,7 @@ PING 回显、WINDOW_UPDATE 消费回补、RST/GOAWAY 错误路径；
 | upstream weight | 已调度 | 加权轮询（rr_pick 忠实移植 ngx_http_upstream_get_round_robin_peer；等权 = 严格交替）；偏差：least_conn/hash 等其它算法未实现 |
 | upstream 死连接重试 | 已实现 | 对照 ngx_http_upstream_test_next/next：响应头未达前的 error/timeout → 换下一对等（组内轮询推进）或同主机重连（陈旧 keepalive 静默重试——cached → tries 递增）；POST/LOCK/PATCH 全发后不重试。偏差：`proxy_next_upstream`/`_tries`/`_timeout` 指令未实现（固定 error+timeout 语义与预算 = 服务器数）；max_fails/down 健康标记未实现 |
 | DNS | 异步解析（后台线程） | 对照 ngx_resolver 简化：getaddrinfo 线程池 + 心跳轮询收集（通知延迟 ≤100ms——偏差）；首地址语义；无 resolver TTL/多地址轮询 |
-| h2 流控 | 已实现（连接级+流级） | 发送侧 DATA 受 min(连接窗, 流窗) 约束（超窗挂起，WINDOW_UPDATE 续发）；接收侧守窗强制：连接超窗 → CONNECTION_FLOW_CONTROL_ERROR + GOAWAY、流超窗 → RST_STREAM(FLOW_CONTROL_ERROR)（连接继续）；INITIAL_WINDOW_SIZE 设置生效（新流初值 + 开放流增量调整）。偏差：MAX_FRAME_SIZE 按 16384 切块；PRIORITY 受理不调度（无请求队列） |
+| h2 流控 | 已实现（连接级+流级） | 发送侧 DATA 受 min(连接窗, 流窗) 约束（超窗挂起，WINDOW_UPDATE 续发）；接收侧守窗强制：连接超窗 → CONNECTION_FLOW_CONTROL_ERROR + GOAWAY、流超窗 → RST_STREAM(FLOW_CONTROL_ERROR)（连接继续）；INITIAL_WINDOW_SIZE 设置生效（新流初值 + 开放流增量调整）。偏差：MAX_FRAME_SIZE 按 16384 切块；PRIORITY 为 scoped 调度（串行 proxy 队列按依赖满足 + 权重大优先——无 nginx 优先级树带宽分配、无 priority_limit 限速） |
 | 错误日志 reload | 不重开 | logger 进程级 OnceLock（access_log 可重开） |
 | TLS 证书加载失败 | 宽容回退明文 | nginx 为配置期报错 |
 | PQ 加密套件 | 无 | ring 后端（aws-lc 需 cmake，未引入） |

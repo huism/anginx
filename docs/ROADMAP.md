@@ -131,7 +131,8 @@
       （curl --http2-prior-knowledge / --http2 e2e x4）
 - [x] h2 下 proxy_pass——**h2c scoped 已完成（会话 7）**：独立流
       任务 + 单活跃流排队（TLS-h2 → 501 偏差）；发送侧流控——
-      **已完成（会话 6）**；余留：PRIORITY 调度（无请求队列）
+      **已完成（会话 6）**；PRIORITY 调度——**scoped 已完成
+      （会话 8）**：串行队列依赖/权重排序
 
 ## M8 进程模型与运维 ✅（ef00128）
 
@@ -178,9 +179,10 @@
 - **外部依赖项**：CI remote 化（GitHub Actions 生效——待配置
   git remote）；基准换 wrk/wrk2（外部仓库构建受安全策略限制，
   维持 ab）
-- h2 PRIORITY 调度（无请求队列——受理不调度）；~~h2 流级窗口~~
-  （**已完成——远期 backlog 批次**：连接/流双层窗口 + INITIAL_
-  WINDOW_SIZE 设置生效）
+- ~~h2 PRIORITY 调度~~（**scoped 已完成——远期 backlog 批次**：
+  串行队列依赖满足 + 权重大优先；优先级树带宽分配余留）；
+  ~~h2 流级窗口~~（**已完成——远期 backlog 批次**：连接/流双层
+  窗口 + INITIAL_WINDOW_SIZE 设置生效）
 - ~~正则捕获变量~~（alias `$1..$9` **已完成——远期 backlog 批次**；
   `${name}` 多字符变量名余留）
 - ~~多 listener/多 server 路由~~、~~命名 location `@name`~~——

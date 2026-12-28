@@ -50,7 +50,7 @@ use crate::config::{
     ErrorPageConfig, HttpConfig, LocationKind, ProxyPassConfig, ProxyTimeouts, ServerConfig,
     UpstreamServer,
 };
-use crate::h2::{H2Conn, H2Event, PREFACE};
+use crate::h2::{H2Conn, H2Event, StreamPriority, PREFACE};
 use crate::modules::{
     default_registry, FilterCtx, LogCtx, ModuleRegistry, Phase, PhaseCtx, PhaseOutcome, ProxyPlan,
 };
@@ -147,6 +147,43 @@ impl H2Shared {
             lead_frames: Vec::new(),
         }
     }
+
+    /// 下一活跃流选取（优先级调度——对照 ngx_http_v2 优先级树的
+    /// scoped 简化；串行队列语境）：
+    /// → 依赖未满足（dependency 仍在队列中——对照父流未完成前
+    ///   子流不调度）→ 跳过
+    /// → 可跑者中权重大者优先；同权 → 到达序（VecDeque 稳定）
+    /// → 全部阻塞（循环依赖）→ FIFO 队首（防死锁——对照 nginx
+    ///   优先级树环检测的简化）
+    /// 偏差：exclusive 不单独生效（依赖检查已覆盖串行语义）；
+    /// 无权重轮询带宽分配（串行队列 = 严格择优）
+    fn take_next_queued(&mut self) -> Option<H2Queued> {
+        if self.queue.is_empty() {
+            return None;
+        }
+        let queued_ids: Vec<u32> = self.queue.iter().map(|q| q.stream_id).collect();
+        // 可跑判定：dependency == 0 或不在队列中
+        let mut best: Option<usize> = None;
+        for (i, q) in self.queue.iter().enumerate() {
+            let dep_ok = q.priority.dependency == 0 || !queued_ids.contains(&q.priority.dependency);
+            if !dep_ok {
+                continue;
+            }
+            let better = match best {
+                None => true,
+                Some(b) => q.priority.weight > self.queue[b].priority.weight,
+            };
+            if better {
+                best = Some(i);
+            }
+        }
+        let idx = best.unwrap_or(0);
+        // 选中项前移取出（其余保持到达序——同权先到者索引小）
+        let mut v: Vec<H2Queued> = self.queue.drain(..).collect();
+        let picked = v.remove(idx);
+        self.queue = v.into_iter().collect();
+        Some(picked)
+    }
 }
 
 /// h2 请求服务产物。
@@ -171,6 +208,9 @@ struct H2Queued {
     upstream_uri: Vec<u8>,
     timeouts: ProxyTimeouts,
     body: Vec<u8>,
+    /// 流优先级（对照 ngx_http_v2_node_t weight/dependency——
+    /// 队列调度输入；缺省 = 根/权重 1）
+    priority: StreamPriority,
 }
 
 /// h2 流任务的上游操作相位。
@@ -2251,7 +2291,13 @@ impl HttpServer {
                                 frames.extend_from_slice(&f);
                             } else {
                                 // 流任务接管（M7 501 偏差修复）——
-                                // spawn 延迟至帧处置后
+                                // spawn 延迟至帧处置后；优先级快照
+                                // （对照 ngx_http_v2_node_t 调度输入）
+                                let priority = conn
+                                    .h2
+                                    .as_ref()
+                                    .and_then(|h| h.stream_priority(stream_id))
+                                    .unwrap_or_default();
                                 if let Some(d) = self.dispatch_h2_proxy(
                                     &mut conn,
                                     H2Queued {
@@ -2261,6 +2307,7 @@ impl HttpServer {
                                         upstream_uri,
                                         timeouts,
                                         body,
+                                        priority,
                                     },
                                 ) {
                                     deferred.push(d);
@@ -2804,6 +2851,7 @@ impl HttpServer {
             upstream_uri,
             timeouts,
             body,
+            priority: _, // 调度已在 take_next_queued 消费
         } = q;
         // 目标解析（对照 upstream init 的 peer 选择；偏差：同步
         // resolve——异步线程池留后续）
@@ -3121,7 +3169,9 @@ impl HttpServer {
             (
                 t.shared.clone(),
                 sh.remote_addr.clone(),
-                sh.queue.pop_front(),
+                // Priority scheduling selection (simplified scoped version of the ngx_http_v2
+                // priority tree — dependency satisfaction + higher weight first)
+                sh.take_next_queued(),
             )
         };
         let mut lr = HttpResponse::new(HttpVersion { major: 2, minor: 0 }, status);
@@ -8593,6 +8643,59 @@ mod tests {
         assert_eq!(text.matches("HELLO").count(), 2, "双流响应异常: {:?}", text);
         handle.stop();
         jh.join().unwrap();
+    }
+
+    /// 优先级队列选取（对照 ngx_http_v2 优先级树的 scoped 简化）：
+    /// 依赖未满足跳过、权重大者优先、同权到达序、环依赖 FIFO 兜底。
+    #[test]
+    fn h2_queue_priority_ordering() {
+        fn queued(id: u32, dep: u32, weight: u32) -> H2Queued {
+            H2Queued {
+                stream_id: id,
+                req: ParsedRequest {
+                    line: RequestLine {
+                        method: Method::Get,
+                        uri: b"/x".to_vec(),
+                        args: None,
+                        version: HttpVersion { major: 2, minor: 0 },
+                        uri_flags: UriFlags::default(),
+                    },
+                    headers: vec![],
+                },
+                pass: ProxyPassConfig {
+                    host: "127.0.0.1".into(),
+                    port: 80,
+                    uri: None,
+                },
+                upstream_uri: Vec::new(),
+                timeouts: Default::default(),
+                body: Vec::new(),
+                priority: StreamPriority {
+                    dependency: dep,
+                    weight,
+                    exclusive: false,
+                },
+            }
+        }
+        let mut sh = H2Shared::new();
+        // A(3, 无依赖, w1)、B(5, 依赖 3, w1)、C(7, 无依赖, w16)
+        sh.queue.push_back(queued(3, 0, 1));
+        sh.queue.push_back(queued(5, 3, 1));
+        sh.queue.push_back(queued(7, 0, 16));
+        // C 权重最高且无依赖
+        assert_eq!(sh.take_next_queued().unwrap().stream_id, 7);
+        // B 依赖 3 仍在队列 → 阻塞；A 可跑
+        assert_eq!(sh.take_next_queued().unwrap().stream_id, 3);
+        // A 取出后 B 依赖满足
+        assert_eq!(sh.take_next_queued().unwrap().stream_id, 5);
+        assert!(sh.take_next_queued().is_none());
+
+        // 循环依赖（1↔2）→ FIFO 队首兜底（防死锁）
+        let mut sh2 = H2Shared::new();
+        sh2.queue.push_back(queued(1, 2, 1));
+        sh2.queue.push_back(queued(2, 1, 1));
+        assert_eq!(sh2.take_next_queued().unwrap().stream_id, 1);
+        assert_eq!(sh2.take_next_queued().unwrap().stream_id, 2);
     }
 
     #[test]
