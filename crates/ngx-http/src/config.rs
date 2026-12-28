@@ -93,6 +93,9 @@ pub struct HttpConfig {
     /// ngx_http_core_module; `None` = unset → default 75s idle
     /// enforcement — nginx's default)
     pub keepalive_timeout: Option<Duration>,
+    /// `sendfile on|off`（对照 ngx_http_core_module 的 sendfile；
+    /// 缺省 off——nginx 缺省语义；splice 零拷贝门禁）
+    pub sendfile: Option<bool>,
     /// http(main)-level `if_modified_since` (mirrors
     /// NGX_HTTP_IMS_EXACT default — exact comparison)
     pub if_modified_since: ImsMode,
@@ -653,6 +656,9 @@ pub struct ServerConfig {
     /// Server-level `keepalive_timeout` (`None` = inherit from http
     /// level)
     pub keepalive_timeout: Option<Duration>,
+    /// `sendfile on|off`（对照 ngx_http_core_module 的 sendfile；
+    /// 缺省 off——nginx 缺省语义；splice 零拷贝门禁）
+    pub sendfile: Option<bool>,
     /// Server-level sub_filter override (mirrors
     /// ngx_http_sub_filter_module)
     pub sub_filter: SubFilterOverride,
@@ -803,6 +809,9 @@ pub struct LocationConfig {
     /// Location-level `keepalive_timeout` (`None` = inherit from the
     /// parent level)
     pub keepalive_timeout: Option<Duration>,
+    /// `sendfile on|off`（对照 ngx_http_core_module 的 sendfile；
+    /// 缺省 off——nginx 缺省语义；splice 零拷贝门禁）
+    pub sendfile: Option<bool>,
     /// Location-level sub_filter override (mirrors
     /// ngx_http_sub_filter_module)
     pub sub_filter: SubFilterOverride,
@@ -1100,6 +1109,15 @@ impl HttpConfig {
             .or(self.keepalive_timeout)
             .unwrap_or(DEFAULT_KEEPALIVE_TIMEOUT)
     }
+
+    /// 三级 sendfile 决议（location → server → http → 缺省 off——
+    /// 对照 ngx_http_core_module 的 merge 语义；nginx 缺省 off）。
+    pub fn effective_sendfile(&self, server: &ServerConfig, loc: Option<&LocationConfig>) -> bool {
+        loc.and_then(|l| l.sendfile)
+            .or(server.sendfile)
+            .or(self.sendfile)
+            .unwrap_or(false)
+    }
 }
 
 impl HttpConfig {
@@ -1358,6 +1376,7 @@ pub fn parse_http_with(
     let mut upstreams = Vec::new();
     let mut module_kv = Vec::new();
     let mut keepalive_timeout: Option<Duration> = None;
+    let mut sendfile: Option<bool> = None;
     let mut ims_mode = ImsMode::default();
     let mut resolver: Option<ResolverConfig> = None;
     let mut resolver_timeout: Option<Duration> = None;
@@ -1382,6 +1401,7 @@ pub fn parse_http_with(
             upstreams: &mut upstreams,
             module_kv: &mut module_kv,
             keepalive_timeout: &mut keepalive_timeout,
+            sendfile: &mut sendfile,
             if_modified_since: &mut ims_mode,
             resolver: &mut resolver,
             resolver_timeout: &mut resolver_timeout,
@@ -1429,6 +1449,7 @@ pub fn parse_http_with(
         upstreams,
         module_kv,
         keepalive_timeout,
+        sendfile,
         if_modified_since: ims_mode,
         sub_filter: sub_filter_over,
         resolver,
@@ -1859,6 +1880,7 @@ pub(crate) fn parse_server_with(
     let mut proxy_pass: Option<ProxyPassConfig> = None;
     let mut proxy_timeout_over = ProxyTimeoutOverride::default();
     let mut keepalive_timeout: Option<Duration> = None;
+    let mut sendfile: Option<bool> = None;
     let mut ims_mode: Option<ImsMode> = None;
     let mut resolver: Option<ResolverConfig> = None;
     let mut resolver_timeout: Option<Duration> = None;
@@ -1890,6 +1912,7 @@ pub(crate) fn parse_server_with(
             proxy_timeout: &mut proxy_timeout_over,
             locations: &mut locations,
             keepalive_timeout: &mut keepalive_timeout,
+            sendfile: &mut sendfile,
             if_modified_since: &mut ims_mode,
             resolver: &mut resolver,
             resolver_timeout: &mut resolver_timeout,
@@ -1923,6 +1946,7 @@ pub(crate) fn parse_server_with(
         proxy_pass,
         proxy_timeout: proxy_timeout_over,
         keepalive_timeout,
+        sendfile,
         resolver,
         resolver_timeout,
         max_ranges,
@@ -2032,6 +2056,7 @@ pub(crate) fn parse_location_with(
     let mut proxy_pass: Option<ProxyPassConfig> = None;
     let mut proxy_timeout_over = ProxyTimeoutOverride::default();
     let mut keepalive_timeout: Option<Duration> = None;
+    let mut sendfile: Option<bool> = None;
     let mut ims_mode: Option<ImsMode> = None;
     let mut resolver: Option<ResolverConfig> = None;
     let mut resolver_timeout: Option<Duration> = None;
@@ -2063,6 +2088,7 @@ pub(crate) fn parse_location_with(
                 proxy_pass: &mut proxy_pass,
                 proxy_timeout: &mut proxy_timeout_over,
                 keepalive_timeout: &mut keepalive_timeout,
+                sendfile: &mut sendfile,
                 if_modified_since: &mut ims_mode,
                 resolver: &mut resolver,
                 resolver_timeout: &mut resolver_timeout,
@@ -2105,6 +2131,7 @@ pub(crate) fn parse_location_with(
         proxy_pass,
         proxy_timeout: proxy_timeout_over,
         keepalive_timeout,
+        sendfile,
         if_modified_since: ims_mode,
         resolver,
         resolver_timeout,
@@ -4043,6 +4070,35 @@ mod tests {
         let loc = cfg.find_location(&cfg.servers[0], "/x").unwrap();
         assert_eq!(loc.kind, LocationKind::Regex);
         assert!(loc.proxy_pass.as_ref().unwrap().uri.is_none());
+    }
+
+    #[test]
+    fn sendfile_directive() {
+        // 缺省 off（对照 nginx sendfile 缺省语义）
+        let block = http_block("server { listen 80; }");
+        let cfg = parse_http(&block).unwrap();
+        assert!(!cfg.effective_sendfile(&cfg.servers[0], None));
+        // http 级 on + server 级覆盖 + location 级（三级决议）
+        let block = http_block(
+            r#"
+            sendfile on;
+            server {
+                listen 80;
+                location /a { sendfile off; }
+            }
+        "#,
+        );
+        let cfg = parse_http(&block).unwrap();
+        let s = &cfg.servers[0];
+        assert!(cfg.effective_sendfile(s, None), "http 级 on");
+        let loc = cfg.find_location(s, "/a/x").unwrap();
+        assert!(
+            !cfg.effective_sendfile(s, Some(loc)),
+            "location 级 off 覆盖"
+        );
+        // 非法值拒绝（对照 ngx_conf_set_flag_slot）
+        let bad = http_block("sendfile yes_please;\nserver { listen 80; }");
+        assert!(parse_http(&bad).is_err());
     }
 
     #[test]

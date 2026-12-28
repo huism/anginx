@@ -101,6 +101,10 @@ pub struct StreamedFile {
     /// Streaming gzip level (对照 gzip filter 链：Some → 分块流式
     /// 压缩 + chunked 框架；None = 原文直发)
     pub gzip_level: Option<u32>,
+    /// sendfile 门禁标记（对照 ngx_http_core_module 的 sendfile 指令
+    /// ——http 层 postprocess 按三级决议置位；true 时 http_server
+    /// 走 io_uring splice 零拷贝路径）
+    pub sendfile: bool,
 }
 
 /// An HTTP response.

@@ -430,6 +430,7 @@ pub fn serve_path(
                         offset: start as u64,
                         len,
                         gzip_level: None,
+                        sendfile: false,
                     });
                     return resp;
                 }
@@ -472,6 +473,7 @@ pub fn serve_path(
                             offset: 0,
                             len: size,
                             gzip_level: None,
+                            sendfile: false,
                         });
                         return resp;
                     };
@@ -540,6 +542,7 @@ pub fn serve_path(
         offset: 0,
         len: size,
         gzip_level: None,
+        sendfile: false,
     });
     resp
 }

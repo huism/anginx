@@ -225,6 +225,8 @@ pub struct HttpScope<'a> {
     pub module_kv: &'a mut Vec<(String, String)>,
     /// `keepalive_timeout` (accumulated at http level)
     pub keepalive_timeout: &'a mut Option<std::time::Duration>,
+    /// `sendfile` 三级累积（对照 ngx_http_core_module；splice 零拷贝门禁）
+    pub sendfile: &'a mut Option<bool>,
     /// `sub_filter` override (accumulated at http level — mirrors
     /// `ngx_http_sub_filter_module`)
     pub sub_filter_over: &'a mut SubFilterOverride,
@@ -268,6 +270,8 @@ pub struct ServerScope<'a> {
     pub locations: &'a mut Vec<LocationConfig>,
     /// `keepalive_timeout` (server-level override)
     pub keepalive_timeout: &'a mut Option<std::time::Duration>,
+    /// `sendfile` 三级累积（对照 ngx_http_core_module；splice 零拷贝门禁）
+    pub sendfile: &'a mut Option<bool>,
     /// `sub_filter` override (server level)
     pub sub_filter_over: &'a mut SubFilterOverride,
     /// `if_modified_since` override (server level)
@@ -311,6 +315,8 @@ pub struct LocationScope<'a> {
     pub proxy_timeout: &'a mut ProxyTimeoutOverride,
     /// `keepalive_timeout` (location-level override)
     pub keepalive_timeout: &'a mut Option<std::time::Duration>,
+    /// `sendfile` 三级累积（对照 ngx_http_core_module；splice 零拷贝门禁）
+    pub sendfile: &'a mut Option<bool>,
     /// `sub_filter` override (location level)
     pub sub_filter_over: &'a mut SubFilterOverride,
     /// `concat` directive group (location level — mirrors
@@ -752,6 +758,7 @@ mod tests {
             ssl_certificate: None,
             ssl_certificate_key: None,
             keepalive_timeout: None,
+            sendfile: None,
             resolver: None,
             resolver_timeout: None,
             max_ranges: None,

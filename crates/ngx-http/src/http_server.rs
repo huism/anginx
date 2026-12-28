@@ -320,6 +320,13 @@ enum ConnState {
     /// 流式静态文件读取中（io_uring 文件读 SQE 在途——对照
     /// ngx_http output filter chain 的读循环）
     FileReading,
+    /// splice 零拷贝：文件 → 管道 SQE 在途（对照 ngx_sendfile 的
+    /// Linux splice 链——内核页引用直送，无用户态拷贝）
+    SpliceFile,
+    /// splice 零拷贝：管道 → 客户端 SQE 在途
+    SpliceSock,
+    /// splice 零拷贝：客户端不可写（EAGAIN）→ POLLOUT 等待
+    SpliceWait,
     /// proxy 流式转发：客户端写 SQE 在途（上游读暂停——ping-pong）
     ProxyStreaming,
 }
@@ -813,7 +820,41 @@ struct FileSess {
     gzip: Option<GzStream>,
     /// gzip 收尾完成（EOF 读后尾注已排——on_write 续读判定）
     gz_done: bool,
+    /// splice 零拷贝会话（对照 ngx_sendfile 的 splice 链——Some 时
+    /// 文件内容经内核管道页直送客户端，无用户态拷贝；与 gzip/读循环
+    /// 互斥）
+    splice: Option<SpliceSess>,
 }
+
+/// splice 零拷贝会话要素（管道对）。
+///
+/// 文件偏移经 **fd 当前位置**推进（splice off_in = -1——对照
+/// splice(2) 的 off NULL 语义；会话建立期 lseek 定位起点。偏差
+/// 记录：off_in 指针形态在部分内核（6.8 系实测返回 0）不可用——
+/// 位置形态可移植）。
+struct SpliceSess {
+    /// 管道写端（文件 → 管道的目标）
+    pipe_in: RawFd,
+    /// 管道读端（管道 → 客户端的源）
+    pipe_out: RawFd,
+    /// 管道内待发送字节数（文件 → 段入管量——管道 → 客户端段的
+    /// splice 长度）
+    pending: u32,
+}
+
+impl Drop for SpliceSess {
+    fn drop(&mut self) {
+        // 管道对随会话销毁（对照 ngx_close_file 的资源清理；take/
+        // drop 路径统一收口）
+        unsafe {
+            libc::close(self.pipe_in);
+            libc::close(self.pipe_out);
+        }
+    }
+}
+
+/// splice 块长（管道缺省容量 64K——单块在途序列化即不阻塞管道）
+const SPLICE_CHUNK: u64 = 65536;
 
 /// gzip 输出汇（编码器产物累积——[`GzStream::feed`] 后取出排空，
 /// 编码器 zlib 状态跨调用保持）。
@@ -1830,6 +1871,9 @@ impl HttpServer {
             ProxyWrite,
             ProxyRead,
             FileRead,
+            SpliceFile,
+            SpliceSock,
+            SpliceWait,
             ProxyStreamWrite,
             H2Stream,
         }
@@ -1847,6 +1891,9 @@ impl HttpServer {
                     ConnState::ProxySending => Action::ProxyWrite,
                     ConnState::ProxyReceiving => Action::ProxyRead,
                     ConnState::FileReading => Action::FileRead,
+                    ConnState::SpliceFile => Action::SpliceFile,
+                    ConnState::SpliceSock => Action::SpliceSock,
+                    ConnState::SpliceWait => Action::SpliceWait,
                     ConnState::ProxyStreaming => Action::ProxyStreamWrite,
                 },
             },
@@ -1864,6 +1911,9 @@ impl HttpServer {
             Action::ProxyWrite => self.on_proxy_write(res, ud),
             Action::ProxyRead => self.on_proxy_read(res, ud),
             Action::FileRead => self.on_file_read(res, ud),
+            Action::SpliceFile => self.on_splice_file(res, ud),
+            Action::SpliceSock => self.on_splice_sock(res, ud),
+            Action::SpliceWait => self.on_splice_wait(res, ud),
             Action::ProxyStreamWrite => self.on_proxy_stream_write(res, ud),
             Action::H2Stream => self.on_h2_stream(res, ud),
         }
@@ -2877,9 +2927,16 @@ impl HttpServer {
                     // remaining 尽后仍需一次 EOF 读触发 gzip 尾注
                     // （对照 deflate 收尾时序）
                     if f.remaining > 0 || (f.gzip.is_some() && !f.gz_done) {
-                        conn.state = ConnState::FileReading;
-                        let nc = self.slab.insert(Task::Conn(conn));
-                        self.register_file_read(nc);
+                        if f.splice.is_some() {
+                            // splice 链启动（文件 → 管道首块）
+                            conn.state = ConnState::SpliceFile;
+                            let nc = self.slab.insert(Task::Conn(conn));
+                            self.register_splice_file(nc);
+                        } else {
+                            conn.state = ConnState::FileReading;
+                            let nc = self.slab.insert(Task::Conn(conn));
+                            self.register_file_read(nc);
+                        }
                         return;
                     }
                 }
@@ -3155,6 +3212,177 @@ impl HttpServer {
             ngx_core::ngx_warn!("file read error: {}", res);
             // conn drop：关客户端 fd + 文件 fd（Drop 清理）
         }
+    }
+
+    /// splice 文件 → 管道 CQE（对照 ngx_output_chain 的 splice 读段）：
+    /// res > 0 → 入管字节记录 → 管道 → 客户端段；res == 0（文件尽）→
+    /// 收尾；< 0 → 告警关闭。
+    fn on_splice_file(&mut self, res: i32, cookie: Cookie) {
+        let task = match self.slab.remove(cookie) {
+            Some(t) => t,
+            None => return,
+        };
+        let mut conn = match Arc::try_unwrap(task) {
+            Ok(Task::Conn(c)) => c,
+            Ok(_) | Err(_) => return,
+        };
+        let f = match conn.file_sess.as_mut() {
+            Some(f) => f,
+            None => return,
+        };
+        let Some(s) = f.splice.as_mut() else { return };
+        if res > 0 {
+            s.pending = res as u32;
+            conn.state = ConnState::SpliceSock;
+            let nc = self.slab.insert(Task::Conn(conn));
+            self.register_splice_sock(nc);
+        } else if res == 0 {
+            // 文件尽（短文件/正常尾块）：关文件 fd → 收尾（管道内
+            // 余量——单块序列化下入管即已排空）
+            if let Some(f) = conn.file_sess.take() {
+                unsafe {
+                    libc::close(f.fd);
+                }
+            }
+            self.finish_response(conn);
+        } else {
+            ngx_core::ngx_warn!("splice file error: {}", res);
+            // conn drop：关客户端 + 文件 + 管道 fd
+        }
+    }
+
+    /// splice 管道 → 客户端 CQE：res > 0 → 计数推进（尽 → 收尾）；
+    /// -EAGAIN → POLLOUT 等待；其余负值 → 告警关闭。
+    fn on_splice_sock(&mut self, res: i32, cookie: Cookie) {
+        let task = match self.slab.remove(cookie) {
+            Some(t) => t,
+            None => return,
+        };
+        let mut conn = match Arc::try_unwrap(task) {
+            Ok(Task::Conn(c)) => c,
+            Ok(_) | Err(_) => return,
+        };
+        let f = match conn.file_sess.as_mut() {
+            Some(f) => f,
+            None => return,
+        };
+        let Some(s) = f.splice.as_mut() else { return };
+        if res > 0 {
+            s.pending = s.pending.saturating_sub(res as u32);
+            f.remaining = f.remaining.saturating_sub(res as u64);
+            if f.remaining == 0 {
+                // 体尽：关文件 fd + 会话（管道随 drop）→ 收尾
+                if let Some(f) = conn.file_sess.take() {
+                    unsafe {
+                        libc::close(f.fd);
+                    }
+                }
+                self.finish_response(conn);
+                return;
+            }
+            // 下一块：文件 → 管道（管道已排空——单块序列化）
+            conn.state = ConnState::SpliceFile;
+            let nc = self.slab.insert(Task::Conn(conn));
+            self.register_splice_file(nc);
+        } else if res == -libc::EAGAIN {
+            // 客户端满缓冲 → POLLOUT 等待（对照 ngx_retry_write 语义）
+            conn.state = ConnState::SpliceWait;
+            let nc = self.slab.insert(Task::Conn(conn));
+            self.register_splice_wait(nc);
+        } else {
+            ngx_core::ngx_warn!("splice sock error: {}", res);
+            // conn drop：关全部 fd
+        }
+    }
+
+    /// splice POLLOUT 等待 CQE：可写 → 重试管道 → 客户端段。
+    fn on_splice_wait(&mut self, res: i32, cookie: Cookie) {
+        if res <= 0 {
+            return; // 异常/关闭 → 状态保持（后续清理走 drop）
+        }
+        let task = match self.slab.remove(cookie) {
+            Some(t) => t,
+            None => return,
+        };
+        let mut conn = match Arc::try_unwrap(task) {
+            Ok(Task::Conn(c)) => c,
+            Ok(_) | Err(_) => return,
+        };
+        conn.state = ConnState::SpliceSock;
+        let nc = self.slab.insert(Task::Conn(conn));
+        self.register_splice_sock(nc);
+    }
+
+    /// splice 文件 → 管道 SQE（对照 splice(2) 的 file_in 形态：
+    /// off_in = 内核可更新偏移指针；单块序列化（管道容量内不阻塞））。
+    fn register_splice_file(&mut self, cookie: Cookie) {
+        let task = match self.slab.get(cookie) {
+            Some(t) => t,
+            None => return,
+        };
+        let (file_fd, pipe_in, len) = match &*task {
+            Task::Conn(c) => match &c.file_sess {
+                Some(f) => match &f.splice {
+                    Some(s) => (f.fd, s.pipe_in, SPLICE_CHUNK.min(f.remaining)),
+                    None => return,
+                },
+                None => return,
+            },
+            _ => return,
+        };
+        drop(task);
+        // off_in = -1：fd 当前位置（会话建立期 lseek 定位——对照
+        // splice(2) off NULL 语义）
+        let sqe = opcode::Splice::new(Fd(file_fd), -1, Fd(pipe_in), -1, len as u32)
+            .build()
+            .user_data(cookie);
+        unsafe {
+            self.ring.push(sqe);
+        };
+    }
+
+    /// splice 管道 → 客户端 SQE（对照 splice(2) 的 sock_out 形态：
+    /// off 参数忽略；长度 = 入管字节数）。
+    fn register_splice_sock(&mut self, cookie: Cookie) {
+        let task = match self.slab.get(cookie) {
+            Some(t) => t,
+            None => return,
+        };
+        let (pipe_out, client_fd, len) = match &*task {
+            Task::Conn(c) => match &c.file_sess {
+                Some(f) => match &f.splice {
+                    Some(s) => (s.pipe_out, c.fd, s.pending),
+                    None => return,
+                },
+                None => return,
+            },
+            _ => return,
+        };
+        drop(task);
+        let sqe = opcode::Splice::new(Fd(pipe_out), -1, Fd(client_fd), -1, len)
+            .build()
+            .user_data(cookie);
+        unsafe {
+            self.ring.push(sqe);
+        };
+    }
+
+    /// splice 可写等待（客户端满缓冲 EAGAIN → POLLOUT 边沿——对照
+    /// ngx_write_chain 的 ngx_post_event 重试语义的 io_uring 化）。
+    fn register_splice_wait(&mut self, cookie: Cookie) {
+        let fd = match self.slab.get(cookie) {
+            Some(t) => match &*t {
+                Task::Conn(c) => c.fd,
+                _ => return,
+            },
+            None => return,
+        };
+        let sqe = opcode::PollAdd::new(Fd(fd), libc::POLLOUT as u32)
+            .build()
+            .user_data(cookie);
+        unsafe {
+            self.ring.push(sqe);
+        };
     }
 
     /// 注册文件读 SQE（对照 ngx_read_file 的 io_uring 化：pread 语义
@@ -5613,6 +5841,12 @@ impl HttpServer {
                     ff.gzip_level = Some(gz.comp_level);
                 }
             }
+            // sendfile 门禁（对照 ngx_http_core_module：缺省 off）——
+            // gzip 适用时压缩需用户态拷贝，互斥
+            let sf = self.config.effective_sendfile(server, loc);
+            if let Some(ff) = resp.file.as_mut() {
+                ff.sendfile = sf && ff.gzip_level.is_none();
+            }
         }
 
         // HEAD：空 body + Content-Length = 原始大小（对照 header_only
@@ -5711,12 +5945,37 @@ impl HttpServer {
             },
             None => None,
         };
+        // splice 零拷贝适用判定（对照 ngx_sendfile 的门禁：非 TLS
+        // （加密需用户态拷贝）/ 非 gzip（压缩需拷贝）/ 非 0.9 无头
+        // 路径 / 非空体）
+        let splice = if f.sendfile && conn.tls.is_none() && !body_only && f.len > 0 {
+            let mut fds = [-1i32; 2];
+            if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } == 0 {
+                // 起点定位（off_in = -1 用 fd 当前位置——Range 场景）
+                if f.offset > 0 {
+                    unsafe {
+                        libc::lseek(fd, f.offset as libc::off_t, libc::SEEK_SET);
+                    }
+                }
+                Some(SpliceSess {
+                    pipe_in: fds[1],  // 写端（文件 → 管道目标）
+                    pipe_out: fds[0], // 读端（管道 → 客户端源）
+                    pending: 0,
+                })
+            } else {
+                ngx_core::ngx_warn!("splice pipe failed: {}", io::Error::last_os_error());
+                None
+            }
+        } else {
+            None
+        };
         conn.file_sess = Some(FileSess {
             fd,
             offset: f.offset,
             remaining: f.len,
             gzip: gz_stream,
             gz_done: false,
+            splice,
         });
         // 头部（0.9 body_only → 无头部）；body 空 → serialize 即头部
         let now = SystemTime::now()
@@ -5961,6 +6220,9 @@ impl HttpServer {
     /// 校验顺序对照 nginx：Host/TE/CL 在 header 处理期判定，方法支持
     /// 在 handler 分派期（static NGX_DECLINED → 405）——语义错误码
     /// 先于 405。
+    // Err 变体为大结构（HttpResponse 含流式源字段——错误响应为
+    // 小型固定页，尺寸阈值不适用）
+    #[allow(clippy::result_large_err)]
     fn validate_request(
         &self,
         req: &ParsedRequest,
@@ -6478,6 +6740,7 @@ mod tests {
     ) -> Arc<HttpConfig> {
         Arc::new(HttpConfig {
             sub_filter: Default::default(),
+            sendfile: None,
             if_modified_since: Default::default(),
             servers: vec![ServerConfig {
                 sub_filter: Default::default(),
@@ -6500,6 +6763,7 @@ mod tests {
                 ssl_certificate: None,
                 ssl_certificate_key: None,
                 keepalive_timeout: None,
+                sendfile: None,
                 resolver: None,
                 resolver_timeout: None,
                 max_ranges: None,
@@ -6786,9 +7050,11 @@ mod tests {
         let root = test_root("ka_timeout");
         let config = Arc::new(HttpConfig {
             sub_filter: Default::default(),
+            sendfile: None,
             if_modified_since: Default::default(),
             servers: vec![ServerConfig {
                 sub_filter: Default::default(),
+                sendfile: None,
                 if_modified_since: None,
                 listen: "127.0.0.1:0".parse().unwrap(),
                 server_name: vec![],
@@ -6856,9 +7122,11 @@ mod tests {
         let root = test_root("ka_zero");
         let config = Arc::new(HttpConfig {
             sub_filter: Default::default(),
+            sendfile: None,
             if_modified_since: Default::default(),
             servers: vec![ServerConfig {
                 sub_filter: Default::default(),
+                sendfile: None,
                 if_modified_since: None,
                 listen: "127.0.0.1:0".parse().unwrap(),
                 server_name: vec![],
@@ -7458,6 +7726,7 @@ mod tests {
                 ssl_certificate: None,
                 ssl_certificate_key: None,
                 keepalive_timeout: None,
+                sendfile: None,
                 resolver: None,
                 resolver_timeout: None,
                 max_ranges: None,
@@ -7473,6 +7742,7 @@ mod tests {
             upstreams: vec![],
             module_kv: Vec::new(),
             keepalive_timeout: None,
+            sendfile: None,
             resolver: None,
             resolver_timeout: None,
             max_ranges: crate::config::DEFAULT_MAX_RANGES,
@@ -7654,6 +7924,7 @@ mod tests {
                 ssl_certificate: None,
                 ssl_certificate_key: None,
                 keepalive_timeout: None,
+                sendfile: None,
                 resolver: None,
                 resolver_timeout: None,
                 max_ranges: None,
@@ -7669,6 +7940,7 @@ mod tests {
             upstreams: vec![],
             module_kv: Vec::new(),
             keepalive_timeout: None,
+            sendfile: None,
             resolver: None,
             resolver_timeout: None,
             max_ranges: crate::config::DEFAULT_MAX_RANGES,
@@ -7774,9 +8046,11 @@ mod tests {
 
         let config = Arc::new(HttpConfig {
             sub_filter: Default::default(),
+            sendfile: None,
             if_modified_since: Default::default(),
             servers: vec![ServerConfig {
                 sub_filter: Default::default(),
+                sendfile: None,
                 if_modified_since: None,
                 listen: "127.0.0.1:0".parse().unwrap(),
                 server_name: vec![],
@@ -7802,6 +8076,7 @@ mod tests {
                     proxy_pass: None,
                     proxy_timeout: Default::default(),
                     keepalive_timeout: None,
+                    sendfile: None,
                     resolver: None,
                     resolver_timeout: None,
                     max_ranges: None,
@@ -7889,9 +8164,11 @@ mod tests {
 
         let config = Arc::new(HttpConfig {
             sub_filter: Default::default(),
+            sendfile: None,
             if_modified_since: Default::default(),
             servers: vec![ServerConfig {
                 sub_filter: Default::default(),
+                sendfile: None,
                 if_modified_since: None,
                 listen: "127.0.0.1:0".parse().unwrap(),
                 server_name: vec![],
@@ -7918,6 +8195,7 @@ mod tests {
                     proxy_pass: None,
                     proxy_timeout: Default::default(),
                     keepalive_timeout: None,
+                    sendfile: None,
                     resolver: None,
                     resolver_timeout: None,
                     max_ranges: None,
@@ -8020,6 +8298,7 @@ mod tests {
                 proxy_pass: None,
                 proxy_timeout: Default::default(),
                 keepalive_timeout: None,
+                sendfile: None,
                 resolver: None,
                 resolver_timeout: None,
                 max_ranges: None,
@@ -8030,9 +8309,11 @@ mod tests {
         };
         let config = Arc::new(HttpConfig {
             sub_filter: Default::default(),
+            sendfile: None,
             if_modified_since: Default::default(),
             servers: vec![ServerConfig {
                 sub_filter: Default::default(),
+                sendfile: None,
                 if_modified_since: None,
                 listen: "127.0.0.1:0".parse().unwrap(),
                 server_name: vec![],
@@ -8134,9 +8415,11 @@ mod tests {
 
         let config = Arc::new(HttpConfig {
             sub_filter: Default::default(),
+            sendfile: None,
             if_modified_since: Default::default(),
             servers: vec![ServerConfig {
                 sub_filter: Default::default(),
+                sendfile: None,
                 if_modified_since: None,
                 listen: "127.0.0.1:0".parse().unwrap(),
                 server_name: vec![],
@@ -8163,6 +8446,7 @@ mod tests {
                         proxy_pass: None,
                         proxy_timeout: Default::default(),
                         keepalive_timeout: None,
+                        sendfile: None,
                         resolver: None,
                         resolver_timeout: None,
                         max_ranges: None,
@@ -8189,6 +8473,7 @@ mod tests {
                         proxy_pass: None,
                         proxy_timeout: Default::default(),
                         keepalive_timeout: None,
+                        sendfile: None,
                         resolver: None,
                         resolver_timeout: None,
                         max_ranges: None,
@@ -8385,6 +8670,7 @@ mod tests {
                     proxy_pass: None,
                     proxy_timeout: Default::default(),
                     keepalive_timeout: None,
+                    sendfile: None,
                     resolver: None,
                     resolver_timeout: None,
                     max_ranges: None,
@@ -8404,6 +8690,7 @@ mod tests {
                 ssl_certificate: None,
                 ssl_certificate_key: None,
                 keepalive_timeout: None,
+                sendfile: None,
                 resolver: None,
                 resolver_timeout: None,
                 max_ranges: None,
@@ -8419,6 +8706,7 @@ mod tests {
             upstreams: vec![],
             module_kv: Vec::new(),
             keepalive_timeout: None,
+            sendfile: None,
             resolver: None,
             resolver_timeout: None,
             max_ranges: crate::config::DEFAULT_MAX_RANGES,
@@ -8566,6 +8854,7 @@ mod tests {
             proxy_pass: None,
             proxy_timeout: Default::default(),
             keepalive_timeout: None,
+            sendfile: None,
             resolver: None,
             resolver_timeout: None,
             max_ranges: None,
@@ -8575,9 +8864,11 @@ mod tests {
         };
         let config = Arc::new(HttpConfig {
             sub_filter: Default::default(),
+            sendfile: None,
             if_modified_since: Default::default(),
             servers: vec![ServerConfig {
                 sub_filter: Default::default(),
+                sendfile: None,
                 if_modified_since: None,
                 listen: "127.0.0.1:0".parse().unwrap(),
                 server_name: vec![],
@@ -8670,9 +8961,11 @@ mod tests {
 
         let config = Arc::new(HttpConfig {
             sub_filter: Default::default(),
+            sendfile: None,
             if_modified_since: Default::default(),
             servers: vec![ServerConfig {
                 sub_filter: Default::default(),
+                sendfile: None,
                 if_modified_since: None,
                 listen: "127.0.0.1:0".parse().unwrap(),
                 server_name: vec![],
@@ -8779,9 +9072,11 @@ mod tests {
 
         let config = Arc::new(HttpConfig {
             sub_filter: Default::default(),
+            sendfile: None,
             if_modified_since: Default::default(),
             servers: vec![ServerConfig {
                 sub_filter: Default::default(),
+                sendfile: None,
                 if_modified_since: None,
                 listen: "127.0.0.1:0".parse().unwrap(),
                 server_name: vec![],
@@ -8861,6 +9156,110 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    /// sendfile 零拷贝（对照 ngx_http_core_module 的 sendfile 指令 +
+    /// Linux splice 链）：sendfile on → 静态文件经 io_uring splice
+    /// 直送（字节精确 + Range 206 精确）；gzip 适用时互斥回退压缩
+    /// 路径（拷贝必需）。
+    #[test]
+    fn sendfile_splice_end_to_end() {
+        let root = test_root("sendfile");
+        let original: Vec<u8> = b"splice-me-0123456789"
+            .iter()
+            .copied()
+            .cycle()
+            .take(102400)
+            .collect();
+        fs::write(root.join("big.txt"), &original).unwrap();
+
+        let config = Arc::new(HttpConfig {
+            sub_filter: Default::default(),
+            if_modified_since: Default::default(),
+            sendfile: None,
+            servers: vec![ServerConfig {
+                sub_filter: Default::default(),
+                if_modified_since: None,
+                sendfile: Some(true),
+                listen: "127.0.0.1:0".parse().unwrap(),
+                server_name: vec![],
+                default_server: false,
+                root: root.to_path_buf(),
+                index: vec!["index.html".into()],
+                locations: vec![],
+                etag: false,
+                autoindex: false,
+                error_pages: None,
+                client_max_body_size: None,
+                gzip: crate::config::GzipOverride {
+                    enabled: Some(true),
+                    types: Some(vec!["text/plain".into()]),
+                    ..Default::default()
+                },
+                proxy_pass: None,
+                proxy_timeout: Default::default(),
+                ssl: false,
+                reuseport: false,
+                ssl_certificate: None,
+                ssl_certificate_key: None,
+                keepalive_timeout: None,
+                resolver: None,
+                resolver_timeout: None,
+                max_ranges: None,
+                next_upstream: None,
+                next_upstream_tries: None,
+                next_upstream_timeout: None,
+            }],
+            access_log: None,
+            log_formats: Vec::new(),
+            error_pages: vec![],
+            client_max_body_size: crate::config::DEFAULT_CLIENT_MAX_BODY_SIZE,
+            gzip: crate::gzip::GzipConfig::default(),
+            upstreams: vec![],
+            module_kv: Vec::new(),
+            keepalive_timeout: None,
+            resolver: None,
+            resolver_timeout: None,
+            max_ranges: crate::config::DEFAULT_MAX_RANGES,
+            next_upstream: crate::config::DEFAULT_NEXT_UPSTREAM,
+            next_upstream_tries: 0,
+            next_upstream_timeout: std::time::Duration::ZERO,
+        });
+        let (jh, handle, addr) = spawn_config(config);
+
+        // 无 AE → 不压缩 → splice 路径：字节精确
+        let mut s = connect(addr);
+        s.write_all(b"GET /big.txt HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut r = BufReader::new(s);
+        let resp = read_message(&mut r);
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body, original, "splice 交付字节不一致");
+
+        // Range → 206 splice（lseek 起点）精确
+        let mut s2 = connect(addr);
+        s2.write_all(b"GET /big.txt HTTP/1.1\r\nHost: t\r\nRange: bytes=100-199\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut r2 = BufReader::new(s2);
+        let resp2 = read_message(&mut r2);
+        assert_eq!(resp2.status, 206);
+        assert_eq!(resp2.body, &original[100..200], "splice Range 不一致");
+
+        // AE gzip → gzip 适用 → 互斥（压缩路径，非 splice）
+        let mut s3 = connect(addr);
+        s3.write_all(b"GET /big.txt HTTP/1.1\r\nHost: t\r\nAccept-Encoding: gzip\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut r3 = BufReader::new(s3);
+        let resp3 = read_message(&mut r3);
+        assert_eq!(resp3.header("Content-Encoding"), Some("gzip"));
+        let mut dec = flate2::read::GzDecoder::new(&resp3.body[..]);
+        let mut out = Vec::new();
+        std::io::Read::read_to_end(&mut dec, &mut out).unwrap();
+        assert_eq!(out, original);
+
+        handle.stop();
+        jh.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
     /// gzip_vary（对照 ngx_http_header_filter 的 r->gzip_vary +
     /// clcf->gzip_vary）：指令开启 → 压缩响应附加 Vary:
     /// Accept-Encoding；未压缩响应不附加（对照 gzip_vary 仅在
@@ -8873,9 +9272,11 @@ mod tests {
 
         let config = Arc::new(HttpConfig {
             sub_filter: Default::default(),
+            sendfile: None,
             if_modified_since: Default::default(),
             servers: vec![ServerConfig {
                 sub_filter: Default::default(),
+                sendfile: None,
                 if_modified_since: None,
                 listen: "127.0.0.1:0".parse().unwrap(),
                 server_name: vec![],
@@ -8978,6 +9379,7 @@ mod tests {
                 ssl_certificate: None,
                 ssl_certificate_key: None,
                 keepalive_timeout: None,
+                sendfile: None,
                 resolver: None,
                 resolver_timeout: None,
                 max_ranges: None,
@@ -9003,6 +9405,7 @@ mod tests {
                 upstreams: vec![],
                 module_kv: Vec::new(),
                 keepalive_timeout: None,
+                sendfile: None,
                 resolver: None,
                 resolver_timeout: None,
                 max_ranges: crate::config::DEFAULT_MAX_RANGES,
@@ -9129,6 +9532,7 @@ mod tests {
                         proxy_pass: None,
                         proxy_timeout: Default::default(),
                         keepalive_timeout: None,
+                        sendfile: None,
                         resolver: None,
                         resolver_timeout: None,
                         max_ranges: None,
@@ -9148,6 +9552,7 @@ mod tests {
                     ssl_certificate: None,
                     ssl_certificate_key: None,
                     keepalive_timeout: None,
+                    sendfile: None,
                     resolver: None,
                     resolver_timeout: None,
                     max_ranges: None,
@@ -9163,6 +9568,7 @@ mod tests {
                 upstreams: vec![],
                 module_kv: Vec::new(),
                 keepalive_timeout: None,
+                sendfile: None,
                 resolver: None,
                 resolver_timeout: None,
                 max_ranges: crate::config::DEFAULT_MAX_RANGES,
@@ -9445,6 +9851,7 @@ mod tests {
                         proxy_pass: pp,
                         proxy_timeout: Default::default(),
                         keepalive_timeout: None,
+                        sendfile: None,
                         resolver: None,
                         resolver_timeout: None,
                         max_ranges: None,
@@ -9465,6 +9872,7 @@ mod tests {
                 ssl_certificate: None,
                 ssl_certificate_key: None,
                 keepalive_timeout: None,
+                sendfile: None,
                 resolver: None,
                 resolver_timeout: None,
                 max_ranges: None,
@@ -9480,6 +9888,7 @@ mod tests {
             upstreams,
             module_kv: Vec::new(),
             keepalive_timeout: None,
+            sendfile: None,
             resolver: None,
             resolver_timeout: None,
             max_ranges: crate::config::DEFAULT_MAX_RANGES,
@@ -9930,6 +10339,7 @@ mod tests {
                 ssl_certificate: None,
                 ssl_certificate_key: None,
                 keepalive_timeout: None,
+                sendfile: None,
                 sub_filter: Default::default(),
                 resolver: None,
                 resolver_timeout: None,
@@ -10118,6 +10528,7 @@ mod tests {
                     proxy_pass: Some(pp("grp", 0, None)),
                     proxy_timeout: Default::default(),
                     keepalive_timeout: None,
+                    sendfile: None,
                     resolver: None,
                     resolver_timeout: None,
                     max_ranges: None,
@@ -10137,6 +10548,7 @@ mod tests {
                 ssl_certificate: None,
                 ssl_certificate_key: None,
                 keepalive_timeout: None,
+                sendfile: None,
                 resolver: None,
                 resolver_timeout: None,
                 max_ranges: None,
@@ -10174,6 +10586,7 @@ mod tests {
             }],
             module_kv: Vec::new(),
             keepalive_timeout: None,
+            sendfile: None,
             resolver: None,
             resolver_timeout: None,
             max_ranges: crate::config::DEFAULT_MAX_RANGES,
@@ -10463,6 +10876,7 @@ mod tests {
             ssl_certificate: None,
             ssl_certificate_key: None,
             keepalive_timeout: None,
+            sendfile: None,
             resolver: None,
             resolver_timeout: None,
             max_ranges: None,
@@ -10488,6 +10902,7 @@ mod tests {
             upstreams: vec![],
             module_kv: Vec::new(),
             keepalive_timeout: None,
+            sendfile: None,
             resolver: None,
             resolver_timeout: None,
             max_ranges: crate::config::DEFAULT_MAX_RANGES,
@@ -10549,6 +10964,7 @@ mod tests {
             ssl_certificate: None,
             ssl_certificate_key: None,
             keepalive_timeout: None,
+            sendfile: None,
             resolver: None,
             resolver_timeout: None,
             max_ranges: None,
@@ -10569,6 +10985,7 @@ mod tests {
             upstreams: vec![],
             module_kv: Vec::new(),
             keepalive_timeout: None,
+            sendfile: None,
             resolver: None,
             resolver_timeout: None,
             max_ranges: crate::config::DEFAULT_MAX_RANGES,
@@ -10693,6 +11110,7 @@ mod tests {
                 ssl_certificate: None,
                 ssl_certificate_key: None,
                 keepalive_timeout: None,
+                sendfile: None,
                 resolver: None,
                 resolver_timeout: None,
                 max_ranges: None,
@@ -10708,6 +11126,7 @@ mod tests {
             upstreams: vec![],
             module_kv: Vec::new(),
             keepalive_timeout: None,
+            sendfile: None,
             resolver: None,
             resolver_timeout: None,
             max_ranges: crate::config::DEFAULT_MAX_RANGES,
@@ -10764,6 +11183,7 @@ mod tests {
                 ssl_certificate: None,
                 ssl_certificate_key: None,
                 keepalive_timeout: None,
+                sendfile: None,
                 resolver: None,
                 resolver_timeout: None,
                 max_ranges: None,
@@ -10779,6 +11199,7 @@ mod tests {
             upstreams: vec![],
             module_kv: Vec::new(),
             keepalive_timeout: None,
+            sendfile: None,
             resolver: None,
             resolver_timeout: None,
             max_ranges: crate::config::DEFAULT_MAX_RANGES,
@@ -11054,6 +11475,7 @@ mod tests {
                 ssl_certificate: Some(cert_path),
                 ssl_certificate_key: Some(key_path),
                 keepalive_timeout: None,
+                sendfile: None,
                 resolver: None,
                 resolver_timeout: None,
                 max_ranges: None,
@@ -11069,6 +11491,7 @@ mod tests {
             upstreams: vec![],
             module_kv: Vec::new(),
             keepalive_timeout: None,
+            sendfile: None,
             resolver: None,
             resolver_timeout: None,
             max_ranges: crate::config::DEFAULT_MAX_RANGES,
@@ -11358,6 +11781,7 @@ mod tests {
                     proxy_pass: Some(pp("127.0.0.1", backend_addr.port(), None)),
                     proxy_timeout: Default::default(),
                     keepalive_timeout: None,
+                    sendfile: None,
                     resolver: None,
                     resolver_timeout: None,
                     max_ranges: None,
@@ -11377,6 +11801,7 @@ mod tests {
                 ssl_certificate: Some(cert_path),
                 ssl_certificate_key: Some(key_path),
                 keepalive_timeout: None,
+                sendfile: None,
                 resolver: None,
                 resolver_timeout: None,
                 max_ranges: None,
@@ -11392,6 +11817,7 @@ mod tests {
             upstreams: vec![],
             module_kv: Vec::new(),
             keepalive_timeout: None,
+            sendfile: None,
             resolver: None,
             resolver_timeout: None,
             max_ranges: crate::config::DEFAULT_MAX_RANGES,
@@ -11769,6 +12195,7 @@ mod tests {
             ssl_certificate: Some(cert),
             ssl_certificate_key: Some(key),
             keepalive_timeout: None,
+            sendfile: None,
             resolver: None,
             resolver_timeout: None,
             max_ranges: None,
@@ -11797,6 +12224,7 @@ mod tests {
             upstreams: vec![],
             module_kv: Vec::new(),
             keepalive_timeout: None,
+            sendfile: None,
             resolver: None,
             resolver_timeout: None,
             max_ranges: crate::config::DEFAULT_MAX_RANGES,
@@ -11901,6 +12329,7 @@ mod tests {
             ssl_certificate: Some(cert),
             ssl_certificate_key: Some(key),
             keepalive_timeout: None,
+            sendfile: None,
             resolver: None,
             resolver_timeout: None,
             max_ranges: None,
@@ -11924,6 +12353,7 @@ mod tests {
             upstreams: vec![],
             module_kv: Vec::new(),
             keepalive_timeout: None,
+            sendfile: None,
             resolver: None,
             resolver_timeout: None,
             max_ranges: crate::config::DEFAULT_MAX_RANGES,

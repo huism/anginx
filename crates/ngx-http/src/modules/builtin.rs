@@ -110,6 +110,12 @@ const CORE_COMMANDS: &[CommandDef] = &[
         name: "keepalive_timeout",
         contexts: &[CmdContext::Http, CmdContext::Server, CmdContext::Location],
     },
+    // sendfile：splice 零拷贝门禁（对照 ngx_http_core_module 的
+    // sendfile 指令；缺省 off——nginx 缺省语义）
+    CommandDef {
+        name: "sendfile",
+        contexts: &[CmdContext::Http, CmdContext::Server, CmdContext::Location],
+    },
 ];
 
 impl HttpModule for CoreModule {
@@ -389,6 +395,19 @@ impl HttpModule for CoreModule {
                     *s.keepalive_timeout = Some(dur);
                 } else if let Some(l) = scope.location.as_mut() {
                     *l.keepalive_timeout = Some(dur);
+                }
+                Ok(())
+            }
+            // sendfile：bool 三级累积（对照 ngx_http_core_module；
+            // http_server splice 门禁消费）
+            "sendfile" => {
+                let v = config::parse_bool_flag(d, "sendfile")?;
+                if let Some(h) = scope.http.as_mut() {
+                    *h.sendfile = Some(v);
+                } else if let Some(s) = scope.server.as_mut() {
+                    *s.sendfile = Some(v);
+                } else if let Some(l) = scope.location.as_mut() {
+                    *l.sendfile = Some(v);
                 }
                 Ok(())
             }
@@ -1430,6 +1449,7 @@ mod tests {
     fn base_http() -> HttpConfig {
         HttpConfig {
             sub_filter: Default::default(),
+            sendfile: None,
             if_modified_since: Default::default(),
             servers: vec![],
             access_log: None,
@@ -1460,6 +1480,7 @@ mod tests {
     fn base_server() -> ServerConfig {
         ServerConfig {
             sub_filter: Default::default(),
+            sendfile: None,
             if_modified_since: None,
             listen: SocketAddr::from(([127, 0, 0, 1], 0)),
             server_name: vec![],
@@ -1577,6 +1598,7 @@ mod tests {
                     offset: 0,
                     len: 200,
                     gzip_level: None,
+                    sendfile: false,
                 });
             }
             rp.body = original.clone();
@@ -1698,6 +1720,7 @@ mod tests {
             offset: 0,
             len: 10,
             gzip_level: None,
+            sendfile: false,
         });
         sub_filter_filter(
             &FilterCtx {
@@ -1715,6 +1738,7 @@ mod tests {
     fn loc_base() -> crate::config::LocationConfig {
         crate::config::LocationConfig {
             kind: crate::config::LocationKind::Prefix,
+            sendfile: None,
             prefix: "/".into(),
             regex: None,
             if_modified_since: None,

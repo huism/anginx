@@ -8,3 +8,5 @@ edition.workspace = true
 ngx-core = { path = "../ngx-core" }
 io-uring = "0.7"
 libc = "0.2"
+[dev-dependencies]
+libc = "0.2"
