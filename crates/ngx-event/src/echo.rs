@@ -79,7 +79,8 @@ struct Connection {
     state: State,
     /// 读目标缓冲。no-alias 纪律：Read SQE 在途期间无人访问
     /// （状态机保证：Read CQE 处理后才离开 Reading 态）。
-    read_buf: UnsafeCell<[u8; READ_BUF_CAP]>,
+    /// Box 堆上：缩小 slab Task 变体体积（clippy large_enum_variant）。
+    read_buf: Box<UnsafeCell<[u8; READ_BUF_CAP]>>,
     /// 待写数据（M2 echo：从读缓冲拷贝；M3 优化为 chain 零拷贝）。
     write_buf: Vec<u8>,
     write_off: usize,
@@ -333,7 +334,7 @@ impl EchoServer {
             fd,
             peer,
             state: State::Reading,
-            read_buf: UnsafeCell::new([0u8; READ_BUF_CAP]),
+            read_buf: Box::new(UnsafeCell::new([0u8; READ_BUF_CAP])),
             write_buf: Vec::new(),
             write_off: 0,
         };

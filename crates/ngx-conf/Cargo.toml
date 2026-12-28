@@ -5,4 +5,4 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
-ngx-core = { path = "../ngx-core" }
+# 无外部依赖（纯词法/语法解析；日志宏使用方在 ngx-http/bin 层）

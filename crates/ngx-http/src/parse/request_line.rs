@@ -261,7 +261,7 @@ impl RequestLineParser {
                 if ch == b'\r' || ch == b'\n' {
                     return StepResult::Continue;
                 }
-                if (ch >= b'A' && ch <= b'Z') || ch == b'_' || ch == b'-' {
+                if ch.is_ascii_uppercase() || ch == b'_' || ch == b'-' {
                     self.method.push(ch);
                     self.state = State::Method;
                     StepResult::Continue
@@ -401,7 +401,7 @@ impl RequestLineParser {
             }
             State::Http(progress) => {
                 // 对照 sw_http_H/HT/HTT/HTTP：逐字符 "HTTP/"
-                let expect = [b'T', b'T', b'P', b'/'][progress as usize];
+                let expect = b"TTP/"[progress as usize];
                 if ch != expect {
                     return StepResult::Err(ParseError::InvalidRequest);
                 }
@@ -414,7 +414,7 @@ impl RequestLineParser {
             }
             State::MajorFirst => {
                 // 对照 sw_first_major_digit：'1'-'9'；'0' → 400
-                if ch < b'1' || ch > b'9' {
+                if !(b'1'..=b'9').contains(&ch) {
                     return StepResult::Err(ParseError::InvalidRequest);
                 }
                 self.major = ch - b'0';
@@ -430,7 +430,7 @@ impl RequestLineParser {
                     self.state = State::MinorFirst;
                     return StepResult::Continue;
                 }
-                if ch < b'0' || ch > b'9' {
+                if !ch.is_ascii_digit() {
                     return StepResult::Err(ParseError::InvalidRequest);
                 }
                 self.major = self.major * 10 + (ch - b'0');
@@ -440,7 +440,7 @@ impl RequestLineParser {
                 StepResult::Continue
             }
             State::MinorFirst => {
-                if ch < b'0' || ch > b'9' {
+                if !ch.is_ascii_digit() {
                     return StepResult::Err(ParseError::InvalidRequest);
                 }
                 self.minor = ch - b'0';
@@ -458,7 +458,7 @@ impl RequestLineParser {
                         self.state = State::SpacesAfterDigit;
                         StepResult::Continue
                     }
-                    c if c >= b'0' && c <= b'9' => {
+                    c if c.is_ascii_digit() => {
                         if self.minor > 99 {
                             // 对照 sw_minor_digit：>99 → INVALID_REQUEST
                             return StepResult::Err(ParseError::InvalidRequest);
