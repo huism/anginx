@@ -478,6 +478,12 @@ struct PeerMeta {
     server_idx: Option<usize>,
     /// 首次可重试失败时刻（proxy_next_upstream_timeout 预算基准）
     retry_start: Option<std::time::Instant>,
+    /// hash 调度键值（对照 ngx_http_upstream_hash_module 的 key
+    /// 解析产物——start_proxy 一次解析随重试携带）
+    hash_key: Option<Vec<u8>>,
+    /// 客户端地址（ip_hash 调度键——对照 ngx_http_upstream_ip_hash
+    /// 的 sockaddr 哈希输入；重试粘性复用）
+    remote_ip: Option<std::net::IpAddr>,
 }
 
 /// 对等健康状态（对照 ngx_http_upstream_round_robin_peer 的
@@ -930,6 +936,8 @@ impl ProxySession {
                 retry: Default::default(),
                 server_idx: None,
                 retry_start: None,
+                hash_key: None,
+                remote_ip: None,
             },
             reused: false,
         })
@@ -3145,6 +3153,8 @@ impl HttpServer {
                                     retry: Default::default(),
                                     server_idx: None,
                                     retry_start: None,
+                                    hash_key: None,
+                                    remote_ip: None,
                                 },
                                 reused: false,
                             }),
@@ -3805,11 +3815,16 @@ impl HttpServer {
         // ngx_http_upstream_get_round_robin_peer）；字面 host → DNS
         // resolve（偏差：阻塞、取首地址，异步 c-ares 留后续）。
         let mut chosen_idx: Option<usize> = None;
+        let mut hash_key: Option<Vec<u8>> = None;
         let (target_host, target_port): (String, u16) = match self.config.find_upstream(&pp.host) {
             Some(idx) => {
-                // 健康过滤选取（对照 round_robin down/max_fails 剔除；
-                // 全不可用 → 502 "no live upstreams"）
-                match self.rr_pick_live(idx) {
+                // 算法分派选取（对照各 *_module 方法指令；健康过滤
+                // 共用——全不可用 → 502 "no live upstreams"）
+                let alg = self.config.upstreams[idx].algorithm.clone();
+                if let config::UpstreamAlgorithm::Hash { key } = &alg {
+                    hash_key = self.hash_key_bytes(key, &req, conn.peer.ip());
+                }
+                match self.pick_peer(idx, hash_key.as_deref(), Some(conn.peer.ip())) {
                     Some(i) => {
                         let srv = &self.config.upstreams[idx].servers[i];
                         chosen_idx = Some(i);
@@ -3852,6 +3867,8 @@ impl HttpServer {
             retry,
             server_idx: chosen_idx,
             retry_start: None,
+            hash_key: hash_key.clone(),
+            remote_ip: Some(conn.peer.ip()),
         };
         // 空闲连接复用（对照 keepalive 模块取池路径；陈旧死连接
         // 失败 → proxy_next_retry 静默重连）
@@ -4206,7 +4223,7 @@ impl HttpServer {
             Some(idx) => {
                 // 健康过滤轮询（对照 round_robin down/max_fails 剔除；
                 // 全不可用 → 502 "no live upstreams"）
-                match self.rr_pick_live(idx) {
+                match self.pick_peer(idx, meta0.hash_key.as_deref(), meta0.remote_ip) {
                     Some(i) => {
                         let srv = &self.config.upstreams[idx].servers[i];
                         let keepalive = self.config.upstreams[idx].keepalive;
@@ -4237,6 +4254,8 @@ impl HttpServer {
             target,
             retry: meta0.retry,
             server_idx: chosen,
+            hash_key: meta0.hash_key.clone(),
+            remote_ip: meta0.remote_ip,
             // 总时长预算基准：首次可重试失败时刻（对照
             // proxy_next_upstream_timeout 的 ngx_current_msec 起点）
             retry_start: meta0
@@ -5247,6 +5266,149 @@ impl HttpServer {
         let i = avail[self.rr_state[idx].last % n];
         self.rr_state[idx].last = (self.rr_state[idx].last + 1) % n;
         Some(i)
+    }
+
+    /// FNV-1a 32 位哈希（对照各调度模块的哈希函数选型——偏差：
+    /// nginx 用 murmur/xxhash 系，本项目以 FNV-1a 无依赖替代）。
+    fn fnv1a(bytes: &[u8]) -> u32 {
+        let mut h: u32 = 0x811c9dc5;
+        for &b in bytes {
+            h ^= b as u32;
+            h = h.wrapping_mul(0x01000193);
+        }
+        h
+    }
+
+    /// hash 键变量解析（对照 ngx_http_upstream_hash_module 的 key——
+    /// 偏差：限定变量子集 $uri/$request_uri/$remote_addr/$host；
+    /// 通用变量层为独立任务。未知变量 → None → 回退加权轮询）。
+    fn hash_key_bytes(
+        &self,
+        key: &str,
+        req: &crate::parse::request::ParsedRequest,
+        remote: std::net::IpAddr,
+    ) -> Option<Vec<u8>> {
+        match key {
+            "$uri" => Some(req.line.uri.clone()),
+            "$request_uri" => {
+                let mut v = req.line.uri.clone();
+                if let Some(a) = &req.line.args {
+                    v.push(b'?');
+                    v.extend_from_slice(a);
+                }
+                Some(v)
+            }
+            "$remote_addr" => Some(match remote {
+                std::net::IpAddr::V4(v) => v.octets().to_vec(),
+                std::net::IpAddr::V6(v) => v.octets().to_vec(),
+            }),
+            "$host" => req.header("host").map(|h| h.to_vec()),
+            _ => None,
+        }
+    }
+
+    /// 算法分派选取（对照 ngx_http_upstream_*_module 方法指令；健康
+    /// 过滤共用 peer_excluded；全剔除 → None——调用方 502）。偏差：
+    /// 重试重选同算法（ip_hash/hash 粘性 → 可能重选失败对等，
+    /// attempts 预算封顶）。
+    fn pick_peer(
+        &mut self,
+        idx: usize,
+        hash_key: Option<&[u8]>,
+        remote: Option<std::net::IpAddr>,
+    ) -> Option<usize> {
+        match self.config.upstreams[idx].algorithm.clone() {
+            config::UpstreamAlgorithm::WeightedRoundRobin => self.rr_pick_live(idx),
+            config::UpstreamAlgorithm::LeastConn => self.least_conn_pick(idx),
+            config::UpstreamAlgorithm::IpHash => {
+                let ip = remote?;
+                let bytes = match ip {
+                    std::net::IpAddr::V4(v) => v.octets().to_vec(),
+                    std::net::IpAddr::V6(v) => v.octets().to_vec(),
+                };
+                self.pick_among(idx, Self::fnv1a(&bytes) as usize)
+            }
+            config::UpstreamAlgorithm::Hash { .. } => match hash_key {
+                Some(k) => {
+                    let h = Self::fnv1a(k) as usize;
+                    self.pick_among(idx, h)
+                }
+                None => self.rr_pick_live(idx), // 未知变量 → 回退
+            },
+            config::UpstreamAlgorithm::Random => {
+                use std::sync::atomic::{AtomicU64, Ordering};
+                static SEQ: AtomicU64 = AtomicU64::new(0);
+                let nanos = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos() as u64)
+                    .unwrap_or(0);
+                let mix = nanos
+                    ^ SEQ
+                        .fetch_add(1, Ordering::Relaxed)
+                        .wrapping_mul(0x9E3779B97F4A7C15);
+                self.pick_among(idx, mix as usize)
+            }
+        }
+    }
+
+    /// 可用对等中取模选取（ip_hash/hash/random 共用——对照各模块
+    /// "哈希值选索引"语义；偏差：取模而非 ketama 环）。
+    fn pick_among(&self, idx: usize, h: usize) -> Option<usize> {
+        let servers = &self.config.upstreams[idx].servers;
+        let health = &self.peer_health[idx];
+        let avail: Vec<usize> = (0..servers.len())
+            .filter(|&i| !peer_excluded(&health[i], &servers[i]))
+            .collect();
+        if avail.is_empty() {
+            return None;
+        }
+        Some(avail[h % avail.len()])
+    }
+
+    /// least_conn 选取（对照 ngx_http_upstream_least_conn_module：
+    /// 相对权重连接数最少——交叉相乘比较 conns*weight；连接数为
+    /// slab 实时扫描（对照 peer->conns 精确计数——偏差：O(slab)
+    /// 每次选取；无计数器泄漏风险——客户端中断路径亦精确）。
+    fn least_conn_pick(&mut self, idx: usize) -> Option<usize> {
+        let counts: Vec<usize> = {
+            let servers = &self.config.upstreams[idx].servers;
+            (0..servers.len())
+                .map(|si| {
+                    self.slab.count_if(|t| match t {
+                        Task::Conn(c) => {
+                            matches!(
+                                c.state,
+                                ConnState::ProxyConnecting
+                                    | ConnState::ProxySending
+                                    | ConnState::ProxyReceiving
+                                    | ConnState::ProxyStreaming
+                            ) && c.proxy.as_ref().is_some_and(|s| {
+                                s.meta.upstream_idx == Some(idx) && s.meta.server_idx == Some(si)
+                            })
+                        }
+                        _ => false,
+                    })
+                })
+                .collect()
+        };
+        let servers = &self.config.upstreams[idx].servers;
+        let health = &self.peer_health[idx];
+        let avail: Vec<usize> = (0..servers.len())
+            .filter(|&i| !peer_excluded(&health[i], &servers[i]))
+            .collect();
+        if avail.is_empty() {
+            return None;
+        }
+        // conns/weight 最小（交叉相乘避免浮点；平局取先者）
+        let mut best = avail[0];
+        for &i in &avail[1..] {
+            let (bc, bw) = (counts[best], servers[best].weight.max(1) as usize);
+            let (ic, iw) = (counts[i], servers[i].weight.max(1) as usize);
+            if ic * bw < bc * iw {
+                best = i;
+            }
+        }
+        Some(best)
     }
 
     /// 阶段引擎推进（对照 ngx_http_core_run_phases）：
@@ -9012,6 +9174,75 @@ mod tests {
         assert!(peer_excluded(&PeerHealth::default(), &srv_down));
     }
 
+    /// ip_hash 粘性（对照 ngx_http_upstream_ip_hash_module：同客户端
+    /// 地址哈希 → 恒定对等）：同地址三请求全达同一后端。
+    #[test]
+    fn upstream_ip_hash_stickiness() {
+        let alg_grp = |port_a: u16, port_b: u16| crate::config::UpstreamConfig {
+            name: "grp".into(),
+            servers: vec![
+                crate::config::UpstreamServer {
+                    host: "127.0.0.1".into(),
+                    port: port_a,
+                    weight: 1,
+                    max_fails: 1,
+                    fail_timeout: std::time::Duration::from_secs(10),
+                    down: false,
+                },
+                crate::config::UpstreamServer {
+                    host: "127.0.0.1".into(),
+                    port: port_b,
+                    weight: 1,
+                    max_fails: 1,
+                    fail_timeout: std::time::Duration::from_secs(10),
+                    down: false,
+                },
+            ],
+            keepalive: 0,
+            algorithm: crate::config::UpstreamAlgorithm::IpHash,
+        };
+        // 两后端各自应答可区分字节（'A'/'B'）——粘性 → 三请求同字
+        let ba = spawn_backend_n(
+            |_| b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nA".to_vec(),
+            3,
+        );
+        let bb = spawn_backend_n(
+            |_| b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nB".to_vec(),
+            3,
+        );
+        let cfg = proxy_config_up(
+            vec![alg_grp(ba.port(), bb.port())],
+            None,
+            vec![("/".to_string(), Some(pp("grp", 0, None)))],
+        );
+        let (jh, handle, addr) = spawn_config(cfg);
+        let mut s = TcpStream::connect(addr).unwrap();
+        let mut first = None;
+        for _ in 0..3 {
+            s.write_all(b"GET /a HTTP/1.1\r\nHost: t\r\n\r\n").unwrap();
+            let mut r = BufReader::new(s.try_clone().unwrap());
+            let resp = read_message(&mut r);
+            assert_eq!(resp.status, 200);
+            match &first {
+                None => first = Some(resp.body),
+                Some(f) => assert_eq!(&resp.body, f, "同客户端应粘性同后端"),
+            }
+        }
+        handle.stop();
+        jh.join().unwrap();
+    }
+
+    /// fnv1a 确定性（调度哈希基函数——同输入恒同输出）。
+    #[test]
+    fn fnv1a_deterministic() {
+        let a = HttpServer::fnv1a(b"127.0.0.1");
+        let b = HttpServer::fnv1a(b"127.0.0.1");
+        assert_eq!(a, b);
+        assert_ne!(a, HttpServer::fnv1a(b"127.0.0.2"));
+        // 已知向量：FNV-1a 32("a") = 0xE40C292C（公认测试向量）
+        assert_eq!(HttpServer::fnv1a(b"a"), 0xE40C292C);
+    }
+
     /// upstream down 标志剔除（对照 get_peer 的 peer->down 分支）：
     /// 组 [A down, B 存活] → 请求全部达 B；A 端口不可达亦不被选。
     #[test]
@@ -9106,6 +9337,7 @@ mod tests {
                     },
                 ],
                 keepalive: 0,
+                algorithm: Default::default(),
             }],
             module_kv: Vec::new(),
             keepalive_timeout: None,
@@ -9337,6 +9569,7 @@ mod tests {
                     },
                 ],
                 keepalive: 0,
+                algorithm: Default::default(),
             }],
             Some(pp("grp", 80, None)),
             vec![],
@@ -9741,6 +9974,7 @@ mod tests {
                     down: false,
                 }],
                 keepalive: 4,
+                algorithm: Default::default(),
             }],
             Some(pp("ka", 80, None)),
             vec![],
@@ -9812,6 +10046,7 @@ mod tests {
                     down: false,
                 }],
                 keepalive: 4,
+                algorithm: Default::default(),
             }],
             Some(pp("stale", 80, None)),
             vec![],
@@ -9883,6 +10118,7 @@ mod tests {
                     },
                 ],
                 keepalive: 0,
+                algorithm: Default::default(),
             }],
             Some(pp("grp", 80, None)),
             vec![],

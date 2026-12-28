@@ -148,6 +148,19 @@ impl<T> Slab<T> {
         removed
     }
 
+    /// Count live objects satisfying `pred` (non-destructive scan —
+    /// the read-only counterpart of [`Slab::remove_if`]; used by
+    /// least_conn's per-peer live-connection counting).
+    pub fn count_if(&self, mut pred: impl FnMut(&T) -> bool) -> usize {
+        self.entries
+            .iter()
+            .filter(|e| match &e.value {
+                Some(v) => pred(v),
+                None => false,
+            })
+            .count()
+    }
+
     /// Number of live objects (diagnostics/tests).
     pub fn len(&self) -> usize {
         self.entries.iter().filter(|e| e.value.is_some()).count()

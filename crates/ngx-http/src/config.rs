@@ -311,7 +311,7 @@ impl Default for UpstreamServer {
 }
 
 /// An `upstream` block (mirrors the ngx_http_upstream_module.c
-/// directive group; server list + weighted round-robin; no
+/// directive group; server list + scheduling algorithm; no
 /// failover eviction / consistent hashing).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpstreamConfig {
@@ -321,6 +321,37 @@ pub struct UpstreamConfig {
     /// ngx_http_upstream_keepalive_module directive; default 0 =
     /// off — nginx requires explicit configuration)
     pub keepalive: usize,
+    /// Scheduling algorithm (method directive inside the block;
+    /// default weighted round-robin — mirrors ngx_http_upstream_
+    /// round_robin as the base algorithm)
+    pub algorithm: UpstreamAlgorithm,
+}
+
+/// Upstream scheduling algorithm (mirrors the ngx_http_upstream_*
+/// _module method directives; one per block — duplicates rejected).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum UpstreamAlgorithm {
+    /// Weighted round-robin (base algorithm — ngx_http_upstream_
+    /// round_robin)
+    #[default]
+    WeightedRoundRobin,
+    /// `least_conn;` (mirrors ngx_http_upstream_least_conn_module —
+    /// fewest live connections relative to weight)
+    LeastConn,
+    /// `ip_hash;` (mirrors ngx_http_upstream_ip_hash_module — client
+    /// address hash, sticky per client; deviation: FNV-1a modulo
+    /// instead of nginx's murmur/consistent scheme)
+    IpHash,
+    /// `hash key [consistent];` (mirrors ngx_http_upstream_hash_
+    /// module; deviations: key restricted to the known-variable
+    /// subset $uri/$request_uri/$remote_addr/$host — the general
+    /// variable layer is a separate task; `consistent` (ketama ring)
+    /// not implemented — modulo hash)
+    Hash { key: String },
+    /// `random [two] [max_fails=N];` (mirrors ngx_http_upstream_
+    /// random_module; deviations: `two` power-of-two choices and
+    /// `max_fails` weighting not implemented — uniform selection)
+    Random,
 }
 
 /// Proxy timeout defaults (mirrors ngx_http_proxy_module's
@@ -1596,6 +1627,22 @@ pub(crate) fn parse_upstream(
 ) -> Result<UpstreamConfig, ConfigError> {
     let mut servers = Vec::new();
     let mut ka = 0usize;
+    let mut algorithm = UpstreamAlgorithm::default();
+    let mut alg_set = false;
+    // 方法指令置位（对照各 *_module 的 duplicate 拒绝语义）
+    let set_alg = |alg: UpstreamAlgorithm,
+                   set: &mut bool,
+                   cur: &mut UpstreamAlgorithm|
+     -> Result<(), ConfigError> {
+        if *set {
+            return Err(ConfigError::UpstreamInvalid(
+                "duplicate method directive in upstream".into(),
+            ));
+        }
+        *set = true;
+        *cur = alg;
+        Ok(())
+    };
     for d in block {
         match d.name.as_str() {
             "server" => {
@@ -1635,6 +1682,19 @@ pub(crate) fn parse_upstream(
                     down,
                 });
             }
+            // 调度算法方法指令（对照 ngx_http_upstream_*_module）
+            "least_conn" => set_alg(UpstreamAlgorithm::LeastConn, &mut alg_set, &mut algorithm)?,
+            "ip_hash" => set_alg(UpstreamAlgorithm::IpHash, &mut alg_set, &mut algorithm)?,
+            "hash" => {
+                let key = first_arg(d, "hash")?.to_string();
+                // consistent 参数解析但不实现（ketama 环偏差——文档注明）
+                set_alg(
+                    UpstreamAlgorithm::Hash { key },
+                    &mut alg_set,
+                    &mut algorithm,
+                )?
+            }
+            "random" => set_alg(UpstreamAlgorithm::Random, &mut alg_set, &mut algorithm)?,
             // 对照 ngx_http_upstream_keepalive_module 的 keepalive 指令
             "keepalive" => {
                 let n: usize = first_arg(d, "keepalive")?
@@ -1657,6 +1717,7 @@ pub(crate) fn parse_upstream(
         name: name.to_string(),
         servers,
         keepalive: ka,
+        algorithm,
     })
 }
 
@@ -2494,6 +2555,58 @@ mod tests {
 
         // 非法值 → 配置期报错
         let block = http_block("proxy_next_upstream bogus; server { listen 80; }");
+        let e = parse_http(&block).unwrap_err();
+        assert!(matches!(e, ConfigError::UpstreamInvalid(_)), "{:?}", e);
+    }
+
+    /// 调度算法方法指令（对照 ngx_http_upstream_*_module：
+    /// least_conn/ip_hash/hash/random；重复方法指令 → 报错）。
+    #[test]
+    fn upstream_algorithm_directives() {
+        use crate::config::UpstreamAlgorithm;
+        // 缺省加权轮询
+        let block = http_block(
+            r#"
+            server { listen 80; }
+            upstream g1 { server 10.0.0.1:80; }
+        "#,
+        );
+        let cfg = parse_http(&block).unwrap();
+        assert_eq!(
+            cfg.upstreams[0].algorithm,
+            UpstreamAlgorithm::WeightedRoundRobin
+        );
+
+        // 各方法指令
+        for (src_alg, expect) in [
+            ("least_conn", UpstreamAlgorithm::LeastConn),
+            ("ip_hash", UpstreamAlgorithm::IpHash),
+            ("random", UpstreamAlgorithm::Random),
+        ] {
+            let block = http_block(&format!(
+                "server {{ listen 80; }}\nupstream g {{ {}; server 10.0.0.1:80; }}",
+                src_alg
+            ));
+            let cfg = parse_http(&block).unwrap();
+            assert_eq!(cfg.upstreams[0].algorithm, expect, "{}", src_alg);
+        }
+
+        // hash key（consistent 参数解析但不影响键值——ketama 偏差）
+        let block = http_block(
+            "server { listen 80; }\nupstream g { hash $request_uri consistent; server 10.0.0.1:80; }",
+        );
+        let cfg = parse_http(&block).unwrap();
+        assert_eq!(
+            cfg.upstreams[0].algorithm,
+            UpstreamAlgorithm::Hash {
+                key: "$request_uri".into()
+            }
+        );
+
+        // 重复方法指令 → 报错（对照各模块 duplicate 拒绝）
+        let block = http_block(
+            "server { listen 80; }\nupstream g { least_conn; ip_hash; server 10.0.0.1:80; }",
+        );
         let e = parse_http(&block).unwrap_err();
         assert!(matches!(e, ConfigError::UpstreamInvalid(_)), "{:?}", e);
     }
