@@ -46,21 +46,29 @@
 - [x] TCP echo server 示例 + 集成测试（单客户端/同连接多轮 keepalive/
       50 并发/256KB 大数据/slab 槽位复用，5 测试全过）
 
-## M3 HTTP/1.1 基础
+## M3 HTTP/1.1 基础 ✅（2026-12-27 完成，VM 验证 180 测试全过）
 
 对照 nginx `src/http/ngx_http_request.c`：
 
-- [ ] 请求解析：请求行、header（对照 `ngx_http_parse.c` 状态机思路）
-- [ ] 响应构造：状态行、常见 header、Content-Length
-- [ ] keepalive 连接复用
-- [ ] chunked transfer encoding（发送/接收）
-- [ ] 静态文件服务：`root`、`index`（对照 `ngx_http_static_module.c`）
-- [ ] 虚拟主机：`server` / `server_name` / `listen`
-- [ ] location 匹配（前缀匹配优先，对照 `ngx_http_core_module.c` location 树）
-- [ ] 集成测试：curl 语义对齐（200/404/400/405/414 等错误页）
+- [x] 请求解析：请求行、header（对照 `ngx_http_parse.c` 状态机思路；
+      增量跨任意字节边界；0.9 无 header 阶段）
+- [x] 响应构造：状态行、常见 header、Content-Length、内置错误页
+- [x] keepalive 连接复用（Connection 头决策 + 强制关闭状态码集）
+- [ ] chunked transfer encoding（发送/接收）→ **移 M4/M5**
+      （M3：chunked 请求 → 501；发送侧随 range/gzip 一并做）
+- [x] 静态文件服务：`root`、`index`（对照 `ngx_http_static_module.c`；
+      同步读，io_uring 异步读移 M4）
+- [x] 虚拟主机：`server` / `server_name` / `listen`（M3 简化：精确匹配
+      优先 + 首 server 默认；单 listener）
+- [x] location 匹配（M3 仅前缀最长优先；精确/通配/正则 + radix tree 移 M4）
+- [x] 错误语义：400/405/414/501/505 + URI 归一化 400（调研文档第 3 节）
+- [x] 集成测试：200/404/405/400/501/505、HEAD、keepalive、
+      Connection: close、HTTP/0.9、分片请求、路径遍历、多连接轮转（15 测试）
 
 ## M4 HTTP 进阶功能
 
+- [ ] **自 M3 移入**：chunked 发送（随 gzip/range）、请求体读取/discard、
+      io_uring 异步文件读、pipelining、location 完整匹配（radix tree/正则）
 - [ ] access log（`access_log` 指令、日志格式、缓冲写）
 - [ ] range 请求（`ngx_http_ranges`）
 - [ ] ETag / Last-Modified / 304

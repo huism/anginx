@@ -4,25 +4,42 @@
 
 ## 当前状态
 
-- **里程碑**：M0 ✅ M1 ✅ M2 ✅（echo server VM 验证），**M3 待启动**
-- **最后更新**：2026-12-27（会话 1）
-- **测试基线**：VM 内 **79 测试全过**（core 17 + conf 21 + event 21 + bin 20），
-  clippy 无实质警告，fmt 通过
+- **里程碑**：M0 ✅ M1 ✅ M2 ✅ M3 ✅（**HTTP/1.1 静态服务可运行**，
+  VM 端到端验证），**M4 待启动**
+- **最后更新**：2026-12-27（会话 2）
+- **测试基线**：VM 内 **180 测试全过**（core 17 + conf 21 + event 21 +
+  http 101 + bin 20）；宿主机纯逻辑 144 全过；clippy 零警告
 
-## 下一步（按顺序，M3 HTTP/1.1 基础）
+## 下一步（按顺序，M4 HTTP 进阶功能）
 
-参考调研文档：**docs/research/nginx-http-parsing.md**（nginx HTTP 层设计要点）
+1. **CI（用户要求：核心功能可运行后补充）**：GitHub Actions——
+   但本项目在 colima VM（无 docker runner）内测试，CI 方案需调研
+   （候选：self-hosted runner / QEMU aarch64 / x86_64 云 runner +
+   io_uring 可用性验证）
+2. **access log**：`access_log` 指令、日志格式、缓冲写
+3. **静态增强**：range 请求、ETag/Last-Modified/304、autoindex、
+   alias、try_files、io_uring 异步文件读
+4. **请求体**：client_max_body_size、body 读取/discard、chunked 接收
+5. **错误页指令** `error_page`、gzip（flate2）
 
-1. **ngx-http 请求解析状态机**：请求行（方法/URI/版本）+ header 行，
-   增量解析（跨任意字节边界，io_uring 分片读）；对照 ngx_http_parse.c
-2. **HTTP 连接处理**：基于 M2 echo 框架扩展——读缓冲中的 HTTP 解析、
-   响应构造（状态行/header/body）、keepalive 循环
-3. **错误语义**：400/408/414/501/505 等（调研文档第 3 节清单）
-4. **静态文件服务**：root/index 指令、Content-Type 推断（mime.types 子集）
-5. 集成测试：curl 语义对齐（200/404/400、keepalive、大响应）
+参考调研文档：**docs/research/nginx-http-parsing.md**（解析语义已验证完毕）
 
-**M3 前的架构决策待定**（见 architecture.md 未决问题）：phase engine
-是否复刻、解析器组织方式（状态机 vs 组合子）。
+## M3 完成记录（2026-12-27）
+
+- **解析层**（纯逻辑，宿主机可测）：请求行状态机（26 测试）、header 行
+  状态机（14）、复合管线（8）、URI 归一化（15）、响应构造（8）、
+  HTTP 配置（8）、静态模块（5）——语义全部对照 vendor/nginx-1.27.4 源码
+- **http_server**（仅 Linux，VM 验证 15 集成测试）：accept/read/parse/
+  校验/respond/keepalive 全管线 + signalfd 停止信号；bin Run 模式集成
+  （http 块解析 → HttpServer → 事件循环）
+- **会话内修复的语义 bug**：
+  1. HTTP/0.9 请求行完成即请求完成（无 header 阶段）——复合解析器
+     曾对 0.9 永等 header 空行（commit `04620da`）
+  2. 校验顺序：nginx 中 Host/TE/CL 在 header 处理期判定，先于
+     handler 期的方法 405（POST+CL:5 → 400 而非 405）
+- **M3 简化决策**（移入 M4/M5）：chunked 收发、请求体读取、pipelining、
+  异步文件读、location 完整匹配、多 listener
+- 端到端冒烟（VM 内 bash /dev/tcp）：GET/HEAD/404/0.9/SIGTERM 优雅停止
 
 ## M2 完成记录（2026-12-27）
 
@@ -96,3 +113,17 @@
   &Timespec + 心跳 timespec 改 Box 堆对象
 - 架构文档更新：决策记录表新增 4 条（single-shot、take-out-modify-
   reinsert、UnsafeCell 纪律、thread confinement）
+
+### 2026-12-27 会话 2（M3 完成：HTTP/1.1 静态服务可运行）
+
+- ngx-http 解析层完成（纯逻辑 86 测试）：请求行/header/复合管线/
+  URI 归一化/响应/配置/静态模块；语义逐条对照 vendor/nginx-1.27.4
+- http_server 完成（仅 Linux）：HTTP 连接全管线 + signalfd 停止信号；
+  bin Run 模式集成（http 块 → HttpServer → run；-p prefix root 解析）
+- VM 验证 180 测试全过 + clippy 零警告 + bash /dev/tcp 端到端冒烟
+  （GET/HEAD/404/0.9/SIGTERM）
+- 会话内修复：0.9 无 header 阶段（复合解析器永等 bug）、校验顺序
+  （header 期语义错误先于 handler 期 405）、read_buf Box 化、
+  request_line ASCII 检查惯用法、ngx-conf 未用依赖移除
+- 提交：`04620da`（0.9 fix）、`21e42ef`（http_server feat）、
+  `fb47a93`（chore 清理）+ 本 docs 提交
