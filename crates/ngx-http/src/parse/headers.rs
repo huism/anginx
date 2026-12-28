@@ -103,45 +103,63 @@ impl HeadersParser {
 
     /// 增量喂入；一次可产出多行（数据含多个 header 时）。
     pub fn feed(&mut self, data: &[u8]) -> HeadersFeed {
+        self.feed_progress(data).0
+    }
+
+    /// 同 [`feed`]，但返回**已消费字节数**（对照 [`super::request_line::
+    /// RequestLineParser::feed_progress`] 的模式）：
+    /// - `done=true`/错误：= 触发字节位置 + 1（其后字节属请求体/下一请求，
+    ///   M4 body discard 需要该偏移区分 header 与 body）
+    /// - `NeedMore`/未完成行：= data.len()（全部吸收入解析状态）
+    pub fn feed_progress(&mut self, data: &[u8]) -> (HeadersFeed, usize) {
         if self.done {
-            return HeadersFeed::Progress {
-                headers: Vec::new(),
-                done: true,
-            };
+            return (
+                HeadersFeed::Progress {
+                    headers: Vec::new(),
+                    done: true,
+                },
+                data.len(),
+            );
         }
         let mut headers = Vec::new();
 
-        for &b in data {
+        for (i, &b) in data.iter().enumerate() {
             self.line_len += 1;
             if self.line_len > MAX_HEADER_LINE {
                 self.done = true;
-                return HeadersFeed::Error(HeaderError::TooLongLine);
+                return (HeadersFeed::Error(HeaderError::TooLongLine), i + 1);
             }
 
             match self.step(b) {
                 Step::Continue => {}
                 Step::Err(e) => {
                     self.done = true;
-                    return HeadersFeed::Error(e);
+                    return (HeadersFeed::Error(e), i + 1);
                 }
                 Step::Line(h) => headers.push(h),
                 Step::Done => {
                     self.done = true;
-                    return HeadersFeed::Progress {
-                        headers,
-                        done: true,
-                    };
+                    return (
+                        HeadersFeed::Progress {
+                            headers,
+                            done: true,
+                        },
+                        i + 1,
+                    );
                 }
             }
         }
 
         if headers.is_empty() {
-            HeadersFeed::NeedMore
+            (HeadersFeed::NeedMore, data.len())
         } else {
-            HeadersFeed::Progress {
-                headers,
-                done: false,
-            }
+            (
+                HeadersFeed::Progress {
+                    headers,
+                    done: false,
+                },
+                data.len(),
+            )
         }
     }
 

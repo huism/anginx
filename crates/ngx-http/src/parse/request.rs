@@ -94,47 +94,62 @@ impl RequestParser {
 
     /// 增量喂入（对照 nginx 请求处理驱动循环）。
     pub fn feed(&mut self, data: &[u8]) -> RequestFeed {
+        self.feed_progress(data).0
+    }
+
+    /// 同 [`feed`]，但返回**已消费字节数**：`Done` 时 = 请求行 + 空行
+    /// 结束位（其后字节属请求体——M4 body discard 据此区分 header
+    /// 与 body；对照 nginx 单次解析调用后 `b->pos` 前移语义）。
+    pub fn feed_progress(&mut self, data: &[u8]) -> (RequestFeed, usize) {
         match self.phase {
             Phase::Line => {
                 let (res, consumed) = self.rl.feed_progress(data);
                 match res {
-                    FeedResult::NeedMore => RequestFeed::NeedMore,
+                    FeedResult::NeedMore => (RequestFeed::NeedMore, consumed),
                     FeedResult::Complete(line) => {
                         // HTTP/0.9：无 header 阶段，请求行完成即请求完成
                         // （对照 nginx process_request_line 的 0.9 分支：
                         // 直接进 read handler，不解析 header）
                         if line.version.is_09() {
                             self.phase = Phase::Finished;
-                            return RequestFeed::Done(ParsedRequest {
-                                line,
-                                headers: Vec::new(),
-                            });
+                            return (
+                                RequestFeed::Done(ParsedRequest {
+                                    line,
+                                    headers: Vec::new(),
+                                }),
+                                consumed,
+                            );
                         }
                         self.line = Some(line);
                         self.phase = Phase::Headers;
                         // 同一 chunk 的剩余字节交 header 解析
                         if consumed < data.len() {
-                            self.feed_headers(&data[consumed..])
+                            let (feed, hc) = self.feed_headers(&data[consumed..]);
+                            (feed, consumed + hc)
                         } else {
-                            RequestFeed::NeedMore
+                            (RequestFeed::NeedMore, consumed)
                         }
                     }
                     FeedResult::Error(e) => {
                         self.phase = Phase::Failed;
-                        RequestFeed::Err(RequestError::Line(e))
+                        (RequestFeed::Err(RequestError::Line(e)), consumed)
                     }
                 }
             }
-            Phase::Headers => self.feed_headers(data),
-            // 防御：Finished/Failed 后不应再喂（http 层重置 parser）
-            Phase::Finished | Phase::Failed => RequestFeed::NeedMore,
+            Phase::Headers => {
+                let (feed, hc) = self.feed_headers(data);
+                (feed, hc)
+            }
+            // 防御：Finished/Failed 后不应再喂（http 层重置 parser；
+            // body 阶段由 http 层在 feed 之前拦截）
+            Phase::Finished | Phase::Failed => (RequestFeed::NeedMore, data.len()),
         }
     }
 
-    fn feed_headers(&mut self, data: &[u8]) -> RequestFeed {
-        match self.hdr.feed(data) {
-            super::headers::HeadersFeed::NeedMore => RequestFeed::NeedMore,
-            super::headers::HeadersFeed::Progress { headers, done } => {
+    fn feed_headers(&mut self, data: &[u8]) -> (RequestFeed, usize) {
+        match self.hdr.feed_progress(data) {
+            (super::headers::HeadersFeed::NeedMore, consumed) => (RequestFeed::NeedMore, consumed),
+            (super::headers::HeadersFeed::Progress { headers, done }, consumed) => {
                 // ignore_invalid_headers on（默认）：静默丢弃 invalid 行
                 for h in headers {
                     if !h.invalid {
@@ -143,17 +158,20 @@ impl RequestParser {
                 }
                 if done {
                     self.phase = Phase::Finished;
-                    RequestFeed::Done(ParsedRequest {
-                        line: self.line.take().expect("请求行先于 header 完成"),
-                        headers: std::mem::take(&mut self.headers),
-                    })
+                    (
+                        RequestFeed::Done(ParsedRequest {
+                            line: self.line.take().expect("请求行先于 header 完成"),
+                            headers: std::mem::take(&mut self.headers),
+                        }),
+                        consumed,
+                    )
                 } else {
-                    RequestFeed::NeedMore
+                    (RequestFeed::NeedMore, consumed)
                 }
             }
-            super::headers::HeadersFeed::Error(e) => {
+            (super::headers::HeadersFeed::Error(e), consumed) => {
                 self.phase = Phase::Failed;
-                RequestFeed::Err(RequestError::Header(e))
+                (RequestFeed::Err(RequestError::Header(e)), consumed)
             }
         }
     }
@@ -233,6 +251,28 @@ mod tests {
             p.feed(b"GET / HTTP/1.1\r\nA\x01B: v\r\n"),
             RequestFeed::Err(RequestError::Header(HeaderError::InvalidHeader))
         );
+    }
+
+    #[test]
+    fn feed_progress_body_offset() {
+        // 请求行 + header + 空行 + body 起始在同一 chunk：
+        // Done 时 consumed = 空行结束位（其后字节属 body——对照
+        // nginx 单次解析调用后 b->pos 前移语义）
+        let mut p = RequestParser::new();
+        let full = b"GET /a HTTP/1.1\r\nHost: h\r\n\r\nbody...";
+        let headers_end = b"GET /a HTTP/1.1\r\nHost: h\r\n\r\n".len();
+        let (feed, consumed) = p.feed_progress(full);
+        match feed {
+            RequestFeed::Done(_) => {}
+            other => panic!("意外: {:?}", other),
+        }
+        assert_eq!(consumed, headers_end);
+
+        // 跨 chunk：header 未完成时 consumed = 已吸收字节
+        let mut p2 = RequestParser::new();
+        let (feed2, c2) = p2.feed_progress(b"GET /a HT");
+        assert_eq!(feed2, RequestFeed::NeedMore);
+        assert_eq!(c2, b"GET /a HT".len());
     }
 
     #[test]

@@ -107,12 +107,18 @@ struct HttpConn {
     parser: RequestParser,
     write_buf: Vec<u8>,
     write_off: usize,
-    /// 响应发送完成后的连接去留（build_response 决策，对照 keepalive
+    /// 响应发送完成后的连接去留（serve_response 决策，对照 keepalive
     /// 语义：写完后复用还是关闭）。
     keep_alive: bool,
     /// access log 行（apply_response 构造；写完成后落日志，对照
     /// ngx_http_log_handler 在 finalize 阶段记录的语义）。
     log_line: Option<String>,
+    /// 请求体阶段（对照 ngx_http_discard_request_body 时机：header
+    /// 完成后、响应发出前读尽 body）：Some = 已解析请求暂存于此，
+    /// 后续读字节全部计入 body（M4 discard 语义：计数不存储）。
+    pending_request: Option<ParsedRequest>,
+    /// body 剩余字节数（0 = 无 body 阶段或已完成）
+    body_left: u64,
 }
 
 impl HttpConn {
@@ -127,7 +133,14 @@ impl HttpConn {
             write_off: 0,
             keep_alive: false,
             log_line: None,
+            pending_request: None,
+            body_left: 0,
         }
+    }
+
+    /// body 阶段判定（pending_request 存在且未读尽）
+    fn in_body_phase(&self) -> bool {
+        self.pending_request.is_some()
     }
 }
 
@@ -506,22 +519,90 @@ impl HttpServer {
             let data: &[u8] =
                 unsafe { std::slice::from_raw_parts(conn.read_buf.get() as *const u8, n) };
 
-            match conn.parser.feed(data) {
+            // body 阶段（对照 ngx_http_discard_request_body：header 完成
+            // 后、响应发出前读尽 body；M4 discard 语义：计数不存储）。
+            // 此阶段所有读入字节均属 body（pipelining 不支持：下一请求
+            // 字节留 body 读尽后——M4 简化为丢弃超出 CL 的字节）。
+            if conn.in_body_phase() {
+                conn.body_left = conn.body_left.saturating_sub(n as u64);
+                if conn.body_left == 0 {
+                    let req = conn.pending_request.take().expect("body 阶段有暂存请求");
+                    self.finish_request(conn, &req);
+                } else {
+                    let nc = self.slab.insert(Task::Conn(conn));
+                    self.register_read(nc);
+                }
+                return;
+            }
+
+            let (feed, consumed) = conn.parser.feed_progress(data);
+            match feed {
                 RequestFeed::NeedMore => {
                     let nc = self.slab.insert(Task::Conn(conn));
                     self.register_read(nc);
                 }
                 RequestFeed::Done(req) => {
-                    let body_only = req.line.version.is_09();
-                    let resp = self.build_response(&req);
-                    // access log 行（对照 ngx_http_log_handler finalize 记录；
-                    // M4 简化：解析失败的请求不记——原始行字节不可得）
-                    let log_line = if self.config.access_log.is_some() {
-                        Some(self.format_log_line(&conn, &req, &resp))
-                    } else {
-                        None
+                    // URI 归一化（对照 process_request_uri：请求行阶段）
+                    let normalized = match normalize(&req.line.uri, req.line.uri_flags) {
+                        Ok(n) => n,
+                        Err(_) => {
+                            // %00 / .. 越界 → 400（http 级 error_page，
+                            // location 未知）
+                            let mut resp = error_page(req.line.version, 400, false);
+                            if !self.config.error_pages.is_empty() {
+                                let server = &self.config.servers[0];
+                                resp = self.apply_error_page(
+                                    &self.config.error_pages,
+                                    resp,
+                                    req.line.version,
+                                    server,
+                                );
+                            }
+                            self.apply_response(conn, &resp, false, None);
+                            return;
+                        }
                     };
-                    self.apply_response(conn, &resp, body_only, log_line);
+                    let path_str = String::from_utf8_lossy(&normalized).into_owned();
+                    let host = req
+                        .header("host")
+                        .map(|v| String::from_utf8_lossy(v).into_owned());
+                    let server = self.config.find_server(host.as_deref());
+                    let loc = self.config.find_location(server, &path_str);
+
+                    // 语义校验（header 处理期 + handler 方法）
+                    if let Err(mut resp) = self.validate_request(&req, server, loc) {
+                        let err_pages = self.config.effective_error_pages(server, loc);
+                        if !err_pages.is_empty() {
+                            resp = self.apply_error_page(err_pages, resp, req.line.version, server);
+                        }
+                        // access log（对照 finalize：校验失败也记录）
+                        let log_line = if self.config.access_log.is_some() {
+                            Some(self.format_log_line(&conn, &req, &resp))
+                        } else {
+                            None
+                        };
+                        self.apply_response(conn, &resp, false, log_line);
+                        return;
+                    }
+
+                    // body 阶段入口（对照 CL 校验通过后 discard 时机）：
+                    // 本 chunk 剩余字节（consumed 偏移后）属 body 起始
+                    if let Some(cl) = content_length_of(&req) {
+                        if cl > 0 {
+                            let rest = data.len().saturating_sub(consumed) as u64;
+                            conn.body_left = cl.saturating_sub(rest);
+                            conn.pending_request = Some(req);
+                            if conn.body_left == 0 {
+                                let req = conn.pending_request.take().expect("body 阶段有暂存请求");
+                                self.finish_request(conn, &req);
+                            } else {
+                                let nc = self.slab.insert(Task::Conn(conn));
+                                self.register_read(nc);
+                            }
+                            return;
+                        }
+                    }
+                    self.finish_request(conn, &req);
                 }
                 RequestFeed::Err(e) => {
                     ngx_core::ngx_warn!("request parse error: {:?}", e);
@@ -660,58 +741,73 @@ impl HttpServer {
         })
     }
 
-    /// 构造响应（对照 process_request_* 语义校验链 + static handler）。
-    fn build_response(&self, req: &ParsedRequest) -> HttpResponse {
+    /// 语义校验（对照 process_request_headers 检查链；location 配置
+    /// 就绪后调用——对照 nginx 请求行完成即匹配 location 的时序）。
+    /// 失败 → Err(错误响应)；CL>0 合法 → Ok（进入 body 阶段）。
+    ///
+    /// 校验顺序对照 nginx：Host/TE/CL 在 header 处理期判定，方法支持
+    /// 在 handler 分派期（static NGX_DECLINED → 405）——语义错误码
+    /// 先于 405。
+    fn validate_request(
+        &self,
+        req: &ParsedRequest,
+        server: &ServerConfig,
+        loc: Option<&crate::config::LocationConfig>,
+    ) -> Result<(), HttpResponse> {
         let version = req.line.version;
         let v11 = version.major == 1 && version.minor >= 1;
-
-        // 校验顺序对照 nginx：Host/TE/CL 在 header 处理期
-        // （process_request_headers）判定，方法支持在 handler 分派期
-        // （static module NGX_DECLINED → 405）——即语义错误码先于 405。
+        let err = |status| error_page(version, status, false);
 
         // 1. Host 校验（对照 process_request_header：1.1 缺 Host → 400；
         //    重复 Host → 400）
         if req.has_duplicate("host") {
-            return error_page(version, 400, false);
+            return Err(err(400));
         }
-        let host = req
-            .header("host")
-            .map(|v| String::from_utf8_lossy(v).into_owned());
+        let host = req.header("host");
         if v11 && host.is_none() {
-            return error_page(version, 400, false);
+            return Err(err(400));
         }
+        let _ = host;
 
         // 2. Transfer-Encoding（对照 TE 分支）
         if let Some(te) = req.header("transfer-encoding") {
             if !v11 {
-                return error_page(version, 400, false);
+                return Err(err(400));
             }
             let te_lower = String::from_utf8_lossy(te).to_lowercase();
             if te_lower.trim() != "chunked" {
-                return error_page(version, 501, false);
+                return Err(err(501));
             }
             if req.header("content-length").is_some() {
                 // CL+TE 并存 → 400（对照 TE+CL 同时出现的拒绝分支）
-                return error_page(version, 400, false);
+                return Err(err(400));
             }
-            // chunked 请求体读取留 M4/M5（proxy 场景）
-            return error_page(version, 501, false);
+            // chunked 请求体接收留 M5（proxy 场景）
+            return Err(err(501));
         }
 
-        // 3. Content-Length（对照 CL 分支）
+        // 3. Content-Length（对照 CL 分支 + client_max_body_size）
         if let Some(cl) = req.header("content-length") {
             if req.has_duplicate("content-length") {
-                return error_page(version, 400, false);
+                return Err(err(400));
             }
             match std::str::from_utf8(cl)
                 .ok()
                 .and_then(|s| s.trim().parse::<u64>().ok())
             {
-                None => return error_page(version, 400, false),
+                None => return Err(err(400)),
                 Some(0) => {}
-                Some(_) => {
-                    // M3：不读请求体（discard body 留 M4/M5）→ 拒绝
-                    return error_page(version, 400, false);
+                Some(n) => {
+                    // 对照 clcf->client_max_body_size（M4 简化：server/
+                    // location 级生效；location 级经 loc 参数）
+                    let max = server
+                        .effective_client_max_body_size(loc, self.config.client_max_body_size);
+                    if n > max {
+                        // 对照 NGX_HTTP_REQUEST_ENTITY_TOO_LARGE → 413
+                        //（强制关闭集）
+                        return Err(err(413));
+                    }
+                    // n > 0：body 阶段（on_read 调用方处理）
                 }
             }
         }
@@ -719,13 +815,22 @@ impl HttpServer {
         // 4. 方法支持（对照 static module 只处理 GET/HEAD，其余
         //    NGX_DECLINED → core 层 405；语义校验之后才判定）
         if req.line.method != Method::Get && req.line.method != Method::Head {
-            return error_page(version, 405, false);
+            return Err(err(405));
         }
 
-        // 5. keepalive 意图（对照 Connection 头 + 版本默认）
+        Ok(())
+    }
+
+    /// 响应构造（对照 handler 分派 + static + error_page + HEAD；
+    /// 校验通过后调用。normalize/匹配重算——与 validate_request 的
+    /// 重复计算为 M4 简化，M9 优化时合并请求周期上下文）。
+    fn serve_response(&self, req: &ParsedRequest) -> HttpResponse {
+        let version = req.line.version;
+
+        // keepalive 意图（对照 Connection 头 + 版本默认）
         let keep_alive = decide_keep_alive(req);
 
-        // 6. URI 归一化（对照 process_request_uri；%00 / .. 越界 → 400）
+        // URI 归一化（对照 process_request_uri；%00 / .. 越界 → 400）
         let normalized = match normalize(&req.line.uri, req.line.uri_flags) {
             Ok(n) => n,
             Err(NormalizeError::NullByte) | Err(NormalizeError::DotDotOverflow) => {
@@ -734,14 +839,17 @@ impl HttpServer {
         };
         let path_str = String::from_utf8_lossy(&normalized).into_owned();
 
-        // 7. server/location 匹配（M3：首 server + 最长前缀 location）
+        // server/location 匹配（首 server + 最长前缀 location）
+        let host = req
+            .header("host")
+            .map(|v| String::from_utf8_lossy(v).into_owned());
         let server = self.config.find_server(host.as_deref());
         let loc = self.config.find_location(server, &path_str);
         let root = server.effective_root(loc);
         let index = server.effective_index(loc);
 
-        // 8. 静态服务（对照 ngx_http_static_handler + M4 扩展：
-        //    条件请求/Range/目录跳转/autoindex 在 serve 内处理）
+        // 静态服务（对照 ngx_http_static_handler + M4 扩展：
+        // 条件请求/Range/目录跳转/autoindex 在 serve 内处理）
         let sreq = static_mod::StaticRequest {
             method: req.line.method,
             version,
@@ -776,6 +884,19 @@ impl HttpServer {
                 .push(("Content-Length".into(), len.to_string()));
         }
         resp
+    }
+
+    /// 请求完成 → 响应 + access log + 写出（body 读尽或无 body 时）。
+    fn finish_request(&mut self, conn: HttpConn, req: &ParsedRequest) {
+        let body_only = req.line.version.is_09();
+        let resp = self.serve_response(req);
+        // access log 行（对照 ngx_http_log_handler finalize 记录）
+        let log_line = if self.config.access_log.is_some() {
+            Some(self.format_log_line(&conn, req, &resp))
+        } else {
+            None
+        };
+        self.apply_response(conn, &resp, body_only, log_line);
     }
 
     /// error_page 处理（对照 ngx_http_send_error_page）：
@@ -877,6 +998,13 @@ impl HttpServer {
     }
 }
 
+/// Content-Length 数值提取（validate 通过后调用：已保证数字格式）。
+fn content_length_of(req: &ParsedRequest) -> Option<u64> {
+    req.header("content-length")
+        .and_then(|cl| std::str::from_utf8(cl).ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+}
+
 /// keepalive 决策（对照 nginx：Connection 头显式值优先，
 /// 否则 1.1 默认 keep-alive、1.0/0.9 默认 close）。
 fn decide_keep_alive(req: &ParsedRequest) -> bool {
@@ -968,9 +1096,11 @@ mod tests {
                 etag,
                 autoindex,
                 error_pages: None,
+                client_max_body_size: None,
             }],
             access_log,
             error_pages: vec![],
+            client_max_body_size: crate::config::DEFAULT_CLIENT_MAX_BODY_SIZE,
         })
     }
 
@@ -1285,16 +1415,17 @@ mod tests {
     }
 
     #[test]
-    fn content_length_positive_400() {
+    fn post_with_content_length_405() {
         let root = test_root("clpos");
         let (jh, handle, addr) = spawn(&root);
 
-        // M3：CL>0（请求体）不支持 → 400
+        // M4：CL>0 body discard 已支持；POST → 405（方法校验，对照
+        // static module POST 拒绝；CL 校验先通过——语义码序）
         let mut s = connect(addr);
         s.write_all(b"POST /hello.txt HTTP/1.1\r\nHost: t\r\nContent-Length: 5\r\n\r\n")
             .unwrap();
         let mut r = BufReader::new(s);
-        assert_eq!(read_message(&mut r).status, 400);
+        assert_eq!(read_message(&mut r).status, 405);
 
         handle.stop();
         jh.join().unwrap();
@@ -1578,9 +1709,11 @@ mod tests {
                 etag: false,
                 autoindex: false,
                 error_pages: server_level,
+                client_max_body_size: None,
             }],
             access_log: None,
             error_pages: http_level,
+            client_max_body_size: crate::config::DEFAULT_CLIENT_MAX_BODY_SIZE,
         })
     }
 
@@ -1723,6 +1856,111 @@ mod tests {
         let resp = read_message(&mut r);
         assert_eq!(resp.status, 400);
         assert_eq!(resp.body, b"bad request page");
+
+        handle.stop();
+        jh.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // ---- M4 请求体（discard）端到端 ----
+
+    fn body_config(root: &Path, max_body: Option<u64>) -> Arc<HttpConfig> {
+        Arc::new(HttpConfig {
+            servers: vec![ServerConfig {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                server_name: vec![],
+                root: root.to_path_buf(),
+                index: vec!["index.html".into()],
+                locations: vec![],
+                etag: false,
+                autoindex: false,
+                error_pages: None,
+                client_max_body_size: max_body,
+            }],
+            access_log: None,
+            error_pages: vec![],
+            client_max_body_size: max_body.unwrap_or(crate::config::DEFAULT_CLIENT_MAX_BODY_SIZE),
+        })
+    }
+
+    #[test]
+    fn body_discard_same_chunk() {
+        // 请求行+header+body 全在同一 chunk（consumed 偏移区分验证）
+        let root = test_root("body1");
+        let (jh, handle, addr) = spawn_config(body_config(&root, None));
+
+        let mut s = connect(addr);
+        s.write_all(b"GET /hello.txt HTTP/1.1\r\nHost: t\r\nContent-Length: 5\r\n\r\nworld")
+            .unwrap();
+        let mut r = BufReader::new(s);
+        let resp = read_message(&mut r);
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body, b"hello world");
+
+        handle.stop();
+        jh.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn body_split_reads() {
+        // header 与 body 分多次读到达（body 阶段跨 read 累计）
+        let root = test_root("body2");
+        let (jh, handle, addr) = spawn_config(body_config(&root, None));
+
+        let mut s = connect(addr);
+        s.write_all(b"GET /hello.txt HTTP/1.1\r\nHost: t\r\nContent-Length: 11\r\n\r\nhel")
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        s.write_all(b"lo wo").unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        s.write_all(b"rld").unwrap();
+        let mut r = BufReader::new(s);
+        let resp = read_message(&mut r);
+        assert_eq!(resp.status, 200);
+
+        handle.stop();
+        jh.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn body_too_large_413() {
+        // client_max_body_size 4：CL 10 → 413 + 强制关闭
+        let root = test_root("body413");
+        let (jh, handle, addr) = spawn_config(body_config(&root, Some(4)));
+
+        let mut s = connect(addr);
+        s.write_all(b"GET /hello.txt HTTP/1.1\r\nHost: t\r\nContent-Length: 10\r\n\r\n0123456789")
+            .unwrap();
+        let mut r = BufReader::new(s.try_clone().unwrap());
+        let resp = read_message(&mut r);
+        assert_eq!(resp.status, 413);
+        assert_eq!(resp.header("Connection"), Some("close"));
+
+        handle.stop();
+        jh.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn keepalive_after_body_discard() {
+        // body 读尽后 keepalive 下一请求正常（解析管线重置验证）
+        let root = test_root("bodyka");
+        let (jh, handle, addr) = spawn_config(body_config(&root, None));
+
+        let mut s = connect(addr);
+        s.write_all(b"GET /hello.txt HTTP/1.1\r\nHost: t\r\nContent-Length: 5\r\n\r\nworld")
+            .unwrap();
+        let mut r = BufReader::new(s.try_clone().unwrap());
+        assert_eq!(read_message(&mut r).status, 200);
+
+        // 同连接第二请求（无 body）
+        s.write_all(b"GET /index.html HTTP/1.1\r\nHost: t\r\n\r\n")
+            .unwrap();
+        let resp = read_message(&mut r);
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body, b"<h1>index</h1>");
 
         handle.stop();
         jh.join().unwrap();

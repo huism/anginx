@@ -22,6 +22,8 @@ use ngx_conf::Directive;
 /// 对照 nginx 编译期默认（prefix/html、index.html、default_type）。
 pub const DEFAULT_ROOT: &str = "html";
 pub const DEFAULT_INDEX: &str = "index.html";
+/// 对照 nginx `client_max_body_size` 缺省 1m。
+pub const DEFAULT_CLIENT_MAX_BODY_SIZE: u64 = 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HttpConfig {
@@ -33,6 +35,9 @@ pub struct HttpConfig {
     /// http 级 error_page（对照 ngx_http_core_module error_page；
     /// server/location 未配置时继承至此级）
     pub error_pages: Vec<ErrorPageConfig>,
+    /// http 级 client_max_body_size（对照 ngx_http_core_module，
+    /// 缺省 1m；server/location 未配置时继承至此值）
+    pub client_max_body_size: u64,
 }
 
 /// error_page 指令条目（对照 ngx_http_err_page_t）。
@@ -72,6 +77,8 @@ pub struct ServerConfig {
     pub autoindex: bool,
     /// server 级 error_page（None = 继承 http 级；对照 merge 语义）
     pub error_pages: Option<Vec<ErrorPageConfig>>,
+    /// server 级 client_max_body_size（None = 继承）
+    pub client_max_body_size: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -89,6 +96,8 @@ pub struct LocationConfig {
     /// 覆盖 server 级 error_page（None = 继承；对照 merge：location
     /// 未配置则整体继承上级，不逐项合并）
     pub error_pages: Option<Vec<ErrorPageConfig>>,
+    /// 覆盖 server 级 client_max_body_size（None = 继承）
+    pub client_max_body_size: Option<u64>,
 }
 
 impl ServerConfig {
@@ -111,6 +120,17 @@ impl ServerConfig {
     /// autoindex 指令继承。
     pub fn effective_autoindex(&self, loc: Option<&LocationConfig>) -> bool {
         loc.and_then(|l| l.autoindex).unwrap_or(self.autoindex)
+    }
+
+    /// client_max_body_size 继承。
+    pub fn effective_client_max_body_size(
+        &self,
+        loc: Option<&LocationConfig>,
+        http_default: u64,
+    ) -> u64 {
+        loc.and_then(|l| l.client_max_body_size)
+            .or(self.client_max_body_size)
+            .unwrap_or(http_default)
     }
 }
 
@@ -173,6 +193,7 @@ pub enum ConfigError {
     LocationNoBlockArg(String),
     AccessLogNoPath,
     ErrorPageInvalid(String),
+    SizeInvalid(String),
 }
 
 impl fmt::Display for ConfigError {
@@ -188,6 +209,7 @@ impl fmt::Display for ConfigError {
             }
             ConfigError::AccessLogNoPath => write!(f, "access_log requires a path argument"),
             ConfigError::ErrorPageInvalid(s) => write!(f, "invalid error_page: {}", s),
+            ConfigError::SizeInvalid(s) => write!(f, "invalid size '{}'", s),
         }
     }
 }
@@ -199,6 +221,7 @@ pub fn parse_http(block: &[Directive]) -> Result<HttpConfig, ConfigError> {
     let mut servers = Vec::new();
     let mut access_log = None;
     let mut error_pages = Vec::new();
+    let mut client_max_body_size = DEFAULT_CLIENT_MAX_BODY_SIZE;
     for d in block {
         match d.name.as_str() {
             "server" => {
@@ -213,6 +236,10 @@ pub fn parse_http(block: &[Directive]) -> Result<HttpConfig, ConfigError> {
             "error_page" => {
                 error_pages.push(parse_error_page(d)?);
             }
+            // 对照 ngx_http_core_module 的 client_max_body_size
+            "client_max_body_size" => {
+                client_max_body_size = parse_size(d, "client_max_body_size")?;
+            }
             _ => {
                 // M3：warn 并忽略（对照 nginx 未知指令报错）
                 ngx_core::ngx_warn!("http: ignoring unknown directive '{}'", d.name);
@@ -226,7 +253,23 @@ pub fn parse_http(block: &[Directive]) -> Result<HttpConfig, ConfigError> {
         servers,
         access_log,
         error_pages,
+        client_max_body_size,
     })
+}
+
+/// size 指令解析（对照 ngx_parse_size 子集）：十进制字节数 +
+/// 可选 `k`/`K`/`m`/`M` 后缀（1024 进制）。
+fn parse_size(d: &Directive, what: &str) -> Result<u64, ConfigError> {
+    let s = first_arg(d, what)?;
+    let (digits, mult) = match s.bytes().last() {
+        Some(b'k') | Some(b'K') => (&s[..s.len() - 1], 1024u64),
+        Some(b'm') | Some(b'M') => (&s[..s.len() - 1], 1024 * 1024),
+        _ => (s.as_str(), 1u64),
+    };
+    let n: u64 = digits
+        .parse()
+        .map_err(|_| ConfigError::SizeInvalid(s.clone()))?;
+    Ok(n.saturating_mul(mult))
 }
 
 /// error_page 指令解析（对照 ngx_http_core_module 的 error_page 处理）：
@@ -312,6 +355,7 @@ fn parse_server(block: &[Directive]) -> Result<ServerConfig, ConfigError> {
     let mut etag = false;
     let mut autoindex = false;
     let mut error_pages: Option<Vec<ErrorPageConfig>> = None;
+    let mut client_max_body_size: Option<u64> = None;
 
     for d in block {
         match d.name.as_str() {
@@ -343,6 +387,9 @@ fn parse_server(block: &[Directive]) -> Result<ServerConfig, ConfigError> {
                     .get_or_insert_with(Vec::new)
                     .push(parse_error_page(d)?);
             }
+            "client_max_body_size" => {
+                client_max_body_size = Some(parse_size(d, "client_max_body_size")?);
+            }
             "location" => {
                 locations.push(parse_location(d)?);
             }
@@ -362,6 +409,7 @@ fn parse_server(block: &[Directive]) -> Result<ServerConfig, ConfigError> {
         etag,
         autoindex,
         error_pages,
+        client_max_body_size,
     })
 }
 
@@ -394,6 +442,7 @@ fn parse_location(d: &Directive) -> Result<LocationConfig, ConfigError> {
     let mut etag = None;
     let mut autoindex = None;
     let mut error_pages: Option<Vec<ErrorPageConfig>> = None;
+    let mut client_max_body_size: Option<u64> = None;
     if let Some(block) = &d.block {
         for inner in block {
             match inner.name.as_str() {
@@ -410,6 +459,9 @@ fn parse_location(d: &Directive) -> Result<LocationConfig, ConfigError> {
                         .get_or_insert_with(Vec::new)
                         .push(parse_error_page(inner)?);
                 }
+                "client_max_body_size" => {
+                    client_max_body_size = Some(parse_size(inner, "client_max_body_size")?);
+                }
                 _ => {
                     ngx_core::ngx_warn!("location: ignoring unknown directive '{}'", inner.name);
                 }
@@ -423,6 +475,7 @@ fn parse_location(d: &Directive) -> Result<LocationConfig, ConfigError> {
         etag,
         autoindex,
         error_pages,
+        client_max_body_size,
     })
 }
 
@@ -636,6 +689,52 @@ mod tests {
         // 非法 flag → 错误
         let block = http_block("server { listen 80; etag yes; }");
         assert!(parse_http(&block).is_err());
+    }
+
+    #[test]
+    fn client_max_body_size_directive() {
+        // 缺省 1m（对照 nginx 编译期默认）
+        let block = http_block("server { listen 80; }");
+        assert_eq!(
+            parse_http(&block).unwrap().client_max_body_size,
+            DEFAULT_CLIENT_MAX_BODY_SIZE
+        );
+
+        // 字节数 + k/m 后缀（对照 ngx_parse_size）
+        let block = http_block("client_max_body_size 10; server { listen 80; }");
+        assert_eq!(parse_http(&block).unwrap().client_max_body_size, 10);
+        let block = http_block("client_max_body_size 2k; server { listen 80; }");
+        assert_eq!(parse_http(&block).unwrap().client_max_body_size, 2048);
+        let block = http_block("client_max_body_size 1m; server { listen 80; }");
+        assert_eq!(parse_http(&block).unwrap().client_max_body_size, 1_048_576);
+
+        // server/location 继承
+        let block = http_block(
+            r#"
+            server {
+                listen 80;
+                client_max_body_size 100;
+                location /up { client_max_body_size 5m; }
+            }
+        "#,
+        );
+        let cfg = parse_http(&block).unwrap();
+        let s = &cfg.servers[0];
+        assert_eq!(
+            s.effective_client_max_body_size(None, cfg.client_max_body_size),
+            100
+        );
+        let up = cfg.find_location(s, "/up/x").unwrap();
+        assert_eq!(
+            s.effective_client_max_body_size(Some(up), cfg.client_max_body_size),
+            5 * 1024 * 1024
+        );
+
+        // 非法值
+        assert!(parse_http(&http_block(
+            "client_max_body_size abc; server { listen 80; }"
+        ))
+        .is_err());
     }
 
     #[test]
