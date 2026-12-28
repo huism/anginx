@@ -58,8 +58,13 @@ pub fn load(path: &Path) -> Result<LoadedConfig, ConfigError> {
     })
 }
 
+// 以下三个函数仅被 Linux 运行路径（run_http / signal_process）调用；
+// 非 Linux 平台只有单元测试引用它们，按平台静默 dead_code，保持
+// 宿主机与 VM 双侧零警告（函数本身平台无关，测试跨平台有效）。
+
 /// 主上下文指令首个参数（对照 ngx_core_module 的 worker_processes/pid
 /// 条目——M8 进程模型指令）。
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn main_directive<'d>(directives: &'d [Directive], name: &str) -> Option<&'d str> {
     directives
         .iter()
@@ -71,6 +76,7 @@ pub fn main_directive<'d>(directives: &'d [Directive], name: &str) -> Option<&'d
 /// worker_processes 解析（对照 ngx_core_module：缺省 1；"auto" →
 /// CPU 并行度；< 1 报错——对照 "worker_processes must be greater
 /// than 0"）。
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn parse_worker_processes(value: Option<&str>) -> Result<usize, String> {
     match value {
         None => Ok(1),
@@ -91,6 +97,7 @@ pub fn parse_worker_processes(value: Option<&str>) -> Result<usize, String> {
 
 /// pid 文件路径（对照 ngx_core_module 缺省 "logs/nginx.pid"，相对
 /// prefix；绝对路径原样）。
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn resolve_pid_path(directives: &[Directive], prefix: Option<&str>) -> PathBuf {
     let rel = main_directive(directives, "pid").unwrap_or("logs/nginx.pid");
     let p = Path::new(rel);
