@@ -64,13 +64,14 @@ pub struct StaticRequest<'a> {
     pub method: Method,
     pub version: HttpVersion,
     pub keep_alive: bool,
-    /// `etag` 指令（对照 clcf->etag，缺省 off）
+    /// The `etag` directive (mirrors clcf->etag, default off)
     pub etag_enabled: bool,
-    /// `autoindex` 指令（对照 clcf->autoindex，缺省 off）
+    /// The `autoindex` directive (mirrors clcf->autoindex, default
+    /// off)
     pub autoindex: bool,
-    /// 查询串（301 Location 拼接用）
+    /// Query string (for 301 Location concatenation)
     pub args: Option<&'a [u8]>,
-    /// Range 头原始值
+    /// Raw Range header value
     pub range: Option<&'a [u8]>,
     pub if_modified_since: Option<&'a [u8]>,
     pub if_none_match: Option<&'a [u8]>,

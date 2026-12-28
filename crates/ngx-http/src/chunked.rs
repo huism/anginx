@@ -50,7 +50,7 @@ pub enum ChunkedError {
 /// let src = b"3\r\nabc\r\n3\r\ndef\r\n0\r\nX: 1\r\n\r\n";
 /// let (body, n) = decode_chunked(src).unwrap();
 /// assert_eq!(body, b"abcdef");
-/// assert_eq!(n, src.len()); // 完整消耗（含 trailer）
+/// assert_eq!(n, src.len()); // fully consumed (trailer included)
 ///
 /// // Malformed → error (caller folds into 502)
 /// assert!(matches!(decode_chunked(b"zz\r\n"), Err(ChunkedError::InvalidSize)));
