@@ -4152,9 +4152,11 @@ impl HttpServer {
         match Self::proxy_parse(&mut sess, res == 0) {
             ProxyParseOutcome::NeedMore => {
                 // 流式快速路径（对照 ngx_http_upstream copy 送达）：
-                // length/chunked/UntilClose + status < 300 + 非 0.9 →
-                // body 分块直送客户端（缓冲转发保留为回退：None/
-                // >=300/0.9/单块齐达）
+                // length/chunked/UntilClose + 非 0.9 → body 分块直送
+                // 客户端——**全状态码**（对照 nginx copy 循环不看状态
+                // 码；≥300 同样流式，proxy_intercept_errors 缺省 off
+                // 语义——上游错误体透传）。缓冲转发保留为回退：
+                // None（204/304/1xx 无体）/0.9/单块齐达
                 let eligible = sess.hdr_done
                     && match sess.body_expect {
                         Some(BodyFraming::Length(n)) => n > 0,
@@ -4164,7 +4166,7 @@ impl HttpServer {
                     && sess
                         .status
                         .as_ref()
-                        .map(|s| s.status < 300 && !s.version.is_09())
+                        .map(|s| !s.version.is_09())
                         .unwrap_or(false);
                 if eligible {
                     let sl = sess.status.as_ref().expect("状态行已解析");
@@ -7685,6 +7687,42 @@ mod tests {
         assert_eq!(resp.status, 200);
         assert_eq!(resp.body.len(), big.len());
         assert_eq!(resp.body, big, "流式分块内容应完整有序");
+        handle.stop();
+        jh.join().unwrap();
+    }
+
+    /// ≥300 状态流式透传（对照 ngx_http_upstream copy 循环不看状态
+    /// 码；proxy_intercept_errors 缺省 off——上游错误体透传）：
+    /// 302 大 CL body 走流式路径（body > READ_BUF_CAP 强制多读）。
+    #[test]
+    fn proxy_status_ge300_streamed() {
+        let body_len = 20_000;
+        let body_len2 = body_len;
+        let (backend_addr, _rx) = spawn_backend(move |_| {
+            let mut v = format!(
+                "HTTP/1.1 302 Found\r\nLocation: /dst\r\nContent-Length: {}\r\n\r\n",
+                body_len2
+            )
+            .into_bytes();
+            v.extend_from_slice(&vec![b'r'; body_len2]);
+            v
+        });
+        let cfg = proxy_config(
+            None,
+            vec![(
+                "/".to_string(),
+                Some(pp("127.0.0.1", backend_addr.port(), None)),
+            )],
+        );
+        let (jh, handle, addr) = spawn_config(cfg);
+        let mut s = connect(addr);
+        s.write_all(b"GET /x HTTP/1.1\r\nHost: t\r\n\r\n").unwrap();
+        let mut r = BufReader::new(s.try_clone().unwrap());
+        let resp = read_message(&mut r);
+        assert_eq!(resp.status, 302);
+        assert_eq!(resp.header("Location"), Some("/dst"));
+        assert_eq!(resp.body.len(), body_len);
+        assert!(resp.body.iter().all(|&b| b == b'r'));
         handle.stop();
         jh.join().unwrap();
     }

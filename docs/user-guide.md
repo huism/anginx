@@ -201,8 +201,9 @@ error_page、gzip（AE q 值决策链）、access log（combined，4k 缓冲 +
 心跳 flush）、HEAD、HTTP/0.9。
 
 **反向代理**：**流式回传**（CL 透传 / chunked 增量解码重编码 /
-UntilClose EOF 定界——ping-pong 分块直送）、缓冲回退（≥300 状态 /
-HTTP/0.9）、upstream 加权轮询 + keepalive 连接池、代理超时组
+UntilClose EOF 定界——ping-pong 分块直送；**全状态码**——≥300
+同样流式，对照 copy 循环不看状态码、proxy_intercept_errors 缺省
+off）、缓冲回退（无体状态 204/304/1xx / HTTP/0.9）、upstream 加权轮询 + keepalive 连接池、代理超时组
 （504）、502 失败路径 + error_page、请求头过滤（hop-by-hop /
 hide）、`$proxy_host` 语义（对照 proxy_create_request set_vars）。
 
@@ -219,7 +220,7 @@ PING 回显、WINDOW_UPDATE 消费回补、RST/GOAWAY 错误路径；
 
 | 项 | 状态 | 说明 |
 |---|---|---|
-| 流式架构 | 大部分实现 | 静态文件 io_uring 异步读 + proxy 流式回传（CL 透传 / chunked 增量解码重编码 / UntilClose EOF 定界→客户端 chunked）已实现；偏差：gzip 适用时静态回退同步读；≥300 状态与 0.9 缓冲转发；h2 物化全量——见 `docs/benchmarks/m9-report.md` |
+| 流式架构 | 大部分实现 | 静态文件 io_uring 异步读 + proxy 流式回传（CL 透传 / chunked 增量解码重编码 / UntilClose EOF 定界→客户端 chunked）已实现；偏差：gzip 适用时静态回退同步读；无体状态（204/304/1xx）与 0.9 缓冲转发；h2 物化全量——见 `docs/benchmarks/m9-report.md` |
 | h2 × proxy | h2c 已实现（scoped） | 独立 slab 流任务承载上游状态机（单活跃流 + 排队串行；单写者纪律：SETTINGS 先行通道 + busy 期帧延迟代刷）。偏差：仅 h2c（TLS-h2 proxy → 501）；每流独立上游连接（无池复用）；同步 resolve；RST_STREAM 中止活跃流 |
 | SNI 多证书 | 已实现 | 精确 + 首段通配 `*.name` + default 回退（对照 ngx_http_ssl_module）；偏差：正则 server_name / 最长后缀优先未实现 |
 | close_notify 送达 | best-effort | 连接销毁前发 alert；非阻塞 fd EAGAIN/短写容忍（对照 nginx 亦不保证送达） |
