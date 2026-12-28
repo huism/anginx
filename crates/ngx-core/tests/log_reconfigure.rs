@@ -1,5 +1,6 @@
-//! log::reconfigure 集成测试（对照 ngx_init_cycle 的 error_log
-//! 指令重应用：HUP reload 路径切换 / 级别更新）。
+//! Integration tests for `log::reconfigure` (mirrors ngx_init_cycle's
+//! error_log directive re-application: HUP reload path switch /
+//! level update).
 
 #[test]
 fn reconfigure_switches_path_and_level() {

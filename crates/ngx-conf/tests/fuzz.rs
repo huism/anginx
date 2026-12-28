@@ -1,19 +1,26 @@
-//! ngx-conf 模糊测试（stable Rust，无 libFuzzer/nightly 依赖）。
+//! Fuzz tests for ngx-conf (stable Rust, no libFuzzer/nightly
+//! dependency).
 //!
-//! 确定性 PRNG（xorshift64*）生成大量随机与对抗性配置文本，验证：
+//! A deterministic PRNG (xorshift64*) generates large volumes of
+//! random and adversarial configuration text, verifying:
 //!
-//! 1. **不崩溃**：词法/语法解析对任意输入不 panic（含深嵌套——
-//!    [`MAX_NESTING_DEPTH`] 防护、未闭合引号、非法结构字符）
-//! 2. **行号不变量**：token 行号 ∈ [1, 总行数+1] 且单调不减；
-//!    解析树 DFS 中子指令行号 ≥ 父指令行号
-//! 3. **确定性**：同一输入重复 tokenize 结果一致；增量
-//!    [`Lexer`] 与批量 [`tokenize`] 一致
-//! 4. **UTF-8 边界**：任意字节流经 `from_utf8_lossy` 后词法处理
-//!    多字节字符不 panic（lexer 的续字节复制路径）
+//! 1. **No crashes**: lexical/syntactic parsing never panics on
+//!    arbitrary input (including deep nesting — [`MAX_NESTING_DEPTH`]
+//!    guard, unterminated quotes, illegal structure characters)
+//! 2. **Line-number invariants**: token line numbers ∈ [1, total
+//!    lines + 1] and monotonically non-decreasing; in a parse-tree
+//!    DFS, child directive lines ≥ parent directive lines
+//! 3. **Determinism**: repeated tokenization of the same input
+//!    agrees; the incremental [`Lexer`] agrees with batch
+//!    [`tokenize`]
+//! 4. **UTF-8 boundaries**: arbitrary bytes flowing through
+//!    `from_utf8_lossy` are lexed without panicking on multi-byte
+//!    characters (the lexer's continuation-byte copy path)
 //!
-//! 固定种子 → 结果可复现；失败时 panic 消息携带种子与输入片段，
-//! 便于手工缩减（reduce）。对照：nginx 解析器为迭代状态机，
-//! 本 fuzz 亦覆盖递归下降实现的栈安全边界。
+//! Fixed seeds → reproducible results; failure panic messages carry
+//! the seed and input slice for manual reduction. Note: the nginx
+//! parser is an iterative state machine; this fuzz also covers the
+//! stack-safety boundaries of the recursive-descent implementation.
 
 use ngx_conf::{tokenize, Lexer, MAX_NESTING_DEPTH};
 
@@ -52,7 +59,8 @@ impl Rng {
 // 输入生成器
 // ---------------------------------------------------------------------------
 
-/// 加权字符池：字母/数字/路径字符（高权重）+ 结构与空白 + 多字节 UTF-8。
+/// Weighted character pool: letters/digits/path characters (high
+/// weight) + structure/whitespace + multi-byte UTF-8.
 fn char_pool() -> Vec<char> {
     let mut pool = Vec::with_capacity(256);
     for c in "abcxyzABCXYZ0189_.-/$".chars() {
@@ -71,13 +79,14 @@ fn char_pool() -> Vec<char> {
     pool
 }
 
-/// 纯随机文本（字符池采样）。
+/// Purely random text (sampled from the character pool).
 fn gen_text(rng: &mut Rng, pool: &[char], len: usize) -> String {
     (0..len).map(|_| pool[rng.below(pool.len())]).collect()
 }
 
-/// 半结构化配置样式输入：指令/块/注释/引号混合（贴近真实配置分布，
-/// 提高解析成功路径的覆盖）。
+/// Semi-structured config-style input: directives/blocks/comments/
+/// quotes mixed (closer to real configuration distributions, raising
+/// coverage of successful parse paths).
 fn gen_config_like(rng: &mut Rng, pool: &[char]) -> String {
     const WORDS: &[&str] = &[
         "worker_processes",
@@ -158,7 +167,8 @@ fn gen_config_like(rng: &mut Rng, pool: &[char]) -> String {
     out
 }
 
-/// 对抗性输入：针对已知风险点（栈深、引号、结构错配、超长 token）。
+/// Adversarial input: aimed at known risk points (stack depth,
+/// quotes, structure mismatches, over-long tokens).
 fn gen_adversarial(rng: &mut Rng, pool: &[char]) -> String {
     let mut out = String::new();
     match rng.below(8) {
@@ -221,7 +231,8 @@ fn total_lines(s: &str) -> usize {
     s.matches('\n').count() + 1
 }
 
-/// token 行号：∈ [1, 总行数+1] 且单调不减。
+/// Token line numbers: ∈ [1, total lines + 1], monotonically
+/// non-decreasing.
 fn check_line_invariants(src: &str, toks: &[ngx_conf::Spanned]) {
     let max_line = total_lines(src) + 1;
     let mut prev = 1usize;
@@ -244,7 +255,8 @@ fn check_line_invariants(src: &str, toks: &[ngx_conf::Spanned]) {
     }
 }
 
-/// 解析树 DFS：子指令行号 ≥ 父指令行号，且全部在界内。
+/// Parse-tree DFS: child directive lines ≥ parent directive lines,
+/// all within bounds.
 fn check_tree_invariants(dirs: &[ngx_conf::Directive], src: &str, parent_line: usize) {
     let max_line = total_lines(src) + 1;
     for d in dirs {
@@ -263,7 +275,8 @@ fn check_tree_invariants(dirs: &[ngx_conf::Directive], src: &str, parent_line: u
     }
 }
 
-/// 对单个输入执行全部检查（不崩溃 + 不变量 + 确定性 + 增量一致）。
+/// Run all checks on a single input (no crash + invariants +
+/// determinism + incremental agreement).
 fn run_round(src: &str, seed: u64, gen: &str) {
     let fail = |what: &str| {
         panic!(

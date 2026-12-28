@@ -1,18 +1,20 @@
-//! Minimal DNS client over UDP (对照: nginx src/core/ngx_resolver.c
-//! 子集——A/AAAA 查询、响应解析（含 NAME 压缩指针跳读）、多
-//! nameserver 容错切换)。
+//! Minimal DNS client over UDP (cf. a subset of nginx
+//! src/core/ngx_resolver.c — A/AAAA queries, response parsing
+//! (incl. NAME compression-pointer skipping), multi-nameserver
+//! failover).
 //!
-//! 覆盖 nginx resolver 的核心语义子集：
-//! → 查询报文编码（header + QNAME 标签编码 + QTYPE/QCLASS）
-//! → 响应校验（QR/id/rcode）与 ANSWER 段 A/AAAA 提取
-//! → 记录 TTL 提取（对照 ngx_resolver 节点 expired 计算——
-//!   `valid=` 未配置时采用响应 TTL）
-//! → nameserver 逐个容错（对照 ngx_resolver 的 resend/backup
-//!   语义的同步子集）
+//! Covers the core semantic subset of the nginx resolver:
+//! → query message encoding (header + QNAME label encoding + QTYPE/QCLASS)
+//! → response validation (QR/id/rcode) and ANSWER-section A/AAAA extraction
+//! → record TTL extraction (cf. the ngx_resolver node expired
+//!   computation — the response TTL is used when `valid=` is unset)
+//! → nameserver-by-nameserver failover (a synchronous subset of
+//!   ngx_resolver's resend/backup semantics)
 //!
-//! 偏差记录（docs/modules.md）：不含 TCP 回退（512+ 字节截断）、
-//! 重发队列、事件驱动通知与负缓存——由上层 DnsCache（TTL +
-//! 轮询）与心跳轮询收集弥补。
+//! Deviations (docs/modules.md): no TCP fallback (truncation at
+//! 512+ bytes), no resend queue, no event-driven notification and
+//! no negative caching — compensated by the upper-layer DnsCache
+//! (TTL + polling) and heartbeat polling collection.
 
 use std::io;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
@@ -20,22 +22,22 @@ use std::time::Duration;
 
 use crate::config::ResolverServer;
 
-/// QTYPE A（对照 ngx_resolver.c 查询类型常量）
+/// QTYPE A (cf. ngx_resolver.c query-type constants)
 const QTYPE_A: u16 = 1;
 /// QTYPE AAAA
 const QTYPE_AAAA: u16 = 28;
-/// 响应缓冲上限（UDP 报文；偏差：不做 TCP 回退）
+/// Response buffer cap (UDP datagram; deviation: no TCP fallback)
 const RESP_CAP: usize = 2048;
 
-/// 编码 DNS 查询报文（对照 ngx_resolver_create_name_query 的
-/// header/QNAME 编码子集）。
+/// Encodes a DNS query message (a subset of the header/QNAME
+/// encoding of ngx_resolver_create_name_query).
 ///
 /// ```
 /// use ngx_http::dns::encode_query;
 ///
 /// let q = encode_query(0xABCD, "example.com", 1);
 /// assert_eq!(&q[0..2], &[0xAB, 0xCD]); // id
-/// assert_eq!(q[12], 7); // QNAME 首标签长度 "example"
+/// assert_eq!(q[12], 7); // QNAME first-label length "example"
 /// assert_eq!(&q[13..20], b"example");
 /// ```
 pub fn encode_query(id: u16, name: &str, qtype: u16) -> Vec<u8> {
@@ -64,26 +66,30 @@ pub fn encode_query(id: u16, name: &str, qtype: u16) -> Vec<u8> {
     buf
 }
 
-/// 解析 DNS 响应（对照 ngx_resolver_process_response 子集：header
-/// 校验 + QUESTION 跳读 + ANSWER 段按 qtype 提取 + TTL 取最小）。
+/// Parses a DNS response (a subset of ngx_resolver_process_response:
+/// header validation + QUESTION skipping + ANSWER-section extraction
+/// by qtype + minimum TTL).
 ///
-/// 返回 (地址列表, 最小记录 TTL 秒)。校验失败 → io::Error。
+/// Returns (address list, minimum record TTL in seconds). Validation
+/// failure → io::Error.
 ///
 /// ```
 /// use std::net::IpAddr;
 /// use ngx_http::dns::{encode_query, parse_response};
 ///
-/// // 构造最小响应：echo 查询 id，ANCOUNT=1（question 段已由
-/// // encode_query 完整编码，直接改写 header 字段）
+/// // Build a minimal response: echo the query id, ANCOUNT=1 (the
+/// // question section is already fully encoded by encode_query —
+/// // rewrite the header fields directly)
 /// let mut resp = encode_query(0x1234, "a.b", 1);
 /// resp[2] = 0x81; // QR=1, rcode=0
 /// resp[3] = 0x00;
 /// resp[6] = 0x00;
 /// resp[7] = 0x01; // ancount = 1
-/// // answer：压缩指针（→ 偏移 12 的 QNAME）+ TYPE A + CLASS IN + TTL 60 + A 记录
+/// // answer: compression pointer (→ QNAME at offset 12) + TYPE A
+/// // + CLASS IN + TTL 60 + A record
 /// resp.extend_from_slice(&[0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01]);
 /// resp.extend_from_slice(&60u32.to_be_bytes());
-/// resp.extend_from_slice(&[0, 4]); // rdlength = 4（A 记录）
+/// resp.extend_from_slice(&[0, 4]); // rdlength = 4 (A record)
 /// resp.extend_from_slice(&[93, 184, 216, 34]); // 93.184.216.34
 /// let (addrs, ttl) = parse_response(&resp, 0x1234, 1).unwrap();
 /// assert_eq!(addrs, vec![IpAddr::from([93, 184, 216, 34])]);
@@ -178,8 +184,9 @@ pub fn parse_response(buf: &[u8], id: u16, qtype: u16) -> io::Result<(Vec<IpAddr
     Ok((addrs, min_ttl))
 }
 
-/// NAME 跳读（对照 ngx_resolver 的 name 反序列化——支持压缩指针
-/// 0xC0xx；返回指针目标之后（压缩跳读即终止）的偏移）。
+/// NAME skipping (cf. ngx_resolver's name deserialization — supports
+/// compression pointers 0xC0xx; returns the offset past the pointer
+/// target — a compression skip terminates the scan).
 fn skip_name(buf: &[u8], mut pos: usize) -> io::Result<usize> {
     // 防御上限：报文长度内必有终止（指针跳读直接 +2 返回）
     for _ in 0..buf.len() {
@@ -201,13 +208,15 @@ fn skip_name(buf: &[u8], mut pos: usize) -> io::Result<usize> {
     Err(io::Error::new(io::ErrorKind::InvalidData, "dns name loop"))
 }
 
-/// 向配置的 nameserver 列表查询主机名（对照 ngx_resolver 的
-/// 同步解析子集：逐 server 容错，A/AAAA 按 ipv4/ipv6 开关；
-/// 阻塞调用——由上层 DNS 后台线程承载）。
+/// Queries the configured nameserver list for a hostname (a
+/// synchronous-resolution subset of ngx_resolver: per-server
+/// failover, A/AAAA selected by the ipv4/ipv6 switches; blocking
+/// call — hosted by the upper-layer DNS background thread).
 ///
-/// 返回 (SocketAddr 列表, TTL)：TTL = `valid` 覆盖值优先，否则
-/// 响应记录最小 TTL（None → 上层按缺省 30s）。全部 server 失败
-/// → 最后一个 io::Error。
+/// Returns (SocketAddr list, TTL): TTL = the `valid` override if
+/// set, otherwise the minimum TTL among the response records
+/// (None → the upper layer falls back to the 30s default). If all
+/// servers fail → the last io::Error.
 pub fn resolve(
     servers: &[ResolverServer],
     host: &str,
@@ -257,8 +266,8 @@ pub fn resolve(
     Err(last_err)
 }
 
-/// 单 server 单次查询（UDP：bind 临时端口 → set_read_timeout →
-/// send/recv → parse）。
+/// A single query to one server (UDP: bind an ephemeral port →
+/// set_read_timeout → send/recv → parse).
 fn query_one(
     srv: &ResolverServer,
     host: &str,
@@ -290,7 +299,7 @@ fn query_one(
 mod tests {
     use super::*;
 
-    /// 编码：标签结构 + 尾部根 + QTYPE/QCLASS
+    /// Encoding: label structure + trailing root + QTYPE/QCLASS
     #[test]
     fn query_encoding() {
         let q = encode_query(0x42, "ngx.test.", 28);
@@ -305,7 +314,7 @@ mod tests {
         assert_eq!(u16::from_be_bytes([q[24], q[25]]), 1); // QCLASS IN
     }
 
-    /// 构造完整响应（question + 压缩指针 answer）辅助
+    /// Builds a full response (question + compression-pointer answer) helper
     fn build_response(id: u16, flags: u16, ancount: u16, answers: &[&[u8]]) -> Vec<u8> {
         let mut q = encode_query(id, "a.b", QTYPE_A);
         q[2] = (flags >> 8) as u8;
@@ -322,7 +331,7 @@ mod tests {
         q
     }
 
-    /// 解析：A 记录 + TTL；压缩指针跳读
+    /// Parsing: A record + TTL; compression-pointer skipping
     #[test]
     fn response_parsing_a() {
         // 压缩指针指向偏移 12（question QNAME 起点）
@@ -335,7 +344,7 @@ mod tests {
         assert_eq!(ttl, Some(60));
     }
 
-    /// 解析：AAAA 记录 16 字节
+    /// Parsing: AAAA record, 16 bytes
     #[test]
     fn response_parsing_aaaa() {
         let mut ans = vec![0xC0, 0x0C, 0x00, 0x1C, 0x00, 0x01];
@@ -355,7 +364,7 @@ mod tests {
         }
     }
 
-    /// 校验失败路径：id 不符 / 非 QR / rcode != 0 / 无匹配 answer
+    /// Validation failure paths: id mismatch / not QR / rcode != 0 / no matching answer
     #[test]
     fn response_validation_failures() {
         let ans: &[u8] = &[
@@ -375,7 +384,7 @@ mod tests {
         assert!(parse_response(&resp6, 7, QTYPE_AAAA).is_err());
     }
 
-    /// 截断防御：rdlength 越界不 panic
+    /// Truncation defense: out-of-bounds rdlength does not panic
     #[test]
     fn response_truncated_defensive() {
         let resp = build_response(
@@ -388,7 +397,7 @@ mod tests {
         assert!(parse_response(&resp, 7, QTYPE_A).is_err());
     }
 
-    /// resolve：空 server 列表报错；不可达 server 全部失败 → Err
+    /// resolve: empty server list errors; unreachable servers all fail → Err
     #[test]
     fn resolve_failure_paths() {
         let err = resolve(

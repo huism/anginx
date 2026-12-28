@@ -1,26 +1,29 @@
-//! 模块设施：模块注册表 + 指令注册表 + 阶段引擎。
+//! Module facility: module registry + directive registry + phase engine.
 //!
-//! nginx 的核心竞争力是**模块插件化**——功能以模块组织、可自由组装
-//! 与增删。本设施复刻该体系（对照关系）：
+//! nginx's core strength is **module plug-in architecture** — features
+//! are organized as modules that can be freely assembled and added or
+//! removed. This facility replicates that system (correspondence):
 //!
-//! | nginx | 本项目 |
+//! | nginx | this project |
 //! |---|---|
-//! | `ngx_module_t`（src/core/ngx_module.h） | [`HttpModule`] trait |
-//! | `ngx_http_module_t`（src/http/ngx_http_module.h，create/merge conf 回调） | [`HttpModule`]（conf 合并语义由模块 free function 承载，见 docs/modules.md 偏差记录） |
-//! | `ngx_command_t` 注册表（name + conf 上下文 + set 函数） | [`CommandDef`]（name + contexts）+ [`HttpModule::apply_command`] |
-//! | 阶段引擎 `NGX_HTTP_*_PHASE`（src/http/ngx_http_request.c） | [`Phase`] + [`PhaseHandlers`]（Request/Filter/Log 三类） |
-//! | `ngx_modules[]`（auto/modules 构建期生成） | [`ModuleRegistry`] + [`default_modules`]（显式组装） |
-//! | `void*` conf 槽 + conf_offset | 类型化 conf 字段（Rust 类型系统等价；[`HttpConfig::module_kv`] 为自定义模块提供扩展槽——偏差记录于 docs/modules.md） |
+//! | `ngx_module_t` (src/core/ngx_module.h) | [`HttpModule`] trait |
+//! | `ngx_http_module_t` (src/http/ngx_http_module.h, create/merge conf callbacks) | [`HttpModule`] (conf merge semantics carried by module free functions, see the deviation notes in docs/modules.md) |
+//! | `ngx_command_t` registry (name + conf context + set function) | [`CommandDef`] (name + contexts) + [`HttpModule::apply_command`] |
+//! | phase engine `NGX_HTTP_*_PHASE` (src/http/ngx_http_request.c) | [`Phase`] + [`PhaseHandlers`] (Request/Filter/Log categories) |
+//! | `ngx_modules[]` (generated at build time by auto/modules) | [`ModuleRegistry`] + [`default_modules`] (explicit assembly) |
+//! | `void*` conf slot + conf_offset | typed conf fields (Rust type-system equivalent; [`HttpConfig::module_kv`] provides an extension slot for custom modules — deviation recorded in docs/modules.md) |
 //!
-//! **组装与增删语义**：注册表组成决定可用指令与阶段行为——
-//! - 移除模块 → 其指令成为未知指令（配置期报错，对照 nginx EMERG
-//!   "unknown directive"）+ 其阶段处理器消失（对照编译期
-//!   `--without-http_proxy_module`）
-//! - 新增模块 → 实现 [`HttpModule`] 并加入注册表（见 docs/modules.md
-//!   编写指南）
-//! - CONTENT 阶段处理器按注册表顺序执行（对照 ngx_modules[] 顺序决定
-//!   同阶段 handler 顺序）：proxy 在 static 之前——proxy 未配置时
-//!   Declined，static 兜底
+//! **Assembly and add/remove semantics**: the registry composition
+//! determines the available directives and phase behavior —
+//! - removing a module → its directives become unknown directives
+//!   (config-time error, cf. nginx EMERG "unknown directive") + its
+//!   phase handlers disappear (cf. the build-time
+//!   `--without-http_proxy_module`)
+//! - adding a module → implement [`HttpModule`] and add it to the
+//!   registry (see the writing guide in docs/modules.md)
+//! - CONTENT-phase handlers run in registry order (cf. ngx_modules[]
+//!   order deciding same-phase handler order): proxy before static —
+//!   when proxy is unconfigured it declines, static is the fallback
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -131,8 +134,8 @@ pub struct PhaseCtx<'a> {
     pub loc: Option<&'a LocationConfig>,
     /// Keepalive intent.
     pub keep_alive: bool,
-    /// Client address string (variable layer `$remote_addr`——对照
-    /// ngx_http_variable_remote_addr 的 r->connection->addr_text).
+    /// Client address string (variable layer `$remote_addr` — cf.
+    /// r->connection->addr_text of ngx_http_variable_remote_addr).
     pub remote_addr: &'a str,
     /// Effective root (after core inheritance resolution).
     pub root: PathBuf,
@@ -225,7 +228,8 @@ pub struct HttpScope<'a> {
     pub module_kv: &'a mut Vec<(String, String)>,
     /// `keepalive_timeout` (accumulated at http level)
     pub keepalive_timeout: &'a mut Option<std::time::Duration>,
-    /// `sendfile` 三级累积（对照 ngx_http_core_module；splice 零拷贝门禁）
+    /// `sendfile` three-level accumulation (cf. ngx_http_core_module;
+    /// splice zero-copy gate)
     pub sendfile: &'a mut Option<bool>,
     /// `sub_filter` override (accumulated at http level — mirrors
     /// `ngx_http_sub_filter_module`)
@@ -270,7 +274,8 @@ pub struct ServerScope<'a> {
     pub locations: &'a mut Vec<LocationConfig>,
     /// `keepalive_timeout` (server-level override)
     pub keepalive_timeout: &'a mut Option<std::time::Duration>,
-    /// `sendfile` 三级累积（对照 ngx_http_core_module；splice 零拷贝门禁）
+    /// `sendfile` three-level accumulation (cf. ngx_http_core_module;
+    /// splice zero-copy gate)
     pub sendfile: &'a mut Option<bool>,
     /// `sub_filter` override (server level)
     pub sub_filter_over: &'a mut SubFilterOverride,
@@ -315,7 +320,8 @@ pub struct LocationScope<'a> {
     pub proxy_timeout: &'a mut ProxyTimeoutOverride,
     /// `keepalive_timeout` (location-level override)
     pub keepalive_timeout: &'a mut Option<std::time::Duration>,
-    /// `sendfile` 三级累积（对照 ngx_http_core_module；splice 零拷贝门禁）
+    /// `sendfile` three-level accumulation (cf. ngx_http_core_module;
+    /// splice zero-copy gate)
     pub sendfile: &'a mut Option<bool>,
     /// `sub_filter` override (location level)
     pub sub_filter_over: &'a mut SubFilterOverride,
@@ -616,8 +622,9 @@ mod builtin;
 mod tests {
     use super::*;
 
-    /// 默认注册表：模块齐备、顺序契约（proxy 先于 static——CONTENT
-    /// 阶段兜底语义）、指令归属正确。
+    /// Default registry: modules complete, order contract (proxy
+    /// before static — CONTENT-phase fallback semantics), directive
+    /// ownership correct.
     #[test]
     fn default_registry_contract() {
         let reg = ModuleRegistry::new(default_modules());
@@ -712,8 +719,10 @@ mod tests {
         assert_eq!(reg.log_handlers().len(), 1);
     }
 
-    /// 增删语义：无 proxy 模块的注册表 → proxy_pass 未知指令 +
-    /// CONTENT 阶段只剩 concat + static + 方法接受聚合变化。
+    /// Add/remove semantics: a registry without the proxy module →
+    /// proxy_pass becomes an unknown directive + the CONTENT phase is
+    /// left with concat + static + the method-acceptance aggregate
+    /// changes.
     #[test]
     fn registry_without_proxy_module() {
         let modules: Vec<Arc<dyn HttpModule>> = default_modules()

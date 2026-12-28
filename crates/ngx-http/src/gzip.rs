@@ -2,18 +2,21 @@
 //!
 //! Mirrors nginx `src/http/modules/ngx_http_gzip_module.c`.
 //!
-//! # Matching semantics (对照 vendor 确认)
+//! # Matching semantics (confirmed against the vendor source)
 //!
-//! - `gzip_types`: `*` 特殊参数 → 任意 MIME 类型（对照
-//!   ngx_http_types_slot 的 `(void *)-1` 哨兵）；否则大小写不敏感
-//!   精确匹配（对照 ngx_http_test_content_type 哈希查找——nginx
-//!   无 `text/*` 通配）；Content-Type 取 `;` 前段（参数忽略）
+//! - `gzip_types`: the `*` special argument → any MIME type (cf. the
+//!   `(void *)-1` sentinel of ngx_http_types_slot); otherwise
+//!   case-insensitive exact match (cf. the ngx_http_test_content_type
+//!   hash lookup — nginx has no `text/*` wildcard); Content-Type
+//!   takes the segment before `;` (parameters ignored)
 //! - `Accept-Encoding` parsing: token list + `q=` values (q=0
 //!   excluded; a subset of ngx_http_gzip_module's accept_encoding
 //!   check)
-//! - Status set {200, 403, 404}（对照 ngx_http_gzip_filter_header_filter
-//!   的 status 检查链）；206 Range 响应不压缩（不在集合内——Range +
-//!   gzip 天然互斥，对照 vendor）；已有 Content-Encoding / 短响应跳过
+//! - Status set {200, 403, 404} (cf. the status check chain of
+//!   ngx_http_gzip_filter_header_filter); 206 Range responses are
+//!   not compressed (not in the set — Range + gzip are naturally
+//!   mutually exclusive, cf. vendor); existing Content-Encoding /
+//!   short responses are skipped
 //! - `gzip_vary` implemented (nginx default off)
 //! - Compression level mirrors `gzip_comp_level` (default 1, max 9)
 //!
@@ -119,14 +122,16 @@ pub fn should_compress(
     }
 }
 
-/// gzip_types 匹配（对照 ngx_http_types_slot + ngx_http_test_content_type：
-/// `*` 哨兵匹配任意类型；否则大小写不敏感精确匹配——nginx 无
-/// `text/*` 通配形态）。
+/// gzip_types matching (cf. ngx_http_types_slot +
+/// ngx_http_test_content_type: the `*` sentinel matches any type;
+/// otherwise case-insensitive exact match — nginx has no `text/*`
+/// wildcard form).
 pub fn type_matches(types: &[String], ct: &str) -> bool {
     types.iter().any(|t| t == "*" || t.eq_ignore_ascii_case(ct))
 }
 
-/// Accept-Encoding 是否含有效 gzip（token 列表 + q 值；q=0 排除）。
+/// Whether Accept-Encoding contains a valid gzip (token list + q
+/// values; q=0 excluded).
 fn accept_encoding_has_gzip(ae: &[u8]) -> bool {
     let s = String::from_utf8_lossy(ae);
     for part in s.split(',') {

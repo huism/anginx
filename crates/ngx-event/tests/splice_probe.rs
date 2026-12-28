@@ -1,8 +1,11 @@
-//! splice SQE 回归探针（Linux-only）：文件 → 管道的 io_uring splice。
+//! Splice SQE regression probe (Linux-only): io_uring splice from a
+//! file into a pipe.
 //!
-//! 偏差记录（对照 splice(2)）：`off_in` 指针形态在本项目验证内核
-//! （6.8 系）返回 0——**off_in = -1（fd 当前位置）形态可移植**，
-//! http_server 的 splice 会话据此在建立期 lseek 定位起点。
+//! Deviation note (cf. splice(2)): the pointer form of `off_in`
+//! returns 0 on the project's verification kernel (6.8-line) —
+//! **the `off_in = -1` (current file position) form is portable**;
+//! http_server's splice sessions lseek to the start offset at
+//! session setup accordingly.
 #![cfg(target_os = "linux")]
 
 use io_uring::{opcode, types::Fd, IoUring};

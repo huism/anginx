@@ -16,8 +16,8 @@ const MONTHS: [&str; 12] = [
     "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
 ];
 
-/// civil date → days since 1970-01-01（[`civil_from_days`] 的逆运算，
-/// Howard Hinnant days_from_civil 算法）。
+/// Civil date → days since 1970-01-01 (the inverse of
+/// [`civil_from_days`], Howard Hinnant's days_from_civil algorithm).
 fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     let y = y - i64::from(m <= 2);
     let era = if y >= 0 { y } else { y - 399 } / 400;
@@ -117,7 +117,7 @@ fn skip_spaces(b: &[u8], i: &mut usize) {
     }
 }
 
-/// 解析 1-4 位十进制数字并校验范围。
+/// Parse 1-4 decimal digits and validate the range.
 fn parse_u32_range(b: &[u8], mut i: usize, min: u32, max: u32) -> Option<(u32, usize)> {
     let mut v: u32 = 0;
     let mut digits = 0;

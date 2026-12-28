@@ -1,46 +1,51 @@
 //! # Variable resolution (subset of ngx_http_variables)
 //!
-//! 对照 nginx `src/http/ngx_http_variables.c` 的已知变量表子集 +
-//! `${name}` 大括号形态（ngx_http_script 的变量名解析）。通用变量
-//! 引擎（索引编译/脚本链）为完整任务的后续阶段——本子集覆盖
-//! proxy_pass 变量 URI 与配置期校验所需。
+//! Mirrors nginx `src/http/ngx_http_variables.c`: the known-variable
+//! table subset + the `${name}` brace form (ngx_http_script variable
+//! name parsing). The general variable engine (index compilation /
+//! script chains) is deferred — this subset covers what proxy_pass
+//! variable URIs and config-time validation need.
 //!
-//! 已知变量（对照 ngx_http_variables 常用集）：
+//! Known variables (cf. the common set of ngx_http_variables):
 //! `$uri` `$document_uri` `$request_uri` `$host` `$request_method`
 //! `$args` `$query_string` `$remote_addr` `$server_name` `$scheme`
-//! `$http_<name>`（头名小写、'-'→'_'——对照 `$http_user_agent` 形态）。
+//! `$http_<name>` (header name lowercased, '-'→'_' — cf. the
+//! `$http_user_agent` form).
 //!
-//! 未知变量：配置期校验（[`known_variable`]）拒绝；运行期展开
-//! （[`expand`]）保留字面（防御路径）。
+//! Unknown variables: rejected by config-time validation
+//! ([`known_variable`]); runtime expansion ([`expand`]) keeps them
+//! literal (defense path).
 
-/// 变量解析的请求上下文（对照 ngx_http_request_t 承载的变量源
-/// 子集）。
+/// Request context for variable resolution (a subset of the variable
+/// sources carried by ngx_http_request_t).
 pub struct VarCtx<'a> {
-    /// 规范化 URI 路径（`$uri`/`$document_uri`——对照
-    /// r->uri 规范化产物）。
+    /// Normalized URI path (`$uri`/`$document_uri` — cf. the
+    /// normalized product of r->uri).
     pub uri: &'a [u8],
-    /// 原始请求 URI（`$request_uri`——对照 r->unparsed_uri）。
+    /// Raw request URI (`$request_uri` — cf. r->unparsed_uri).
     pub raw_uri: &'a [u8],
-    /// 查询串（`$args`；`None` = 无 `?`）。
+    /// Query string (`$args`; `None` = no `?`).
     pub args: Option<&'a [u8]>,
-    /// 请求方法名（`$request_method`）。
+    /// Request method name (`$request_method`).
     pub method: &'a str,
-    /// Host 头（`$host` 首选源——对照 r->headers_in.host）。
+    /// Host header (preferred source for `$host` — cf. r->headers_in.host).
     pub host_header: Option<&'a str>,
-    /// 匹配 server 的首个非通配名（`$host` 回退源——对照
-    /// cscf->name 语义子集）。
+    /// First non-wildcard name of the matched server (fallback
+    /// source for `$host` — a semantic subset of cscf->name).
     pub server_name: Option<&'a str>,
-    /// 客户端地址串（`$remote_addr`）。
+    /// Client address string (`$remote_addr`).
     pub remote_addr: &'a str,
-    /// 连接 scheme（`$scheme`："http"/"https"）。
+    /// Connection scheme (`$scheme`: "http"/"https").
     pub scheme: &'a str,
-    /// 请求头查找（`$http_<name>`——名小写、'-'→'_' 形态）。
+    /// Request-header lookup (`$http_<name>` — name lowercased, '-'→'_' form).
     pub header: &'a dyn Fn(&str) -> Option<&'a [u8]>,
 }
 
-/// 变量名已知性（配置期校验——对照 ngx_http_variables 的索引
-/// 查找失败 EMERG "unknown variable"）。`http_` 前缀为头变量
-/// （任意字母名已知——对照 ngx_http_variables 的头变量动态索引）。
+/// Whether a variable name is known (config-time validation — cf.
+/// the index-lookup failure EMERG "unknown variable" of
+/// ngx_http_variables). An `http_` prefix marks a header variable
+/// (any alphabetic name is known — cf. the dynamic header-variable
+/// index of ngx_http_variables).
 pub fn known_variable(name: &str) -> bool {
     matches!(
         name,
@@ -57,8 +62,9 @@ pub fn known_variable(name: &str) -> bool {
     ) || (name.starts_with("http_") && name.len() > 5 && is_letter_name(&name[5..]))
 }
 
-/// 字母名判定（`$` 后变量名字符集：字母数字下划线——对照
-/// ngx_http_script 的变量名扫描；首字符非数字）。
+/// Alphabetic-name check (variable-name character set after `$`:
+/// letters, digits, underscore — cf. ngx_http_script's variable-name
+/// scan; the first character is not a digit).
 fn is_letter_name(s: &str) -> bool {
     let mut it = s.chars();
     match it.next() {
@@ -68,8 +74,9 @@ fn is_letter_name(s: &str) -> bool {
     it.all(|c| c.is_alphanumeric() || c == '_')
 }
 
-/// 单变量求值（对照 ngx_http_variables 的 get 分派子集）。
-/// 未知 → None（调用方保留字面——防御）。
+/// Evaluates a single variable (a subset of ngx_http_variables' get
+/// dispatch). Unknown → None (the caller keeps it literal —
+/// defense).
 pub fn resolve(name: &str, ctx: &VarCtx<'_>) -> Option<String> {
     match name {
         "uri" | "document_uri" => Some(String::from_utf8_lossy(ctx.uri).into_owned()),
@@ -114,9 +121,11 @@ pub fn resolve(name: &str, ctx: &VarCtx<'_>) -> Option<String> {
     }
 }
 
-/// 模板展开（`$name` / `${name}` 替换——对照 ngx_http_script 的
-/// 变量段求值；`$$` 转义为字面 `$`——对照 script 的 escape 语义
-/// 子集）。未知变量保留字面（配置期校验已拦截——防御路径）。
+/// Template expansion (`$name` / `${name}` substitution — cf. the
+/// variable-segment evaluation of ngx_http_script; `$$` escapes to
+/// a literal `$` — a subset of the script escape semantics).
+/// Unknown variables stay literal (config-time validation has
+/// already rejected them — defense path).
 ///
 /// ```
 /// use ngx_http::variables::{expand, VarCtx};
@@ -192,8 +201,10 @@ pub fn expand(template: &[u8], ctx: &VarCtx<'_>) -> Vec<u8> {
     out
 }
 
-/// 模板变量名校验（配置期——对照 ngx_http_script 编译期索引查找
-/// 失败 EMERG）。返回首个未知变量名（None = 全部已知/无变量）。
+/// Template variable-name validation (config time — cf. the
+/// ngx_http_script compile-time index-lookup failure EMERG).
+/// Returns the first unknown variable name (None = all known / no
+/// variables).
 pub fn first_unknown_variable(template: &str) -> Option<String> {
     let bytes = template.as_bytes();
     let mut i = 0;

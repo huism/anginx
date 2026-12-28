@@ -1,15 +1,19 @@
-//! 模块组装集成测试（对照 nginx 构建期 auto/modules 模块选择语义）。
+//! Module-assembly integration tests (mirrors nginx's build-time
+//! auto/modules module-selection semantics).
 //!
-//! 验证三件事：
-//! 1. **自定义模块接入**——实现 [`HttpModule`] trait 的模块经
-//!    [`ModuleRegistry`] 组装后，其指令（parse_http_with 分派）与
-//!    阶段处理器（请求阶段/过滤器链）在真实服务器上生效；
-//! 2. **模块删除**——从注册表移除内置模块后，其指令变为
-//!    unknown directive（对照 nginx EMERG），其阶段行为消失
-//!    （如移除 static → 静态文件请求 404）；
-//! 3. **注册表顺序**——同阶段处理器按组装顺序执行。
+//! Verifies three things:
+//! 1. **Custom module wiring** — a module implementing the
+//!    [`HttpModule`] trait, assembled through [`ModuleRegistry`],
+//!    has its directives (parse_http_with dispatch) and phase
+//!    handlers (request phases / filter chain) effective on a real
+//!    server;
+//! 2. **Module removal** — after removing a built-in module from the
+//!    registry, its directives become unknown directive (mirrors
+//!    nginx EMERG) and its phase behavior disappears (e.g. removing
+//!    static → static file requests 404);
+//! 3. **Registry order** — same-phase handlers run in assembly order.
 //!
-//! 仅 Linux（HttpServer 依赖 io_uring）。
+//! Linux only (HttpServer depends on io_uring).
 #![cfg(target_os = "linux")]
 
 use std::fs;
@@ -34,8 +38,9 @@ use ngx_http::response::HttpResponse;
 // 演示模块（自定义模块接入范例——对照 docs/modules.md 编写指南）
 // ---------------------------------------------------------------------------
 
-/// 演示模块：`demo_header <值>` 给所有响应加 `X-Demo` 头（过滤器链）；
-/// `demo_maintenance on` 时 Access 阶段直接返回 503（阶段短路）。
+/// Demo module: `demo_header <value>` adds an `X-Demo` header to all
+/// responses (filter chain); `demo_maintenance on` makes the Access
+/// phase return 503 directly (phase short-circuit).
 struct DemoModule;
 
 static DEMO_COMMANDS: &[CommandDef] = &[
@@ -55,8 +60,9 @@ static DEMO_HANDLERS: PhaseHandlers = PhaseHandlers {
     log: &[],
 };
 
-/// Access 阶段：maintenance 开关命中 → 503 短路（对照
-/// NGX_HTTP_ACCESS_PHASE handler 返回 NGX_OK 终止请求）。
+/// Access phase: maintenance flag hit → 503 short-circuit (mirrors
+/// an NGX_HTTP_ACCESS_PHASE handler returning NGX_OK to terminate
+/// the request).
 fn demo_access(ctx: &PhaseCtx<'_>) -> PhaseOutcome {
     let on = ctx
         .http
@@ -74,8 +80,9 @@ fn demo_access(ctx: &PhaseCtx<'_>) -> PhaseOutcome {
     }
 }
 
-/// 过滤器链：demo_header 存在时追加 X-Demo 响应头（对照
-/// ngx_http_header_filter / ngx_http_more_headers 类模块）。
+/// Filter chain: appends the X-Demo response header when demo_header
+/// is present (mirrors ngx_http_header_filter /
+/// ngx_http_more_headers-style modules).
 fn demo_filter(ctx: &FilterCtx<'_>, resp: &mut HttpResponse) {
     if let Some((_, v)) = ctx.http.module_kv.iter().find(|(k, _)| k == "demo_header") {
         resp.headers.push(("X-Demo".to_string(), v.to_string()));
@@ -120,15 +127,16 @@ impl HttpModule for DemoModule {
     }
 }
 
-/// 默认注册表 + demo 模块（demo 追加在尾部——对照 ngx_modules[]
-/// 追加顺序）。
+/// Default registry + demo module (demo appended last — mirrors
+/// ngx_modules[] append order).
 fn registry_with_demo() -> ModuleRegistry {
     let mut mods = default_modules();
     mods.push(Arc::new(DemoModule));
     ModuleRegistry::new(mods)
 }
 
-/// 移除指定名字的模块（对照 auto/modules 排除某模块）。
+/// Remove the module with the given name (mirrors auto/modules
+/// excluding a module).
 fn registry_without(name: &str) -> ModuleRegistry {
     ModuleRegistry::new(
         default_modules()
@@ -232,7 +240,8 @@ fn request(addr: SocketAddr, raw: &str) -> Resp {
 // 测试
 // ---------------------------------------------------------------------------
 
-/// 自定义模块：指令进入 module_kv + 过滤器头生效（全链路）。
+/// Custom module: directive lands in module_kv + filter header
+/// effective (full chain).
 #[test]
 fn custom_module_directive_and_filter() {
     let root = test_root("custom-filter");
@@ -264,7 +273,8 @@ fn custom_module_directive_and_filter() {
     let _ = jh.join();
 }
 
-/// 自定义模块 Access 阶段短路：maintenance 开启 → 全请求 503。
+/// Custom module Access-phase short-circuit: maintenance on → all
+/// requests 503.
 #[test]
 fn custom_module_access_phase_short_circuit() {
     let root = test_root("maintenance");
@@ -289,8 +299,9 @@ fn custom_module_access_phase_short_circuit() {
     let _ = jh.join();
 }
 
-/// 移除 static 模块：静态文件请求 404（内容阶段无处理器），
-/// 但 core 指令（root 等）仍可用——组装粒度到模块级。
+/// Removing the static module: static file requests 404 (no content
+/// phase handler), but core directives (root etc.) remain available —
+/// assembly granularity is per module.
 #[test]
 fn removing_static_module_makes_files_404() {
     let root = test_root("no-static");
@@ -313,7 +324,7 @@ fn removing_static_module_makes_files_404() {
     let _ = jh.join();
 }
 
-/// 移除模块后其指令变为 unknown directive（对照 nginx EMERG
+/// A removed module's directives become unknown directive (mirrors nginx EMERG
 /// "unknown directive"）。
 #[test]
 fn removing_module_makes_its_directives_unknown() {
@@ -334,7 +345,8 @@ fn removing_module_makes_its_directives_unknown() {
     }
 }
 
-/// 未组装的模块其指令不可用（demo 不在注册表 → unknown directive）。
+/// An un-assembled module's directives are unavailable (demo absent
+/// from the registry → unknown directive).
 #[test]
 fn unregistered_module_directive_is_unknown() {
     let root = test_root("unregistered");
@@ -346,9 +358,11 @@ fn unregistered_module_directive_is_unknown() {
     assert!(matches!(err, ConfigError::UnknownDirective(_)), "{:?}", err);
 }
 
-/// 注册表顺序决定同阶段行为：demo 过滤器在 static/gzip 之后执行
-/// （追加在尾部），但 X-Demo 头依然出现在最终响应（过滤器链就地
-/// 修改响应，顺序影响头的相对次序——对照 ngx_modules[] 顺序语义）。
+/// Registry order decides same-phase behavior: the demo filter runs
+/// after static/gzip (appended last), yet the X-Demo header still
+/// appears in the final response (the filter chain mutates the
+/// response in place; order affects the relative header order —
+/// mirrors ngx_modules[] ordering semantics).
 #[test]
 fn registry_order_affects_filter_chain() {
     let root = test_root("order");

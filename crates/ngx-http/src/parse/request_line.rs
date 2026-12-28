@@ -221,14 +221,15 @@ enum State {
     Uri,
     Args,
     VersionSpace,
-    /// "HTTP/" 逐字符匹配进度（0=待T, 1=待T, 2=待P, 3=待'/')
+    /// Char-by-char match progress for "HTTP/" (0=expect 'T',
+    /// 1=expect 'T', 2=expect 'P', 3=expect '/')
     Http(u8),
     MajorFirst,
     Major,
     MinorFirst,
     Minor,
     SpacesAfterDigit,
-    /// CR 已收，等待 LF（对照 sw_almost_done）
+    /// CR received, waiting for LF (cf. sw_almost_done)
     Cr,
 }
 
@@ -247,12 +248,14 @@ pub struct RequestLineParser {
     uri: Vec<u8>,
     args: Option<Vec<u8>>,
     uri_flags: UriFlags,
-    /// 上一字符是否 `/`（对照 nginx sw_after_slash_in_uri 状态：
-    /// 段首字符的 `.`/`/` 才触发 complex_uri 标记，段中 `.` 仅记 uri_ext）
+    /// Whether the previous character was `/` (cf. the nginx
+    /// sw_after_slash_in_uri state: only a leading-in-segment `.`/`/`
+    /// triggers the complex_uri flag; a `.` mid-segment merely sets
+    /// uri_ext)
     after_slash: bool,
     major: u8,
     minor: u8,
-    /// 无版本串路径（HTTP/0.9）标记
+    /// No-version-string path (HTTP/0.9) flag
     is_09: bool,
     line_len: usize,
     done: bool,

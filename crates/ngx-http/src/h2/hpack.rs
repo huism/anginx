@@ -27,7 +27,7 @@ use std::collections::VecDeque;
 
 use hpack::huffman::HuffmanDecoder;
 
-/// 静态表（RFC 7540 Appendix A，61 条目；索引 = 位置 + 1）。
+/// Static table (RFC 7540 Appendix A, 61 entries; index = position + 1).
 static STATIC_TABLE: &[(&[u8], &[u8])] = &[
     (b":authority", b""),
     (b":method", b"GET"),
@@ -92,10 +92,10 @@ static STATIC_TABLE: &[(&[u8], &[u8])] = &[
     (b"www-authenticate", b""),
 ];
 
-/// 动态表缺省上限（对照 RFC 7541 §4.2：4096）。
+/// Dynamic table default limit (cf. RFC 7541 §4.2: 4096).
 const DEFAULT_MAX_TABLE_SIZE: usize = 4096;
 
-/// 单条目计 size（对照 §4.1：name.len + value.len + 32）。
+/// Per-entry size accounting (cf. §4.1: name.len + value.len + 32).
 fn entry_size(name: &[u8], value: &[u8]) -> usize {
     name.len() + value.len() + 32
 }
@@ -212,8 +212,9 @@ impl HpackDecoder {
         Ok(out)
     }
 
-    /// 字面量读取：idx 0 → 名字字符串跟随；否则表名 + 值字符串。
-    /// 返回 (name, value, 消费字节数)。
+    /// Literal read: idx 0 → the name string follows; otherwise a
+    /// tabled name + value string. Returns (name, value, bytes
+    /// consumed).
     fn read_literal(
         &mut self,
         buf: &[u8],
@@ -242,7 +243,8 @@ impl HpackDecoder {
         }
     }
 
-    /// 字符串解码（H 位 + 7 位前缀长度 + 字节；Huffman 经 crate）。
+    /// String decode (H bit + 7-bit prefix length + bytes; Huffman via
+    /// the crate decoder).
     fn decode_string(&mut self, buf: &[u8]) -> Result<(Vec<u8>, usize), HpackError> {
         if buf.is_empty() {
             return Err(HpackError::Truncated);
@@ -262,8 +264,8 @@ impl HpackDecoder {
     }
 }
 
-/// HPACK 整数（§5.1）：N 位前缀；≥ 2^N-1 走 base-128 续字节。
-/// 返回 (值, 消费字节数)。
+/// HPACK integer (§5.1): N-bit prefix; ≥ 2^N-1 continues with
+/// base-128 bytes. Returns (value, bytes consumed).
 fn decode_int(buf: &[u8], prefix: u8) -> Result<(usize, usize), HpackError> {
     if buf.is_empty() {
         return Err(HpackError::Truncated);
@@ -345,7 +347,7 @@ pub fn encode(status: u16, headers: &[(&[u8], &[u8])]) -> Vec<u8> {
     out
 }
 
-/// 原始字符串（H=0，7 位前缀长度）。
+/// Raw string (H=0, 7-bit prefix length).
 fn push_string(out: &mut Vec<u8>, s: &[u8]) {
     if s.len() < 127 {
         out.push(s.len() as u8);
@@ -356,7 +358,7 @@ fn push_string(out: &mut Vec<u8>, s: &[u8]) {
     out.extend_from_slice(s);
 }
 
-/// base-128 续字节（逃逸后的差值）。
+/// base-128 continuation bytes (the delta after an escape prefix).
 fn push_int_ext(out: &mut Vec<u8>, mut v: usize) {
     while v >= 128 {
         out.push((v & 0x7f) as u8 | 0x80);
@@ -369,8 +371,10 @@ fn push_int_ext(out: &mut Vec<u8>, mut v: usize) {
 mod tests {
     use super::*;
 
-    /// 逃逸整数：4 位前缀饱和（0x0F）+ 续字节 13 → 索引 15 + 13 = 28
-    /// （content-length）；值原始字节 "7"。回归：此前续字节权重误从 2^7 起。
+    /// Escaped integer: 4-bit prefix saturated (0x0F) + continuation
+    /// byte 13 → index 15 + 13 = 28 (content-length); value is the raw
+    /// byte "7". Regression: continuation-byte weight previously
+    /// started at 2^7 by mistake.
     #[test]
     fn decode_escaped_index() {
         let mut d = HpackDecoder::new();
@@ -378,7 +382,8 @@ mod tests {
         assert_eq!(hdrs, vec![(b"content-length".to_vec(), b"7".to_vec())]);
     }
 
-    /// 多字节逃逸（续字节 ≥ 128 走 base-128 链）：索引 62+ 需两个续字节。
+    /// Multi-byte escape (continuation bytes ≥ 128 form a base-128
+    /// chain): index 62+ needs two continuation bytes.
     #[test]
     fn decode_escaped_index_multibyte() {
         // 0x0f（饱和）→ 差值 = 62 - 15 = 47 → 单字节足够；改用大差值验证链式：
@@ -390,7 +395,8 @@ mod tests {
         assert_eq!(err, HpackError::InvalidIndex);
     }
 
-    /// 真实 curl POST 头部块（nghttp2 编码，含 Huffman 与逃逸索引）回归。
+    /// Regression over a real curl POST header block (nghttp2-encoded,
+    /// with Huffman and escaped indices).
     #[test]
     fn decode_curl_post_block() {
         let block: &[u8] = &[
@@ -428,7 +434,9 @@ mod tests {
         );
     }
 
-    /// 增量索引字面量入动态表后，后续块可索引引用（索引 62 = 动态表首条）。
+    /// After an incrementally-indexed literal enters the dynamic
+    /// table, later blocks can reference it by index (index 62 = first
+    /// dynamic-table entry).
     #[test]
     fn dynamic_table_insert_and_reference() {
         let mut d = HpackDecoder::new();
@@ -445,7 +453,8 @@ mod tests {
         );
     }
 
-    /// 编码器/解码器 roundtrip：:status 索引 + 静态名逃逸 + 长值（≥127 字符串逃逸）。
+    /// Encoder/decoder roundtrip: :status indexed form + static-name
+    /// escape + long value (string escape for lengths ≥ 127).
     #[test]
     fn encode_decode_roundtrip() {
         let long_value = vec![b'a'; 200];

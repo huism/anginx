@@ -93,8 +93,8 @@ pub struct HttpConfig {
     /// ngx_http_core_module; `None` = unset → default 75s idle
     /// enforcement — nginx's default)
     pub keepalive_timeout: Option<Duration>,
-    /// `sendfile on|off`（对照 ngx_http_core_module 的 sendfile；
-    /// 缺省 off——nginx 缺省语义；splice 零拷贝门禁）
+    /// `sendfile on|off` (mirrors ngx_http_core_module's sendfile;
+    /// default off — nginx's default semantics; gates splice zero-copy)
     pub sendfile: Option<bool>,
     /// http(main)-level `if_modified_since` (mirrors
     /// NGX_HTTP_IMS_EXACT default — exact comparison)
@@ -368,9 +368,8 @@ pub enum UpstreamAlgorithm {
     IpHash,
     /// `hash key [consistent];` (mirrors ngx_http_upstream_hash_
     /// module; deviations: key restricted to the known-variable
-    /// subset $uri/$request_uri/$remote_addr/$host — the general
-    /// variable layer is a separate task; `consistent` (ketama ring)
-    /// not implemented — modulo hash)
+    /// subset $uri/$request_uri/$remote_addr/$host; `consistent`
+    /// (ketama ring) not implemented — modulo hash)
     Hash { key: String },
     /// `random [two] [max_fails=N];` (mirrors ngx_http_upstream_
     /// random_module; deviations: `two` power-of-two choices and
@@ -656,8 +655,8 @@ pub struct ServerConfig {
     /// Server-level `keepalive_timeout` (`None` = inherit from http
     /// level)
     pub keepalive_timeout: Option<Duration>,
-    /// `sendfile on|off`（对照 ngx_http_core_module 的 sendfile；
-    /// 缺省 off——nginx 缺省语义；splice 零拷贝门禁）
+    /// `sendfile on|off` (mirrors ngx_http_core_module's sendfile;
+    /// default off — nginx's default semantics; gates splice zero-copy)
     pub sendfile: Option<bool>,
     /// Server-level sub_filter override (mirrors
     /// ngx_http_sub_filter_module)
@@ -809,8 +808,8 @@ pub struct LocationConfig {
     /// Location-level `keepalive_timeout` (`None` = inherit from the
     /// parent level)
     pub keepalive_timeout: Option<Duration>,
-    /// `sendfile on|off`（对照 ngx_http_core_module 的 sendfile；
-    /// 缺省 off——nginx 缺省语义；splice 零拷贝门禁）
+    /// `sendfile on|off` (mirrors ngx_http_core_module's sendfile;
+    /// default off — nginx's default semantics; gates splice zero-copy)
     pub sendfile: Option<bool>,
     /// Location-level sub_filter override (mirrors
     /// ngx_http_sub_filter_module)
@@ -894,12 +893,15 @@ impl ServerConfig {
     }
 }
 
-/// 精确/通配名匹配（对照 ngx_hash_find_combined 序 + ngx_hash_find_
-/// wc_head/wc_tail 语义）：精确 > 前导通配 `*.suffix`（**最长后缀
-/// 优先**——对照 wc_head 的最长后缀哈希链：a.b.example.com 时
-/// `*.b.example.com` 先于 `*.example.com`/`*.com`）> 尾通配
-/// `prefix.*`（最长前缀优先——对照 wc_tail 链接）。返回首个命中
-/// 下标；None = 无命中。大小写不敏感（对照 ngx_strlow）。
+/// Exact/wildcard name matching (mirrors the ngx_hash_find_combined
+/// order and ngx_hash_find_wc_head/wc_tail semantics): exact >
+/// leading wildcard
+/// `*.suffix` (**longest suffix wins** — mirrors wc_head's
+/// longest-suffix hash chain: for a.b.example.com, `*.b.example.com`
+/// beats `*.example.com`/`*.com`) > trailing wildcard `prefix.*`
+/// (longest prefix wins — mirrors wc_tail chaining). Returns the index
+/// of the first hit; None = no match. Case-insensitive (mirrors
+/// ngx_strlow).
 pub fn match_wildcard_names(names: &[&[String]], host: &str) -> Option<usize> {
     let h = host.to_lowercase();
     // 1. 精确匹配
@@ -1110,8 +1112,9 @@ impl HttpConfig {
             .unwrap_or(DEFAULT_KEEPALIVE_TIMEOUT)
     }
 
-    /// 三级 sendfile 决议（location → server → http → 缺省 off——
-    /// 对照 ngx_http_core_module 的 merge 语义；nginx 缺省 off）。
+    /// Three-level sendfile resolution (location → server → http →
+    /// default off — mirrors ngx_http_core_module's merge semantics;
+    /// nginx defaults to off).
     pub fn effective_sendfile(&self, server: &ServerConfig, loc: Option<&LocationConfig>) -> bool {
         loc.and_then(|l| l.sendfile)
             .or(server.sendfile)
@@ -1461,13 +1464,15 @@ pub fn parse_http_with(
     })
 }
 
-/// 未知指令报错（对照 nginx EMERG `unknown directive "%V"` 格式子集：
-/// 指令名 + 行号；文件路径由上层报错上下文携带）。
+/// Unknown-directive error (mirrors a subset of nginx's EMERG
+/// `unknown directive "%V"` format: directive name + line number; the
+/// file path is carried by the caller's error context).
 fn unknown_directive(d: &Directive) -> ConfigError {
     ConfigError::UnknownDirective(format!("\"{}\" (line {})", d.name, d.line))
 }
 
-/// gzip 指令组解析（对照 ngx_http_gzip_module 的指令集）。
+/// gzip directive group parsing (mirrors ngx_http_gzip_module's
+/// directive set).
 pub(crate) fn apply_gzip_directive(
     d: &Directive,
     over: &mut GzipOverride,
@@ -1507,9 +1512,9 @@ pub(crate) fn apply_gzip_directive(
     Ok(())
 }
 
-/// sub_filter 指令解析（对照 ngx_http_sub_filter_module 的指令组：
-/// `sub_filter string replacement;`（TAKE2）/ `sub_filter_types
-/// mime...` / `sub_filter_once on|off`）。
+/// sub_filter directive parsing (mirrors ngx_http_sub_filter_module's
+/// directive group: `sub_filter string replacement;` (TAKE2) /
+/// `sub_filter_types mime...` / `sub_filter_once on|off`).
 pub(crate) fn apply_sub_filter_directive(
     d: &Directive,
     over: &mut SubFilterOverride,
@@ -1539,9 +1544,9 @@ pub(crate) fn apply_sub_filter_directive(
     Ok(())
 }
 
-/// concat 指令组解析（对照 ngx_http_concat_module：`concat on|off;` /
-/// `concat_files file...;` / `concat_unique on|off;` /
-/// `concat_delimiter string;`）。
+/// Concat directive-group parsing (mirrors ngx_http_concat_module:
+/// `concat on|off;` / `concat_files file...;` / `concat_unique
+/// on|off;` / `concat_delimiter string;`).
 pub(crate) fn apply_concat_directive(
     d: &Directive,
     over: &mut ConcatOverride,
@@ -1563,8 +1568,8 @@ pub(crate) fn apply_concat_directive(
     Ok(())
 }
 
-/// size 指令解析（对照 ngx_parse_size 子集）：十进制字节数 +
-/// 可选 `k`/`K`/`m`/`M` 后缀（1024 进制）。
+/// Size directive parsing (subset of ngx_parse_size): decimal byte
+/// count + optional `k`/`K`/`m`/`M` suffix (base 1024).
 pub(crate) fn parse_size(d: &Directive, what: &str) -> Result<u64, ConfigError> {
     let s = first_arg(d, what)?;
     let (digits, mult) = match s.bytes().last() {
@@ -1578,11 +1583,11 @@ pub(crate) fn parse_size(d: &Directive, what: &str) -> Result<u64, ConfigError> 
     Ok(n.saturating_mul(mult))
 }
 
-/// error_page 指令解析（对照 ngx_http_core_module 的 error_page 处理）：
-/// `error_page 404 403 [=CODE| =] target;`
-/// - 前导数字参数 = 状态码列表
-/// - `=CODE` / `=` → overwrite（`=` 单独 = 200）
-/// - 末位参数 = target（`/uri`、`@name`、`http(s)://...`）
+/// error_page directive parsing (mirrors ngx_http_core_module's
+/// error_page handling): `error_page 404 403 [=CODE| =] target;`
+/// - leading numeric arguments = status code list
+/// - `=CODE` / `=` → overwrite (bare `=` = 200)
+/// - last argument = target (`/uri`, `@name`, `http(s)://...`)
 pub(crate) fn parse_error_page(d: &Directive) -> Result<ErrorPageConfig, ConfigError> {
     let mut codes: Vec<u16> = Vec::new();
     let mut overwrite: Option<u16> = None;
@@ -1623,11 +1628,11 @@ pub(crate) fn parse_error_page(d: &Directive) -> Result<ErrorPageConfig, ConfigE
     })
 }
 
-/// access_log 指令解析（对照 ngx_http_log_module）：
+/// access_log directive parsing (mirrors ngx_http_log_module):
 /// - `access_log off;` → None
-/// - `access_log path;` → combined（缺省格式）
-/// - `access_log path combined;` → Combined（仅此一格式；
-///   未知格式名 warn 并回退 combined）
+/// - `access_log path;` → combined (default format)
+/// - `access_log path combined;` → Combined (the only named format;
+///   unknown format names warn and fall back to combined)
 pub(crate) fn parse_access_log(d: &Directive) -> Result<Option<AccessLogConfig>, ConfigError> {
     let first = d.args.first().map(String::as_str);
     match first {
@@ -1649,8 +1654,9 @@ pub(crate) fn parse_access_log(d: &Directive) -> Result<Option<AccessLogConfig>,
     }
 }
 
-/// host[:port] 切分（对照 ngx_parse_url 子集；IPv6 `[..]` 支持）。
-/// `ctx` 为报错上下文（完整指令串）。
+/// host[:port] splitting (subset of ngx_parse_url; IPv6 `[..]`
+/// supported). `ctx` is the error context (the full directive
+/// string).
 fn split_hostport(hostport: &str, ctx: &str) -> Result<(String, u16), ConfigError> {
     let (host, port) = if hostport.starts_with('[') {
         let end = hostport
@@ -1685,8 +1691,9 @@ fn split_hostport(hostport: &str, ctx: &str) -> Result<(String, u16), ConfigErro
     Ok((host.to_string(), port))
 }
 
-/// proxy_pass 解析（对照 ngx_http_proxy_module 的 URL 子集）：
-/// `http://host[:port][/uri]`；IPv6 支持 `http://[::1]:8080/x`。
+/// proxy_pass parsing (subset of ngx_http_proxy_module's URL):
+/// `http://host[:port][/uri]`; IPv6 supported as
+/// `http://[::1]:8080/x`.
 pub(crate) fn parse_proxy_pass(d: &Directive) -> Result<ProxyPassConfig, ConfigError> {
     let s = first_arg(d, "proxy_pass")?;
     let rest = if let Some(r) = s.strip_prefix("http://") {
@@ -1713,12 +1720,13 @@ pub(crate) fn parse_proxy_pass(d: &Directive) -> Result<ProxyPassConfig, ConfigE
     Ok(ProxyPassConfig { host, port, uri })
 }
 
-/// upstream 块解析（对照 `ngx_http_upstream.c` 的 server 指令子集）：
-/// `server addr[:port] [weight=N] ...;`。
+/// Upstream block parsing (subset of `ngx_http_upstream.c`'s server
+/// directive): `server addr[:port] [weight=N] ...;`.
 ///
-/// 偏差记录：max_fails/fail_timeout/backups 等容错参数解析
-/// 但不生效（无失败摘除机制）；weight 经加权轮询调度生效
-/// （http_server `rr_pick`）。
+/// weight takes effect through weighted round-robin scheduling
+/// (http_server `rr_pick`); max_fails/fail_timeout drive the health
+/// marking exclusion window (http_server peer health); `backups` is
+/// not implemented.
 pub(crate) fn parse_upstream(
     name: &str,
     block: &[Directive],
@@ -1819,9 +1827,10 @@ pub(crate) fn parse_upstream(
     })
 }
 
-/// 时间值解析（对照 ngx_parse_time 子集）：`Ns`/`Nm`/`Nh`/`Nms`/
-/// 裸数字（秒）。0 值合法（对照 nginx 0 = 禁用——当前语义：0 即
-/// 立即超时，禁用语义留后续）。
+/// Time value parsing (subset of ngx_parse_time): `Ns`/`Nm`/`Nh`/
+/// `Nms`/bare number (seconds). 0 is valid (nginx treats 0 as
+/// disable for some directives — current semantics: 0 means
+/// immediate timeout; disable semantics deferred).
 pub(crate) fn parse_time_value(s: &str, what: &str) -> Result<Duration, ConfigError> {
     let (num, mult): (&str, Duration) = if let Some(v) = s.strip_suffix("ms") {
         (v, Duration::from_millis(1))
@@ -1841,7 +1850,8 @@ pub(crate) fn parse_time_value(s: &str, what: &str) -> Result<Duration, ConfigEr
     Ok(mult * n)
 }
 
-/// proxy 超时指令分派（对照 proxy_connect_timeout/read/send）。
+/// Proxy timeout directive dispatch (mirrors
+/// proxy_connect_timeout/read/send).
 pub(crate) fn apply_proxy_timeout(
     d: &Directive,
     over: &mut ProxyTimeoutOverride,
@@ -1857,8 +1867,9 @@ pub(crate) fn apply_proxy_timeout(
     Ok(())
 }
 
-/// 解析 server 块（指令注册表分派——对照 parse_server 的 ngx_conf
-/// 块处理；core 模块的 "server" 指令递归调用本函数）。
+/// Parse a server block (registry dispatch — mirrors parse_server's
+/// ngx_conf block handling; the core module's "server" directive
+/// recurses into this function).
 pub(crate) fn parse_server_with(
     block: &[Directive],
     reg: &ModuleRegistry,
@@ -1957,7 +1968,8 @@ pub(crate) fn parse_server_with(
     })
 }
 
-/// on/off 布尔指令解析（对照 ngx_conf_parse 的 on/off flag）。
+/// on/off boolean directive parsing (mirrors ngx_conf_parse's
+/// on/off flag).
 pub(crate) fn parse_bool_flag(d: &Directive, what: &str) -> Result<bool, ConfigError> {
     match d.args.first().map(String::as_str) {
         Some("on") => Ok(true),
@@ -1966,10 +1978,10 @@ pub(crate) fn parse_bool_flag(d: &Directive, what: &str) -> Result<bool, ConfigE
     }
 }
 
-/// listen 解析（对照 ngx_listen 语义子集）：
-/// - `8080` → 0.0.0.0:8080（对照 nginx 缺省地址行为）
-/// - `127.0.0.1:8080` / `[::1]:8080` → 显式地址
-/// - `... ssl` 参数 → TLS 标志（对照 listen ssl 参数）
+/// listen parsing (subset of ngx_listen semantics):
+/// - `8080` → 0.0.0.0:8080 (mirrors nginx's default-address behavior)
+/// - `127.0.0.1:8080` / `[::1]:8080` → explicit address
+/// - `... ssl` argument → TLS flag (mirrors the listen ssl argument)
 pub(crate) fn parse_listen(d: &Directive) -> Result<(SocketAddr, bool, bool), ConfigError> {
     let s = first_arg(d, "listen")?;
     let ssl = d.args[1..].iter().any(|a| a == "ssl");
@@ -1988,8 +2000,9 @@ pub(crate) fn parse_listen(d: &Directive) -> Result<(SocketAddr, bool, bool), Co
     ))
 }
 
-/// 解析 location 指令（修饰符解析为结构逻辑；块内指令经注册表分派
-/// ——对照 parse_location 的 ngx_conf 块处理）。
+/// Parse a location directive (modifiers resolved into structure
+/// logic; block directives dispatched through the registry — mirrors
+/// parse_location's ngx_conf block handling).
 pub(crate) fn parse_location_with(
     d: &Directive,
     reg: &ModuleRegistry,
@@ -2142,8 +2155,9 @@ pub(crate) fn parse_location_with(
     })
 }
 
-/// try_files 参数校验（对照 ngx_http_core_module try_files 的配置期
-/// 报错）：支持 `$uri`、`$uri/`、`=CODE`、`/uri`；其余形式拒绝。
+/// try_files argument validation (mirrors ngx_http_core_module
+/// try_files' config-time errors): `$uri`, `$uri/`, `=CODE`, `/uri`
+/// supported; other forms rejected.
 pub(crate) fn parse_try_files(d: &Directive) -> Result<Vec<String>, ConfigError> {
     if d.args.is_empty() {
         return Err(ConfigError::TryFilesInvalid("no arguments".into()));
@@ -2172,8 +2186,9 @@ pub(crate) fn first_arg(d: &Directive, what: &str) -> Result<String, ConfigError
         .ok_or_else(|| ConfigError::LocationNoBlockArg(what.to_string()))
 }
 
-/// 正则编译（对照 ngx_http_core_regex 的配置期 PCRE 编译失败 EMERG；
-/// `~*` → case_insensitive）。pub(crate)：http_server 测试构造用。
+/// Regex compilation (mirrors ngx_http_core_regex's config-time PCRE
+/// compile-failure EMERG; `~*` → case_insensitive). pub(crate): used
+/// by http_server test construction.
 pub(crate) fn compile_regex(
     pat: &str,
     case_insensitive: bool,
@@ -2187,10 +2202,11 @@ pub(crate) fn compile_regex(
         .map_err(|e| ConfigError::LocationInvalid(format!("invalid regex '{}': {}", pat, e)))
 }
 
-/// server_name 正则缓存（对照 ngx_http_core_server_name 的配置期
-/// PCRE 编译：非法模式配置期 EMERG——validate_server_names；运行期
-/// 命中缓存免重复编译。大小写规则对照 nginx：模式含大写 →
-/// NGX_REGEX_CASELESS）。
+/// server_name regex cache (mirrors ngx_http_core_server_name's
+/// config-time PCRE compilation: invalid patterns EMERG at config
+/// time — validate_server_names; at runtime the cache hit avoids
+/// recompilation). Case rule mirrors nginx: a pattern containing
+/// uppercase → NGX_REGEX_CASELESS.
 pub(crate) fn server_name_regex(pat: &str) -> Option<CompiledRegex> {
     static CACHE: OnceLock<Mutex<HashMap<String, CompiledRegex>>> = OnceLock::new();
     let cache = CACHE.get_or_init(Default::default);
@@ -2209,9 +2225,10 @@ pub(crate) fn server_name_regex(pat: &str) -> Option<CompiledRegex> {
     Some(re)
 }
 
-/// server_name 配置期校验（对照 ngx_http_core_server_name：前导 `*`
-/// 要求 len ≥ 3 且次字符 `.`；前导 `.` 要求 len ≥ 2；`~` 正则非空且
-/// 可编译——非法 → EMERG）。
+/// server_name config-time validation (mirrors
+/// ngx_http_core_server_name: a leading `*` requires len ≥ 3 with
+/// `.` as the next character; a leading `.` requires len ≥ 2; a `~`
+/// regex must be non-empty and compilable — invalid → EMERG).
 pub(crate) fn validate_server_names(names: &[String]) -> Result<(), ConfigError> {
     for n in names {
         let b = n.as_bytes();
@@ -2387,9 +2404,10 @@ mod tests {
         );
     }
 
-    /// server_name 的 `default_server` 标志（对照
-    /// ngx_http_core_server_name token 提取 + ngx_http.c 1305-1317
-    /// 重复检查）：标志不入名字列表；同地址重复 → EMERG。
+    /// server_name's `default_server` flag (mirrors
+    /// ngx_http_core_server_name token extraction + the ngx_http.c
+    /// 1305-1317 duplicate check): the flag stays out of the name
+    /// list; a duplicate for one address → EMERG.
     #[test]
     fn server_name_default_server_flag() {
         let block = http_block(
@@ -2451,9 +2469,10 @@ mod tests {
         assert!(parse_http(&block).is_ok());
     }
 
-    /// 命名 location：`location @name` 解析为 Named（prefix 去 '@'）；
-    /// find_location 永不匹配命名 location（对照 ngx_http_named_location
-    /// 仅内部重定向到达）。
+    /// Named locations: `location @name` parses as Named (prefix
+    /// minus '@'); find_location never matches a named location
+    /// (mirrors ngx_http_named_location being reachable only via
+    /// internal redirects).
     #[test]
     fn named_location_parse_and_skip() {
         let block = http_block(
@@ -2476,9 +2495,10 @@ mod tests {
         assert_eq!(l.prefix, "/");
     }
 
-    /// server_name 完整匹配语义（对照 ngx_http_find_virtual_server +
-    /// ngx_hash_find_combined）：精确 > 前导通配 > 尾通配 > 正则 >
-    /// 默认；大小写不敏感。
+    /// Full server_name matching semantics (mirrors
+    /// ngx_http_find_virtual_server + ngx_hash_find_combined):
+    /// exact > leading wildcard > trailing wildcard > regex >
+    /// default; case-insensitive.
     #[test]
     fn server_name_wildcard_regex_priority() {
         let block = http_block(
@@ -2531,9 +2551,10 @@ mod tests {
         assert_eq!(names("nope.other"), vec!["default.srv"]);
     }
 
-    /// server_name 配置期校验（对照 ngx_http_core_server_name EMERG）：
-    /// 前导 `*` 要求 `*.` 且 len ≥ 3；前导 `.` 要求 len ≥ 2；`~` 正则
-    /// 非空且可编译。
+    /// server_name config-time validation (mirrors
+    /// ngx_http_core_server_name EMERG): a leading `*` requires
+    /// `*.` and len ≥ 3; a leading `.` requires len ≥ 2; a `~`
+    /// regex must be non-empty and compilable.
     #[test]
     fn server_name_validation() {
         let ok = |names: &str| {
@@ -2614,8 +2635,9 @@ mod tests {
         assert!(parse_http(&block).is_err());
     }
 
-    /// proxy_next_upstream 指令组（对照 ngx_http_upstream_module：
-    /// FT 位累积 + off 清零；tries/timeout 三级继承；非法值报错）。
+    /// proxy_next_upstream directive group (mirrors
+    /// ngx_http_upstream_module: FT bit accumulation + off clearing;
+    /// tries/timeout three-level inheritance; invalid values error).
     #[test]
     fn proxy_next_upstream_directive_group() {
         // 缺省 error|timeout（对照 nginx 文档缺省）
@@ -2670,8 +2692,9 @@ mod tests {
         assert!(matches!(e, ConfigError::UpstreamInvalid(_)), "{:?}", e);
     }
 
-    /// listen 指令参数集（对照 ngx_listening_t：ssl/reuseport 标志
-    /// 提取；地址形态与既有测试一致）。
+    /// listen directive argument set (mirrors ngx_listening_t:
+    /// ssl/reuseport flag extraction; address forms consistent with
+    /// existing tests).
     #[test]
     fn listen_reuseport_flag() {
         let block = http_block("server { listen 8080 reuseport; }");
@@ -2693,9 +2716,10 @@ mod tests {
         assert!(!cfg.servers[0].reuseport);
     }
 
-    /// match_wildcard_names（对照 ngx_hash_find_combined 序 +
-    /// wc_head/wc_tail 语义）：精确优先；前导通配最长后缀优先；
-    /// 尾通配最长前缀优先；无命中 None。
+    /// match_wildcard_names (mirrors the ngx_hash_find_combined
+    /// order + wc_head/wc_tail semantics): exact first; leading
+    /// wildcard longest-suffix first; trailing wildcard
+    /// longest-prefix first; no hit → None.
     #[test]
     fn match_wildcard_names_semantics() {
         let n = |v: &[&str]| -> Vec<String> { v.iter().map(|s| s.to_string()).collect() };
@@ -2740,8 +2764,9 @@ mod tests {
         assert_eq!(match_wildcard_names(&refs2, "prefix.x"), Some(0));
     }
 
-    /// log_format 指令（对照 ngx_http_log_module：名称 + escape +
-    /// 格式串；重名 → 报错；access_log 按名引用）。
+    /// log_format directive (mirrors ngx_http_log_module: name +
+    /// escape + format strings; duplicate names error; access_log
+    /// references by name).
     #[test]
     fn log_format_directive() {
         let block = http_block(
@@ -2779,8 +2804,9 @@ mod tests {
         assert!(matches!(e, ConfigError::LogFormatInvalid(_)), "{:?}", e);
     }
 
-    /// 调度算法方法指令（对照 ngx_http_upstream_*_module：
-    /// least_conn/ip_hash/hash/random；重复方法指令 → 报错）。
+    /// Scheduling algorithm method directives (mirrors
+    /// ngx_http_upstream_*_module: least_conn/ip_hash/hash/random;
+    /// duplicate method directives error).
     #[test]
     fn upstream_algorithm_directives() {
         use crate::config::UpstreamAlgorithm;
@@ -2831,8 +2857,9 @@ mod tests {
         assert!(matches!(e, ConfigError::UpstreamInvalid(_)), "{:?}", e);
     }
 
-    /// upstream server 健康参数（对照 ngx_http_upstream_round_robin
-    /// 405-406 缺省：max_fails=1 / fail_timeout=10s；down 标志）。
+    /// upstream server health parameters (mirrors
+    /// ngx_http_upstream_round_robin 405-406 defaults: max_fails=1 /
+    /// fail_timeout=10s; the down flag).
     #[test]
     fn upstream_server_health_params() {
         let block = http_block(
@@ -2861,8 +2888,9 @@ mod tests {
         );
     }
 
-    /// max_ranges 指令（对照 ngx_conf_set_num_slot + merge 缺省
-    /// NGX_MAX_INT32_VALUE）：三级继承、0 = 禁用、非法值报错。
+    /// max_ranges directive (mirrors ngx_conf_set_num_slot + merge
+    /// default NGX_MAX_INT32_VALUE): three-level inheritance, 0 =
+    /// disabled, invalid values error.
     #[test]
     fn max_ranges_directive() {
         // 缺省 NGX_MAX_INT32_VALUE（对照 3811-3812 merge 缺省）
@@ -2906,9 +2934,10 @@ mod tests {
         assert!(matches!(e, ConfigError::MaxRangesInvalid(_)), "{:?}", e);
     }
 
-    /// resolver 指令组（对照 ngx_http_core_module resolver +
-    /// ngx_resolver_create 参数扫描）：地址/端口/valid/ipv6 解析、
-    /// 三级继承、duplicate 报错、非法参数报错。
+    /// resolver directive group (mirrors ngx_http_core_module
+    /// resolver + ngx_resolver_create parameter scanning):
+    /// address/port/valid/ipv6 parsing, three-level inheritance,
+    /// duplicate errors, invalid-parameter errors.
     #[test]
     fn resolver_directive_group() {
         // 缺省：无 resolver；resolver_timeout 缺省 30s（对照
@@ -3516,8 +3545,9 @@ mod tests {
         assert_eq!(parse_http(&block), Err(ConfigError::AccessLogNoPath));
     }
 
-    /// 未知指令 → 配置期报错（对照 nginx EMERG "unknown directive"——
-    /// 模块注册表分派后指令归属即白名单）
+    /// Unknown directive → config-time error (mirrors nginx EMERG
+    /// "unknown directive" — after registry dispatch, directive
+    /// ownership is the whitelist)
     #[test]
     fn unknown_directive_error() {
         let block = http_block(
@@ -3535,10 +3565,14 @@ mod tests {
         assert!(err.to_string().contains("some_future_directive"));
     }
 
-    /// 模块增删语义（注册表分派的直接后果）：
-    /// - 移除 proxy 模块 → proxy_pass/upstream 成为未知指令
-    /// - 移除 gzip 模块 → gzip 指令族未知
-    /// - 默认注册表 → 全指令可用（keepalive_timeout 等 core 指令）
+    /// Module add/remove semantics (a direct consequence of
+    /// registry dispatch):
+    /// - removing the proxy module → proxy_pass/upstream become
+    ///   unknown directives
+    /// - removing the gzip module → the gzip directive family is
+    ///   unknown
+    /// - default registry → all directives available (core
+    ///   directives such as keepalive_timeout)
     #[test]
     fn module_removal_makes_directives_unknown() {
         use crate::modules::ModuleRegistry;
@@ -3576,8 +3610,9 @@ mod tests {
         );
     }
 
-    /// keepalive_timeout：注册指令语法校验通过、值不强制（留后续）；
-    /// 非法时间值仍报错（对照 ngx_conf_set_msec_slot）
+    /// keepalive_timeout: the registered directive passes syntax
+    /// validation, the value is not enforced (deferred); invalid
+    /// time values still error (mirrors ngx_conf_set_msec_slot)
     #[test]
     fn keepalive_timeout_registered() {
         let block = http_block("keepalive_timeout 65;\nserver { listen 80; }");
@@ -3587,8 +3622,9 @@ mod tests {
         assert!(parse_http(&bad).is_err());
     }
 
-    /// keepalive_timeout 三级继承（对照 ngx_conf_merge：location →
-    /// server → http；全未配置 → 缺省 75s）。
+    /// keepalive_timeout three-level inheritance (mirrors
+    /// ngx_conf_merge: location → server → http; all unset →
+    /// default 75s).
     #[test]
     fn keepalive_timeout_inheritance() {
         let block = http_block(
@@ -3899,7 +3935,8 @@ mod tests {
         ));
     }
 
-    /// location 修饰符语法解析（对照 `location [=|~|~*|^~] pattern`）
+    /// location modifier syntax parsing (mirrors
+    /// `location [=|~|~*|^~] pattern`)
     #[test]
     fn location_modifier_kinds() {
         let block = http_block(
@@ -3931,8 +3968,9 @@ mod tests {
         assert_eq!(s.locations[4].prefix, "/plain/");
     }
 
-    /// 粘连式修饰符（对照 ngx_http_core_location 单参分支：`=/x`、
-    /// `^~/x`、`~x`、`~*x`）与双参形式非法修饰符 EMERG
+    /// Glued modifiers (mirrors ngx_http_core_location's
+    /// single-argument branch: `=/x`, `^~/x`, `~x`, `~*x`) and
+    /// two-argument forms with invalid modifiers EMERG
     #[test]
     fn location_joined_modifiers_and_invalid() {
         let block = http_block(
@@ -3969,8 +4007,10 @@ mod tests {
         assert!(e.to_string().contains("invalid location modifier"));
     }
 
-    /// location 选择算法（对照 ngx_http_core_find_location：精确 >
-    /// ^~ 前缀（跳过正则）> 声明序首个正则 > 最长前缀）
+    /// location selection algorithm (mirrors
+    /// ngx_http_core_find_location: exact > ^~ prefix (skipping
+    /// regexes) > first regex in declaration order > longest
+    /// prefix)
     #[test]
     fn find_location_selection() {
         let block = http_block(
@@ -4005,7 +4045,7 @@ mod tests {
         assert_eq!(find("/other").as_deref(), Some("/"));
     }
 
-    /// ~* 大小写不敏感匹配
+    /// ~* case-insensitive matching
     #[test]
     fn find_location_case_insensitive() {
         let block = http_block("server { listen 8080; location ~* PNG$ { } location / { } }");
@@ -4027,8 +4067,9 @@ mod tests {
         assert_eq!(find("/a.PNG").as_deref(), Some("PNG$"));
     }
 
-    /// 正则 location 配置期校验（对照 nginx EMERG 语义）：
-    /// 非法正则 / proxy_pass URI 部分拒绝；alias 捕获变量已支持
+    /// Regex-location config-time validation (mirrors nginx EMERG
+    /// semantics): invalid regex / proxy_pass URI part rejected;
+    /// alias capture variables supported
     #[test]
     fn location_regex_errors() {
         // 非法正则（"*" 非有效 pattern）
@@ -4060,8 +4101,9 @@ mod tests {
         assert_eq!(cfg.servers[0].locations[0].prefix, "");
     }
 
-    /// regex location 无 URI 部分 proxy_pass：全 uri 透传（对照
-    /// loc_len=0 语义——替换分支不可达，解析合法）
+    /// regex-location proxy_pass without a URI part: full uri
+    /// pass-through (mirrors loc_len=0 semantics — the replacement
+    /// branch is unreachable, parsing is legal)
     #[test]
     fn regex_location_proxy_no_uri_ok() {
         let block =

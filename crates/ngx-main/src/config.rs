@@ -3,7 +3,7 @@
 //! Mirrors the config-reading part of `ngx_init_cycle` in nginx
 //! `src/core/nginx.c`: file read → lexing → parsing → Directive
 //! tree. Directive semantics (worker_processes/events/http, etc.)
-//! are dispatched by name in later milestones.
+//! are dispatched by name through the module registry.
 
 use std::fmt;
 use std::fs;
@@ -90,8 +90,9 @@ pub fn load_with_param(path: &Path, param: Option<&str>) -> Result<LoadedConfig,
 // 非 Linux 平台只有单元测试引用它们，按平台静默 dead_code，保持
 // 跨平台零警告（函数本身平台无关，测试跨平台有效）。
 
-/// 主上下文指令首个参数（对照 ngx_core_module 的 worker_processes/pid
-/// 条目——进程模型指令）。
+/// First argument of a main-context directive (cf. the
+/// worker_processes/pid entries of ngx_core_module — process-model
+/// directives).
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn main_directive<'d>(directives: &'d [Directive], name: &str) -> Option<&'d str> {
     directives
@@ -101,9 +102,9 @@ pub fn main_directive<'d>(directives: &'d [Directive], name: &str) -> Option<&'d
         .map(|s| s.as_str())
 }
 
-/// worker_processes 解析（对照 ngx_core_module：缺省 1；"auto" →
-/// CPU 并行度；< 1 报错——对照 "worker_processes must be greater
-/// than 0"）。
+/// worker_processes parsing (mirrors ngx_core_module: default 1;
+/// "auto" → CPU parallelism; < 1 is an error — cf. "worker_processes
+/// must be greater than 0").
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn parse_worker_processes(value: Option<&str>) -> Result<usize, String> {
     match value {
@@ -123,9 +124,10 @@ pub fn parse_worker_processes(value: Option<&str>) -> Result<usize, String> {
     }
 }
 
-/// 全部 error_log 指令 → 输出列表（对照 ngx_core_module 的 error_log
-/// 多条语义：每条指令一路输出，级别独立；顺序保留声明序）。
-/// 空列表 = 无指令（调用方按缺省 stderr 处理）。
+/// All error_log directives → output list (mirrors the multi-error_log
+/// semantics of ngx_core_module: each directive is one output stream
+/// with an independent level; declaration order is preserved).
+/// Empty list = no directive (caller falls back to the default stderr).
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn parse_error_logs(directives: &[Directive]) -> Result<Vec<(PathBuf, Option<u8>)>, String> {
     directives
@@ -135,7 +137,7 @@ pub fn parse_error_logs(directives: &[Directive]) -> Result<Vec<(PathBuf, Option
         .collect()
 }
 
-/// 单条 error_log 指令解析（路径 + 可选级别）。
+/// Parse a single error_log directive (path + optional level).
 fn parse_error_log_one(d: &Directive) -> Result<(PathBuf, Option<u8>), String> {
     let path = match d.args.first() {
         Some(p) => PathBuf::from(p.as_str()),
@@ -165,9 +167,10 @@ fn parse_error_log_one(d: &Directive) -> Result<(PathBuf, Option<u8>), String> {
 /// vary by build/platform 512/768/1024 — this project fixes 1024).
 pub const DEFAULT_WORKER_CONNECTIONS: usize = 1024;
 
-/// worker_connections 解析（对照 ngx_events_module 的 events 块：
-/// `events { worker_connections N; }`；缺省 1024；< 1 报错——对照
-/// "worker_connections must be greater than 0"）。
+/// worker_connections parsing (cf. the events block of
+/// ngx_events_module: `events { worker_connections N; }`; default
+/// 1024; < 1 is an error — cf. "worker_connections must be greater
+/// than 0").
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn parse_worker_connections(directives: &[Directive]) -> Result<usize, String> {
     let events = directives.iter().find(|d| d.name == "events");
@@ -188,8 +191,8 @@ pub fn parse_worker_connections(directives: &[Directive]) -> Result<usize, Strin
     }
 }
 
-/// pid 文件路径（对照 ngx_core_module 缺省 "logs/nginx.pid"，相对
-/// prefix；绝对路径原样）。
+/// pid file path (cf. ngx_core_module default "logs/nginx.pid",
+/// relative to prefix; absolute paths are taken as-is).
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn resolve_pid_path(directives: &[Directive], prefix: Option<&str>) -> PathBuf {
     let rel = main_directive(directives, "pid").unwrap_or("logs/nginx.pid");
@@ -233,9 +236,10 @@ mod tests {
         assert!(matches!(err, ConfigError::Io(_)));
     }
 
-    /// -g 全局指令串（对照 ngx_conf_param）：解析并入指令树；
-    /// 同名标量文件值生效（首命中查找——对照 nginx 文件后解析胜）；
-    /// 串语法错误先行浮现。
+    /// -g global directive string (cf. ngx_conf_param): parsed and
+    /// merged into the directive tree; a same-named scalar file value
+    /// takes effect (first-hit lookup — cf. nginx where the file
+    /// directive wins); syntax errors in the string surface first.
     /// error_log directive parsing (contrast ngx_core_module: path + optional level;
     /// invalid level name -> Err)
     #[test]

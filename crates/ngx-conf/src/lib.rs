@@ -36,7 +36,7 @@ pub use parser::{parse, Directive, ParseError, MAX_NESTING_DEPTH};
 mod tests {
     use super::*;
 
-    /// 端到端：解析一份模拟 nginx.conf 的配置。
+    /// End-to-end: parse a simulated nginx.conf configuration.
     #[test]
     fn parse_typical_nginx_conf() {
         let src = r#"

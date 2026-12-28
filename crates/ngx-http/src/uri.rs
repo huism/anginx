@@ -125,14 +125,19 @@ pub fn normalize(uri: &[u8], flags: UriFlags) -> Result<Cow<'_, [u8]>, Normalize
     Ok(Cow::Owned(out))
 }
 
-/// `%XX` 解码（对照 ngx_http_parse_complex_uri 的 sw_quoted/sw_quoted_second）。
+/// `%XX` decoding (mirrors the sw_quoted/sw_quoted_second states of
+/// ngx_http_parse_complex_uri).
 ///
-/// 语义（vendor 源码核对）：
-/// - 解码出 `%` 或 `#`：写单个解码字符；输出缓冲不再重扫，
-///   故无二次解码、无截断（对照 nginx `*u++ = ch; state = sw_usual`）
-/// - 解码出 `\0`：错误（对照 `ch == '\0' → INVALID_REQUEST`）
-/// - 非法 `%` 序列：原样保留
-/// - 其余字符（含 `/`、`.`）：进入第二遍分段，自然参与折叠/合并
+/// Semantics (verified against the vendor source):
+/// - Decoding yields `%` or `#`: write the single decoded character;
+///   the output buffer is never rescanned, so there is no double
+///   decoding and no truncation (cf. nginx `*u++ = ch;
+///   state = sw_usual`)
+/// - Decoding yields `\0`: error (cf. `ch == '\0' →
+///   INVALID_REQUEST`)
+/// - Invalid `%` sequence: kept verbatim
+/// - Other characters (including `/` and `.`): enter the second-pass
+///   segmentation and take part in collapsing/merging naturally
 fn decode_percent(seg: &[u8]) -> Result<Vec<u8>, NormalizeError> {
     let mut out = Vec::with_capacity(seg.len());
     let mut i = 0;

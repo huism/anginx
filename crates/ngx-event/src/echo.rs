@@ -6,10 +6,10 @@
 //! `ngx_connection_t` read/write path):
 //!
 //! ```text
-//! listen fd ──single-shot Accept SQE──► CQE(res=新fd)
+//! listen fd ──single-shot Accept SQE──► CQE(res=new fd)
 //!     → getpeername → Connection(Reading) → Read SQE
-//!     → Read CQE(res>0) → 拷贝到 write_buf → Connection(Writing) → Write SQE
-//!     → Write CQE(完成) → Connection(Reading) → Read SQE（keepalive 循环）
+//!     → Read CQE(res>0) → copy to write_buf → Connection(Writing) → Write SQE
+//!     → Write CQE(done) → Connection(Reading) → Read SQE (keepalive loop)
 //! ```
 //!
 //! # Key design decisions
@@ -65,21 +65,24 @@ use ngx_core::slab::{Cookie, Slab};
 use crate::listener::{from_sockaddr, Listener};
 use crate::ring::EventLoop;
 
-/// 读缓冲容量（对照 nginx `NGX_MAX_STDIO` 类似的固定段大小决策；
-/// 大数据由多轮 read/write 完成，echo 语义不变）。
+/// Read buffer capacity (fixed chunk size; large payloads go through
+/// multiple read/write rounds — echo semantics unchanged).
 const READ_BUF_CAP: usize = 4096;
 
-/// 心跳周期：stop 检查粒度 / ring 活性探测。
+/// Heartbeat period: granularity of the stop check / ring liveness
+/// probing.
 const HEARTBEAT_MS: u64 = 100;
 
-/// accept 瞬态错误退避重试延迟（对照 ngx_accept_mutex_delay 缺省
-/// 500ms 语义——EMFILE/ENFILE 等后经心跳 tick 延迟重注册，避免
-/// fd 耗尽时忙轮询或静默失聪）。
+/// Backoff delay before retrying transient accept errors (cf. the
+/// default 500 ms semantics of ngx_accept_mutex_delay — after
+/// EMFILE/ENFILE etc., re-registration is deferred via heartbeat
+/// ticks, avoiding busy-polling or going deaf when fds run out).
 const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(500);
 
-/// accept 瞬态错误判定（对照 ngx_event_accept 的错误分支：
-/// EAGAIN/ECONNABORTED/ENOBUFS/EINTR → 照常重试；EMFILE/ENFILE →
-/// 禁用后延迟重试；其余 errno → 致命禁用）。
+/// Transient accept-error classification (mirrors the error branches
+/// of ngx_event_accept: EAGAIN/ECONNABORTED/ENOBUFS/EINTR → retry as
+/// usual; EMFILE/ENFILE → disable then retry later; any other errno
+/// → fatal disable).
 fn accept_transient(errno: i32) -> bool {
     matches!(
         errno,
@@ -92,17 +95,19 @@ fn accept_transient(errno: i32) -> bool {
     )
 }
 
-/// slab 任务类型。
+/// Slab task type.
 enum Task {
-    /// accept 标记（占 slab 槽位，CQE 无需查对象）。
+    /// Accept marker (occupies a slab slot; the CQE needs no object
+    /// lookup).
     Accept,
-    /// 心跳定时器标记。
+    /// Heartbeat timer marker.
     Heartbeat,
-    /// 连接。
+    /// Connection.
     Conn(Connection),
 }
 
-/// accept SQE 引用的地址缓冲（Box 堆地址稳定，常驻至 server drop）。
+/// Address buffer referenced by the accept SQE (Box heap address is
+/// stable; lives until the server is dropped).
 struct AcceptCtx {
     addr: sockaddr_storage,
     len: socklen_t,
@@ -114,16 +119,20 @@ enum State {
     Writing,
 }
 
-/// 连接对象，对照 `ngx_connection_t` 最小子集。
+/// Connection object — mirrors the minimal subset of
+/// `ngx_connection_t`.
 struct Connection {
     fd: RawFd,
     peer: SocketAddr, // HTTP 层使用（日志/虚拟主机选择）
     state: State,
-    /// 读目标缓冲。no-alias 纪律：Read SQE 在途期间无人访问
-    /// （状态机保证：Read CQE 处理后才离开 Reading 态）。
-    /// Box 堆上：缩小 slab Task 变体体积（clippy large_enum_variant）。
+    /// Read destination buffer. No-alias discipline: nothing touches
+    /// it while the Read SQE is in flight (state-machine guarantee:
+    /// the connection leaves Reading only after the Read CQE is
+    /// handled). Boxed on the heap: shrinks the slab Task variant
+    /// size (clippy large_enum_variant).
     read_buf: Box<UnsafeCell<[u8; READ_BUF_CAP]>>,
-    /// 待写数据（echo：从读缓冲拷贝，chain 零拷贝）。
+    /// Data pending write (echo: copied from the read buffer,
+    /// zero-copy chain style).
     write_buf: Vec<u8>,
     write_off: usize,
 }
@@ -167,17 +176,20 @@ pub struct EchoServer {
     slab: Slab<Task>,
     listener: Listener,
     accept_ctx: Box<AcceptCtx>,
-    /// 心跳 timespec：**必须堆上**（Box 堆地址稳定）。
-    /// SQE 持有 *const Timespec，内核在提交处理时读取；局部变量会悬垂，
-    /// 结构体栈字段在对象 move（spawn 进事件循环线程）后地址会变。
+    /// Heartbeat timespec: **must live on the heap** (Box heap
+    /// address is stable). The SQE holds a *const Timespec that the
+    /// kernel reads when processing the submission; a local variable
+    /// would dangle, and a struct stack field's address changes after
+    /// the object is moved (spawned into the event-loop thread).
     heartbeat_ts: Box<Timespec>,
     stop: Arc<AtomicBool>,
     running: bool,
     accept_cookie: Cookie,
     heartbeat_cookie: Cookie,
-    /// accept 瞬态错误退避起点（对照 ngx_event_accept 的
-    /// EMFILE/ENFILE 分支——disable_accept_events + 延迟重试；
-    /// 此处经心跳 tick 延迟重注册，Some = 暂停接受中）
+    /// Start instant of the accept transient-error backoff (cf. the
+    /// EMFILE/ENFILE branch of ngx_event_accept — disable_accept_events
+    /// with delayed retry; here re-registration is deferred via
+    /// heartbeat ticks; Some = accepting paused)
     accept_backoff: Option<std::time::Instant>,
 }
 
@@ -240,19 +252,24 @@ impl EchoServer {
 
     // ---- SQE 注册 ----
 
-    /// 注册 accept SQE（**single-shot，完成后由 on_accept 重注册**）。
+    /// Register the accept SQE (**single-shot; on_accept
+    /// re-registers after each completion**).
     ///
-    /// # 为什么不用 multi-shot（重要坑记录）
+    /// # Why not multi-shot (important pitfall note)
     ///
-    /// 内核 6.8 的 `io_accept_prep`（io_uring/net.c）改变了 ABI：
-    /// multishot 标志从 `sqe->accept_flags` 移到 `sqe->ioprio`，
-    /// `accept_flags` 改为只承载 socket 标志（SOCK_CLOEXEC|SOCK_NONBLOCK）。
-    /// 而 io-uring crate 0.7.x 与 liburing 2.5 仍按旧 ABI 把 MULTISHOT
-    /// 写入 accept_flags → 内核校验 `accept_flags & ~(SOCK_CLOEXEC|SOCK_NONBLOCK)`
-    /// 命中 → **-EINVAL**（已用纯 liburing C 程序在 kernel 6.8.0-117 实证）。
-    /// single-shot 布局两代 ABI 一致，稳定可靠；代价是每连接多一次
-    /// SQE push（io_uring 批量提交可摊薄）；若基准显示压力再评估
-    /// crate 适配 multishot 后切回。
+    /// Kernel 6.8's `io_accept_prep` (io_uring/net.c) changed the
+    /// ABI: the multishot flag moved from `sqe->accept_flags` to
+    /// `sqe->ioprio`, and `accept_flags` now carries only socket
+    /// flags (SOCK_CLOEXEC|SOCK_NONBLOCK). The io-uring crate 0.7.x
+    /// and liburing 2.5 still write MULTISHOT into accept_flags per
+    /// the old ABI → the kernel check
+    /// `accept_flags & ~(SOCK_CLOEXEC|SOCK_NONBLOCK)` trips →
+    /// **-EINVAL** (verified with a plain liburing C program on
+    /// kernel 6.8.0-117). The single-shot layout is identical across
+    /// both ABI generations — stable and reliable; the cost is one
+    /// extra SQE push per connection (amortized by io_uring batch
+    /// submission); revisit switching back once benchmarks show
+    /// pressure and the crate adapts to multishot.
     fn register_accept(&mut self) {
         // 字段级拆分借用：accept_ctx(可写) / listener(只读) / ring(可写)
         let addr_ptr = &mut self.accept_ctx.addr as *mut sockaddr_storage as *mut sockaddr;
@@ -536,7 +553,8 @@ mod tests {
         EchoServer::bind("127.0.0.1:0".parse().unwrap()).unwrap()
     }
 
-    /// 启动 server 线程，返回 (join handle, stop handle, 监听地址)。
+    /// Start the server thread; returns (join handle, stop handle,
+    /// listening address).
     fn spawn(server: EchoServer) -> (std::thread::JoinHandle<()>, ServerHandle, SocketAddr) {
         let addr = server.local_addr();
         let handle = server.handle();
@@ -547,8 +565,8 @@ mod tests {
         (jh, handle, addr)
     }
 
-    /// accept 瞬态错误分类（对照 ngx_event_accept 错误分支：
-    /// 重试集 vs 致命禁用集）。
+    /// Accept transient-error classification (mirrors the error
+    /// branches of ngx_event_accept: retry set vs fatal-disable set).
     #[test]
     fn accept_transient_classification() {
         // 瞬态：照常重试/延迟重试

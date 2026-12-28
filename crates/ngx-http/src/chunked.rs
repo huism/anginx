@@ -24,7 +24,7 @@
 //! let src = b"5\r\nhello\r\n0\r\n\r\n";
 //! let (body, consumed) = decode_chunked(src).unwrap();
 //! assert_eq!(body, b"hello");
-//! assert_eq!(consumed, src.len()); // 完整消耗终止序列
+//! assert_eq!(consumed, src.len()); // termination sequence fully consumed
 //! ```
 
 /// Chunked decoding errors.
@@ -120,12 +120,15 @@ pub fn decode_chunked(data: &[u8]) -> Result<(Vec<u8>, usize), ChunkedError> {
     Ok((out, i))
 }
 
-/// 解析 size 行（hex 数字 + 可选 chunk-ext）；返回 (size, 行尾后位置)。
+/// Parse the size line (hex digits + optional chunk-ext); returns
+/// `(size, offset past end of line)`.
 ///
-/// 对照 ngx_http_parse.c 的 sw_chunk_size / sw_chunk_extension /
-/// sw_last_chunk_extension：ext 引入字符 `;`、空格、制表符；ext 以
-/// CRLF 或裸 LF 结束（nginx sw_chunk_extension 的 LF 分支直接进
-/// data）；size 后裸 LF 同样宽容（sw_chunk_size case LF）。
+/// Mirrors sw_chunk_size / sw_chunk_extension /
+/// sw_last_chunk_extension in ngx_http_parse.c: ext introducer
+/// characters are `;`, space, tab; ext ends at CRLF or a bare LF
+/// (nginx sw_chunk_extension's LF branch goes straight into
+/// data); a bare LF after the size is likewise lenient
+/// (sw_chunk_size case LF).
 fn parse_size_line(data: &[u8], mut i: usize) -> Result<(u64, usize), ChunkedError> {
     let mut size: u64 = 0;
     let mut digits = 0;
@@ -184,7 +187,8 @@ fn parse_size_line(data: &[u8], mut i: usize) -> Result<(u64, usize), ChunkedErr
     }
 }
 
-/// 找行尾：返回 (行内容结束位置, 行尾后位置)；无完整行 → None。
+/// Find end of line: returns `(end of line content, offset past
+/// end of line)`; no complete line → None.
 fn find_line_end(data: &[u8], from: usize) -> Option<(usize, usize)> {
     let mut i = from;
     while i < data.len() {
@@ -290,29 +294,33 @@ mod tests {
     }
 }
 
-/// 流式增量 chunked 解码器（对照 ngx_http_upstream 的上游 chunked
-/// 响应流式处理：喂入原始字节 → 产出解码块；跨 feed 边界续解析）。
+/// Streaming incremental chunked decoder (mirrors the streamed
+/// upstream chunked-response handling in ngx_http_upstream: feed
+/// raw bytes in → emit decoded chunks; parsing continues across
+/// feed boundaries).
 ///
-/// 状态机：Size（size 行累积）→ Data（n 字节）→ Crlf（块尾分隔）
-/// → Size ...；size 0 → 完成（trailer 段忽略——对照全缓冲版语义，
-/// 偏差记录：trailer 内容不透传客户端）。
+/// State machine: Size (accumulate size line) → Data (n bytes) →
+/// Crlf (chunk-trailing delimiter) → Size ...; size 0 → done
+/// (trailer section ignored — matching fully-buffered semantics;
+/// deviation: trailer content is not passed through to the client).
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ChunkPhase {
     Size,
     Data,
     Crlf,
-    /// 终止块后的 trailer 段（对照 ngx sw_trailer：任意行跳过至空行）
+    /// Trailer section after the terminating chunk (cf. ngx
+    /// sw_trailer: skip any line until an empty line)
     Trailer,
     Done,
 }
 
 pub struct ChunkDecoder {
     phase: ChunkPhase,
-    /// Size 相位行缓冲；Data 相位 chunk 数据累积
+    /// Line buffer in Size phase; chunk data accumulation in Data phase
     line: Vec<u8>,
-    /// Data 相位目标字节数
+    /// Target byte count in Data phase
     need: usize,
-    /// Crlf 相位累积（\r\n 可跨 feed 分界）
+    /// Accumulation in Crlf phase (\r\n may straddle a feed boundary)
     tail: Vec<u8>,
 }
 

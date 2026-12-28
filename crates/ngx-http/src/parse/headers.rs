@@ -101,9 +101,10 @@ enum State {
     SpaceBeforeValue,
     Value,
     SpaceAfterValue,
-    /// CR 已收等待 LF（对照 sw_almost_done / sw_header_almost_done）。
-    /// 挂起结局存 `pending_line`：Some=行尾 CR（LF 发射该行），
-    /// None=空行 CR（LF 结束集合）。
+    /// CR received, waiting for LF (cf. sw_almost_done /
+    /// sw_header_almost_done). The pending outcome is kept in
+    /// `pending_line`: Some = end-of-line CR (the LF emits that line),
+    /// None = empty-line CR (the LF ends the set).
     AlmostDone,
 }
 
@@ -122,7 +123,7 @@ pub struct HeadersParser {
     invalid: bool,
     line_len: usize,
     done: bool,
-    /// AlmostDone 期间挂起的行（None = 空行 CR）
+    /// Line held back during AlmostDone (None = empty-line CR)
     pending_line: Option<ParsedHeader>,
 }
 
@@ -306,8 +307,9 @@ impl HeadersParser {
         }
     }
 
-    /// Name 状态字符处理（对照 sw_name + lowcase 表）。
-    /// 与 Start 首字符处理的差异：此位置 ':' 是 name 结束符。
+    /// Character handling in the Name state (cf. sw_name + the lowcase
+    /// table). Difference from Start's first-character handling: here
+    /// ':' terminates the name.
     fn step_name_char(&mut self, ch: u8) -> Step {
         if let Some(c) = lowcase(ch) {
             self.name.push(c);
@@ -335,7 +337,8 @@ impl HeadersParser {
         }
     }
 
-    /// 行内 CR：构建行快照，等 LF 发射（对照 sw_almost_done 时序）。
+    /// CR inside the line: build a line snapshot, emit on LF (cf. the
+    /// sw_almost_done timing).
     fn cr_in_line(&mut self) -> Step {
         let header = self.build_header();
         self.pending_line = Some(header);
@@ -343,7 +346,8 @@ impl HeadersParser {
         Step::Continue
     }
 
-    /// 行内 lone LF：直接发射（lenient 模式，对照 goto done）。
+    /// Lone LF inside the line: emit directly (lenient mode, cf. the
+    /// goto done branch).
     fn lf_in_line(&mut self) -> Step {
         let header = self.build_header();
         self.reset_line();
@@ -385,8 +389,9 @@ impl HeadersParser {
     }
 }
 
-/// lowcase 表映射（对照 vendor ngx_http_parse.c:834 static lowcase[]）：
-/// 有效 name 字符 = `0-9`、`A-Z`→小写、`a-z`、`-`；其余 None。
+/// lowcase table mapping (cf. `static lowcase[]` at vendor
+/// ngx_http_parse.c:834): valid name characters = `0-9`, `A-Z` →
+/// lowercase, `a-z`, `-`; anything else → None.
 fn lowcase(ch: u8) -> Option<u8> {
     match ch {
         b'-' => Some(b'-'),

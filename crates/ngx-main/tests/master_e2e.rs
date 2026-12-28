@@ -1,17 +1,22 @@
-//! master/worker 进程模型 e2e（Linux 运行——fork/io_uring/信号
-//! 仅 Linux）。
+//! master/worker process-model e2e (runs on Linux — fork/io_uring/
+//! signals are Linux-only).
 //!
-//! 覆盖（对照 ngx_master_process_cycle 各信号分支）：
-//! - fork：worker_processes N → N 个子进程
-//! - QUIT/TERM：干净退出 + pid 文件删除
-//! - `-s stop`：对照 ngx_signal_process（读 pid 文件 → kill）
-//! - HUP reload：新旧代切换 + 新配置生效（对照 ngx_reconfigure）；
-//!   listen 地址变化重绑；重绑失败保留旧代；pid 路径变化创新删旧
-//! - USR1 日志轮转重开（对照 ngx_reopen：改名后新文件重建、旧内容留存）
-//! - USR2 二进制升级：execv 新二进制 + listen fd 继承 + .oldbin 让位
+//! Coverage (mirrors ngx_master_process_cycle's signal branches):
+//! - fork: worker_processes N → N child processes
+//! - QUIT/TERM: clean exit + pid file removal
+//! - `-s stop`: mirrors ngx_signal_process (read the pid file → kill)
+//! - HUP reload: old/new generation switch + new config effective
+//!   (mirrors ngx_reconfigure); listen address changes rebind; a
+//!   failed rebind keeps the old generation; a pid path change
+//!   creates the new and removes the old
+//! - USR1 log rotation reopen (mirrors ngx_reopen: after the rename
+//!   the new file is recreated, old content retained)
+//! - USR2 binary upgrade: execv of the new binary + listen fd
+//!   inheritance + .oldbin yield
 //!   （usr2_binary_upgrade_handoff）；WINCH noaccept
-//! - respawn 分支（对照 ngx_reap_children）：worker 干净退出 → 重生；
-//!   崩溃（SIGKILL）→ 不重生
+//! - the respawn branch (mirrors ngx_reap_children): a worker
+//!   exiting cleanly → respawned; crashing (SIGKILL) → not
+//!   respawned
 
 #[cfg(target_os = "linux")]
 mod e2e {
@@ -23,7 +28,8 @@ mod e2e {
 
     const BIN: &str = env!("CARGO_BIN_EXE_anginx");
 
-    /// 测试环境（独立临时目录；master 子进程句柄）。
+    /// Test environment (private temp directory; master child
+    /// process handle).
     struct Env {
         dir: PathBuf,
         conf: PathBuf,
@@ -46,7 +52,8 @@ mod e2e {
             fs::read_to_string(&self.stderr_path).unwrap_or_default()
         }
 
-        /// 等待 master 退出（轮询 try_wait；超时 panic）。
+        /// Wait for the master to exit (poll try_wait; panic on
+        /// timeout).
         fn wait_exit(&mut self, timeout: Duration) -> std::process::ExitStatus {
             let deadline = Instant::now() + timeout;
             loop {
@@ -62,7 +69,8 @@ mod e2e {
             }
         }
 
-        /// 清理：确保 master 退出（失败路径兜底 KILL）后删目录。
+        /// Cleanup: ensure the master exits (fallback KILL on
+        /// failure paths), then remove the directory.
         fn cleanup(&mut self) {
             if self.child.try_wait().ok().flatten().is_none() {
                 let _ = Command::new("kill")
@@ -124,12 +132,14 @@ mod e2e {
         fs::write(conf, text).unwrap();
     }
 
-    /// 建环境并 spawn master（stderr → 文件供失败诊断）。
+    /// Build the environment and spawn the master (stderr → file
+    /// for failure diagnostics).
     fn setup(name: &str, workers: &str, access_log: bool) -> Env {
         setup_with_events(name, workers, access_log, "events { }\n")
     }
 
-    /// 同上，events 块可定制（worker_connections 测试用）。
+    /// Same, with a customizable events block (for
+    /// worker_connections tests).
     fn setup_with_events(name: &str, workers: &str, access_log: bool, events: &str) -> Env {
         let dir =
             std::env::temp_dir().join(format!("ioring-master-e2e-{}-{}", std::process::id(), name));
@@ -173,7 +183,7 @@ mod e2e {
         }
     }
 
-    /// 等待就绪：pid 文件出现 + 端口可连。
+    /// Wait until ready: pid file appears + port connectable.
     fn wait_ready(env: &Env) {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
@@ -202,7 +212,8 @@ mod e2e {
         String::from_utf8_lossy(&out.stdout).into_owned()
     }
 
-    /// master 直接子进程数（对照 worker_processes——pgrep -P）。
+    /// master's direct child count (vs worker_processes —
+    /// pgrep -P).
     fn worker_count(master_pid: i32) -> usize {
         let out = Command::new("pgrep")
             .args(["-P", &master_pid.to_string()])
@@ -232,7 +243,8 @@ mod e2e {
         );
     }
 
-    /// master 直接子进程 pid 列表（respawn/崩溃分支测试用）。
+    /// master's direct child pid list (for respawn/crash branch
+    /// tests).
     fn worker_pids(master_pid: i32) -> Vec<i32> {
         let out = Command::new("pgrep")
             .args(["-P", &master_pid.to_string()])
@@ -245,7 +257,8 @@ mod e2e {
             .collect()
     }
 
-    /// 向指定 pid 发信号（直接操作 worker——绕过 master 广播）。
+    /// Signal a specific pid (operate on the worker directly —
+    /// bypassing the master broadcast).
     fn signal_pid(pid: i32, sig: &str) {
         let out = Command::new("kill")
             .arg(format!("-{}", sig))
@@ -261,7 +274,8 @@ mod e2e {
         );
     }
 
-    /// 轮询等待 stderr 文件出现指定标记（master 日志断言）。
+    /// Poll-wait for a marker in the stderr file (master log
+    /// assertions).
     fn wait_stderr_contains(env: &Env, marker: &str, timeout: Duration) {
         let deadline = Instant::now() + timeout;
         loop {
@@ -279,7 +293,8 @@ mod e2e {
         }
     }
 
-    /// fork N worker + 服务可用 + QUIT 干净退出（pid 文件删除）。
+    /// fork N workers + service available + QUIT clean exit (pid
+    /// file removed).
     #[test]
     fn forks_workers_and_quits() {
         let mut env = setup("forkquit", "2", false);
@@ -294,7 +309,8 @@ mod e2e {
         env.cleanup();
     }
 
-    /// TERM（stop）：master 即时终止 + pid 文件删除。
+    /// TERM (stop): master terminates immediately + pid file
+    /// removed.
     #[test]
     fn term_stops_master() {
         let mut env = setup("term", "1", false);
@@ -307,7 +323,8 @@ mod e2e {
         env.cleanup();
     }
 
-    /// `-s stop`（对照 ngx_signal_process：读 pid 文件 → kill）。
+    /// `-s stop` (mirrors ngx_signal_process: read the pid file →
+    /// kill).
     #[test]
     fn s_flag_stop_sends_signal() {
         let mut env = setup("sflag", "1", false);
@@ -330,8 +347,9 @@ mod e2e {
         env.cleanup();
     }
 
-    /// HUP reload（对照 ngx_reconfigure）：重读配置 → 新一代 worker →
-    /// 旧代优雅退出；新 root 生效。
+    /// HUP reload (mirrors ngx_reconfigure): re-read config → new-
+    /// generation workers → old generation exits gracefully; the new
+    /// root takes effect.
     #[test]
     fn reload_picks_up_new_config() {
         let mut env = setup("reload", "2", false);
@@ -370,8 +388,10 @@ mod e2e {
         env.cleanup();
     }
 
-    /// USR1 日志轮转重开（对照 ngx_reopen）：改名后新文件重建、
-    /// 旧内容留存改名文件；worker 退出时缓冲行落盘（确定性断言）。
+    /// USR1 log rotation reopen (mirrors ngx_reopen): after the
+    /// rename the new file is recreated, old content stays in the
+    /// renamed file; buffered lines flush on worker exit
+    /// (deterministic assertions).
     #[test]
     fn reopen_logs_on_usr1() {
         let mut env = setup("reopen", "1", true);
@@ -414,8 +434,9 @@ mod e2e {
         env.cleanup();
     }
 
-    /// respawn 分支（对照 ngx_reap_children）：worker 干净退出（QUIT，
-    /// exit 0）→ 重生；SIGKILL 崩溃（非干净）→ 不重生。
+    /// The respawn branch (mirrors ngx_reap_children): a worker
+    /// exiting cleanly (QUIT, exit 0) → respawned; crashing
+    /// (SIGKILL, not clean) → not respawned.
     #[test]
     fn respawn_clean_exit_and_not_on_crash() {
         let mut env = setup("respawn", "2", false);
@@ -455,8 +476,9 @@ mod e2e {
         env.cleanup();
     }
 
-    /// WINCH noaccept：worker 停止接受、在途照常；HUP 恢复。
-    /// （USR2 升级链覆盖见 usr2_binary_upgrade_handoff。）
+    /// WINCH noaccept: workers stop accepting, in-flight requests
+    /// continue; HUP restores. (USR2 upgrade-chain coverage: see
+    /// usr2_binary_upgrade_handoff.)
     #[test]
     fn winch_noaccept_and_hup_resume() {
         use std::io::{Read, Write};
@@ -502,11 +524,14 @@ mod e2e {
         env.cleanup();
     }
 
-    /// USR2 二进制升级（对照 ngx_exec_new_binary + 升级链）：
-    /// - .oldbin pid 文件出现；新 master 接管 pid 文件（新 pid）
-    /// - 共享 listen fd——新代服务持续
-    /// - 旧代 WINCH（noaccept）+ QUIT 优雅退出；.oldbin 清理
-    /// - 新代继续服务
+    /// USR2 binary upgrade (mirrors ngx_exec_new_binary + the
+    /// upgrade chain):
+    /// - the .oldbin pid file appears; the new master takes over
+    ///   the pid file (new pid)
+    /// - shared listen fds — the new generation keeps serving
+    /// - old generation WINCH (noaccept) + QUIT graceful exit;
+    ///   .oldbin cleanup
+    /// - the new generation continues serving
     #[test]
     fn usr2_binary_upgrade_handoff() {
         let mut env = setup("usr2upgrade", "1", false);
@@ -576,8 +601,9 @@ mod e2e {
         env.cleanup();
     }
 
-    /// reload listen 地址变化（对照 ngx_init_cycle listening 重绑）：
-    /// master 重绑新端口服务；旧端口随旧代退出关闭。
+    /// reload with a listen address change (mirrors ngx_init_cycle's
+    /// listening rebind): the master rebinds and serves on the new
+    /// port; the old port closes with the old generation's exit.
     #[test]
     fn reload_listens_on_new_port() {
         let mut env = setup("portchange", "1", false);
@@ -634,8 +660,9 @@ mod e2e {
         env.cleanup();
     }
 
-    /// 多 listener e2e（对照 ngx_open_listening_sockets 数组）：
-    /// 两个 listen 地址各服务自己的 server root；worker 继承全部 fd。
+    /// Multi-listener e2e (mirrors the ngx_open_listening_sockets
+    /// array): two listen addresses each serve their own server
+    /// root; workers inherit all fds.
     #[test]
     fn multi_listener_master_serves_both() {
         let dir = std::env::temp_dir().join(format!("ioring-master-e2e-{}-ml", std::process::id()));
@@ -744,8 +771,9 @@ mod e2e {
         env.cleanup();
     }
 
-    /// reload pid 路径变化（对照 ngx_init_cycle 创新删旧）：新 pid
-    /// 文件创建、旧删除、内容正确；退出清理走新路径。
+    /// reload with a pid path change (mirrors ngx_init_cycle's
+    /// create-new/remove-old): the new pid file is created, the old
+    /// removed, contents correct; exit cleanup uses the new path.
     #[test]
     fn reload_pid_path_change() {
         let mut env = setup("pidchange", "1", false);
@@ -795,11 +823,15 @@ mod e2e {
         env.cleanup();
     }
 
-    /// QUIT 排空（对照 ngx_worker_process_cycle 的 ngx_quit 分支）：
-    /// ① 空闲 keepalive 连接被关（EOF，对照 ngx_close_idle_connections）
-    /// ② 在途请求（header 未完成）不被切断——补全后响应照常送达
-    ///    （对照 ngx_exiting 下请求完成即关，排空不悬挂）
-    /// ③ 排空完成后 worker 退出（旧 pid 消失）
+    /// QUIT drain (mirrors ngx_worker_process_cycle's ngx_quit
+    /// branch):
+    /// ① idle keepalive connections are closed (EOF, mirrors
+    ///    ngx_close_idle_connections)
+    /// ② in-flight requests (headers incomplete) are not cut off —
+    ///    after completion the response is delivered as usual
+    ///    (mirrors ngx_exiting closing once requests complete; the
+    ///    drain does not hang)
+    /// ③ after the drain completes the worker exits (old pid gone)
     #[test]
     fn quit_drains_inflight_and_closes_idle() {
         use std::io::{Read, Write};
@@ -872,9 +904,10 @@ mod e2e {
         env.cleanup();
     }
 
-    /// worker_connections 强制（对照 ngx_get_connection "worker_connections
-    /// are not enough"）：超限 accept 的连接被关 + stderr 告警；
-    /// 限额内请求正常。
+    /// worker_connections enforcement (mirrors ngx_get_connection's
+    /// "worker_connections are not enough"): over-limit accepted
+    /// connections are closed + a stderr warning; requests within
+    /// the limit work normally.
     #[test]
     fn worker_connections_enforced() {
         use std::io::{Read, Write};
@@ -929,8 +962,10 @@ mod e2e {
         env.cleanup();
     }
 
-    /// daemon 模式（对照 ngx_daemon）：命令立即返回（原始进程 fork
-    /// 后退出）；daemon 进程正常服务；TERM 后干净退出（pid 文件删除）。
+    /// daemon mode (mirrors ngx_daemon): the command returns
+    /// immediately (the original process exits after forking); the
+    /// daemon process serves normally; clean exit after TERM (pid
+    /// file removed).
     #[test]
     fn daemon_mode_detaches_and_serves() {
         let dir =

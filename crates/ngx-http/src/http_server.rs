@@ -74,21 +74,24 @@ use crate::response::{error_page, HttpResponse};
 use crate::static_mod;
 use crate::uri::normalize;
 
-/// 读缓冲容量（对照 nginx `client_header_buffer_size`/大缓冲升级机制的
-/// 单缓冲简化：8192 与 large_client_header_buffers 缺省一致）。
+/// Read buffer capacity (single-buffer simplification of nginx's
+/// `client_header_buffer_size` / large-buffer upgrade mechanism: 8192
+/// matches the large_client_header_buffers default).
 const READ_BUF_CAP: usize = 8192;
 
-/// 心跳周期（stop 检查 + ring 活性探测）。
+/// Heartbeat period (stop check + ring liveness probe).
 const HEARTBEAT_MS: u64 = 100;
 
-/// 常驻任务基数（heartbeat/signal——连接数判定基线；accept 任务
-/// 按 listener 数动态计入，见 active_connections）
+/// Base count of persistent tasks (heartbeat/signal — baseline for
+/// connection counting; accept tasks are counted dynamically per
+/// listener, see active_connections)
 const PERSISTENT_TASKS_BASE: usize = 2;
 
-/// keepalive 空闲超时 SQE 的 user_data 标记位（bit 63）。Cookie =
-/// generation<<32 | index——世代 < 2^31 时 bit 63 空闲（slab 槽位
-/// 复用达 2^31 次才溢出，实践不可达）。对照 ngx_http_keepalive
-/// 的 ngx_add_timer(r->connection, ...) 空闲定时器。
+/// user_data marker bit (bit 63) of the keepalive idle-timeout SQE.
+/// Cookie = generation<<32 | index — bit 63 is free while the
+/// generation < 2^31 (a slab slot would need 2^31 reuses to overflow,
+/// unreachable in practice). Mirrors ngx_http_keepalive's
+/// ngx_add_timer(r->connection, ...) idle timer.
 const KA_TIMEOUT_BIT: u64 = 1 << 63;
 
 /// The worker stop-signal set (mirrors ngx_signal.c). The worker
@@ -110,40 +113,51 @@ pub const WORKER_SIGNAL_SET: [libc::c_int; 5] = [
 // Task 本体不上栈热点路径；差异可接受，不再 box parser。
 #[allow(clippy::large_enum_variant)]
 enum Task {
-    /// accept 任务（携带 listener 索引——多 listener 链式注册与
-    /// TLS 归组判据）
+    /// accept task (carries the listener index — basis for chained
+    /// registration across multiple listeners and TLS grouping)
     Accept(usize),
     Heartbeat,
     Signal(SignalTask),
     Conn(HttpConn),
-    /// h2 proxy 流任务（对照 ngx_http_v2 的 stream → upstream 绑定——
-    /// 独立 slab 任务承载按连接组织的上游状态机，client fd 借用写入）
+    /// h2 proxy stream task (mirrors ngx_http_v2's stream → upstream
+    /// binding — an independent slab task carrying a per-connection
+    /// upstream state machine, borrowing the client fd for writes)
     H2Stream(Box<H2ProxyStream>),
 }
 
-/// h2 连接级 proxy 共享状态（conn 任务与流任务协同：单活跃流 +
-/// 队列 + 单写者纪律的延迟帧缓冲）。
+/// h2 connection-level proxy shared state (coordination between the
+/// conn task and stream tasks: single active stream + queue + deferred
+/// frame buffer under the single-writer discipline).
 struct H2Shared {
-    /// 活跃流占用（true = 流任务持有 client fd 写权）
+    /// Active-stream occupancy (true = the stream task holds the
+    /// client fd write right)
     busy: bool,
-    /// 活跃流 id（RST_STREAM 中止判据）
+    /// Active stream id (criterion for RST_STREAM aborts)
     active: u32,
-    /// client fd（后续排队流任务复用；conn 存活期有效）
+    /// client fd (reused by stream tasks queued later; valid while the
+    /// conn is alive)
     client_fd: RawFd,
-    /// 客户端地址（LOG 阶段 remote_addr——流任务无 conn 访问）
+    /// Client address (remote_addr for the LOG phase — stream tasks
+    /// have no access to the conn)
     remote_addr: String,
-    /// 中止信号（RST_STREAM / 连接关闭——流任务各操作入口检查）
+    /// Abort signal (RST_STREAM / connection close — checked at every
+    /// operation entry point of stream tasks)
     abort: Arc<AtomicBool>,
-    /// 排队的 proxy 请求（完整决议要素——下一流任务直接续接）
+    /// Queued proxy requests (fully resolved elements — the next
+    /// stream task continues directly from them)
     queue: VecDeque<H2Queued>,
-    /// busy 期 conn 任务延迟的输出帧（流任务代为刷出——单写者）
+    /// Output frames deferred by the conn task during the busy period
+    /// (stream tasks flush them on its behalf — single writer)
     pending_frames: Vec<u8>,
-    /// 首 feed 帧（SETTINGS——RFC 7540 §6.5 要求先于流帧上线；
-    /// 流任务首写前代刷——对照 ngx_http_v2 初始化序）
+    /// Lead frame (SETTINGS — RFC 7540 §6.5 requires it on the wire
+    /// before stream frames; flushed on the stream task's behalf
+    /// before its first write — mirrors ngx_http_v2's init order)
     lead_frames: Vec<u8>,
-    /// TLS 共享 rustls 连接（TLS-h2 proxy：流任务代写响应帧时
-    /// 加密——对照 ngx_ssl_write；与 conn 读路径并发访问同一
-    /// ServerConnection，busy 单写者纪律下互斥竞争极低）
+    /// Shared rustls connection for TLS (TLS-h2 proxy: stream tasks
+    /// encrypt while writing response frames on its behalf — cf.
+    /// ngx_ssl_write; the conn read path accesses the same
+    /// ServerConnection concurrently, mutex contention is minimal
+    /// under the busy single-writer discipline)
     tls: Option<Arc<Mutex<rustls::ServerConnection>>>,
 }
 
@@ -162,19 +176,24 @@ impl H2Shared {
         }
     }
 
-    /// 下一活跃流选取（优先级树调度——对照 ngx_http_v2 的
-    /// rank/rel_weight 序（ngx_http_v2_waiting_queue 比较键）的
-    /// scoped 实现；串行队列语境）：
-    /// → 依赖未满足（dependency 仍在队列中——对照父流未完成前
-    ///   子流不调度）→ 跳过
-    /// → 可跑者中 rank 浅者优先（对照 rank 升序）；同 rank
-    ///   rel_weight 大者优先（对照 rel_weight 降序）；全同 →
-    ///   到达序（VecDeque 稳定）
-    /// → 全部阻塞（循环依赖）→ FIFO 队首（防死锁——对照 nginx
-    ///   优先级树环检测的简化）
-    /// 偏差：exclusive 不单独生效（依赖检查已覆盖串行语义）；
-    /// 无并发带宽分配（串行队列 = 严格择优——nginx 的 rel_weight
-    /// 分数带宽模型不适用单活跃流语境）
+    /// Selection of the next active stream (priority-tree scheduling —
+    /// a scoped implementation of ngx_http_v2's rank/rel_weight order
+    /// (the ngx_http_v2_waiting_queue comparison key); serial-queue
+    /// context):
+    /// → dependency unsatisfied (dependency still in the queue — cf. a
+    ///   child stream is not scheduled before its parent finishes) →
+    ///   skip
+    /// → among runnable streams the shallower rank wins (rank ascending);
+    ///   same rank → larger rel_weight wins (rel_weight descending);
+    ///   all equal → arrival order (VecDeque is stable)
+    /// → all blocked (circular dependency) → FIFO head (deadlock
+    ///   prevention — simplification of nginx's priority-tree cycle
+    ///   detection)
+    /// Deviation: exclusive has no separate effect (the dependency
+    /// check already covers serial semantics); no concurrent bandwidth
+    /// allocation (serial queue = strict preference — nginx's
+    /// rel_weight fractional-bandwidth model does not apply to the
+    /// single-active-stream context)
     fn take_next_queued(&mut self) -> Option<H2Queued> {
         if self.queue.is_empty() {
             return None;
@@ -209,11 +228,12 @@ impl H2Shared {
     }
 }
 
-/// h2 请求服务产物。
+/// Product of serving an h2 request.
 enum H2ReqOutcome {
-    /// 完整响应（conn 任务写帧）
+    /// Complete response (the conn task writes the frames)
     Response(HttpResponse, ParsedRequest),
-    /// proxy 计划（流任务接管；body 为 h2 已缓冲请求体）
+    /// Proxy plan (a stream task takes over; body is the h2-buffered
+    /// request body)
     Proxy {
         pass: ProxyPassConfig,
         upstream_uri: Vec<u8>,
@@ -223,7 +243,7 @@ enum H2ReqOutcome {
     },
 }
 
-/// 排队的 h2 proxy 请求要素。
+/// Elements of a queued h2 proxy request.
 struct H2Queued {
     stream_id: u32,
     req: ParsedRequest,
@@ -231,12 +251,12 @@ struct H2Queued {
     upstream_uri: Vec<u8>,
     timeouts: ProxyTimeouts,
     body: Vec<u8>,
-    /// 流优先级（对照 ngx_http_v2_node_t weight/dependency——
-    /// 队列调度输入；缺省 = 根/权重 1）
+    /// Stream priority (mirrors ngx_http_v2_node_t weight/dependency —
+    /// queue scheduling input; default = root / weight 1)
     priority: StreamPriority,
 }
 
-/// h2 流任务的上游操作相位。
+/// Upstream operation phase of an h2 stream task.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum H2Op {
     Connect,
@@ -245,51 +265,60 @@ enum H2Op {
     ClientWrite,
 }
 
-/// h2 proxy 流任务（对照 ngx_http_v2 stream → ngx_http_upstream 绑定；
-/// 偏差修复的 scoped 实现）。
+/// h2 proxy stream task (mirrors ngx_http_v2's stream →
+/// ngx_http_upstream binding; a scoped implementation of the deviation
+/// fix).
 ///
-/// 偏差记录（docs/user-guide.md §8）：
-/// - 单活跃流 + 队列（nginx 多流并发上游）
-/// - DATA 不遵守发送窗口（16384 帧切块恒合法；超窗风险留后续）
+/// Deviation notes (docs/user-guide.md §8):
+/// - Single active stream + queue (nginx runs concurrent upstreams
+///   across streams)
+/// - DATA ignores the send window (16384-byte frame chunking is always
+///   legal; over-window risk deferred to later work)
 struct H2ProxyStream {
     shared: Arc<Mutex<H2Shared>>,
     stream_id: u32,
     req: ParsedRequest,
-    /// 上游状态机（**Box**：timeout_ts 地址稳定——SQE 引用纪律）
+    /// Upstream state machine (**Box**: stable address of timeout_ts —
+    /// SQE reference discipline)
     upstream: Box<ProxySession>,
     op: H2Op,
-    /// HEADERS 帧已发（错误路径判据：未发 → 502 帧；已发 → RST）
+    /// HEADERS frame already sent (error-path criterion: not sent →
+    /// 502 frame; sent → RST)
     hdr_sent: bool,
-    /// 预置失败（resolve/socket 失败 → 直接写错误帧后定稿）
+    /// Pre-failure (resolve/socket failure → write the error frame
+    /// directly, then finalize)
     dead: bool,
-    /// 定稿状态（错误路径置位）
+    /// Finalized state (set on the error path)
     dead_status: u16,
-    /// 定稿响应要素（LOG 阶段用）
+    /// Finalized response elements (used in the LOG phase)
     final_status: u16,
     final_headers: Vec<(String, String)>,
-    /// END_STREAM 已随 DATA 发出（尾块判据）
+    /// END_STREAM already sent along with DATA (trailing-chunk
+    /// criterion)
     end_stream_sent: bool,
-    /// 待写 client fd 的帧字节（HEADERS/DATA/RST）
+    /// Frame bytes pending write to the client fd (HEADERS/DATA/RST)
     out_pending: Vec<u8>,
     write_off: usize,
-    /// 上游读缓冲（Box 地址稳定）
+    /// Upstream read buffer (stable Box address)
     read_buf: Box<UnsafeCell<[u8; READ_BUF_CAP]>>,
-    /// LOG 阶段依赖（注册表克隆 + 配置）
+    /// LOG phase dependencies (registry clone + config)
     registry: ModuleRegistry,
     config: Arc<HttpConfig>,
 }
 
-/// accept SQE 引用的地址缓冲（Box 堆地址稳定，存活至 server drop）。
+/// Address buffer referenced by the accept SQE (stable heap address of
+/// the Box, alive until the server is dropped).
 struct AcceptCtx {
     addr: sockaddr_storage,
     len: socklen_t,
 }
 
-/// signalfd 读取任务（对照 ngx_signal_process 的读循环）。
+/// signalfd read task (mirrors ngx_signal_process's read loop).
 struct SignalTask {
     watcher: SignalWatcher,
-    /// signalfd 读缓冲。no-alias 纪律：Read SQE 在途期间不访问
-    /// （on_signal 收到 CQE 后才读；重注册发生在其后）。
+    /// signalfd read buffer. No-alias discipline: not accessed while
+    /// the Read SQE is in flight (read only after on_signal receives
+    /// the CQE; re-registration happens afterwards).
     info: UnsafeCell<signalfd_siginfo>,
 }
 
@@ -308,30 +337,36 @@ unsafe impl Sync for SignalTask {}
 enum ConnState {
     Reading,
     Writing,
-    /// TLS 握手期（对照 ngx_http_ssl_module 的握手状态机；密文读写
-    /// 经专用 handler，握手完成转 Reading/Writing 明文管线）
+    /// TLS handshake phase (mirrors ngx_http_ssl_module's handshake
+    /// state machine; encrypted reads/writes go through dedicated
+    /// handlers, and on completion the connection moves to the
+    /// Reading/Writing plaintext pipeline)
     TlsHandshake,
-    /// proxy：上游 Connect SQE 在途（对照 ngx_http_upstream 连接建立期）
+    /// proxy: upstream Connect SQE in flight (cf. ngx_http_upstream's
+    /// connection-establishment phase)
     ProxyConnecting,
-    /// proxy：上游请求发送中
+    /// proxy: upstream request being sent
     ProxySending,
-    /// proxy：上游响应接收中
+    /// proxy: upstream response being received
     ProxyReceiving,
-    /// 流式静态文件读取中（io_uring 文件读 SQE 在途——对照
-    /// ngx_http output filter chain 的读循环）
+    /// Streaming static-file read in progress (io_uring file-read SQE
+    /// in flight — mirrors ngx_http's output filter chain read loop)
     FileReading,
-    /// splice 零拷贝：文件 → 管道 SQE 在途（对照 ngx_sendfile 的
-    /// Linux splice 链——内核页引用直送，无用户态拷贝）
+    /// splice zero-copy: file → pipe SQE in flight (mirrors
+    /// ngx_sendfile's Linux splice chain — kernel page references
+    /// delivered directly, no userspace copy)
     SpliceFile,
-    /// splice 零拷贝：管道 → 客户端 SQE 在途
+    /// splice zero-copy: pipe → client SQE in flight
     SpliceSock,
-    /// splice 零拷贝：客户端不可写（EAGAIN）→ POLLOUT 等待
+    /// splice zero-copy: client not writable (EAGAIN) → wait for POLLOUT
     SpliceWait,
-    /// proxy 流式转发：客户端写 SQE 在途（上游读暂停——ping-pong）
+    /// proxy streaming forwarding: client write SQE in flight (upstream
+    /// reads paused — ping-pong)
     ProxyStreaming,
 }
 
-/// proxy 会话相位（ProxySession 内部细态；ConnState 为粗粒度分发键）。
+/// Proxy session phase (fine-grained inner state of ProxySession;
+/// ConnState is the coarse-grained dispatch key).
 #[derive(PartialEq, Eq, Clone, Copy)]
 #[allow(dead_code)]
 enum ProxyPhase {
@@ -340,30 +375,38 @@ enum ProxyPhase {
     Receiving,
 }
 
-/// TLS 会话（对照 ngx_http_ssl_module 的 ssl connection 子集）。
+/// TLS session (subset of ngx_http_ssl_module's ssl connection).
 ///
-/// 模型：rustls 同步内存状态机 + io_uring 非阻塞 fd 驱动。
-/// - `in_buf`：内核→rustls 未消费字节（CQE 数据 append；read_tls 消费）
-/// - `out_buf`/`write_off`：rustls→内核待发（握手期专用 write SQE；
-///   建立后响应密文经 conn.write_buf 机制发送）
+/// Model: rustls synchronous in-memory state machine driven by
+/// io_uring non-blocking fds.
+/// - `in_buf`: unconsumed kernel → rustls bytes (CQE data appended;
+///   consumed by read_tls)
+/// - `out_buf`/`write_off`: pending rustls → kernel bytes (dedicated
+///   write SQE during the handshake; after establishment, response
+///   ciphertext is sent via the conn.write_buf mechanism)
 struct TlsSession {
-    /// rustls 连接（**Arc<Mutex> 共享**——h2 proxy 流任务代写响应帧
-    /// 时需与 conn 读路径并发访问同一 ServerConnection；单写者
-    /// busy 纪律下互斥竞争极低）
+    /// rustls connection (**shared via Arc<Mutex>** — h2 proxy stream
+    /// tasks access the same ServerConnection concurrently with the
+    /// conn read path when writing response frames on its behalf;
+    /// mutex contention is minimal under the busy single-writer
+    /// discipline)
     inner: Arc<Mutex<ServerConnection>>,
     in_buf: Vec<u8>,
     out_buf: Vec<u8>,
     write_off: usize,
-    /// 握手期方向（读/写 SQE 共用 user_data——按方向消歧）
+    /// Handshake-phase direction (read/write SQEs share user_data —
+    /// disambiguated by direction)
     expecting_write: bool,
-    /// ClientHello SNI（对照 ngx_ssl_get_server_name 输入——首读
-    /// 期解析一次；握手完成驱动 SNI server 偏好）
+    /// ClientHello SNI (input to cf. ngx_ssl_get_server_name — parsed
+    /// once during the first read; drives SNI server preference after
+    /// the handshake completes)
     sni: Option<String>,
 }
 
 impl TlsSession {
-    /// 推进 rustls：消费 in_buf（read_tls）→ process_new_packets →
-    /// wants_write 时产出 out_buf。返回握手是否完成。
+    /// Advance rustls: consume in_buf (read_tls) → process_new_packets
+    /// → produce out_buf when wants_write. Returns whether the
+    /// handshake has completed.
     fn pump(&mut self) -> io::Result<bool> {
         let mut rs = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         loop {
@@ -409,8 +452,9 @@ impl TlsSession {
         Ok(!rs.is_handshaking())
     }
 
-    /// 提取已解密应用数据（握手完成后；rustls Reader 非阻塞——
-    /// WouldBlock = 暂无明文，视为空）。
+    /// Extract decrypted application data (after the handshake
+    /// completes; the rustls Reader is non-blocking — WouldBlock = no
+    /// plaintext yet, treated as empty).
     fn read_plain(&mut self, out: &mut Vec<u8>) -> io::Result<()> {
         let mut rs = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let mut reader = rs.reader();
@@ -423,27 +467,30 @@ impl TlsSession {
     }
 }
 
-/// 代理会话（对照 `ngx_http_upstream_t` 的最小子集）。
+/// Proxy session (minimal subset of `ngx_http_upstream_t`).
 ///
-/// fd 生命周期：start_proxy 创建；随会话 Drop 关闭（正常完成/错误/
-/// 服务器停止路径均经 Drop——对照 ngx_close_connection）。
-/// 流式转发的上游帧模式（对照 ngx_http_upstream 的 length/chunked/
-/// close 三态送达）。
+/// fd lifecycle: created by start_proxy; closed on session Drop
+/// (normal-completion / error / server-stop paths all go through Drop
+/// — cf. ngx_close_connection).
+/// Upstream frame mode for streaming forwarding (mirrors
+/// ngx_http_upstream's length/chunked/close three-state delivery).
 enum StreamFraming {
-    /// 上游 CL：原样透传（客户端 CL 显式 = total）
+    /// Upstream CL: pass through as-is (explicit client CL = total)
     Length { total: usize },
-    /// 上游 chunked：增量解码 → 客户端 chunked 重编码
+    /// Upstream chunked: incremental decode → re-encode as client chunked
     Chunked(ChunkDecoder),
-    /// 上游连接关闭定界：原样转发 → 客户端 chunked（EOF 定界）
+    /// Upstream connection-close delimiting: forward as-is → client
+    /// chunked (EOF-delimited)
     UntilClose,
 }
 
 impl StreamFraming {
-    /// 客户端侧是否 chunked 编码（对照 nginx：长度未知 → chunked）
+    /// Whether the client side is chunked-encoded (cf. nginx: unknown
+    /// length → chunked)
     fn client_chunked(&self) -> bool {
         matches!(self, StreamFraming::Chunked(_) | StreamFraming::UntilClose)
     }
-    /// Length 模式的总长
+    /// Total length in Length mode
     fn length(&self) -> Option<usize> {
         match self {
             StreamFraming::Length { total } => Some(*total),
@@ -452,67 +499,80 @@ impl StreamFraming {
     }
 }
 
-/// 流式转发状态（对照 ngx_http_upstream 的 copy 送达：上游 body
-/// 分块直送客户端，不全量缓冲）。
+/// Streaming forwarding state (mirrors ngx_http_upstream's copy
+/// delivery: upstream body sent to the client directly in chunks, not
+/// fully buffered).
 struct ProxyStreamState {
-    /// 上游帧模式
+    /// Upstream frame mode
     framing: StreamFraming,
-    /// 已转发 body 字节（解码后语义——对照 r->sent 的 body 部分）
+    /// Body bytes already forwarded (post-decode semantics — cf. the
+    /// body part of r->sent)
     sent: usize,
-    /// 收尾中标记（终止块 "0 CRLF" 在写缓冲；写完成 → 定稿）
+    /// Finishing flag (terminal block "0 CRLF" in the write buffer;
+    /// write complete → finalize)
     finishing: bool,
     version: HttpVersion,
     status: u16,
-    /// 过滤后响应头（定稿日志用）
+    /// Filtered response headers (for the finalized log entry)
     headers: Vec<(String, String)>,
     keep_alive: bool,
 }
 
-/// 上游对等元数据（对照 ngx_http_upstream_t 的 peer 重试决策输入
-/// 子集：u->peer.tries / cached 判定的载体——proxy_connect / DnsWait /
-/// next 重试路径共用；对照 ngx_http_upstream_test_next 2571 行）。
+/// Upstream peer metadata (subset of ngx_http_upstream_t's peer
+/// retry-decision inputs: carrier of u->peer.tries / cached decisions
+/// — shared by the proxy_connect / DnsWait / next retry paths; cf.
+/// ngx_http_upstream_test_next, line 2571).
 #[derive(Clone)]
 struct PeerMeta {
-    /// 命名 upstream 组下标（None = 字面 host——无组内轮询）
+    /// Named upstream group index (None = literal host — no in-group
+    /// round-robin)
     upstream_idx: Option<usize>,
-    /// 对等预算（对照 u->peer.tries：组 = 服务器数；字面 host = 1；
-    /// 复用死连接失败调用方 +1——对照 ngx_http_upstream_next 4413 行
-    /// peer.cached → tries++）
+    /// Peer budget (cf. u->peer.tries: group = number of servers;
+    /// literal host = 1; a reused dead-connection failure bumps it by
+    /// 1 on the caller side — cf. ngx_http_upstream_next line 4413,
+    /// peer.cached → tries++)
     peer_tries: usize,
-    /// 已消耗的对等选择数（初始 1 = 首次选择；重试允许条件
-    /// attempts <= peer_tries——对照 test_next 的 tries > 1 门槛）
+    /// Peer choices already consumed (initial 1 = first choice; retry
+    /// allowed while attempts <= peer_tries — cf. test_next's tries > 1
+    /// threshold)
     attempts: u32,
-    /// 解析后目标（对照 u->peer 的 host 形态；重试重连基准）
+    /// Resolved target (cf. u->peer's host form; baseline for retry
+    /// reconnects)
     target: (String, u16),
-    /// 重试策略（对照 ngx_http_upstream_next_upstream 判定输入——
-    /// proxy_next_upstream/_tries/_timeout 合并产物）
+    /// Retry policy (cf. ngx_http_upstream_next_upstream decision
+    /// inputs — merged product of proxy_next_upstream/_tries/_timeout)
     retry: config::NextUpstreamPolicy,
-    /// 选中组内服务器下标（健康标记载体——None = 字面 host/未选）
+    /// Selected in-group server index (carrier of the health flag —
+    /// None = literal host / not selected)
     server_idx: Option<usize>,
-    /// 首次可重试失败时刻（proxy_next_upstream_timeout 预算基准）
+    /// First retryable-failure instant (baseline for the
+    /// proxy_next_upstream_timeout budget)
     retry_start: Option<std::time::Instant>,
-    /// hash 调度键值（对照 ngx_http_upstream_hash_module 的 key
-    /// 解析产物——start_proxy 一次解析随重试携带）
+    /// hash scheduling key value (cf. ngx_http_upstream_hash_module's
+    /// parsed key — resolved once by start_proxy and carried through
+    /// retries)
     hash_key: Option<Vec<u8>>,
-    /// 客户端地址（ip_hash 调度键——对照 ngx_http_upstream_ip_hash
-    /// 的 sockaddr 哈希输入；重试粘性复用）
+    /// Client address (ip_hash scheduling key — cf.
+    /// ngx_http_upstream_ip_hash's sockaddr hash input; sticky reuse
+    /// across retries)
     remote_ip: Option<std::net::IpAddr>,
 }
 
-/// 对等健康状态（对照 ngx_http_upstream_round_robin_peer 的
-/// fails/available——max_fails/fail_timeout 健康标记；down_since =
-/// 最近失败时刻（对照 peer->checked））。
+/// Peer health state (mirrors ngx_http_upstream_round_robin_peer's
+/// fails/available — max_fails/fail_timeout health marking;
+/// down_since = last failure instant (cf. peer->checked)).
 #[derive(Clone, Default)]
 struct PeerHealth {
-    /// 窗口内连续失败计数（对照 peer->fails）
+    /// Consecutive failure count within the window (cf. peer->fails)
     fails: u32,
-    /// 最近失败时刻（None = 无失败记录；对照 peer->checked）
+    /// Last failure instant (None = no failure record; cf. peer->checked)
     down_since: Option<std::time::Instant>,
 }
 
-/// 剔除判定（对照 get_peer：`peer->down` 恒剔除；
-/// `fails >= max_fails && now - checked <= fail_timeout` 窗口剔除；
-/// 窗口过期即恢复入选——fails 保留对照 nginx 语义）。
+/// Exclusion decision (mirrors get_peer: `peer->down` always excluded;
+/// `fails >= max_fails && now - checked <= fail_timeout` window
+/// exclusion; window expiry restores selection — keeping fails mirrors
+/// nginx semantics).
 fn peer_excluded(h: &PeerHealth, s: &UpstreamServer) -> bool {
     if s.down {
         return true;
@@ -528,55 +588,66 @@ fn peer_excluded(h: &PeerHealth, s: &UpstreamServer) -> bool {
 }
 
 struct ProxySession {
-    /// Connect SQE 引用的地址（slab Arc 堆对象内地址稳定；在途期间
-    /// 无移动——Connect CQE 是 ProxyConnecting 唯一出口）。
+    /// Address referenced by the Connect SQE (stable address inside
+    /// the slab Arc heap object; no moves while in flight — the
+    /// Connect CQE is the only exit from ProxyConnecting).
     sockaddr: sockaddr_storage,
     sa_len: socklen_t,
     fd: RawFd,
     phase: ProxyPhase,
-    /// 待发上游请求（对照 u->request_bufs）
+    /// Upstream request pending send (cf. u->request_bufs)
     req_buf: Vec<u8>,
     req_off: usize,
-    /// 响应累积缓冲（缓冲转发路径；流式路径见 stream_framing）
+    /// Response accumulation buffer (buffered forwarding path; for the
+    /// streaming path see stream_framing)
     resp_buf: Vec<u8>,
-    /// 响应头解析（状态行完成后启动；对照 u->headers_in）
+    /// Response header parsing (starts once the status line is
+    /// complete; cf. u->headers_in)
     hdr_parser: HeadersParser,
-    /// 状态行流式校验器（对照 ngx_http_parse_status_line 逐字节
-    /// 状态机——非法字节即时 502，无须等待完整 LF）
+    /// Status-line streaming validator (mirrors
+    /// ngx_http_parse_status_line's byte-by-byte state machine — an
+    /// illegal byte triggers 502 immediately, without waiting for a
+    /// complete LF)
     sl_parser: StatusLineParser,
-    /// 已喂入流式校验器的字节数
+    /// Number of bytes already fed to the streaming validator
     sl_fed: usize,
     status: Option<ParsedStatusLine>,
-    /// 状态行消费长度（头块起点）
+    /// Status-line consumed length (start of the header block)
     status_consumed: usize,
     headers: Vec<ParsedHeader>,
     hdr_done: bool,
-    /// 头块结束偏移（含空行行尾）
+    /// Header-block end offset (including the blank line's terminator)
     hdr_end: usize,
-    /// body 帧判定（头完成后置位；对照 ngx_http_upstream 的
-    /// length/chunked/连接关闭决策）
+    /// Body framing decision (set once headers are done; mirrors
+    /// ngx_http_upstream's length/chunked/connection-close decision)
     body_expect: Option<BodyFraming>,
-    /// 客户端请求方法（HEAD → 上游无 body；对照 header_only）
+    /// Client request method (HEAD → no upstream body; cf. header_only)
     method: Method,
-    /// upstream keepalive 池键（Some = 组配置 keepalive：(host, port,
-    /// 容量)；对照 ngx_http_upstream_keepalive_module 的池归属）
+    /// upstream keepalive pool key (Some = keepalive from group
+    /// config: (host, port, capacity); mirrors
+    /// ngx_http_upstream_keepalive_module's pool membership)
     pool_key: Option<(String, u16, usize)>,
-    /// 超时三元组（对照 proxy_connect/read/send_timeout；每次操作
-    /// 注册时按相位重臂——对照相邻两次操作间的上限语义）
+    /// Timeout triple (mirrors proxy_connect/read/send_timeout;
+    /// re-armed per phase at each operation registration — cf. the cap
+    /// semantics between two adjacent operations)
     timeouts: ProxyTimeouts,
-    /// Timeout SQE 的 timespec（**堆上**：SQE 引用其地址，内核在
-    /// 处理时读取）。UnsafeCell 纪律：相位间重写可能与旧 SQE 的
-    /// 内核读取竞态——旧 SQE 的 CQE user_data 已世代失效（相位
-    /// 切换即重插入），dispatch 忽略之，后果无害（对照 read_buf
-    /// 的 no-alias 纪律）。
+    /// Timespec for the Timeout SQE (**on the heap**: the SQE
+    /// references its address and the kernel reads it while
+    /// processing). UnsafeCell discipline: rewriting across phases may
+    /// race with the old SQE's kernel read — the old SQE's CQE
+    /// user_data is already generation-invalidated (a phase switch
+    /// re-inserts immediately), dispatch ignores it, and the
+    /// consequence is harmless (cf. read_buf's no-alias discipline).
     timeout_ts: UnsafeCell<Timespec>,
-    /// 流式转发状态（Some = CL framing 分块直送中；流式
-    /// 回传——缓冲转发保留为回退路径）
+    /// Streaming forwarding state (Some = CL-framing chunked direct
+    /// delivery in progress; buffered forwarding kept as the fallback
+    /// path)
     stream: Option<ProxyStreamState>,
-    /// 对等重试元数据（对照 u->peer.tries/cached——死连接重试判定）
+    /// Peer retry metadata (cf. u->peer.tries/cached — dead-connection
+    /// retry decision)
     meta: PeerMeta,
-    /// 复用自 keepalive 池（对照 u->peer.cached——陈旧死连接失败的
-    /// 静默重试依据）
+    /// Reused from the keepalive pool (cf. u->peer.cached — basis for
+    /// the silent retry of a stale dead-connection failure)
     reused: bool,
 }
 
@@ -591,9 +662,11 @@ impl Drop for ProxySession {
     }
 }
 
-/// 上游响应头块结束查找（对照 ngx_http_parse_header_line 的行扫描语义）：
-/// 从 `from` 起逐行扫描，遇空行返回头块结束位置（含空行行尾）；
-/// CRLF/LF 混用变体均可；无完整空行 → None。
+/// Upstream response header-block end search (mirrors
+/// ngx_http_parse_header_line's line-scanning semantics): scan line by
+/// line from `from`; on a blank line, return the header-block end
+/// position (including the blank line's terminator); CRLF/LF mixed
+/// variants both accepted; no complete blank line → None.
 fn find_header_end(buf: &[u8], from: usize) -> Option<usize> {
     let mut i = from;
     loop {
@@ -613,7 +686,7 @@ fn find_header_end(buf: &[u8], from: usize) -> Option<usize> {
     }
 }
 
-/// proxy 响应解析产物（对照 u->headers_in + buffer 汇总）。
+/// Proxy response parsing product (aggregate of u->headers_in + buffer).
 struct ProxyComplete {
     version: HttpVersion,
     status: u16,
@@ -621,105 +694,131 @@ struct ProxyComplete {
     body: Vec<u8>,
 }
 
-/// proxy 解析推进结果。
+/// Result of advancing proxy parsing.
 enum ProxyParseOutcome {
     NeedMore,
     Complete(ProxyComplete),
     BadGateway,
 }
 
-/// chunked 请求体推进结果（对照 ngx_http_request_body chunked 分支
-/// 的终态：完成/超限/格式错误）。
+/// Chunked request body advancement result (mirrors
+/// ngx_http_request_body's chunked-branch terminal states:
+/// complete/over-limit/malformed).
 enum ChunkedOutcome {
-    /// 未达终止序列，继续读
+    /// Terminating sequence not reached, keep reading
     Continue,
-    /// 终止序列完成（body_buf 已替换为解码后字节）
+    /// Terminating sequence complete (body_buf replaced with decoded
+    /// bytes)
     Complete,
-    /// 累积超限（对照 NGX_HTTP_REQUEST_ENTITY_TOO_LARGE → 413）
+    /// Accumulated over the limit (cf. NGX_HTTP_REQUEST_ENTITY_TOO_LARGE → 413)
     TooLarge,
-    /// chunked 格式错误（对照 400 Bad Request）
+    /// chunked format error (cf. 400 Bad Request)
     Malformed,
 }
 
-/// HTTP 连接对象（对照 `ngx_connection_t` + `ngx_http_request_t` 生命周期
-/// 的最小子集）。
+/// HTTP connection object (minimal subset of the `ngx_connection_t` +
+/// `ngx_http_request_t` lifecycle).
 struct HttpConn {
     fd: RawFd,
     peer: SocketAddr,
-    /// 受理 listener 索引（多 listener——默认 server 判据，对照
-    /// nginx per-addr_conf 虚拟 server 默认）。on_accept 置位。
+    /// Accepting listener index (multi-listener — default-server
+    /// criterion, cf. nginx's per-addr_conf virtual-server default).
+    /// Set by on_accept.
     listener_idx: usize,
-    /// keepalive 空闲等待中（对照 ngx_http_keepalive 的 idle 定时
-    /// 器语义：仅空闲等待期置位——请求活动即清零）
+    /// keepalive idle waiting (mirrors ngx_http_keepalive's idle timer
+    /// semantics: set only during the idle-wait period — cleared as
+    /// soon as request activity occurs)
     ka_idle: bool,
-    /// 空闲超时 timespec（**Box 堆稳定**——SQE 引用纪律；内核提交
-    /// 时复制内容，见 timer.rs 注释）
+    /// Idle timeout timespec (**stable Box heap** — SQE reference
+    /// discipline; the kernel copies the content at submission, see
+    /// the timer.rs comment)
     ka_ts: Option<Box<Timespec>>,
-    /// 空闲超时时长（accept 期按 listener 默认 server 取
-    /// effective_keepalive_timeout——偏差：Host 路由的 server/location
-    /// 级覆盖不参与，对照 nginx per-request loc_conf 留后续）
+    /// Idle timeout duration (taken at accept time from the listener's
+    /// default server effective_keepalive_timeout — deviation:
+    /// Host-routed server/location-level overrides do not participate;
+    /// cf. nginx's per-request loc_conf, deferred to later work)
     ka_timeout: Duration,
     state: ConnState,
-    /// 读目标缓冲。no-alias 纪律：Read SQE 在途期间状态机不访问。
-    /// Box 堆上：缩小 slab Task 变体体积（clippy large_enum_variant）。
+    /// Read target buffer. No-alias discipline: the state machine does
+    /// not access it while the Read SQE is in flight. On the heap
+    /// (Box): shrinks the slab Task variant size (clippy
+    /// large_enum_variant).
     read_buf: Box<UnsafeCell<[u8; READ_BUF_CAP]>>,
     parser: RequestParser,
     write_buf: Vec<u8>,
     write_off: usize,
-    /// 响应发送完成后的连接去留（serve_response 决策，对照 keepalive
-    /// 语义：写完后复用还是关闭）。
+    /// Connection disposition after the response is fully sent
+    /// (serve_response decision, cf. keepalive semantics: reuse or
+    /// close after writing).
     keep_alive: bool,
-    /// access log 行（apply_response 构造；写完成后落日志，对照
-    /// ngx_http_log_handler 在 finalize 阶段记录的语义）。
+    /// access log line (built by apply_response; logged after the
+    /// write completes, mirroring ngx_http_log_handler's semantics of
+    /// logging in the finalize phase).
     log_line: Option<String>,
-    /// 请求体阶段（对照 ngx_http_discard_request_body 时机：header
-    /// 完成后、响应发出前读尽 body）：Some = 已解析请求暂存于此，
-    /// 后续读字节全部计入 body（discard 语义：计数不存储；
-    /// proxy 场景存储转发——对照 proxy body 转发）。
+    /// Request body phase (timing of ngx_http_discard_request_body:
+    /// after headers complete and before the response is sent, drain
+    /// the body): Some = the parsed request is staged here and all
+    /// subsequently read bytes count toward the body (discard
+    /// semantics: counted, not stored; the proxy scenario stores and
+    /// forwards — cf. proxy body forwarding).
     pending_request: Option<ParsedRequest>,
-    /// body 剩余字节数（0 = 无 body 阶段或已完成）
+    /// Remaining body bytes (0 = no body phase or completed)
     body_left: u64,
-    /// 模块阶段决议产物（对照 ngx_http_request_t 承载 content handler
-    /// 决策结果）：请求头完成期由阶段引擎产出（PREACCESS → CONTENT），
-    /// body 读尽时消费——proxy 计划或内容响应（二选一）
+    /// Module phase resolution product (cf. ngx_http_request_t
+    /// carrying the content handler's decision result): produced by
+    /// the phase engine during the request-header completion period
+    /// (PREACCESS → CONTENT), consumed once the body is drained —
+    /// either a proxy plan or a content response
     pending_plan: Option<ProxyPlan>,
     pending_resp: Option<HttpResponse>,
-    /// proxy：body 存储转发标志（缓冲转发；static 仍为丢弃）
+    /// proxy: body store-and-forward flag (buffered forwarding; static
+    /// still discards)
     proxy_body_store: bool,
-    /// proxy：已收 body 字节（存储转发；对照 u->request_bufs 来源；
-    /// chunked 模式：原始 chunked 字节累积，完成后解码）
+    /// proxy: body bytes already received (store-and-forward; cf. the
+    /// u->request_bufs source; chunked mode: raw chunked bytes
+    /// accumulate, decoded once complete)
     body_buf: Vec<u8>,
-    /// chunked 请求体模式（TE: chunked；对照 ngx_http_request_body
-    /// 的 chunked 状态机——全缓冲简化）
+    /// chunked request body mode (TE: chunked; mirrors
+    /// ngx_http_request_body's chunked state machine — fully-buffered
+    /// simplification)
     chunked_body: bool,
-    /// chunked body 累积上限（client_max_body_size；对照
-    /// ngx_http_validate_body_size——按原始累积长度近似，
-    /// 偏差记录：nginx 按解码后长度）
+    /// chunked body accumulation limit (client_max_body_size; cf.
+    /// ngx_http_validate_body_size — approximated by the raw
+    /// accumulated length; deviation note: nginx uses the decoded
+    /// length)
     body_limit: u64,
-    /// pipelining 尾部字节（对照 ngx_http_keepalive_handler：同段
-    /// 批量多请求时，请求完成后其尾字节留存——响应写完成 + keepalive
-    /// 转换后重喂解析管线）
+    /// pipelining trailing bytes (mirrors ngx_http_keepalive_handler:
+    /// with batched requests in the same segment, a request's trailing
+    /// bytes are kept after it completes — re-fed into the parse
+    /// pipeline once the response write completes and the keepalive
+    /// transition happens)
     pipeline_buf: Vec<u8>,
-    /// proxy 会话（Some = 处于 proxy 相位；对照 ngx_http_request_t 的
-    /// upstream 字段）
+    /// proxy session (Some = in the proxy phase; cf.
+    /// ngx_http_request_t's upstream field)
     proxy: Option<Box<ProxySession>>,
-    /// TLS 会话（Some = listen ssl 连接；对照 ngx_http_ssl_module 的
-    /// ssl 字段。握手完成后明文管线复用 Reading/Writing 状态）
+    /// TLS session (Some = a listen ssl connection; cf.
+    /// ngx_http_ssl_module's ssl field. After the handshake completes,
+    /// the plaintext pipeline reuses the Reading/Writing states)
     tls: Option<TlsSession>,
-    /// SNI 命中 server 下标（对照 ngx_http_ssl_servername——SNI 命中的
-    /// server 成为该连接默认虚拟主机；Host 未命中请求回退此 server。
-    /// None = 无 SNI/未命中）
+    /// SNI-hit server index (mirrors ngx_http_ssl_servername — the
+    /// SNI-hit server becomes the connection's default virtual host;
+    /// requests whose Host misses fall back to this server. None = no
+    /// SNI / miss)
     sni_server: Option<usize>,
-    /// HTTP/2 连接状态机（Some = h2 模式：h2c prior-knowledge 或
-    /// TLS ALPN h2；对照 ngx_http_v2_connection_t）
+    /// HTTP/2 connection state machine (Some = h2 mode: h2c
+    /// prior-knowledge or TLS ALPN h2; mirrors ngx_http_v2_connection_t)
     h2: Option<H2Conn>,
-    /// h2c 检测：首块已判定（对照 preface 校验时机）
+    /// h2c detection: first block already decided (cf. the preface
+    /// validation timing)
     h2_checked: bool,
-    /// h2c preface 部分累积（<24 字节前缀等待）
+    /// h2c preface partial accumulation (waiting for the <24-byte
+    /// prefix)
     h2_pre: Vec<u8>,
-    /// 流式文件会话（Some = body 经 io_uring 异步读分块发送）
+    /// Streaming file session (Some = body sent in chunks via io_uring
+    /// async reads)
     file_sess: Option<FileSess>,
-    /// h2 proxy 共享状态（首个 proxy 请求时创建——conn/流任务协同）
+    /// h2 proxy shared state (created on the first proxy request —
+    /// conn/stream task coordination)
     h2_shared: Option<Arc<Mutex<H2Shared>>>,
 }
 
@@ -759,7 +858,7 @@ impl HttpConn {
         }
     }
 
-    /// body 阶段判定（pending_request 存在且未读尽）
+    /// Body-phase decision (pending_request present and not yet drained)
     fn in_body_phase(&self) -> bool {
         self.pending_request.is_some()
     }
@@ -807,38 +906,43 @@ impl Drop for HttpConn {
     }
 }
 
-/// 流式文件会话（对照 ngx_http output filter 的文件源发送循环：
-/// 读一块 → 写一块 → 续读）。
+/// Streaming file session (mirrors ngx_http's output-filter
+/// file-source send loop: read a chunk → write a chunk → read on).
 struct FileSess {
     fd: RawFd,
-    /// 当前读偏移（io_uring Read SQE offset）
+    /// Current read offset (io_uring Read SQE offset)
     offset: u64,
-    /// 剩余未发送字节
+    /// Remaining unsent bytes
     remaining: u64,
-    /// 流式 gzip 编码器（对照 ngx_http_gzip_filter 的分块压缩链——
-    /// 常量内存；Some 时输出经 chunked 框架）
+    /// Streaming gzip encoder (mirrors ngx_http_gzip_filter's chunked
+    /// compression chain — constant memory; when Some, output goes
+    /// through chunked framing)
     gzip: Option<GzStream>,
-    /// gzip 收尾完成（EOF 读后尾注已排——on_write 续读判定）
+    /// gzip finishing done (trailer queued after the EOF read —
+    /// on_write continuation decision)
     gz_done: bool,
-    /// splice 零拷贝会话（对照 ngx_sendfile 的 splice 链——Some 时
-    /// 文件内容经内核管道页直送客户端，无用户态拷贝；与 gzip/读循环
-    /// 互斥）
+    /// splice zero-copy session (mirrors ngx_sendfile's splice chain —
+    /// when Some, file content goes straight to the client via kernel
+    /// pipe pages, no userspace copy; mutually exclusive with the
+    /// gzip/read loop)
     splice: Option<SpliceSess>,
 }
 
-/// splice 零拷贝会话要素（管道对）。
+/// splice zero-copy session elements (the pipe pair).
 ///
-/// 文件偏移经 **fd 当前位置**推进（splice off_in = -1——对照
-/// splice(2) 的 off NULL 语义；会话建立期 lseek 定位起点。偏差
-/// 记录：off_in 指针形态在部分内核（6.8 系实测返回 0）不可用——
-/// 位置形态可移植）。
+/// The file offset advances via the **fd's current position**
+/// (splice off_in = -1 — mirrors splice(2)'s NULL-off semantics;
+/// lseek positions the start when the session is set up. Deviation
+/// note: the off_in pointer form is unavailable on some kernels
+/// (6.8-series measured to return 0) — the positional form is
+/// portable).
 struct SpliceSess {
-    /// 管道写端（文件 → 管道的目标）
+    /// Pipe write end (target of the file → pipe leg)
     pipe_in: RawFd,
-    /// 管道读端（管道 → 客户端的源）
+    /// Pipe read end (source of the pipe → client leg)
     pipe_out: RawFd,
-    /// 管道内待发送字节数（文件 → 段入管量——管道 → 客户端段的
-    /// splice 长度）
+    /// Bytes pending in the pipe (file → pipe fill amount — the splice
+    /// length of the pipe → client leg)
     pending: u32,
 }
 
@@ -853,11 +957,13 @@ impl Drop for SpliceSess {
     }
 }
 
-/// splice 块长（管道缺省容量 64K——单块在途序列化即不阻塞管道）
+/// splice chunk length (pipe default capacity 64K — one chunk in
+/// flight keeps the pipe from blocking)
 const SPLICE_CHUNK: u64 = 65536;
 
-/// gzip 输出汇（编码器产物累积——[`GzStream::feed`] 后取出排空，
-/// 编码器 zlib 状态跨调用保持）。
+/// gzip output sink (accumulates encoder output — drained after
+/// [`GzStream::feed`]; the encoder's zlib state persists across
+/// calls).
 struct GzSink {
     out: Vec<u8>,
 }
@@ -872,9 +978,9 @@ impl std::io::Write for GzSink {
     }
 }
 
-/// 流式 gzip 编码器（chunked 框架产物——对照 gzip filter 的
-/// content_length 清除 + header filter 的 Transfer-Encoding: chunked
-/// 追加）。
+/// Streaming gzip encoder (chunked-framing output — mirrors the gzip
+/// filter's content_length removal + the header filter's
+/// Transfer-Encoding: chunked append).
 struct GzStream {
     enc: flate2::write::GzEncoder<GzSink>,
 }
@@ -889,8 +995,9 @@ impl GzStream {
         })
     }
 
-    /// 喂入明文块 → chunked 框架的压缩输出（内部缓冲未满时为空——
-    /// 调用方续读下一块）。
+    /// Feed a plaintext chunk → chunked-framed compressed output
+    /// (empty while the internal buffer is not full — the caller reads
+    /// the next chunk).
     fn feed(&mut self, data: &[u8]) -> std::io::Result<Vec<u8>> {
         std::io::Write::write_all(&mut self.enc, data)?;
         let out = std::mem::take(&mut self.enc.get_mut().out);
@@ -904,7 +1011,8 @@ impl GzStream {
         Ok(framed)
     }
 
-    /// 收尾（flush + gzip 尾注 + 终止块 `0\r\n\r\n`）。
+    /// Finishing (flush + gzip trailer + terminating block
+    /// `0\r\n\r\n`).
     fn finish(&mut self) -> std::io::Result<Vec<u8>> {
         self.enc.try_finish()?;
         let out = std::mem::take(&mut self.enc.get_mut().out);
@@ -919,42 +1027,47 @@ impl GzStream {
     }
 }
 
-/// DNS 解析作业（对照 ngx_resolver 的请求单元——本项目后台线程
-/// 承载：`resolver` 配置 → UDP 查询，未配置 → 系统解析器；通知
-/// 经心跳轮询收集，偏差记录于 docs）。
+/// DNS resolution job (mirrors ngx_resolver's request unit — carried
+/// by this project's background thread: `resolver` config → UDP
+/// query, unconfigured → system resolver; results are collected via
+/// heartbeat polling, deviation noted in docs).
 struct DnsJob {
     id: u64,
     host: String,
     port: u16,
 }
 
-/// DNS 解析结果（**全地址列表 + TTL**——对照 ngx_resolver 多地址
-/// 语义：缓存 + 轮询 + 地址级失败切换由 [`DnsCache`] 承载；TTL =
-/// `valid=` 覆盖值或响应记录 TTL，None → 缓存缺省
-/// [`DNS_CACHE_TTL`]）。
+/// DNS resolution result (**full address list + TTL** — mirrors
+/// ngx_resolver's multi-address semantics: caching + round-robin +
+/// address-level failover are carried by [`DnsCache`]; TTL =
+/// the `valid=` override or the response record TTL, None → cache
+/// default [`DNS_CACHE_TTL`]).
 struct DnsResult {
     id: u64,
     result: io::Result<(Vec<SocketAddr>, Option<std::time::Duration>)>,
 }
 
-/// DNS 结果缓存（对照 ngx_resolver 的 TTL 缓存 + 多地址轮询——
-/// scoped 实现）：
-/// → TTL：条目限时（**逐条目**——`valid=` 覆盖或响应记录 TTL；
-///   缺省 [`DNS_CACHE_TTL`]，对照 ngx_resolver 节点 expired 计算）
-/// → 轮询：同主机多地址按请求次序轮转（对照 ngx_resolver
-///   多地址 / upstream RR 的地址级对等）
-/// → 失败切换：地址级 peer_tries 扩展（对照
-///   ngx_http_upstream_round_robin 519 行 `peers->tries =
-///   ur->naddrs`——多地址 = 多对等预算；connect 失败 → 重试机制
-///   轮至下一地址）
+/// DNS result cache (mirrors ngx_resolver's TTL caching + multi-address
+/// round-robin — a scoped implementation):
+/// → TTL: entries expire (**per-entry** — `valid=` override or the
+///   response record TTL; default [`DNS_CACHE_TTL`], cf.
+///   ngx_resolver's node expired computation)
+/// → round-robin: multiple addresses for the same host rotate per
+///   request (cf. ngx_resolver's multi-address / upstream RR
+///   address-level peers)
+/// → failover: address-level peer_tries expansion (cf.
+///   ngx_http_upstream_round_robin line 519 `peers->tries =
+///   ur->naddrs` — multiple addresses = multiple peer budget; connect
+///   failure → the retry mechanism rotates to the next address)
 struct DnsCache {
     entries: HashMap<String, (Vec<SocketAddr>, std::time::Instant, std::time::Duration)>,
-    /// 轮询游标（host → 下次选取下标）
+    /// Round-robin cursor (host → next selection index)
     rr: HashMap<String, usize>,
 }
 
-/// DNS 缓存缺省 TTL（响应无 TTL 信息且 `valid=` 未配置时的兜底；
-/// 对照 ngx_resolver `r->valid == 0` 且响应 TTL 缺失路径）。
+/// DNS cache default TTL (fallback when the response carries no TTL
+/// info and `valid=` is unset; cf. ngx_resolver's `r->valid == 0` path
+/// with a missing response TTL).
 const DNS_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(30);
 
 impl DnsCache {
@@ -965,9 +1078,9 @@ impl DnsCache {
         }
     }
 
-    /// 缓存选取（对照 ngx_resolver 命中路径）：新鲜条目 → 轮询取
-    /// 下一地址 + 地址数（peer_tries 预算）；过期/缺失 → None
-    /// （调用方发解析作业）。
+    /// Cache selection (mirrors ngx_resolver's hit path): fresh entry
+    /// → round-robin next address + address count (peer_tries budget);
+    /// expired/missing → None (the caller dispatches a resolution job).
     fn pick(&mut self, host: &str) -> Option<(SocketAddr, usize)> {
         let (addrs, expires, ttl) = self.entries.get(host)?;
         let (ttl, expires) = (*ttl, *expires);
@@ -986,9 +1099,10 @@ impl DnsCache {
         Some((addrs[idx], n))
     }
 
-    /// 解析结果入缓存（对照 ngx_resolver 的 add_server/缓存写入）。
-    /// ttl = `valid=` 覆盖或响应记录 TTL（None → 缺省
-    /// [`DNS_CACHE_TTL`]）。
+    /// Insert a resolution result into the cache (mirrors
+    /// ngx_resolver's add_server/cache write). ttl = the `valid=`
+    /// override or the response record TTL (None → default
+    /// [`DNS_CACHE_TTL`]).
     fn insert(&mut self, host: &str, addrs: Vec<SocketAddr>, ttl: Option<std::time::Duration>) {
         if addrs.is_empty() {
             return;
@@ -1004,7 +1118,8 @@ impl DnsCache {
     }
 }
 
-/// 等待解析的连接上下文（req_buf 等已构建产物随连接挂起）。
+/// Context for a connection awaiting resolution (built artifacts like
+/// req_buf are suspended with the connection).
 struct DnsWait {
     req_buf: Vec<u8>,
     pool_key: Option<(String, u16, usize)>,
@@ -1012,9 +1127,10 @@ struct DnsWait {
     meta: PeerMeta,
 }
 
-/// h2 流任务 DNS 等待要素（对照 ngx_resolve_name_done 回调路径——
-/// 流任务版：完成后续接 socket/connect；目标 host/port 已选定，
-/// 不重跑 peer 选择）。
+/// h2 stream task DNS-wait elements (mirrors the ngx_resolve_name_done
+/// callback path — stream-task version: after completion, continue
+/// with socket/connect; the target host/port is already chosen, peer
+/// selection is not rerun).
 struct H2DnsWait {
     shared: Arc<Mutex<H2Shared>>,
     stream_id: u32,
@@ -1022,17 +1138,21 @@ struct H2DnsWait {
     timeouts: ProxyTimeouts,
     upstream_uri: Vec<u8>,
     body: Vec<u8>,
-    /// 原始 proxy_pass host/port（Host 头/池语义——对照 $proxy_host）
+    /// Original proxy_pass host/port (Host header / pool semantics —
+    /// cf. $proxy_host)
     pass_host: String,
     pass_port: u16,
-    /// 已选定目标（named upstream → 组内 server；字面 → 原样）
+    /// Chosen target (named upstream → in-group server; literal →
+    /// as-is)
     target_host: String,
     target_port: u16,
 }
 
-/// h2 流任务目标解析（IP 字面量直连；主机名阻塞 resolve——偏差
-/// 记录：流任务无异步 DNS 通道，线程池留后续）。
-/// ProxySession 哑元（预置失败任务占位；fd = -1 → Drop 不关）。
+/// h2 stream task target resolution (IP literals connect directly;
+/// hostnames block on resolve — deviation note: stream tasks have no
+/// async DNS channel, a thread pool is left for later work).
+/// ProxySession dummy (placeholder for pre-failed tasks; fd = -1 →
+/// Drop does not close it).
 impl ProxySession {
     fn dummy() -> Box<ProxySession> {
         Box::new(ProxySession {
@@ -1073,9 +1193,10 @@ impl ProxySession {
     }
 }
 
-/// 流式转发的客户端写缓冲构造（对照 ngx_http_chunked_filter：
-/// chunked 客户端 framing——每块 `len CRLF data CRLF`；收尾
-/// `0 CRLF` + 末 CRLF）。Length 透传：原样。
+/// Client write-buffer construction for streaming forwarding (mirrors
+/// ngx_http_chunked_filter: chunked client framing — each chunk
+/// `len CRLF data CRLF`; finishing `0 CRLF` + trailing CRLF). Length
+/// pass-through: as-is.
 fn stream_frame_buf(out: &[u8], client_chunked: bool, finishing: bool) -> Vec<u8> {
     let mut buf = Vec::with_capacity(out.len() + 32);
     if client_chunked && !out.is_empty() {
@@ -1091,16 +1212,21 @@ fn stream_frame_buf(out: &[u8], client_chunked: bool, finishing: bool) -> Vec<u8
     buf
 }
 
-/// upstream 加权轮询调度状态（对照 ngx_http_upstream_round_robin_t：
-/// `peers[].{weight, effective_weight, current_weight}` + `last` 游标；
-/// 单 worker 线程 → 非原子可变状态，与 nginx 的每周期 RR 结构一致）。
+/// upstream weighted round-robin scheduling state (mirrors
+/// ngx_http_upstream_round_robin_t: `peers[].{weight,
+/// effective_weight, current_weight}` + the `last` cursor; single
+/// worker thread → non-atomic mutable state, consistent with nginx's
+/// per-cycle RR structure).
 struct RrGroup {
-    /// current_weight（有符号；选中后减 total——对照 ngx 算法尾步）
+    /// current_weight (signed; minus total after selection — cf. the
+    /// final step of the ngx algorithm)
     current: Vec<i64>,
-    /// effective_weight（初值 = weight；peer current ≤ 0 时逐步 +1，
-    /// 对照 `if (peer->effective_weight < peer->weight) ++` 分支）
+    /// effective_weight (initial = weight; incremented per step while
+    /// the peer's current ≤ 0, cf. the
+    /// `if (peer->effective_weight < peer->weight) ++` branch)
     effective: Vec<i64>,
-    /// last：最近选中 peer 下标（下次从 last % n 起扫）
+    /// last: index of the most recently selected peer (next scan starts
+    /// at last % n)
     last: usize,
 }
 
@@ -1114,11 +1240,12 @@ impl RrGroup {
     }
 }
 
-/// 加权轮询选择（对照 `ngx_http_upstream_get_round_robin_peer`
-/// 核心循环：`for (; peer->current_weight <= 0; peer = next) {
+/// Weighted round-robin selection (mirrors the core loop of
+/// `ngx_http_upstream_get_round_robin_peer`:
+/// `for (; peer->current_weight <= 0; peer = next) {
 /// peer->current_weight += peer->effective_weight; ... }
-/// peer->current_weight -= total;`）。weights 均 ≥ 1（配置期校验），
-/// 循环必终止。
+/// peer->current_weight -= total;`). All weights are ≥ 1 (validated at
+/// config time), so the loop always terminates.
 fn rr_pick(weights: &[u32], st: &mut RrGroup) -> usize {
     let total: i64 = weights.iter().map(|&w| w as i64).sum();
     let n = weights.len();
@@ -1154,73 +1281,89 @@ impl ServerHandle {
 pub struct HttpServer {
     ring: EventLoop,
     slab: Slab<Task>,
-    /// 监听 socket 列表（多 listener——对照 ngx_open_listening_sockets
-    /// 的 cycle->listening 数组；索引 ↔ Task::Accept(i) ↔
-    /// accept_ctxs/accept_cookies/tls_listeners 同下标）
+    /// Listening socket list (multi-listener — mirrors
+    /// ngx_open_listening_sockets' cycle->listening array; index ↔
+    /// Task::Accept(i) ↔ same index in accept_ctxs/accept_cookies/
+    /// tls_listeners)
     listeners: Vec<Listener>,
-    /// Vec 元素地址稳定（构造后不再 push/realloc——SQE addr 指针
-    /// 纪律，对照原单 accept_ctx Box 语义）
+    /// Vec element addresses are stable (no push/realloc after
+    /// construction — SQE addr pointer discipline, cf. the original
+    /// single accept_ctx Box semantics)
     accept_ctxs: Vec<AcceptCtx>,
-    /// 心跳 timespec：**必须堆上**（生命周期纪律，见 echo.rs）。
+    /// Heartbeat timespec: **must live on the heap** (lifetime
+    /// discipline, see echo.rs).
     heartbeat_ts: Box<Timespec>,
     config: Arc<HttpConfig>,
-    /// 模块注册表（组装入口——对照 ngx_modules[]：决定指令可用性
-    /// 与阶段行为；增删模块即增删功能）
+    /// Module registry (assembly entry — mirrors ngx_modules[]: decides
+    /// directive availability and phase behavior; adding/removing
+    /// modules adds/removes features)
     registry: ModuleRegistry,
     stop: Arc<AtomicBool>,
     running: bool,
-    /// QUIT 优雅排空（对照 ngx_exiting：停止接受 + 关闭空闲
-    /// keepalive 连接 + 等待在途连接完成后退出的中间态）
+    /// QUIT graceful drain (mirrors ngx_exiting: intermediate state
+    /// that stops accepting + closes idle keepalive connections + waits
+    /// for in-flight connections to finish before exiting)
     draining: bool,
-    /// WINCH noaccept（对照 ngx_noaccepting：停止接受新连接，
-    /// 在途连接照常服务——USR2 升级流程中旧 worker 让位新代）
+    /// WINCH noaccept (mirrors ngx_noaccepting: stop accepting new
+    /// connections while serving in-flight ones as usual — the old
+    /// worker yields to the new generation during the USR2 upgrade
+    /// flow)
     noaccept: bool,
-    /// 每 worker 连接上限（worker_connections 指令；对照
-    /// ngx_cycle->connection_n。0 = 不限制——测试默认）
+    /// Per-worker connection cap (worker_connections directive; cf.
+    /// ngx_cycle->connection_n. 0 = unlimited — test default)
     max_connections: usize,
-    /// DNS 异步解析（对照 ngx_resolver：后台线程承载——配置
-    /// `resolver` 指令走 UDP 查询，未配置走系统解析器；结果经
-    /// 心跳轮询收集——偏差记录：非事件驱动唤醒，延迟 ≤ 心跳周期
-    /// 100ms）
+    /// DNS async resolution (mirrors ngx_resolver: carried by a
+    /// background thread — the `resolver` directive config → UDP
+    /// query, unconfigured → system resolver; results are collected
+    /// via heartbeat polling — deviation note: not event-driven
+    /// wakeup, latency ≤ heartbeat period 100ms)
     dns_tx: mpsc::Sender<DnsJob>,
     dns_rx: mpsc::Receiver<DnsResult>,
-    /// DNS 结果缓存（TTL + 多地址轮询——对照 ngx_resolver）
+    /// DNS result cache (TTL + multi-address round-robin — mirrors
+    /// ngx_resolver)
     dns_cache: DnsCache,
     dns_seq: u64,
-    /// 挂起等待解析的连接（对照 ngx_resolver 的 waiting 队列；
-    /// 不入 slab——无 fd 无 SQE）
+    /// Connections suspended awaiting resolution (mirrors ngx_resolver's
+    /// waiting queue; not in the slab — no fd, no SQE)
     dns_waiters: HashMap<u64, (HttpConn, DnsWait)>,
-    /// h2 流任务 DNS 等待表（对照 ngx_resolver waiting 队列——流任务版）
+    /// h2 stream task DNS-wait table (mirrors ngx_resolver's waiting
+    /// queue — stream-task version)
     h2_dns_waiters: HashMap<u64, H2DnsWait>,
     accept_cookies: Vec<Cookie>,
     heartbeat_cookie: Cookie,
     signal_cookie: Cookie,
-    /// access log 文件（对照 ngx_http_log_module 的打开日志；
-    /// None = 未配置或打开失败）。
+    /// access log file (mirrors ngx_http_log_module's opened log;
+    /// None = unconfigured or failed to open).
     log_file: Option<std::fs::File>,
-    /// 日志缓冲（对照 nginx buffer=4k/64k：满即写；心跳兜底 flush）。
+    /// Log buffer (mirrors nginx buffer=4k/64k: write when full;
+    /// heartbeat flush as a fallback).
     log_buf: Vec<u8>,
-    /// upstream 加权轮询调度状态（索引 = config.upstreams 下标；
-    /// 对照 ngx_http_upstream_round_robin_t。单 worker 线程 →
-    /// 非原子可变状态，与 nginx 每周期 RR 结构一致）
+    /// upstream weighted round-robin scheduling state (index =
+    /// config.upstreams subscript; mirrors
+    /// ngx_http_upstream_round_robin_t. Single worker thread →
+    /// non-atomic mutable state, consistent with nginx's per-cycle RR
+    /// structure)
     rr_state: Vec<RrGroup>,
-    /// 对等健康状态（[upstream_idx][server_idx]——max_fails/
-    /// fail_timeout 健康标记；对照 ngx_http_upstream_round_robin
-    /// 的 peer fails/available）
+    /// Peer health state ([upstream_idx][server_idx] — max_fails/
+    /// fail_timeout health marking; mirrors ngx_http_upstream_round_robin
+    /// peer fails/available)
     peer_health: Vec<Vec<PeerHealth>>,
-    /// upstream 空闲连接池（键 (host, port)；对照
-    /// ngx_http_upstream_keepalive_module 的队列。陈旧死连接复用
-    /// 失败 → proxy_can_retry/proxy_retry_next 静默重连——对照
-    /// ngx_http_upstream_test_next/next 的 cached 重试路径）
+    /// upstream idle connection pool (key (host, port); mirrors
+    /// ngx_http_upstream_keepalive_module's queue. Reusing a stale
+    /// dead connection fails → proxy_can_retry/proxy_retry_next
+    /// reconnects silently — mirrors the cached retry path of
+    /// ngx_http_upstream_test_next/next)
     upstream_pool: HashMap<(String, u16), Vec<RawFd>>,
-    /// TLS server 配置（按 listener：该地址首个声明 server 的 ssl
-    /// 标志决定；对照 ngx_http_ssl_module——nginx ssl 为 listen
-    /// 套接字级标志，本项目按 server.listen 归组。偏差：同地址
-    /// ssl/非 ssl 混配取首 server）
+    /// TLS server config (per listener: decided by the ssl flag of the
+    /// first server declared for that address; mirrors
+    /// ngx_http_ssl_module — nginx's ssl is a listen-socket-level flag,
+    /// this project groups by server.listen. Deviation: mixed
+    /// ssl/non-ssl on the same address takes the first server)
     tls_listeners: Vec<Option<Arc<rustls::ServerConfig>>>,
-    /// 每 listener 默认 server 索引（该地址首个声明 server——
-    /// 对照 nginx per-addr_conf default_server；Host 未命中时
-    /// 判据，对照 ngx_http_find_virtual_server DECLINED 回退）
+    /// Per-listener default server index (the first server declared for
+    /// that address — mirrors nginx's per-addr_conf default_server;
+    /// criterion when Host misses, mirroring ngx_http_find_virtual_server's
+    /// DECLINED fallback)
     default_server_idx: Vec<usize>,
 }
 
@@ -1237,15 +1380,17 @@ impl Drop for HttpServer {
     }
 }
 
-/// access log 缓冲阈值（对照 ngx_http_log_module 缺省 buffer 4k/64k
-/// 的 4k 起步语义）。
+/// access log buffer threshold (mirrors ngx_http_log_module's default
+/// buffer 4k/64k starting at 4k semantics).
 const LOG_BUFFER_CAP: usize = 4096;
 
-/// 每 listener 默认 server 索引（与 listeners 构造序对齐；:0
-/// ephemeral 每次声明独立——同 bind 去重规则）。缺省取该地址首个
-/// 声明 server；`default_server` 标志优先（对照 ngx_http.c
-/// 1305-1317 `addr[i].default_server = cscf`——标志 server 取代
-/// 声明序缺省；重复标志已在配置期报错）。
+/// Per-listener default server index (aligned with the listeners
+/// construction order; each `:0` ephemeral declaration is independent
+/// — same bind dedup rule). Default is the first server declared for
+/// that address; the `default_server` flag takes precedence (mirrors
+/// ngx_http.c 1305-1317 `addr[i].default_server = cscf` — the flagged
+/// server replaces the declaration-order default; duplicate flags are
+/// already a config-time error).
 fn compute_default_server_idx(servers: &[crate::config::ServerConfig]) -> Vec<usize> {
     let mut idx: Vec<usize> = Vec::new();
     for (i, s) in servers.iter().enumerate() {
@@ -1501,8 +1646,8 @@ impl HttpServer {
         Ok(srv)
     }
 
-    /// 受理 listener 的默认 server 索引（对照 nginx per-addr_conf
-    /// 默认——Host 未命中回退）。
+    /// Default server index for the connection's listener (mirrors
+    /// nginx's per-addr_conf default — fallback when Host misses).
     fn default_idx_for(&self, conn: &HttpConn) -> usize {
         // SNI server 偏好（对照 ngx_http_ssl_servername——SNI 命中
         // server 优先于 listener 默认）
@@ -1534,8 +1679,9 @@ impl HttpServer {
         self.max_connections = n;
     }
 
-    /// 当前活跃连接数（slab 总量扣除常驻任务；含 DNS 挂起连接——
-    /// 对照 ngx_get_connection 计数语义）。
+    /// Current active connection count (slab total minus persistent
+    /// tasks; includes DNS-suspended connections — mirrors
+    /// ngx_get_connection's counting semantics).
     fn active_connections(&self) -> usize {
         self.slab
             .len()
@@ -1568,7 +1714,8 @@ impl HttpServer {
 
     // ---- access log（对照 ngx_http_log_module 缓冲写语义） ----
 
-    /// 缓冲满即写（对照 ngx_http_log_module 的 buffer/flush）。
+    /// Write when the buffer is full (mirrors ngx_http_log_module's
+    /// buffer/flush).
     fn log_line_to_buf(&mut self, line: &str) {
         if self.log_file.is_none() {
             return;
@@ -1593,9 +1740,11 @@ impl HttpServer {
         self.log_buf.clear();
     }
 
-    /// 重开日志（USR1；对照 ngx_reopen_files + worker NGX_REOPEN 处理：
-    /// access log 按路径 close+open——轮转场景旧内容留改名文件；
-    /// error log 经 ngx_core::log::reopen 按 init 时保存路径重开）。
+    /// Reopen logs (USR1; mirrors ngx_reopen_files + the worker's
+    /// NGX_REOPEN handling: the access log is close+open by path — in
+    /// rotation scenarios the old content stays in the renamed file;
+    /// the error log reopens via ngx_core::log::reopen using the path
+    /// saved at init).
     fn reopen_logs(&mut self) {
         self.flush_log();
         if let Some(cfg) = &self.config.access_log {
@@ -1621,10 +1770,12 @@ impl HttpServer {
 
     // ---- SQE 注册 ----
 
-    /// 注册 accept SQE（**single-shot 链式**；kernel 6.8 ABI 坑见 echo.rs）。
-    /// 注册第 `idx` 个 listener 的 accept SQE（single-shot 链式——
-    /// 对照 ngx_event_accept 完成后重注册；每 listener 独立
-    /// AcceptCtx/cookie，对照 ngx_open_listening_sockets 数组）。
+    /// Register the accept SQE (**single-shot chained**; see echo.rs
+    /// for the kernel 6.8 ABI pitfall). Registers the accept SQE for
+    /// listener `idx` (single-shot chained — mirrors re-registration
+    /// after ngx_event_accept completes; each listener has its own
+    /// AcceptCtx/cookie, mirroring the ngx_open_listening_sockets
+    /// array).
     fn register_accept(&mut self, idx: usize) {
         let ctx = &mut self.accept_ctxs[idx];
         let addr_ptr = &mut ctx.addr as *mut sockaddr_storage as *mut sockaddr;
@@ -1651,7 +1802,8 @@ impl HttpServer {
         };
     }
 
-    /// 注册 signalfd 读取（对照 ngx_signal_process：一次读一个 siginfo）。
+    /// Register the signalfd read (mirrors ngx_signal_process: one
+    /// siginfo per read).
     fn register_signal(&mut self, cookie: Cookie) {
         let task = match self.slab.get(cookie) {
             Some(t) => t,
@@ -1716,9 +1868,9 @@ impl HttpServer {
 
     // ---- proxy SQE 注册 ----
 
-    /// 上游 Connect SQE（对照 ngx_event_connect_peer）。
-    /// io-uring 0.7.17 Connect ABI：addr/addrlen（端口在 sockaddr 内，
-    /// 对照 sockaddr_in.sin_port 网络序）。
+    /// Upstream Connect SQE (mirrors ngx_event_connect_peer).
+    /// io-uring 0.7.17 Connect ABI: addr/addrlen (the port lives inside
+    /// the sockaddr, cf. sockaddr_in.sin_port in network byte order).
     fn register_proxy_connect(&mut self, cookie: Cookie) {
         let task = match self.slab.get(cookie) {
             Some(t) => t,
@@ -1755,7 +1907,8 @@ impl HttpServer {
         }
     }
 
-    /// 上游请求发送 SQE（部分写余量重提交，对照 ngx_write_chain）。
+    /// Upstream request write SQE (re-submits the partial-write
+    /// remainder, cf. ngx_write_chain).
     fn register_proxy_write(&mut self, cookie: Cookie) {
         let task = match self.slab.get(cookie) {
             Some(t) => t,
@@ -1790,8 +1943,9 @@ impl HttpServer {
         }
     }
 
-    /// 上游响应读 SQE（复用 conn.read_buf：proxy 相位客户端 fd 无
-    /// 在途操作——no-alias 纪律保持）。
+    /// Upstream response read SQE (reuses conn.read_buf: no in-flight
+    /// operation on the client fd during proxy phases — the no-alias
+    /// discipline holds).
     fn register_proxy_read(&mut self, cookie: Cookie) {
         let task = match self.slab.get(cookie) {
             Some(t) => t,
@@ -1823,10 +1977,12 @@ impl HttpServer {
         }
     }
 
-    /// proxy 相位 Timeout SQE 臂（对照 ngx_add_timer 语义：每次操作
-    /// 注册时重臂——到期 res=-ETIME 按当前状态分发到 on_proxy_*
-    /// 走 504 分支；操作先完成则本 CQE 的 ud 世代失效被忽略，
-    /// 无需显式取消——对照 ngx_del_timer 的省略理由）。
+    /// Timeout SQE arm for proxy phases (mirrors ngx_add_timer
+    /// semantics: re-armed at every operation registration — on
+    /// expiry res=-ETIME is dispatched to on_proxy_* per the current
+    /// state into the 504 branch; if the operation completes first,
+    /// this CQE's ud is generation-invalidated and ignored, no explicit
+    /// cancel needed — cf. why ngx_del_timer can be omitted).
     fn push_proxy_timeout(&mut self, cookie: Cookie, d: Duration) {
         let ts = match self.slab.get(cookie) {
             Some(t) => match &*t {
@@ -1919,10 +2075,11 @@ impl HttpServer {
         }
     }
 
-    /// keepalive 空闲超时 CQE（对照 ngx_http_keepalive 的 idle
-    /// 定时器到期 → ngx_close_connection）：仅当目标 conn 仍在
-    /// slab 且处于空闲等待（ka_idle）时关闭；陈旧 SQE（请求已
-    /// 开始/连接已换代）靠世代失效或 ka_idle 标志忽略。
+    /// keepalive idle-timeout CQE (mirrors ngx_http_keepalive's idle
+    /// timer expiry → ngx_close_connection): close only if the target
+    /// conn is still in the slab and idle-waiting (ka_idle); stale
+    /// SQEs (request already started / connection generation changed)
+    /// are ignored via generation invalidation or the ka_idle flag.
     fn on_keepalive_timeout(&mut self, res: i32, conn_cookie: Cookie) {
         if res != -libc::ETIME {
             return; // 防御：取消/异常一律忽略
@@ -2030,11 +2187,13 @@ impl HttpServer {
         self.register_read(cookie);
     }
 
-    /// 关闭空闲连接（对照 ngx_close_idle_connections：QUIT 时的批量
-    /// 清理）。idle = HTTP/1 等待下一请求的连接（解析器回到请求行
-    /// 起点、无在途请求/响应/代理）。h2 多路复用连接不在此列
-    /// （偏差记录：nginx 的 v2 idle 判定按 stream，h2 空闲连接排空
-    /// 期等待客户端断开）。
+    /// Close idle connections (mirrors ngx_close_idle_connections:
+    /// batch cleanup on QUIT). idle = HTTP/1 connections waiting for
+    /// the next request (parser back at the request-line start, no
+    /// in-flight request/response/proxy). h2 multiplexed connections
+    /// are not included (deviation note: nginx's v2 idle decision is
+    /// per-stream; h2 idle connections wait for the client to hang up
+    /// during draining).
     fn close_idle_connections(&mut self) {
         // DNS 挂起连接直接丢弃（排空期不再续接上游）
         self.dns_waiters.clear();
@@ -2127,8 +2286,9 @@ impl HttpServer {
         // 其余 res（部分读，signalfd 语义下不可达）：任务丢弃
     }
 
-    /// TLS 握手 CQE（对照 ngx_ssl_handshake 状态机；读/写 SQE 共用
-    /// user_data——按 expecting_write 消歧）。
+    /// TLS handshake CQE (mirrors the ngx_ssl_handshake state
+    /// machine; read/write SQEs share user_data — disambiguated by
+    /// expecting_write).
     fn on_tls_handshake(&mut self, res: i32, cookie: Cookie) {
         let task = match self.slab.remove(cookie) {
             Some(t) => t,
@@ -2348,9 +2508,11 @@ impl HttpServer {
         // conn 在错误/drop 路径销毁；正常路径已移入 slab
     }
 
-    /// 明文/密文解出后的读数据分发（body 阶段 / 解析管线 / proxy 路由
-    /// ——对照 ngx_http_request_handler 的读事件处理）。TLS 与明文
-    /// 共用（对照 ngx_ssl_read 解密后走同一管线）。
+    /// Read-data dispatch after plaintext/ciphertext decryption
+    /// (body phase / parse pipeline / proxy routing — mirrors
+    /// ngx_http_request_handler's read-event handling). TLS and
+    /// plaintext share it (mirrors ngx_ssl_read feeding the same
+    /// pipeline after decryption).
     fn feed_read_data(&mut self, mut conn: HttpConn, data: &[u8]) {
         // body 阶段（对照 ngx_http_discard_request_body：header 完成
         // 后、响应发出前读尽 body；discard 语义：计数不存储）。
@@ -2575,11 +2737,15 @@ impl HttpServer {
 
     // ---- HTTP/2（对照 src/http/v2/ngx_http_v2.c 子集） ----
 
-    /// h2 帧数据分发：feed → 事件处理 → 响应帧构造 → 写出。
+    /// h2 frame data dispatch: feed → event handling → response
+    /// frame construction → write-out.
     ///
-    /// TLS h2 读分发：ALPN 协商 h2 后 preface 仍须校验——且可能跨 TLS
-    /// 记录分片，累积满 24 字节比对后剥离再喂 feed（对照明文 h2c 检测
-    /// 路径；preface_seen 置位后后续读直入 feed_h2）。不匹配 → 关连接。
+    /// TLS h2 read dispatch: after ALPN negotiates h2 the preface
+    /// must still be validated — and it may span TLS records;
+    /// accumulate to 24 bytes, compare, strip, then feed (mirrors
+    /// the plaintext h2c detection path; once preface_seen is set,
+    /// subsequent reads go straight into feed_h2). Mismatch → close
+    /// the connection.
     fn feed_h2_tls(&mut self, mut conn: HttpConn, data: &[u8]) {
         let preface_done = conn.h2.as_ref().map(|h| h.preface_seen()).unwrap_or(false);
         if preface_done {
@@ -2611,10 +2777,13 @@ impl HttpServer {
         }
     }
 
-    /// h2 请求服务产物：完整响应（conn 任务写帧）或 proxy 计划
-    /// （流任务接管——独立 slab 流任务承载上游状态机）。
-    /// 语义：单连接多流串行处理（feed 批次内顺序完成）；GOAWAY/
-    /// 协议错误 → 帧刷出后关连接。
+    /// h2 request-serving outcome: a full response (the conn task
+    /// writes frames) or a proxy plan (a stream task takes over — a
+    /// dedicated slab stream task carries the upstream state
+    /// machine). Semantics: multiple streams on one connection are
+    /// processed serially (completed in order within a feed batch);
+    /// GOAWAY/protocol error → frames flushed, then the connection
+    /// closes.
     fn feed_h2(&mut self, mut conn: HttpConn, data: &[u8]) {
         // 首 feed（SETTINGS 产出次）：流任务接管时 SETTINGS 必须
         // 先于流帧上线（RFC 7540 §6.5）→ lead_frames 通道
@@ -2754,11 +2923,13 @@ impl HttpServer {
         self.write_h2_frames(conn, frames, !closed);
     }
 
-    /// h2 请求服务（对照 ngx_http_v2 的 stream → request 处理：伪头
-    /// 已分解为请求要素）。复用 HTTP/1 校验/静态管线。
+    /// h2 request serving (mirrors ngx_http_v2's stream → request
+    /// handling: pseudo-headers already decomposed into request
+    /// elements). Reuses the HTTP/1 validation/static pipeline.
     ///
-    /// 偏差：proxy_pass 命中 → 501（上游状态机按连接组织——与
-    /// h2 多路复用冲突，留后续）；access log 即时记录。
+    /// Deviation: proxy_pass over TLS-h2 → 501 is no longer
+    /// returned (stream tasks encrypt via the shared rustls
+    /// session); access logs are recorded immediately.
     fn serve_h2_request(
         &self,
         conn: &HttpConn,
@@ -2876,8 +3047,10 @@ impl HttpServer {
         H2ReqOutcome::Response(resp, req)
     }
 
-    /// h2 帧写出（TLS 连接经加密层；对照 ngx_http_v2 的发送路径）。
-    /// `keep`：h2 连接持续（写完成后回读——对照多路复用长连接）。
+    /// h2 frame write-out (TLS connections go through the
+    /// encryption layer; mirrors ngx_http_v2's send path).
+    /// `keep`: the h2 connection persists (read resumes after the
+    /// write completes — mirrors the multiplexed long connection).
     fn write_h2_frames(&mut self, mut conn: HttpConn, frames: Vec<u8>, keep: bool) {
         conn.write_buf = frames;
         conn.write_off = 0;
@@ -2951,7 +3124,8 @@ impl HttpServer {
         }
     }
 
-    /// TLS 握手期输出发送 SQE（out_buf[write_off..]；对照握手写层）。
+    /// TLS handshake-phase output send SQE (out_buf[write_off..];
+    /// mirrors the handshake write layer).
     fn register_tls_write(&mut self, cookie: Cookie) {
         let task = match self.slab.get(cookie) {
             Some(t) => t,
@@ -2978,14 +3152,15 @@ impl HttpServer {
         };
     }
 
-    /// 池取出空闲上游连接（对照 keepalive 模块的取池）。
+    /// Pop an idle upstream connection from the pool (mirrors the
+    /// keepalive module's pool fetch).
     fn pop_idle_conn(&mut self, host: &str, port: u16) -> Option<RawFd> {
         self.upstream_pool
             .get_mut(&(host.to_string(), port))
             .and_then(|v| v.pop())
     }
 
-    /// 池容量判定（对照 keepalive 队列上限）。
+    /// Pool capacity check (mirrors the keepalive queue limit).
     fn pool_has_room(&self, cap: usize, host: &str, port: u16) -> bool {
         self.upstream_pool
             .get(&(host.to_string(), port))
@@ -2995,9 +3170,10 @@ impl HttpServer {
 
     // ---- chunked 请求体（对照 ngx_http_request_body chunked 分支） ----
 
-    /// chunked body 推进：累积超限判定 + 全缓冲解码（完成时
-    /// body_buf 替换为解码后字节——对照 proxy_request_buffering
-    /// 默认 on 的解码转发语义）。
+    /// chunked body advance: accumulation over-limit check +
+    /// full-buffer decoding (on completion body_buf is replaced by
+    /// the decoded bytes — mirrors proxy_request_buffering's default
+    /// -on decode-and-forward semantics).
     fn advance_chunked(&self, conn: &mut HttpConn) -> ChunkedOutcome {
         if conn.body_buf.len() as u64 > conn.body_limit {
             return ChunkedOutcome::TooLarge;
@@ -3019,9 +3195,10 @@ impl HttpServer {
         }
     }
 
-    /// chunked body 错误响应（413/400；对照 request body 错误路径）。
-    /// 请求头已解析 → 用选定 server 的 error_page 继承（对照
-    /// ngx_http_find_virtual_server 先行于 body 阶段）。
+    /// chunked body error response (413/400; mirrors the request
+    /// body error path). Request headers are already parsed → use
+    /// the selected server's error_page inheritance (mirrors
+    /// ngx_http_find_virtual_server preceding the body phase).
     fn chunked_body_error(&mut self, conn: HttpConn, status: u16) {
         let version = conn
             .pending_request
@@ -3052,10 +3229,12 @@ impl HttpServer {
         self.apply_response(conn, &resp, false, None);
     }
 
-    /// 响应写完成收尾（对照 ngx_http_log_handler + keepalive handler）：
-    /// access log 记录 → keepalive 转换（重置请求周期 + pipelining
-    /// 重喂）或关闭。排空期不复用连接（对照 ngx_exiting 下 finalize
-    /// 走 ngx_http_close_connection）。
+    /// Response-write completion finalize (mirrors
+    /// ngx_http_log_handler + the keepalive handler): access log
+    /// record → keepalive transition (request-cycle reset +
+    /// pipelining re-feed) or close. Connections are not reused
+    /// while draining (mirrors ngx_exiting finalizing through
+    /// ngx_http_close_connection).
     fn finish_response(&mut self, mut conn: HttpConn) {
         // 响应完整发出 → access log（对照 ngx_http_log_handler
         // 在请求 finalize 阶段记录的时机）
@@ -3144,8 +3323,9 @@ impl HttpServer {
         // else: 关闭（conn drop 关 fd）
     }
 
-    /// 流式文件读 CQE（对照 ngx_http output filter chain 的读循环）：
-    /// res > 0 → 块写入管线；res == 0（EOF）→ 收尾；< 0 → 告警关闭。
+    /// Streamed file-read CQE (mirrors the ngx_http output filter
+    /// chain's read loop): res > 0 → chunk into the write pipeline;
+    /// res == 0 (EOF) → finalize; < 0 → warn and close.
     fn on_file_read(&mut self, res: i32, cookie: Cookie) {
         let task = match self.slab.remove(cookie) {
             Some(t) => t,
@@ -3214,9 +3394,10 @@ impl HttpServer {
         }
     }
 
-    /// splice 文件 → 管道 CQE（对照 ngx_output_chain 的 splice 读段）：
-    /// res > 0 → 入管字节记录 → 管道 → 客户端段；res == 0（文件尽）→
-    /// 收尾；< 0 → 告警关闭。
+    /// splice file → pipe CQE (mirrors ngx_output_chain's splice
+    /// read stage): res > 0 → record the piped byte count → pipe →
+    /// client stage; res == 0 (file exhausted) → finalize; < 0 →
+    /// warn and close.
     fn on_splice_file(&mut self, res: i32, cookie: Cookie) {
         let task = match self.slab.remove(cookie) {
             Some(t) => t,
@@ -3251,8 +3432,9 @@ impl HttpServer {
         }
     }
 
-    /// splice 管道 → 客户端 CQE：res > 0 → 计数推进（尽 → 收尾）；
-    /// -EAGAIN → POLLOUT 等待；其余负值 → 告警关闭。
+    /// splice pipe → client CQE: res > 0 → advance the counters
+    /// (exhausted → finalize); -EAGAIN → wait for POLLOUT; other
+    /// negative values → warn and close.
     fn on_splice_sock(&mut self, res: i32, cookie: Cookie) {
         let task = match self.slab.remove(cookie) {
             Some(t) => t,
@@ -3295,7 +3477,8 @@ impl HttpServer {
         }
     }
 
-    /// splice POLLOUT 等待 CQE：可写 → 重试管道 → 客户端段。
+    /// splice POLLOUT wait CQE: writable → retry the pipe →
+    /// client stage.
     fn on_splice_wait(&mut self, res: i32, cookie: Cookie) {
         if res <= 0 {
             return; // 异常/关闭 → 状态保持（后续清理走 drop）
@@ -3313,8 +3496,9 @@ impl HttpServer {
         self.register_splice_sock(nc);
     }
 
-    /// splice 文件 → 管道 SQE（对照 splice(2) 的 file_in 形态：
-    /// off_in = 内核可更新偏移指针；单块序列化（管道容量内不阻塞））。
+    /// splice file → pipe SQE (mirrors splice(2)'s file_in form:
+    /// single-chunk serialization — non-blocking within pipe
+    /// capacity).
     fn register_splice_file(&mut self, cookie: Cookie) {
         let task = match self.slab.get(cookie) {
             Some(t) => t,
@@ -3341,8 +3525,9 @@ impl HttpServer {
         };
     }
 
-    /// splice 管道 → 客户端 SQE（对照 splice(2) 的 sock_out 形态：
-    /// off 参数忽略；长度 = 入管字节数）。
+    /// splice pipe → client SQE (mirrors splice(2)'s sock_out
+    /// form: the off argument is ignored; length = the piped byte
+    /// count).
     fn register_splice_sock(&mut self, cookie: Cookie) {
         let task = match self.slab.get(cookie) {
             Some(t) => t,
@@ -3367,8 +3552,9 @@ impl HttpServer {
         };
     }
 
-    /// splice 可写等待（客户端满缓冲 EAGAIN → POLLOUT 边沿——对照
-    /// ngx_write_chain 的 ngx_post_event 重试语义的 io_uring 化）。
+    /// splice writability wait (client buffer full → EAGAIN →
+    /// POLLOUT edge — the io_uring form of ngx_write_chain's
+    /// ngx_post_event retry semantics).
     fn register_splice_wait(&mut self, cookie: Cookie) {
         let fd = match self.slab.get(cookie) {
             Some(t) => match &*t {
@@ -3385,8 +3571,9 @@ impl HttpServer {
         };
     }
 
-    /// 注册文件读 SQE（对照 ngx_read_file 的 io_uring 化：pread 语义
-    /// 经 SQE offset；缓冲 = conn.read_buf——Box 地址稳定）。
+    /// Register the file-read SQE (the io_uring form of
+    /// ngx_read_file: pread semantics via the SQE offset; buffer =
+    /// conn.read_buf — Box-stable address).
     fn register_file_read(&mut self, cookie: Cookie) {
         let task = match self.slab.get(cookie) {
             Some(t) => t,
@@ -3419,12 +3606,14 @@ impl HttpServer {
     // ---- h2 proxy 流任务（独立 slab 流任务承载；scoped 设计偏差记录见
     // docs/user-guide.md §8） ----
 
-    /// proxy 决议分派（feed_h2 调用）：busy → 队列；否则创建流任务。
-    /// proxy 决议登记（对照 ngx_http_v2 create_stream → upstream
-    /// 绑定）：busy/active/queue 标记即刻；流任务 spawn 延迟到
-    /// feed_h2 帧处置之后——首 feed 的 SETTINGS 必须先入
-    /// lead_frames（否则流帧抢跑上线）。返回 Some 时调用方
-    /// 负责 spawn_h2_stream。
+    /// Proxy-decision dispatch (called by feed_h2): busy → queue;
+    /// otherwise create the stream task. Proxy-decision registration
+    /// (mirrors ngx_http_v2's create_stream → upstream binding):
+    /// busy/active/queue marks are set immediately; the stream-task
+    /// spawn is deferred until after feed_h2's frame handling — the
+    /// first feed's SETTINGS must enter lead_frames first (otherwise
+    /// stream frames would race ahead on the wire). When Some is
+    /// returned, the caller owns spawn_h2_stream.
     fn dispatch_h2_proxy(
         &self,
         conn: &mut HttpConn,
@@ -3454,8 +3643,9 @@ impl HttpServer {
         Some((shared, q))
     }
 
-    /// 流任务创建（对照 ngx_http_v2 create_stream → upstream init）：
-    /// resolve/socket（失败 → 预置错误帧任务）→ Connect SQE。
+    /// Stream-task creation (mirrors ngx_http_v2's create_stream →
+    /// upstream init): resolve/socket (failure → a preset error-frame
+    /// task) → Connect SQE.
     fn spawn_h2_stream(&mut self, shared: Arc<Mutex<H2Shared>>, q: H2Queued) {
         let H2Queued {
             stream_id,
@@ -3738,8 +3928,9 @@ impl HttpServer {
         );
     }
 
-    /// 流任务组装 + 首次注册（复用池连接 / 新建 socket / 预置失败
-    /// 三路共用——对照 upstream init 的复用/新建分派）。
+    /// Stream-task assembly + first registration (shared by the
+    /// pooled-reuse / fresh-socket / preset-failure paths — mirrors
+    /// upstream init's reuse/fresh dispatch).
     #[allow(clippy::too_many_arguments)]
     fn spawn_h2_stream_ready(
         &mut self,
@@ -3790,8 +3981,8 @@ impl HttpServer {
         }
     }
 
-    /// 错误帧（HEADERS + DATA + END_STREAM——对照 special_response
-    /// 的 h2 呈现）。
+    /// Error frames (HEADERS + DATA + END_STREAM — mirrors the h2
+    /// presentation of special_response).
     fn h2_error_frames(stream_id: u32, status: u16) -> Vec<u8> {
         use crate::h2::frame::{flags, write_frame, FrameType};
         let resp = error_page(HttpVersion { major: 2, minor: 0 }, status, false);
@@ -3830,8 +4021,9 @@ impl HttpServer {
         out
     }
 
-    /// 流任务失败路径：未发 HEADERS → 错误帧；已发 → RST_STREAM
-    /// （对照 ngx_http_v2 的 stream 错误处理）。
+    /// Stream-task failure path: HEADERS not sent → error frames;
+    /// already sent → RST_STREAM (mirrors ngx_http_v2's stream
+    /// error handling).
     fn h2_fail(&mut self, t: &mut H2ProxyStream, status: u16) {
         use crate::h2::frame::{write_frame, FrameType};
         if t.hdr_sent {
@@ -3849,7 +4041,8 @@ impl HttpServer {
         t.write_off = 0;
     }
 
-    /// HEADERS 帧构造 + 帧模式初始化（hdr_done 后一次）。
+    /// HEADERS frame construction + framing-mode init (once, after
+    /// hdr_done).
     fn h2_init_framing(&mut self, t: &mut H2ProxyStream) {
         use crate::h2::frame::{flags, write_frame, FrameType};
         let sl = t.upstream.status.as_ref().expect("状态行已解析");
@@ -3905,8 +4098,10 @@ impl HttpServer {
         }
     }
 
-    /// DATA 帧追加（≤16384 切块——偏差记录：不遵守发送窗口；
-    /// END_STREAM 随尾块；终止单独到达时零长 DATA 承载）。
+    /// DATA frame append (≤16384 chunking — deviation note: the
+    /// send window is not enforced; END_STREAM rides the last
+    /// chunk; a separately arriving termination is carried by a
+    /// zero-length DATA).
     fn h2_append_data_frames(&mut self, t: &mut H2ProxyStream, out: &[u8]) {
         use crate::h2::frame::{flags, write_frame, FrameType};
         const MAXF: usize = 16384;
@@ -3954,8 +4149,9 @@ impl HttpServer {
         }
     }
 
-    /// 流定稿：LOG 阶段（合成 resp——sent_bytes 语义）→ 释放 busy →
-    /// 队列续接下一流。
+    /// Stream finalization: LOG phase (synthesized resp —
+    /// sent_bytes semantics) → release busy → the queue continues
+    /// with the next stream.
     fn h2_stream_complete(&mut self, t: H2ProxyStream) {
         let status = if t.dead {
             t.dead_status
@@ -4022,7 +4218,8 @@ impl HttpServer {
         }
     }
 
-    /// h2 流任务 CQE 分发（对照 ngx_http_v2 stream 事件处理）。
+    /// h2 stream-task CQE dispatch (mirrors ngx_http_v2 stream
+    /// event handling).
     fn on_h2_stream(&mut self, res: i32, cookie: Cookie) {
         let task = match self.slab.remove(cookie) {
             Some(t) => t,
@@ -4401,9 +4598,9 @@ impl HttpServer {
         };
     }
 
-    /// client 写注册（先消化 lead_frames：首 feed 的 SETTINGS 帧
-    /// 必须先于流帧上线——RFC 7540 §6.5；对照 ngx_http_v2
-    /// 初始化序）。
+    /// Client-write registration (digests lead_frames first: the
+    /// first feed's SETTINGS frame must go on the wire before stream
+    /// frames — RFC 7540 §6.5; mirrors ngx_http_v2's init order).
     fn h2_begin_client_write(&mut self, mut t: H2ProxyStream) {
         let lead = {
             let mut sh = t.shared.lock().unwrap_or_else(|e| e.into_inner());
@@ -4423,8 +4620,9 @@ impl HttpServer {
         self.register_h2_client_write(nc);
     }
 
-    /// h2 流任务 Timeout SQE 臂（对照 push_proxy_timeout 同型；
-    /// timespec 位于 Box<ProxySession> 堆——地址稳定）。
+    /// h2 stream-task Timeout SQE arm (same shape as
+    /// push_proxy_timeout; the timespec lives on the Box<ProxySession>
+    /// heap — stable address).
     fn push_h2_timeout(&mut self, cookie: Cookie, d: Duration) {
         let ts = match self.slab.get(cookie) {
             Some(t) => match &*t {
@@ -4445,9 +4643,10 @@ impl HttpServer {
         };
     } // ---- proxy 状态机（对照 ngx_http_upstream.c 相位子集） ----
 
-    /// proxy 启动（对照 ngx_http_proxy_handler → proxy_create_request →
-    /// connect 期）：resolve → socket → Connect SQE。
-    /// resolve/socket 失败 → 502（对照 upstream 失败路径）。
+    /// proxy start (mirrors ngx_http_proxy_handler →
+    /// proxy_create_request → the connect phase): resolve → socket →
+    /// Connect SQE. resolve/socket failure → 502 (mirrors the
+    /// upstream failure path).
     fn start_proxy(
         &mut self,
         mut conn: HttpConn,
@@ -4585,10 +4784,12 @@ impl HttpServer {
         self.proxy_begin(conn, req_buf, pool_key, timeouts, meta);
     }
 
-    /// 目标解析分派（首发与死连接重试共用）：IP 字面量直连；主机名
-    /// → DNS 缓存查询（对照 ngx_resolver 命中路径：TTL 内轮询取
-    /// 地址直连）→ 未命中异步解析挂起（对照 ngx_resolver：解析不
-    /// 阻塞事件循环）。
+    /// Target resolution dispatch (shared by the first attempt and
+    /// dead-connection retries): IP literals connect directly;
+    /// hostnames → DNS cache lookup (mirrors ngx_resolver's hit
+    /// path: within the TTL, round-robin picks an address and
+    /// connects) → misses suspend on async resolution (mirrors
+    /// ngx_resolver: resolution never blocks the event loop).
     fn proxy_begin(
         &mut self,
         conn: HttpConn,
@@ -4648,9 +4849,11 @@ impl HttpServer {
         }
     }
 
-    /// DNS 结果收集（心跳轮询——对照 ngx_resolver 事件通知的简化，
-    /// 偏差记录：延迟 ≤ 心跳周期）。完成/失败分别续接 connect /
-    /// 502（对照 ngx_resolve_name_done 回调路径）。
+    /// DNS result collection (heartbeat polling — a simplification
+    /// of ngx_resolver's event notification; deviation note: latency
+    /// ≤ one heartbeat period). Success/failure continue into
+    /// connect / 502 respectively (mirrors the ngx_resolve_name_done
+    /// callback path).
     fn drain_dns(&mut self) {
         let mut done: Vec<DnsResult> = Vec::new();
         while let Ok(r) = self.dns_rx.try_recv() {
@@ -4757,8 +4960,9 @@ impl HttpServer {
         }
     }
 
-    /// connect 续接（对照 upstream init 的 connect 段）：socket →
-    /// 非阻塞 → Connect SQE。IP 直连与 DNS 完成两路共用。
+    /// connect continuation (mirrors upstream init's connect stage):
+    /// socket → non-blocking → Connect SQE. Shared by the direct-IP
+    /// and DNS-completed paths.
     #[allow(clippy::too_many_arguments)]
     fn proxy_connect(
         &mut self,
@@ -4835,24 +5039,30 @@ impl HttpServer {
         self.register_proxy_connect(nc);
     }
 
-    /// 死连接/失败对等重试谓词（对照 ngx_http_upstream_test_next
-    /// 2571 行门槛 + ngx_http_upstream_next_upstream 的类别位判定）：
-    /// → class 位未在 proxy_next_upstream 标志集 → 不重试
-    ///   （对照 flags & class 判定；缺省 error|timeout）
-    /// → 响应头未达（status is None——客户端响应不可改写）
-    /// → 预算门槛（attempts < tries 指令值或 peer 预算 + reused；
-    ///   对照 test_next 2596 行 tries > 1 判定）
-    /// → 总时长预算（proxy_next_upstream_timeout；0 = 无限）
-    /// → 非幂等方法（POST/LOCK/PATCH）请求全发后不重试，除非
-    ///   non_idempotent 标志（对照 FT_NON_IDEMPOTENT）
+    /// Dead-connection/failed-peer retry predicate (mirrors the
+    /// ngx_http_upstream_test_next line-2571 gate + the
+    /// next_upstream class-bit checks of ngx_http_upstream):
+    /// → the class bit is not in the proxy_next_upstream flag set →
+    ///   no retry (mirrors the flags & class check; default
+    ///   error|timeout)
+    /// → response headers not reached (status is None — the client
+    ///   response cannot be rewritten)
+    /// → budget gate (attempts < the tries directive value or the
+    ///   peer budget + reused; mirrors test_next's line-2596
+    ///   tries > 1 check)
+    /// → total-time budget (proxy_next_upstream_timeout; 0 =
+    ///   unlimited)
+    /// → non-idempotent methods (POST/LOCK/PATCH) are not retried
+    ///   after the full request send unless the non_idempotent flag
+    ///   is set (mirrors FT_NON_IDEMPOTENT)
     fn proxy_can_retry(sess: &ProxySession, class: u32) -> bool {
         sess.status.is_none()
             && sess.meta.retry.flags & class != 0
             && Self::proxy_retry_budget_ok(sess)
     }
 
-    /// 重试预算判定（类别无关——状态码类重试共用）：预算 + 总时长 +
-    /// 非幂等门槛。
+    /// Retry budget check (class-agnostic — shared by status-class
+    /// retries): budget + total time + non-idempotent gate.
     fn proxy_retry_budget_ok(sess: &ProxySession) -> bool {
         let sent = sess.req_off >= sess.req_buf.len();
         let non_idem = sent
@@ -4883,9 +5093,10 @@ impl HttpServer {
         true
     }
 
-    /// 状态码类重试判定（对照 ngx_http_upstream_next 的 FT_HTTP_xxx
-    /// 路径：响应未送客户端 → 换对等重试；标志集含该状态码且预算
-    /// 允许）。
+    /// Status-class retry decision (mirrors ngx_http_upstream_next's
+    /// FT_HTTP_xxx path: the response has not reached the client →
+    /// retry on the next peer; the flag set contains the status and
+    /// the budget allows it).
     fn proxy_status_retry_ok(sess: &ProxySession, status: u16) -> bool {
         let bit = match status {
             500 => config::FT_HTTP_500,
@@ -4899,12 +5110,15 @@ impl HttpServer {
         sess.meta.retry.flags & bit != 0 && Self::proxy_retry_budget_ok(sess)
     }
 
-    /// 失败健康计数（对照 ngx_http_upstream_free_round_robin_peer：
-    /// FT_ERROR/TIMEOUT/INVALID_HEADER → peer->fails++ + checked =
-    /// now；剔除条件 fails >= max_fails && now - checked <=
-    /// fail_timeout（get_peer））。**单服务器组不计失败**（对照
-    /// single 分支 fails 恒复位——陈旧 keepalive 重试不受健康标记
-    /// 影响）。http_xxx 状态码类不计失败（服务器存活）。
+    /// Failure health counting (mirrors
+    /// ngx_http_upstream_free_round_robin_peer: FT_ERROR/TIMEOUT/
+    /// INVALID_HEADER → peer->fails++ + checked = now; the exclusion
+    /// condition is fails >= max_fails && now - checked <=
+    /// fail_timeout (get_peer)). **Single-server groups never count
+    /// failures** (mirrors the single branch's constant fails reset
+    /// — stale-keepalive retries are unaffected by health marking).
+    /// http_xxx status classes do not count failures (the server is
+    /// alive).
     fn proxy_mark_failure(&mut self, sess: &ProxySession) {
         if let (Some(ui), Some(si)) = (sess.meta.upstream_idx, sess.meta.server_idx) {
             if self.config.upstreams[ui].servers.len() <= 1 {
@@ -4917,8 +5131,9 @@ impl HttpServer {
         }
     }
 
-    /// 成功/非失败结局健康复位（对照 free_round_robin_peer 的
-    /// else 分支：fails = 0 + available 恢复）。
+    /// Health reset on success/non-failure outcomes (mirrors
+    /// free_round_robin_peer's else branch: fails = 0 + available
+    /// restored).
     fn proxy_mark_success(&mut self, sess: &ProxySession) {
         if let (Some(ui), Some(si)) = (sess.meta.upstream_idx, sess.meta.server_idx) {
             let h = &mut self.peer_health[ui][si];
@@ -4927,9 +5142,11 @@ impl HttpServer {
         }
     }
 
-    /// 执行重试（前置 proxy_can_retry 谓词）：消耗 sess（Drop 关死
-    /// fd——对照 ngx_close_connection），选下一对等（组内轮询推进 /
-    /// 字面 host 同主机新连接）重新分派。
+    /// Execute a retry (after the proxy_can_retry predicate):
+    /// consume sess (Drop closes the dead fd — mirrors
+    /// ngx_close_connection), pick the next peer (round-robin
+    /// advance within the group / a fresh connection to the same
+    /// host for literal hosts) and redispatch.
     fn proxy_retry_next(&mut self, conn: HttpConn, sess: Box<ProxySession>) {
         let meta0 = sess.meta.clone();
         let peer_tries = meta0.peer_tries + usize::from(sess.reused);
@@ -4986,7 +5203,7 @@ impl HttpServer {
         self.proxy_begin(conn, req_buf, pool_key, timeouts, meta);
     }
 
-    /// Connect CQE（对照 ngx_event_connect_peer 回调）。
+    /// Connect CQE (mirrors the ngx_event_connect_peer callback).
     fn on_proxy_connect(&mut self, res: i32, cookie: Cookie) {
         let task = match self.slab.remove(cookie) {
             Some(t) => t,
@@ -5029,7 +5246,8 @@ impl HttpServer {
         }
     }
 
-    /// 上游写 CQE（部分写余量重提交，对照 ngx_writev_chain 循环）。
+    /// Upstream-write CQE (partial-write remainder resubmission,
+    /// mirrors the ngx_writev_chain loop).
     fn on_proxy_write(&mut self, res: i32, cookie: Cookie) {
         let task = match self.slab.remove(cookie) {
             Some(t) => t,
@@ -5085,10 +5303,12 @@ impl HttpServer {
         }
     }
 
-    /// 上游读 CQE（对照 ngx_http_upstream_process_upstream）。
-    /// 流式转发推进（对照 ngx_http_upstream 的 length/chunked/close
-    /// 三态送达）：从 resp_buf 按帧模式提取可转字节 → out（未含
-    /// 客户端 framing）。Ok(finishing) / Err(上游 chunked 畸形)。
+    /// Upstream-read CQE (mirrors
+    /// ngx_http_upstream_process_upstream). Streaming relay advance
+    /// (mirrors ngx_http_upstream's length/chunked/close delivery
+    /// states): extract relayable bytes from resp_buf per the
+    /// framing mode → out (client framing not included).
+    /// Ok(finishing) / Err(malformed upstream chunked).
     fn stream_advance(sess: &mut ProxySession, out: &mut Vec<u8>) -> Result<bool, ()> {
         let body_start = sess.hdr_end;
         let avail = sess.resp_buf.len().saturating_sub(body_start);
@@ -5403,9 +5623,10 @@ impl HttpServer {
         }
     }
 
-    /// 流式转发的客户端写 CQE（对照 ngx_http_upstream copy 循环）：
-    /// 部分写重提交；块发尽 → 续读上游；发尽 total → 收尾（上游 fd
-    /// 入池 + LOG + keepalive/关闭）。
+    /// Streaming-relay client-write CQE (mirrors the
+    /// ngx_http_upstream copy loop): partial writes resubmit; a
+    /// chunk fully sent → continue reading upstream; total sent →
+    /// finalize (upstream fd into the pool + LOG + keepalive/close).
     fn on_proxy_stream_write(&mut self, res: i32, cookie: Cookie) {
         let task = match self.slab.remove(cookie) {
             Some(t) => t,
@@ -5479,8 +5700,9 @@ impl HttpServer {
         self.finish_response(conn);
     }
 
-    /// 上游响应增量解析（对照 process_status_line +
-    /// ngx_http_parse_header_line + upstream body 帧处理）。
+    /// Incremental upstream-response parsing (mirrors
+    /// process_status_line + ngx_http_parse_header_line + the
+    /// upstream body framing handling).
     fn proxy_parse(sess: &mut ProxySession, eof: bool) -> ProxyParseOutcome {
         // 1. 状态行（对照 ngx_http_parse_status_line）
         if sess.status.is_none() {
@@ -5594,7 +5816,8 @@ impl HttpServer {
         })
     }
 
-    /// proxy 响应交付客户端（对照 upstream finalize → 响应 filter 链）。
+    /// Deliver the proxy response to the client (mirrors upstream
+    /// finalize → the response filter chain).
     fn finish_proxy(&mut self, conn: HttpConn, pc: ProxyComplete) {
         let req = conn.pending_request.as_ref();
         let body_only = req.map(|r| r.line.version.is_09()).unwrap_or(false);
@@ -5629,9 +5852,11 @@ impl HttpServer {
         self.apply_response(conn, &resp, body_only, log_line);
     }
 
-    /// upstream 失败响应（对照 ngx_http_special_response 内置错误页 +
-    /// error_page 后处理）：连接/IO 错误 → 502；相位超时 → 504
-    /// （对照 NGX_HTTP_GATEWAY_TIME_OUT）。上游 fd 已在调用方 drop。
+    /// upstream failure response (mirrors ngx_http_special_response
+    /// built-in error pages + error_page post-processing):
+    /// connection/IO errors → 502; phase timeouts → 504 (mirrors
+    /// NGX_HTTP_GATEWAY_TIME_OUT). The upstream fd is already
+    /// dropped by the caller.
     fn proxy_upstream_failed(&mut self, conn: HttpConn, status: u16) {
         let req = conn.pending_request.as_ref();
         let version = req.map(|r| r.line.version).unwrap_or(HttpVersion::HTTP_1_1);
@@ -5662,13 +5887,16 @@ impl HttpServer {
 
     // ---- 响应管线 ----
 
-    /// 响应写入连接（序列化 + 状态切换 + 提交写）。
+    /// Write the response into the connection (serialize + state
+    /// transition + commit write).
     ///
-    /// `body_only`：HTTP/0.9 请求——只回 body 无头（对照 nginx
-    /// `r->http_version == 9` 的 header filter 行为）。
+    /// `body_only`: HTTP/0.9 requests — body only, no headers
+    /// (mirrors nginx's header-filter behavior for
+    /// `r->http_version == 9`).
     ///
-    /// take-out-modify-reinsert：conn 已在 on_read 中移出 slab（旧 cookie
-    /// 失效），修改后以新 cookie 重插入。
+    /// take-out-modify-reinsert: conn was already removed from the
+    /// slab in on_read (the old cookie is stale); after mutation it
+    /// is reinserted under a new cookie.
     fn apply_response(
         &mut self,
         mut conn: HttpConn,
@@ -5691,8 +5919,9 @@ impl HttpServer {
         self.commit_write(conn);
     }
 
-    /// 写提交（对照 ngx_write_chain 提交）：TLS 加密 → Writing 态 →
-    /// Write SQE。流式文件分块与完整响应共用。
+    /// Write commit (mirrors the ngx_write_chain submission): TLS
+    /// encryption → Writing state → Write SQE. Shared by streamed
+    /// file chunks and full responses.
     fn commit_write(&mut self, mut conn: HttpConn) {
         conn.write_off = 0;
         // TLS：响应加密（对照 ngx_ssl 写层）——明文先入 rustls 发送
@@ -5704,7 +5933,8 @@ impl HttpServer {
         self.register_write(nc);
     }
 
-    /// write_buf 明文 → TLS 加密（对照 ngx_ssl_write；无 TLS 直通）。
+    /// write_buf plaintext → TLS encryption (mirrors ngx_ssl_write;
+    /// passthrough without TLS).
     fn encrypt_write_buf(&mut self, conn: &mut HttpConn) {
         if let Some(tls) = conn.tls.as_mut() {
             tls.out_buf.clear();
@@ -5727,10 +5957,13 @@ impl HttpServer {
         }
     }
 
-    /// body 读尽分派（对照 ngx_http_read_client_request_body 完成回调）：
-    /// proxy 计划 → 上游管线（存储 body 为转发源）；内容响应 → 响应定稿。
-    /// 决议产物由阶段引擎在请求头完成期存入 conn（对照
-    /// ngx_http_request_t 承载 content handler 决策结果）。
+    /// Body-fully-read dispatch (mirrors the
+    /// ngx_http_read_client_request_body completion callback): proxy
+    /// plan → the upstream pipeline (the stored body is the forward
+    /// source); content response → response finalization. Decision
+    /// products are stored into conn by the phase engine during
+    /// request-header completion (mirrors ngx_http_request_t
+    /// carrying the content handler's decision result).
     fn body_complete(&mut self, mut conn: HttpConn) {
         let (plan, resp) = (conn.pending_plan.take(), conn.pending_resp.take());
         match (plan, resp) {
@@ -5755,10 +5988,13 @@ impl HttpServer {
         }
     }
 
-    /// 响应后处理链（对照 core 的 handler 后处理 + 输出过滤链）：
-    /// error_page → 响应过滤器（模块注册表：gzip 等）→ HEAD body 语义。
-    /// server/loc 重推导（简化：请求周期上下文重算——与原
-    /// serve_response 同源；模块阶段决议产物已含内容响应）。
+    /// Response post-processing chain (mirrors core's handler
+    /// post-processing + the output filter chain): error_page →
+    /// response filters (module registry: gzip etc.) → HEAD body
+    /// semantics. server/loc are re-derived (simplification:
+    /// request-cycle context recomputed — same source as the
+    /// original serve_response; module phase decision products
+    /// already include content responses).
     fn postprocess_response(
         &self,
         req: &ParsedRequest,
@@ -5873,9 +6109,11 @@ impl HttpServer {
         resp
     }
 
-    /// 响应定稿（对照请求周期收尾：后处理链 → LOG 阶段 → 写出）。
-    /// 日志行内容由 access_log 模块的 LOG 处理器产出；文件写入/缓冲
-    /// 属传输层职责（log_file/log_buf）。
+    /// Response finalization (mirrors the request-cycle tail:
+    /// post-processing chain → LOG phase → write-out). Log line
+    /// content is produced by the access_log module's LOG handler;
+    /// file writing/buffering is a transport-layer responsibility
+    /// (log_file/log_buf).
     fn finalize_response(&mut self, conn: HttpConn, req: &ParsedRequest, resp: HttpResponse) {
         let resp = self.postprocess_response(req, resp, self.default_idx_for(&conn));
         // LOG 阶段（对照 NGX_HTTP_LOG_PHASE：ngx_http_log_handler
@@ -5898,9 +6136,11 @@ impl HttpServer {
         self.apply_response(conn, &resp, body_only, log_line);
     }
 
-    /// 流式文件发送启动（对照 ngx_http output filter chain 文件源
-    /// open + 读循环）：open fd → 头部写出 → FileReading 读循环。
-    /// open 失败（权限等）→ 404（对照旧同步读失败语义）。
+    /// Streamed file-send startup (mirrors the ngx_http output
+    /// filter chain's file-source open + read loop): open fd →
+    /// header write-out → FileReading read loop. open failure
+    /// (permissions etc.) → 404 (mirrors the legacy synchronous-read
+    /// failure semantics).
     fn start_file_stream(
         &mut self,
         mut conn: HttpConn,
@@ -5992,8 +6232,9 @@ impl HttpServer {
         self.commit_write(conn);
     }
 
-    /// 加权轮询选择（组内服务器下标；对照
-    /// ngx_http_upstream_get_round_robin_peer——调度状态随请求推进）。
+    /// Weighted round-robin selection (server index within the
+    /// group; mirrors ngx_http_upstream_get_round_robin_peer —
+    /// scheduling state advances with requests).
     fn rr_pick(&mut self, idx: usize) -> usize {
         let weights: Vec<u32> = self.config.upstreams[idx]
             .servers
@@ -6003,11 +6244,15 @@ impl HttpServer {
         rr_pick(&weights, &mut self.rr_state[idx])
     }
 
-    /// 健康过滤轮询选取（对照 round_robin 的 down/max_fails 剔除：
-    /// down 标志恒不可用；fail_timeout 窗口过期自动恢复——fails
-    /// 惰性复位，对照 ngx_time 过期判定）；全不可用 → None（调用方
-    /// 502 "no live upstreams"）。偏差：存在不可用对等时按简单取模
-    /// 轮转（加权状态不参与——down 场景选取序简化）。
+    /// Health-filtered round-robin selection (mirrors round_robin's
+    /// down/max_fails exclusion: the down flag is permanently
+    /// unavailable; the fail_timeout window expiring auto-recovers —
+    /// fails reset lazily, mirroring the ngx_time expiry check);
+    /// all unavailable → None (the caller answers 502 "no live
+    /// upstreams"). Deviation: when unavailable peers exist, a
+    /// simple modulo rotation is used (weighted state does not
+    /// participate — simplified selection order for the down
+    /// scenario).
     fn rr_pick_live(&mut self, idx: usize) -> Option<usize> {
         let avail: Vec<usize> = {
             let servers = &self.config.upstreams[idx].servers;
@@ -6033,8 +6278,9 @@ impl HttpServer {
         Some(i)
     }
 
-    /// FNV-1a 32 位哈希（对照各调度模块的哈希函数选型——偏差：
-    /// nginx 用 murmur/xxhash 系，本项目以 FNV-1a 无依赖替代）。
+    /// FNV-1a 32-bit hash (mirrors the scheduling modules' hash
+    /// function choices — deviation: nginx uses murmur/xxhash-family
+    /// hashes; this project substitutes dependency-free FNV-1a).
     fn fnv1a(bytes: &[u8]) -> u32 {
         let mut h: u32 = 0x811c9dc5;
         for &b in bytes {
@@ -6044,9 +6290,11 @@ impl HttpServer {
         h
     }
 
-    /// hash 键变量解析（对照 ngx_http_upstream_hash_module 的 key——
-    /// 偏差：限定变量子集 $uri/$request_uri/$remote_addr/$host；
-    /// 通用变量层为独立任务。未知变量 → None → 回退加权轮询）。
+    /// hash key variable resolution (mirrors
+    /// ngx_http_upstream_hash_module's key — deviation: restricted
+    /// to the variable subset $uri/$request_uri/$remote_addr/$host;
+    /// the general variable engine is deferred. Unknown variable →
+    /// None → fall back to weighted round-robin).
     fn hash_key_bytes(
         &self,
         key: &str,
@@ -6072,10 +6320,12 @@ impl HttpServer {
         }
     }
 
-    /// 算法分派选取（对照 ngx_http_upstream_*_module 方法指令；健康
-    /// 过滤共用 peer_excluded；全剔除 → None——调用方 502）。偏差：
-    /// 重试重选同算法（ip_hash/hash 粘性 → 可能重选失败对等，
-    /// attempts 预算封顶）。
+    /// Algorithm-dispatch selection (mirrors the
+    /// ngx_http_upstream_*_module method directives; health filtering
+    /// shares peer_excluded; all excluded → None — the caller
+    /// answers 502). Deviation: retries reselect with the same
+    /// algorithm (ip_hash/hash stickiness → may reselect a failed
+    /// peer, capped by the attempts budget).
     fn pick_peer(
         &mut self,
         idx: usize,
@@ -6116,8 +6366,10 @@ impl HttpServer {
         }
     }
 
-    /// 可用对等中取模选取（ip_hash/hash/random 共用——对照各模块
-    /// "哈希值选索引"语义；偏差：取模而非 ketama 环）。
+    /// Modulo selection among live peers (shared by
+    /// ip_hash/hash/random — mirrors each module's "hash value picks
+    /// an index" semantics; deviation: modulo rather than a ketama
+    /// ring).
     fn pick_among(&self, idx: usize, h: usize) -> Option<usize> {
         let servers = &self.config.upstreams[idx].servers;
         let health = &self.peer_health[idx];
@@ -6130,10 +6382,13 @@ impl HttpServer {
         Some(avail[h % avail.len()])
     }
 
-    /// least_conn 选取（对照 ngx_http_upstream_least_conn_module：
-    /// 相对权重连接数最少——交叉相乘比较 conns*weight；连接数为
-    /// slab 实时扫描（对照 peer->conns 精确计数——偏差：O(slab)
-    /// 每次选取；无计数器泄漏风险——客户端中断路径亦精确）。
+    /// least_conn selection (mirrors
+    /// ngx_http_upstream_least_conn_module: fewest connections
+    /// relative to weight — cross-multiplied comparison
+    /// conns*weight; connection counts come from a live slab scan
+    /// (versus peer->conns exact counting — deviation: O(slab) per
+    /// selection; no counter-leak risk — client-abort paths stay
+    /// accurate too).
     fn least_conn_pick(&mut self, idx: usize) -> Option<usize> {
         let counts: Vec<usize> = {
             let servers = &self.config.upstreams[idx].servers;
@@ -6176,10 +6431,11 @@ impl HttpServer {
         Some(best)
     }
 
-    /// 阶段引擎推进（对照 ngx_http_core_run_phases）：
-    /// PreAccess → Access → Content 依次推进；首个非 Next 结果
-    /// 终止（对照 NGX_DECLINED 才进入下一阶段），全部 Next →
-    /// Next（无内容模块命中——注册表增删后果）。
+    /// Phase-engine advance (mirrors ngx_http_core_run_phases):
+    /// PreAccess → Access → Content in order; the first non-Next
+    /// result terminates (mirrors NGX_DECLINED being the only
+    /// continue-to-next-phase signal); all Next → Next (no content
+    /// module matched — a consequence of registry add/remove).
     fn run_phases(&self, ctx: &PhaseCtx<'_>) -> PhaseOutcome {
         for phase in [Phase::PreAccess, Phase::Access, Phase::Content] {
             let outcome = self.registry.run_phase(phase, ctx);
@@ -6190,8 +6446,9 @@ impl HttpServer {
         PhaseOutcome::Next
     }
 
-    /// LOG 阶段执行（对照 NGX_HTTP_LOG_PHASE handler 链；定稿/校验
-    /// 失败/h2 即时记录三路径共用）。
+    /// LOG phase execution (mirrors the NGX_HTTP_LOG_PHASE handler
+    /// chain; shared by the finalize/validation-failure/immediate-h2
+    /// recording paths).
     fn run_log_phase(
         &self,
         conn: &HttpConn,
@@ -6213,13 +6470,16 @@ impl HttpServer {
         self.registry.run_log(&lctx)
     }
 
-    /// 语义校验（对照 process_request_headers 检查链；location 配置
-    /// 就绪后调用——对照 nginx 请求行完成即匹配 location 的时序）。
-    /// 失败 → Err(错误响应)；CL>0 合法 → Ok（进入 body 阶段）。
+    /// Semantic validation (mirrors the process_request_headers
+    /// check chain; called once the location config is ready —
+    /// mirroring nginx's timing of matching location as soon as the
+    /// request line completes). Failure → Err(error response);
+    /// CL>0 valid → Ok (enter the body phase).
     ///
-    /// 校验顺序对照 nginx：Host/TE/CL 在 header 处理期判定，方法支持
-    /// 在 handler 分派期（static NGX_DECLINED → 405）——语义错误码
-    /// 先于 405。
+    /// Validation order mirrors nginx: Host/TE/CL are decided during
+    /// header processing, method support during handler dispatch
+    /// (static NGX_DECLINED → 405) — semantic error codes precede
+    /// 405.
     // Err 变体为大结构（HttpResponse 含流式源字段——错误响应为
     // 小型固定页，尺寸阈值不适用）
     #[allow(clippy::result_large_err)]
@@ -6301,12 +6561,16 @@ impl HttpServer {
         Ok(())
     }
 
-    /// error_page 处理（对照 ngx_http_send_error_page）：
-    /// - `/uri` 目标：内部错误页（强制 GET 语义、重匹配 location、
-    ///   状态码 = overwrite 或原错误码——对照 err_status 恒覆盖）
-    /// - `http(s)://` 目标：外部重定向（overwrite 为 3xx 用之，否则 302）
-    /// - `@name`（命名 location）：内部重定向（按命名 location 的
-    ///   root/index 静态服务）；原 URI 未知或命名 location 缺失时回退内置页
+    /// error_page handling (mirrors ngx_http_send_error_page):
+    /// - `/uri` target: internal error page (forced GET semantics,
+    ///   location re-matched, status = overwrite or the original
+    ///   error code — mirroring err_status always overriding)
+    /// - `http(s)://` target: external redirect (a 3xx overwrite is
+    ///   used, otherwise 302)
+    /// - `@name` (named location): internal redirect (static serving
+    ///   per the named location's root/index); falls back to the
+    ///   built-in page when the original URI is unknown or the
+    ///   named location is missing
     fn apply_error_page(
         &self,
         err_pages: &[ErrorPageConfig],
@@ -6425,8 +6689,9 @@ impl HttpServer {
         error_page(version, final_status, resp.keep_alive)
     }
 
-    /// 解析错误 → 状态码映射（对照 research 文档第 3 节；
-    /// 解析失败时请求版本未知 → 用 1.1 呈现）。
+    /// Parse error → status code mapping (per the research doc
+    /// section 3; on parse failure the request version is unknown →
+    /// presented as 1.1).
     fn parse_error_response(&self, e: &RequestError) -> HttpResponse {
         let status = match e {
             RequestError::Line(ParseError::InvalidMethod)
@@ -6442,15 +6707,17 @@ impl HttpServer {
     }
 }
 
-/// Content-Length 数值提取（validate 通过后调用：已保证数字格式）。
+/// Content-Length numeric extraction (called after validate passes:
+/// numeric format is guaranteed).
 fn content_length_of(req: &ParsedRequest) -> Option<u64> {
     req.header("content-length")
         .and_then(|cl| std::str::from_utf8(cl).ok())
         .and_then(|s| s.trim().parse::<u64>().ok())
 }
 
-/// keepalive 决策（对照 nginx：Connection 头显式值优先，
-/// 否则 1.1 默认 keep-alive、1.0/0.9 默认 close）。
+/// keepalive decision (mirrors nginx: an explicit Connection header
+/// value wins; otherwise 1.1 defaults to keep-alive, 1.0/0.9 to
+/// close).
 fn decide_keep_alive(req: &ParsedRequest) -> bool {
     let version = req.line.version;
     if version.is_09() {
@@ -6468,7 +6735,8 @@ fn decide_keep_alive(req: &ParsedRequest) -> bool {
 
 // ---- helpers ----
 
-/// TLS 证书/密钥材料加载（对照 ngx_http_ssl_module 证书/密钥；PEM）。
+/// TLS certificate/key material loading (mirrors ngx_http_ssl_module's
+/// certificate/key handling; PEM).
 fn load_tls_material(
     cert_path: &Path,
     key_path: &Path,
@@ -6494,19 +6762,23 @@ fn load_tls_material(
     Ok((certs, key))
 }
 
-/// SNI 多证书解析器（对照 ngx_http_ssl_module 的 server_name → 证书
-/// 选择 + 缺省回退）。匹配规则（偏差记录：nginx 还有正则 server_name
-/// 与最长后缀优先——本项目支持精确与首段通配 `*.name`）：
-/// 1. 精确匹配（大小写不敏感）优先
-/// 2. 通配 `*.suffix` 次之
-/// 3. 无 SNI / 未命中 → fallback（首个无 server_name 的 ssl server，
-///    否则首条目——对照 default_server 语义）
+/// SNI multi-certificate resolver (mirrors ngx_http_ssl_module's
+/// server_name → certificate selection + default fallback).
+/// Matching rules (deviation note: nginx also has regex server_name
+/// and longest-suffix preference — this project supports exact
+/// matches and leading wildcards `*.name`):
+/// 1. exact match (case-insensitive) first
+/// 2. wildcard `*.suffix` next
+/// 3. no SNI / no hit → fallback (the first ssl server without
+///    server_name, otherwise the first entry — mirrors the
+///    default_server semantics)
 #[derive(Debug)]
 struct SniEntry {
-    /// 非正则名列表（精确/通配匹配——match_wildcard_names）
+    /// Non-regex name list (exact/wildcard matching —
+    /// match_wildcard_names)
     plain: Vec<String>,
-    /// 正则 server_name（`~pat`；声明序遍历——对照
-    /// ngx_http_core_server_name 正则语义）
+    /// Regex server_names (`~pat`; scanned in declaration order —
+    /// mirrors ngx_http_core_server_name's regex semantics)
     regexes: Vec<config::CompiledRegex>,
     ck: Arc<rustls::sign::CertifiedKey>,
 }
@@ -6541,9 +6813,10 @@ impl rustls::server::ResolvesServerCert for SniResolver {
     }
 }
 
-/// SNI 多证书 TLS 配置组装（对照 ngx_http_ssl_module：遍历 ssl server
-/// 的证书/密钥 + server_name 列表）。失败（读文件/私钥不匹配）→
-/// Err（调用方宽容降级明文——偏差保持）。
+/// SNI multi-certificate TLS config assembly (mirrors
+/// ngx_http_ssl_module: iterate the ssl servers' certificate/key +
+/// server_name lists). Failure (file read / key mismatch) → Err (the
+/// caller degrades to plaintext leniently — deviation kept).
 fn build_sni_tls_config(servers: &[ServerConfig]) -> io::Result<Arc<rustls::ServerConfig>> {
     let mut entries: Vec<SniEntry> = Vec::new();
     for s in servers {
@@ -6601,10 +6874,12 @@ fn build_sni_tls_config(servers: &[ServerConfig]) -> io::Result<Arc<rustls::Serv
     Ok(Arc::new(cfg))
 }
 
-/// ClientHello 提取 server_name（SNI 扩展 type 0——对照
-/// ngx_ssl_get_server_name 的输入来源；最小解析器：TLS record +
-/// handshake 头 + 定长字段跳读 + 扩展遍历。截断/异常 → None
-/// （SNI 偏好缺席——回退 listener 默认，对照无 SNI 路径）。
+/// Extract server_name from a ClientHello (SNI extension type 0 —
+/// mirrors ngx_ssl_get_server_name's input source; minimal parser:
+/// TLS record + handshake header + fixed-length field skipping +
+/// extension scan. Truncated/malformed → None (SNI preference
+/// absent — fall back to the listener default, mirroring the no-SNI
+/// path).
 fn parse_client_hello_sni(buf: &[u8]) -> Option<String> {
     // TLS record：ContentType(1)=0x16 handshake + version(2) + length(2)
     if buf.len() < 5 || buf[0] != 0x16 {
@@ -6714,7 +6989,8 @@ mod tests {
     use std::net::TcpStream;
     use std::path::{Path, PathBuf};
 
-    /// 测试根目录（每测试唯一名，避免并行测试互相干扰）。
+    /// Test root directory (unique per-test name to avoid
+    /// interference between parallel tests).
     fn test_root(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("ioring-http-test-{}", name));
         let _ = fs::remove_dir_all(&dir);
@@ -6788,7 +7064,8 @@ mod tests {
         })
     }
 
-    /// 启动 server 线程，返回 (join handle, stop handle, 监听地址)。
+    /// Start the server thread; returns (join handle, stop handle,
+    /// listen address).
     fn spawn(root: &Path) -> (std::thread::JoinHandle<()>, ServerHandle, SocketAddr) {
         spawn_config(test_config(root))
     }
@@ -6827,7 +7104,8 @@ mod tests {
         }
     }
 
-    /// 读状态行 + 头部（HEAD 响应场景：有 Content-Length 但无 body）。
+    /// Read status line + headers (HEAD response scenario:
+    /// Content-Length present but no body).
     fn read_head(r: &mut BufReader<TcpStream>) -> (u16, Vec<(String, String)>) {
         let mut line = String::new();
         r.read_line(&mut line).unwrap();
@@ -6854,7 +7132,8 @@ mod tests {
         (status, headers)
     }
 
-    /// 读完整 HTTP 消息（状态行 + 头 + Content-Length body）。
+    /// Read a full HTTP message (status line + headers +
+    /// Content-Length body).
     fn read_message(r: &mut BufReader<TcpStream>) -> Resp {
         let (status, headers) = read_head(r);
         // chunked 响应解码（对照流式 proxy 的客户端 framing）
@@ -6882,7 +7161,8 @@ mod tests {
         }
     }
 
-    /// chunked body 读取（测试侧解码：size 行 + 数据 + CRLF 至终止块）。
+    /// chunked body reading (test-side decoding: size line, data,
+    /// and CRLF up to the terminating chunk).
     fn read_chunked_body(r: &mut BufReader<TcpStream>) -> Vec<u8> {
         let mut out = Vec::new();
         loop {
@@ -6909,7 +7189,7 @@ mod tests {
         out
     }
 
-    /// 读到 EOF（HTTP/0.9 与 Connection: close 场景）。
+    /// Read until EOF (HTTP/0.9 and Connection: close scenarios).
     fn read_to_eof(mut r: BufReader<TcpStream>) -> Vec<u8> {
         let mut out = Vec::new();
         r.read_to_end(&mut out).unwrap();
@@ -7043,8 +7323,10 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    /// keepalive_timeout 空闲强制（对照 ngx_http_keepalive 的 idle
-    /// 定时器）：响应后空闲超时 → 服务端关闭连接（客户端读到 EOF）。
+    /// keepalive_timeout idle enforcement (mirrors
+    /// ngx_http_keepalive's idle timer): idle timeout after the
+    /// response → the server closes the connection (the client reads
+    /// EOF).
     #[test]
     fn keepalive_idle_timeout_closes() {
         let root = test_root("ka_timeout");
@@ -7115,8 +7397,9 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    /// keepalive_timeout 0 → 禁用 keepalive（对照 nginx：header filter
-    /// 发 Connection: close、响应后不复用连接）。
+    /// keepalive_timeout 0 → keepalive disabled (mirrors nginx: the
+    /// header filter sends Connection: close and the connection is
+    /// not reused after the response).
     #[test]
     fn keepalive_timeout_zero_disables_keepalive() {
         let root = test_root("ka_zero");
@@ -7417,8 +7700,9 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    /// log_format 自定义格式（对照 ngx_http_log_module：access_log
-    /// 按名解析 log_formats；未知名回退 combined）。
+    /// log_format custom format (mirrors ngx_http_log_module:
+    /// access_log resolves log_formats by name; unknown names fall
+    /// back to combined).
     #[test]
     fn access_log_custom_format() {
         let root = test_root("accesslog-custom");
@@ -7573,8 +7857,8 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    /// 多区间 Range → 206 multipart/byteranges e2e（对照
-    /// ngx_http_range_multipart_header/body）
+    /// Multi-range Range → 206 multipart/byteranges e2e (mirrors
+    /// ngx_http_range_multipart_header/body)
     #[test]
     fn range_multi_multipart_end_to_end() {
         let root = test_root("e2e206multi");
@@ -7632,7 +7916,8 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
-    /// HEAD 流式文件：仅头部（CL = 计划长度；无 body）。
+    /// HEAD on a streamed file: headers only (CL = planned length;
+    /// no body).
     #[test]
     fn head_streamed_file_headers_only() {
         let root = test_root("stream-head");
@@ -8152,9 +8437,10 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    /// 正则 location + alias 捕获变量（对照 ngx_http_sub_variables：
-    /// `location ~ ^/img/(.+)$ { alias /picdir/$1; }`——$1 替换，
-    /// alias 整体为展开结果无前缀剥离）。
+    /// Regex location + alias capture variables (mirrors
+    /// ngx_http_sub_variables: `location ~ ^/img/(.+)$ { alias
+    /// /picdir/$1; }` — $1 substitution; the alias is the whole
+    /// expansion result with no prefix stripping).
     #[test]
     fn regex_alias_capture_variable() {
         let root = test_root("regrx_alias");
@@ -8548,8 +8834,9 @@ mod tests {
 
     // ---- HTTP/1.1 pipelining e2e（对照 ngx_http_keepalive_handler） ----
 
-    /// 同段批量两请求：请求 1 尾字节（请求 2）留存 → 响应写完成 +
-    /// keepalive 转换重喂 → 顺序双响应。
+    /// Two pipelined requests in one segment: request 1's trailing
+    /// bytes (request 2) are kept → response write completion +
+    /// keepalive transition re-feed → sequential double response.
     #[test]
     fn pipelined_requests_same_segment() {
         let root = test_root("pipe");
@@ -8571,9 +8858,11 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    /// pipelining + CL body：请求 1（POST 带 body）与请求 2 同段批量——
-    /// 转发给上游的 body 恰为 CL 字节（不含请求 2 污染）；请求 2 经
-    /// 重喂正常服务（无 proxy location → static 404）。
+    /// pipelining + CL body: request 1 (POST with body) and request
+    /// 2 batched in one segment — the body forwarded upstream is
+    /// exactly the CL bytes (no request-2 contamination); request 2
+    /// is served normally via re-feed (no proxy location → static
+    /// 404).
     #[test]
     fn pipelined_with_cl_body() {
         let (backend_addr, backend_rx) = spawn_backend(|req| {
@@ -8612,9 +8901,11 @@ mod tests {
         jh.join().unwrap();
     }
 
-    /// chunked 请求体 + pipelining：终止块后的超出字节 = 请求 2，
-    /// 经重喂正常服务（对照 ngx_http_keepalive_handler；偏差修复
-    /// 验证——原实现丢弃超出字节致请求 2 挂起）。
+    /// chunked request body + pipelining: bytes beyond the
+    /// terminating chunk = request 2, served normally via re-feed
+    /// (mirrors ngx_http_keepalive_handler; validates the surplus-
+    /// byte fix — the original implementation dropped them, hanging
+    /// request 2).
     #[test]
     fn pipelined_after_chunked_body() {
         let root = test_root("pipe-chunked");
@@ -8785,9 +9076,10 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    /// try_files 边缘：字面相对路径参数参与 stat（对照 handler 循环
-    /// 的非 `$uri` 分支）+ 命名 location 不存在 → 500（对照
-    /// ngx_http_named_location "could not find"）。
+    /// try_files edges: literal relative-path arguments participate
+    /// in stat (mirrors the handler loop's non-`$uri` branch) + a
+    /// missing named location → 500 (mirrors ngx_http_named_location
+    /// "could not find").
     #[test]
     fn try_files_literal_and_missing_named() {
         let root = test_root("tryfiles-edge");
@@ -8819,9 +9111,10 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    /// 命名 location e2e（对照 ngx_http_named_location：保留原 URI
-    /// 换 loc_conf）：try_files @fallback 与 error_page 404 @notfound
-    /// 均以命名 loc 的 root 服务原请求 URI。
+    /// Named-location e2e (mirrors ngx_http_named_location: keep
+    /// the original URI, swap loc_conf): try_files @fallback and
+    /// error_page 404 @notfound both serve the original request URI
+    /// from the named location's root.
     #[test]
     fn named_location_try_files_and_error_page() {
         let root = test_root("named_loc");
@@ -9060,9 +9353,11 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    /// 多块流式压缩（对照 gzip filter 分块链）：文件 > READ_BUF_CAP
-    /// → 读循环多块喂编码器（跨块 zlib 状态 + chunked 框架拼接）；
-    /// 206 Range 请求不压缩（对照 vendor status 集 {200,403,404}）。
+    /// Multi-chunk streaming compression (mirrors the gzip filter
+    /// chunk chain): a file > READ_BUF_CAP → the read loop feeds the
+    /// encoder in multiple chunks (cross-chunk zlib state + chunked
+    /// framing concatenation); 206 Range requests are not compressed
+    /// (mirrors the vendor status set {200,403,404}).
     #[test]
     fn gzip_multi_chunk_and_206_skip() {
         let root = test_root("gzip-multi");
@@ -9156,10 +9451,12 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    /// sendfile 零拷贝（对照 ngx_http_core_module 的 sendfile 指令 +
-    /// Linux splice 链）：sendfile on → 静态文件经 io_uring splice
-    /// 直送（字节精确 + Range 206 精确）；gzip 适用时互斥回退压缩
-    /// 路径（拷贝必需）。
+    /// sendfile zero-copy (mirrors ngx_http_core_module's sendfile
+    /// directive + the Linux splice chain): sendfile on → static
+    /// files delivered via io_uring splice (byte-exact + exact Range
+    /// 206); when gzip applies the paths are mutually exclusive —
+    /// compression falls back to the copy path (a copy is
+    /// required).
     #[test]
     fn sendfile_splice_end_to_end() {
         let root = test_root("sendfile");
@@ -9260,10 +9557,11 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    /// gzip_vary（对照 ngx_http_header_filter 的 r->gzip_vary +
-    /// clcf->gzip_vary）：指令开启 → 压缩响应附加 Vary:
-    /// Accept-Encoding；未压缩响应不附加（对照 gzip_vary 仅在
-    /// 实际压缩时置位）。
+    /// gzip_vary (mirrors ngx_http_header_filter's r->gzip_vary +
+    /// clcf->gzip_vary): directive on → compressed responses append
+    /// Vary: Accept-Encoding; uncompressed responses do not (mirrors
+    /// gzip_vary being set only when compression actually
+    /// happens).
     #[test]
     fn gzip_vary_end_to_end() {
         let root = test_root("gzipvary");
@@ -9347,10 +9645,12 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    /// sub_filter e2e（对照 ngx_http_sub_filter_module）：流式静态文件
-    /// 物化替换 + CL 重算、once on/off 语义、types 过滤（缺省
-    /// text/html——text/plain 不替换）、`sub_filter_types` 显式覆盖、
-    /// HEAD 不替换（header_only——CL 保留原长）。
+    /// sub_filter e2e (mirrors ngx_http_sub_filter_module):
+    /// materialized replacement on streamed static files + CL
+    /// recomputation, once on/off semantics, types filtering
+    /// (default text/html — text/plain not replaced),
+    /// `sub_filter_types` explicit override, HEAD not replaced
+    /// (header_only — CL keeps the original length).
     #[test]
     fn sub_filter_end_to_end() {
         let root = test_root("subfilter");
@@ -9492,9 +9792,10 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    /// concat e2e（对照 ngx_http_concat_module）：多文件合并交付
-    /// （delimiter 间隔）、unique 去重、缺失文件 404、concat off 时
-    /// 回落静态服务（404）。
+    /// concat e2e (mirrors ngx_http_concat_module): multi-file
+    /// merged delivery (delimiter-separated), unique dedup, missing
+    /// file 404, and fallback to static serving (404) when concat
+    /// is off.
     #[test]
     fn concat_end_to_end() {
         let root = test_root("concat");
@@ -9684,11 +9985,12 @@ mod tests {
 
     // ---- proxy_pass e2e ----
 
-    /// 一次性上游后端：accept 一个连接 → 读请求（含 CL body）→
-    /// 原始请求字节入 channel → 写 `resp` 产物 → 半关闭写端
-    /// （对照上游 `Connection: close` 语义）。
-    /// 读一个完整上游请求（头块 + CL body 余量），返回原始字节；
-    /// EOF → None。
+    /// One-shot upstream backend: accept one connection → read the
+    /// request (incl. CL body) → send the raw request bytes into the
+    /// channel → write the `resp` product → half-close the write
+    /// side (mirrors upstream `Connection: close` semantics).
+    /// Read one full upstream request (header block + CL body
+    /// remainder), returning the raw bytes; EOF → None.
     fn read_upstream_request_opt(stream: &mut std::net::TcpStream) -> Option<Vec<u8>> {
         let mut buf = Vec::new();
         let mut tmp = [0u8; 4096];
@@ -9727,8 +10029,9 @@ mod tests {
         read_upstream_request_opt(stream).expect("backend: unexpected EOF reading request")
     }
 
-    /// 后端连接收尾：写响应（宽容——超时路径对端可能已关）→ 半关闭
-    /// 写端 → 排空余量。
+    /// Backend connection finish: write the response (lenient — the
+    /// peer may already be closed on timeout paths) → half-close the
+    /// write side → drain the remainder.
     fn backend_finish(stream: &mut std::net::TcpStream, resp: &[u8]) {
         let _ = stream.write_all(resp);
         let _ = stream.flush();
@@ -9744,7 +10047,7 @@ mod tests {
         }
     }
 
-    /// 后端监听 + 请求收集 channel。
+    /// Backend listener + request-collection channel.
     fn bind_backend() -> (
         std::net::TcpListener,
         std::sync::mpsc::Sender<Vec<u8>>,
@@ -9771,8 +10074,9 @@ mod tests {
         (addr, rx)
     }
 
-    /// 多连接后端：accept `n` 个连接各服务一次（对照无池复用/
-    /// keepalive 关闭场景——每流独立上游连接）。
+    /// Multi-connection backend: accept `n` connections, serving
+    /// each once (for no-pool-reuse / keepalive-disabled scenarios —
+    /// a dedicated upstream connection per stream).
     fn spawn_backend_n<F: Fn(&[u8]) -> Vec<u8> + Send + 'static>(resp: F, n: usize) -> SocketAddr {
         let (listener, _tx, _rx) = bind_backend();
         let addr = listener.local_addr().unwrap();
@@ -9790,9 +10094,11 @@ mod tests {
         addr
     }
 
-    /// keepalive 后端：accept 一个连接后在**同一连接**上循环收请求
-    /// （对照真实 upstream keepalive 语义——响应后不半关闭）。线程
-    /// 在对端关闭（服务器停止）时结束。
+    /// keepalive backend: after accepting one connection, loop
+    /// receiving requests **on the same connection** (mirrors real
+    /// upstream keepalive semantics — no half-close after the
+    /// response). The thread ends when the peer closes (server
+    /// stop).
     fn spawn_backend_keepalive(resp: Vec<u8>) -> (SocketAddr, std::sync::mpsc::Receiver<Vec<u8>>) {
         let (listener, tx, rx) = bind_backend();
         let addr = listener.local_addr().unwrap();
@@ -10148,8 +10454,11 @@ mod tests {
         jh.join().unwrap();
     }
 
-    /// 上游发出非法状态行字节且不关连接——流式校验即时 502
-    ///（对照逐字节状态机：无须等待完整 LF/EOF；旧全行解析会一直等）。
+    /// The upstream emits invalid status-line bytes without closing
+    /// the connection — streaming validation answers 502
+    /// immediately (mirrors the byte-wise state machine: no waiting
+    /// for a full LF/EOF; the old whole-line parsing would wait
+    /// forever).
     #[test]
     fn proxy_early_invalid_status_line_502() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -10223,9 +10532,9 @@ mod tests {
         jh.join().unwrap();
     }
 
-    /// 主机名异步解析（对照 ngx_resolver：getaddrinfo 承载于后台
-    /// 线程，事件循环不阻塞）：localhost →
-    /// 127.0.0.1 代投成功。
+    /// Async hostname resolution (mirrors ngx_resolver: getaddrinfo
+    /// runs on a background thread, the event loop never blocks):
+    /// localhost → 127.0.0.1 proxied successfully.
     #[test]
     fn proxy_hostname_async_resolve() {
         let (backend_addr, _rx) =
@@ -10249,9 +10558,10 @@ mod tests {
         jh.join().unwrap();
     }
 
-    /// 流式 proxy 回传（对照 ngx_http_upstream copy 送达；流式
-    /// 留后续偏差修复）：大响应（>单读缓冲）分块直送客户端，内容
-    /// 完整；随后 keepalive 请求正常。
+    /// Streaming proxy relay (mirrors ngx_http_upstream's copy
+    /// delivery): large responses (> one read buffer) go to the
+    /// client in chunks with intact content; a subsequent keepalive
+    /// request works normally.
     #[test]
     fn proxy_streamed_large_response() {
         let big: Vec<u8> = (0..200_000).map(|i| (i % 251) as u8).collect();
@@ -10282,7 +10592,8 @@ mod tests {
         jh.join().unwrap();
     }
 
-    /// DnsCache 轮询 + TTL（对照 ngx_resolver 缓存语义）。
+    /// DnsCache round-robin + TTL (mirrors ngx_resolver cache
+    /// semantics).
     #[test]
     fn dns_cache_rotation_and_ttl() {
         let mut c = DnsCache::new();
@@ -10313,9 +10624,10 @@ mod tests {
         assert!(c3.pick("empty").is_none());
     }
 
-    /// 每 listener 默认 server 选取（对照 ngx_http.c 1305-1317
-    /// default_server 标志）：标志优先于声明序；无标志 → 首声明；
-    /// :0 ephemeral 独立。
+    /// Per-listener default-server selection (mirrors ngx_http.c
+    /// 1305-1317's default_server flag): the flag outranks
+    /// declaration order; no flag → first declared; :0 ephemeral
+    /// listeners are independent.
     #[test]
     fn default_server_idx_flag_preference() {
         fn sc(listen: &str, flagged: bool) -> crate::config::ServerConfig {
@@ -10371,8 +10683,9 @@ mod tests {
         assert_eq!(compute_default_server_idx(&servers), vec![0, 1]);
     }
 
-    /// peer_excluded 剔除判定（对照 get_peer：down 恒剔除；
-    /// fails >= max_fails 且窗口内剔除；窗口过期恢复）。
+    /// peer_excluded exclusion decision (mirrors get_peer: down is
+    /// always excluded; fails >= max_fails within the window
+    /// excludes; window expiry recovers).
     #[test]
     fn peer_excluded_window_semantics() {
         use crate::config::UpstreamServer;
@@ -10415,8 +10728,10 @@ mod tests {
         assert!(peer_excluded(&PeerHealth::default(), &srv_down));
     }
 
-    /// ip_hash 粘性（对照 ngx_http_upstream_ip_hash_module：同客户端
-    /// 地址哈希 → 恒定对等）：同地址三请求全达同一后端。
+    /// ip_hash stickiness (mirrors
+    /// ngx_http_upstream_ip_hash_module: same client-address hash →
+    /// constant peer): three requests from one address all reach the
+    /// same backend.
     #[test]
     fn upstream_ip_hash_stickiness() {
         let alg_grp = |port_a: u16, port_b: u16| crate::config::UpstreamConfig {
@@ -10473,7 +10788,8 @@ mod tests {
         jh.join().unwrap();
     }
 
-    /// fnv1a 确定性（调度哈希基函数——同输入恒同输出）。
+    /// fnv1a determinism (the scheduling hash base function — same
+    /// input, same output).
     #[test]
     fn fnv1a_deterministic() {
         let a = HttpServer::fnv1a(b"127.0.0.1");
@@ -10484,8 +10800,9 @@ mod tests {
         assert_eq!(HttpServer::fnv1a(b"a"), 0xE40C292C);
     }
 
-    /// upstream down 标志剔除（对照 get_peer 的 peer->down 分支）：
-    /// 组 [A down, B 存活] → 请求全部达 B；A 端口不可达亦不被选。
+    /// upstream down-flag exclusion (mirrors get_peer's peer->down
+    /// branch): group [A down, B alive] → all requests reach B; A's
+    /// port being unreachable is also never selected.
     #[test]
     fn upstream_down_flag_excluded() {
         // 不可达端口（bind 即弃——连接拒绝）
@@ -10608,10 +10925,12 @@ mod tests {
         jh.join().unwrap();
     }
 
-    /// 主机名代理（DNS 缓存 + 多地址轮询 + 地址级失败切换）：
-    /// proxy_pass http://localhost——解析结果含 ::1（未监听）时
-    /// connect 失败 → 重试轮询切至 127.0.0.1（对照 round_robin
-    /// naddrs 对等预算）；第二请求走缓存命中直连路径。
+    /// Hostname proxying (DNS cache + multi-address round-robin +
+    /// address-level failover): proxy_pass http://localhost — when
+    /// the resolution includes ::1 (not listening), connect fails →
+    /// the retry round-robins to 127.0.0.1 (mirrors the round_robin
+    /// naddrs peer budget); the second request takes the
+    /// cache-hit direct path.
     #[test]
     fn proxy_hostname_dns_cache_failover() {
         // 双连接后端（spawn_backend 为一次性 accept——字面 host 无
@@ -10644,9 +10963,11 @@ mod tests {
         jh.join().unwrap();
     }
 
-    /// ≥300 状态流式透传（对照 ngx_http_upstream copy 循环不看状态
-    /// 码；proxy_intercept_errors 缺省 off——上游错误体透传）：
-    /// 302 大 CL body 走流式路径（body > READ_BUF_CAP 强制多读）。
+    /// ≥300 status streaming pass-through (mirrors the
+    /// ngx_http_upstream copy loop ignoring status codes;
+    /// proxy_intercept_errors defaults off — upstream error bodies
+    /// pass through): a 302 with a large CL body takes the streaming
+    /// path (body > READ_BUF_CAP forces multiple reads).
     #[test]
     fn proxy_status_ge300_streamed() {
         let body_len = 20_000;
@@ -10680,8 +11001,9 @@ mod tests {
         jh.join().unwrap();
     }
 
-    /// 流式 chunked 上游（对照 ngx_http_upstream chunked + 客户端
-    /// chunked 重编码）：增量解码 → 分块直送，内容完整。
+    /// Streaming chunked upstream (mirrors ngx_http_upstream
+    /// chunked + client chunked re-encoding): incremental decode →
+    /// chunked direct delivery, content intact.
     #[test]
     fn proxy_streamed_chunked_upstream() {
         // 100KiB 分 16 块的上游 chunked 响应
@@ -10721,8 +11043,9 @@ mod tests {
         jh.join().unwrap();
     }
 
-    /// 流式 UntilClose 上游（大 body 跨读）：EOF 定界 → 客户端
-    /// chunked（对照 ngx_http_chunked_filter），内容完整。
+    /// Streaming UntilClose upstream (large body across reads): EOF
+    /// delimiting → client chunked (mirrors ngx_http_chunked_filter),
+    /// content intact.
     #[test]
     fn proxy_streamed_until_close_large() {
         let big: Vec<u8> = (0..100_000).map(|i| (i % 199) as u8).collect();
@@ -10843,9 +11166,11 @@ mod tests {
         jh.join().unwrap();
     }
 
-    /// server_name Host 路由 e2e（对照 ngx_http_find_virtual_server）：
-    /// 精确命中 / 前导通配 / 默认 server（第一个）。单 listener 共享
-    /// （决策——多 listener 另任务）。
+    /// server_name Host-routing e2e (mirrors
+    /// ngx_http_find_virtual_server): exact hit / leading wildcard /
+    /// default server (the first one). Single-listener sharing
+    /// (multi-listener scenarios are covered by the dedicated test
+    /// below).
     #[test]
     fn server_name_host_routing() {
         let root_a = test_root("srv_exact");
@@ -10933,9 +11258,11 @@ mod tests {
         let _ = fs::remove_dir_all(&root_d);
     }
 
-    /// 多 listener e2e（对照 ngx_open_listening_sockets 数组）：
-    /// 两个不同 listen 地址各服务自己的 server root；同地址多
-    /// server 去重共享 socket（Host 路由区分——上一测试）。
+    /// Multi-listener e2e (mirrors the ngx_open_listening_sockets
+    /// array): two distinct listen addresses each serve their own
+    /// server root; same-address servers are deduplicated onto a
+    /// shared socket (Host routing distinguishes them — previous
+    /// test).
     #[test]
     fn multi_listener_bind_and_serve() {
         let root_a = test_root("ml_a");
@@ -11271,10 +11598,13 @@ mod tests {
         jh.join().unwrap();
     }
 
-    /// 上游陈旧死连接重试（对照 ngx_http_upstream_test_next 2596 行
-    /// 与 ngx_http_upstream_next 4413 行的 cached → tries 递增）：
-    /// 池中空闲连接被后端关闭后复用失败，静默重连新连接
-    /// （预算 = 组服务器数 + cached 递增），客户端不感知 502。
+    /// Upstream stale dead-connection retry (mirrors
+    /// ngx_http_upstream_test_next line 2596 and
+    /// ngx_http_upstream_next line 4413's cached → tries increment):
+    /// a pooled idle connection closed by the backend fails on
+    /// reuse, silently reconnecting on a fresh connection (budget =
+    /// group server count + the cached increment); the client never
+    /// sees a 502.
     #[test]
     fn proxy_stale_keepalive_conn_retried() {
         let (listener, _tx, _rx) = bind_backend();
@@ -11336,9 +11666,10 @@ mod tests {
         jh.join().unwrap();
     }
 
-    /// 组内失败对等切换（对照 ngx_http_upstream_next →
-    /// round_robin 下一 peer）：第一台应答前关闭连接（EOF 头未达
-    /// → FT_ERROR）→ 轮询切到第二台 → 200。
+    /// In-group failed-peer switch (mirrors ngx_http_upstream_next →
+    /// round_robin's next peer): the first server closes the
+    /// connection before answering (EOF before headers → FT_ERROR) →
+    /// round-robin switches to the second → 200.
     #[test]
     fn proxy_peer_failover_round_robin() {
         let (dead_l, _tx1, _rx1) = bind_backend();
@@ -11400,8 +11731,9 @@ mod tests {
 
     // ---- TLS e2e ----
 
-    /// 测试用证书验证器：接受任何证书（自签 e2e 专用——对照
-    /// nginx ssl_verify_client off 语义的客户端侧镜像）。
+    /// Test certificate verifier: accepts any certificate (for
+    /// self-signed e2e — the client-side mirror of nginx's
+    /// ssl_verify_client off semantics).
     #[derive(Debug)]
     struct AcceptAnyVerifier;
 
@@ -11443,7 +11775,8 @@ mod tests {
         }
     }
 
-    /// TLS 测试环境：自签证书（rcgen）+ listen ssl server。
+    /// TLS test environment: self-signed certificate (rcgen) +
+    /// listen ssl server.
     fn tls_test_server(name: &str) -> (std::thread::JoinHandle<()>, ServerHandle, SocketAddr) {
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
         let root = test_root(name);
@@ -11523,9 +11856,11 @@ mod tests {
         (stream, client)
     }
 
-    /// TLS 客户端完整交换：驱动握手 → 握手完成后发请求 → 读响应
-    /// （状态行 + 头 + CL body；EOF 收尾）。对照客户端手册模式：
-    /// process 产出必须回写 write_tls（否则 Finished 滞留）。
+    /// Full TLS client exchange: drive the handshake → send the
+    /// request once completed → read the response (status line +
+    /// headers + CL body; EOF finalize). Per the client-manual
+    /// pattern: process output must be written back via write_tls
+    /// (otherwise Finished stalls).
     fn tls_exchange(
         stream: &mut TcpStream,
         client: &mut rustls::ClientConnection,
@@ -11647,9 +11982,11 @@ mod tests {
         let _ = fs::remove_dir_all(std::env::temp_dir().join("ioring-http-test-tlska"));
     }
 
-    /// TLS 优雅关闭：连接销毁前发 close_notify（对照 ngx_ssl_shutdown）。
-    /// rustls 侧观测：`IoState::peer_has_closed`（has_received_close_notify
-    /// 粘性标志——alert 可能在 exchange 期间已消费，仍可达）。
+    /// TLS graceful close: close_notify sent before connection
+    /// destruction (mirrors ngx_ssl_shutdown). rustls-side
+    /// observation: `IoState::peer_has_closed` (the
+    /// has_received_close_notify sticky flag — the alert may already
+    /// have been consumed during the exchange, still reachable).
     #[test]
     fn tls_close_notify() {
         let (jh, handle, addr) = tls_test_server("tlscn");
@@ -11712,8 +12049,8 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    /// h2 proxy_pass：h2c 请求经流任务代投上游，
-    /// HEADERS/DATA 帧回送。
+    /// h2 proxy_pass: h2c requests are relayed upstream by stream
+    /// tasks; HEADERS/DATA frames are sent back.
     #[test]
     fn h2c_proxy_pass() {
         let (backend_addr, _rx) =
@@ -11739,8 +12076,9 @@ mod tests {
         jh.join().unwrap();
     }
 
-    /// TLS-h2 proxy（对照 ALPN h2 的 ssl proxy 路径）：rustls 共享
-    /// （H2Shared.tls）下流任务代写加密响应帧。
+    /// TLS-h2 proxy (mirrors the ALPN-h2 ssl proxy path): stream
+    /// tasks write encrypted response frames via the shared rustls
+    /// session (H2Shared.tls).
     #[test]
     fn h2_tls_proxy_pass() {
         let (backend_addr, _rx) =
@@ -11840,9 +12178,10 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    /// h2 proxy 异步 DNS（对照 ngx_resolver——未配置 resolver 时
-    /// DNS 线程回退系统解析器）：localhost 名经 DnsJob 挂起 + 心跳
-    /// 续接后送达。
+    /// h2 proxy async DNS (mirrors ngx_resolver — with no resolver
+    /// configured the DNS thread falls back to the system
+    /// resolver): a localhost name is delivered after DnsJob
+    /// suspension + heartbeat continuation.
     #[test]
     fn h2_proxy_async_dns() {
         let (backend_addr, _rx) =
@@ -11876,10 +12215,13 @@ mod tests {
         jh.join().unwrap();
     }
 
-    /// h2 上游池复用（对照 ngx_http_upstream_keepalive_module——
-    /// 组配置 keepalive 才入池）：第一流完成后上游 fd 入池，第二流
-    /// （新客户端连接的流）复用同一上游连接——keepalive 后端单连接
-    /// 循环收两请求即证明。
+    /// h2 upstream pool reuse (mirrors
+    /// ngx_http_upstream_keepalive_module — only groups configured
+    /// with keepalive enter the pool): after the first stream
+    /// completes its upstream fd enters the pool; the second stream
+    /// (from a new client connection) reuses the same upstream
+    /// connection — proven by the keepalive backend receiving both
+    /// requests on a single connection.
     #[test]
     fn h2_upstream_pool_reuse() {
         let (backend_addr, backend_rx) =
@@ -11922,8 +12264,9 @@ mod tests {
         jh.join().unwrap();
     }
 
-    /// h2 proxy 单活跃流约束（偏差记录）：同连接双 proxy 请求排队
-    /// 串行，均正常送达。
+    /// h2 proxy single-active-stream constraint (deviation note):
+    /// two proxy requests on one connection are queued and
+    /// serialized; both are delivered normally.
     #[test]
     fn h2c_proxy_queued_streams() {
         // 每流独立上游连接（偏差：无池复用）→ 双连接后端
@@ -11953,9 +12296,11 @@ mod tests {
         jh.join().unwrap();
     }
 
-    /// 优先级队列选取（对照 ngx_http_v2 的 rank/rel_weight 序）：
-    /// 依赖未满足跳过、rank 浅者优先、同 rank rel_weight 大者先、
-    /// 全同到达序、环依赖 FIFO 兜底。
+    /// Priority queue selection (mirrors ngx_http_v2's
+    /// rank/rel_weight ordering): unsatisfied dependencies are
+    /// skipped, shallower rank first, within the same rank larger
+    /// rel_weight first, all-equal falls back to arrival order,
+    /// cyclic dependencies fall back to FIFO.
     #[test]
     fn h2_queue_priority_ordering() {
         fn queued(id: u32, dep: u32, weight: u32) -> H2Queued {
@@ -12093,11 +12438,13 @@ mod tests {
         let _ = fs::remove_dir_all(std::env::temp_dir().join("ioring-http-test-tlsalpn"));
     }
 
-    /// SNI 多证书选择（对照 ngx_http_ssl_module 的 server_name → 证书）：
-    /// 精确 / 首段通配 / 未命中回退（default_server 语义）三路，断言
-    /// 对端证书与期望 DER 一致。
-    /// parse_client_hello_sni（最小 ClientHello 构造——record +
-    /// handshake 头 + 定长字段 + SNI 扩展；截断/非 handshake → None）。
+    /// SNI multi-certificate selection (mirrors ngx_http_ssl_module's
+    /// server_name → certificate): exact / leading wildcard /
+    /// miss-fallback (default_server semantics) — three paths,
+    /// asserting the peer certificate matches the expected DER.
+    /// parse_client_hello_sni (minimal ClientHello construction —
+    /// record + handshake header + fixed-length fields + SNI
+    /// extension; truncated/non-handshake → None).
     #[test]
     fn parse_client_hello_sni_unit() {
         // server_name 扩展数据：list(len2 + entry(type1 + len2 + name))
@@ -12288,9 +12635,10 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
-    /// SNI server 偏好（对照 ngx_http_ssl_servername——SNI 命中的
-    /// server 成为该连接默认虚拟主机；SNI 未命中回退 listener 默认
-    /// （首声明 server））。
+    /// SNI server preference (mirrors ngx_http_ssl_servername — the
+    /// SNI-matched server becomes the connection's default virtual
+    /// host; an SNI miss falls back to the listener default (the
+    /// first declared server)).
     #[test]
     fn tls_sni_server_preference() {
         let cert_a = rcgen::generate_simple_self_signed(vec!["sni-a.local".to_string()]).unwrap();

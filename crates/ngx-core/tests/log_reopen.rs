@@ -1,7 +1,9 @@
-//! log::reopen 集成测试（对照 ngx_reopen_files 的按路径重开语义）。
+//! Integration tests for `log::reopen` (mirrors ngx_reopen_files'
+//! per-path reopen semantics).
 //!
-//! 独立测试进程：LOGGER 为进程级 OnceLock，单元测试中其他日志调用
-//! 可能先行 get_or_init 抢占——集成测试保证 init 独占。
+//! Separate test process: LOGGER is a process-wide OnceLock; other
+//! logging calls in unit tests may win the get_or_init race first —
+//! the integration test guarantees exclusive initialization.
 
 use std::fs;
 

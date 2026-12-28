@@ -29,8 +29,9 @@ fn main() {
     }
 }
 
-/// 默认配置文件路径（对照 nginx 编译期默认 NGX_CONF = prefix/conf/nginx.conf；
-/// 简化为相对当前目录）。
+/// Default config file path (nginx's compile-time default is
+/// NGX_CONF = prefix/conf/nginx.conf; simplified here to a path
+/// relative to the current directory).
 const DEFAULT_CONFIG: &str = "conf/nginx.conf";
 
 fn run(args: &[String]) -> Result<i32, String> {
@@ -97,8 +98,9 @@ fn run(args: &[String]) -> Result<i32, String> {
     }
 }
 
-/// Run 模式：初始化日志 → 解析 http 块 → HTTP 服务器主循环。
-/// 非 Linux 平台报告限制（io_uring 仅 Linux）。
+/// Run mode: initialize logging → parse the http block → HTTP server
+/// main loop. On non-Linux platforms reports the limitation (io_uring
+/// is Linux-only).
 fn run_server(opts: &Options, cfg: &config::LoadedConfig) -> Result<i32, String> {
     // 日志初始化：error_log 指令优先（对照 nginx 配置文件解析后于
     // -e 生效；多条指令 → 多路输出，对照 ngx_core_module error_log
@@ -151,8 +153,9 @@ fn run_server(opts: &Options, cfg: &config::LoadedConfig) -> Result<i32, String>
     }
 }
 
-/// HTTP 服务器启动（对照 ngx_master_process_cycle：master/worker
-/// fork 模型——master 绑定/pid/fork/信号编排，worker 独立事件循环）。
+/// HTTP server startup (mirrors ngx_master_process_cycle: the
+/// master/worker fork model — master handles bind/pid/fork/signal
+/// orchestration; each worker runs its own event loop).
 #[cfg(target_os = "linux")]
 fn run_http(opts: &Options, cfg: &config::LoadedConfig) -> Result<i32, String> {
     let n = config::parse_worker_processes(config::main_directive(
@@ -185,10 +188,11 @@ fn run_http(opts: &Options, cfg: &config::LoadedConfig) -> Result<i32, String> {
     })
 }
 
-/// daemon 化（对照 ngx_daemon，src/os/unix/ngx_daemon.c）：
-/// fork → setsid（新会话脱离终端）→ 忽略 SIGHUP → 二次 fork
-/// （确保非会话首领）→ stdio 重定向 /dev/null。调用时进程内
-/// 无并发线程（logger 无后台线程）——fork 安全。
+/// Daemonization (mirrors ngx_daemon, src/os/unix/ngx_daemon.c):
+/// fork → setsid (new session, detached from the terminal) → ignore
+/// SIGHUP → second fork (ensures not a session leader) → redirect
+/// stdio to /dev/null. No concurrent threads exist in-process at call
+/// time (the logger has no background thread) — fork-safe.
 #[cfg(target_os = "linux")]
 fn daemonize() -> Result<(), String> {
     unsafe {
@@ -229,8 +233,9 @@ fn daemonize() -> Result<(), String> {
     }
 }
 
-/// -s 模式：向 master 进程发信号（对照 ngx_signal_process →
-/// ngx_os_signal_process：配置取 pid 路径 → 读 pid 文件 → kill）。
+/// -s mode: send a signal to the master process (mirrors
+/// ngx_signal_process → ngx_os_signal_process: resolve pid path from
+/// config → read the pid file → kill).
 #[cfg(target_os = "linux")]
 fn signal_process(
     cfg: &config::LoadedConfig,
@@ -274,7 +279,8 @@ mod tests {
         v.iter().map(|s| s.to_string()).collect()
     }
 
-    /// 每个测试用唯一文件名，避免并行测试间相互覆盖/删除。
+    /// Each test uses a unique file name to avoid overwriting/deleting
+    /// another test's file when tests run in parallel.
     fn tmp_config(name: &str, content: &str) -> PathBuf {
         let path = std::env::temp_dir().join(format!(
             "anginx-main-test-{}-{}.conf",

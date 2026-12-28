@@ -243,7 +243,8 @@ mod tests {
         assert_eq!(signal_name(999), "SIG?");
     }
 
-    /// `-s` 名映射（对照 ngx_os_signal_process signals 表）
+    /// `-s` name mapping (mirrors the signals table of
+    /// ngx_os_signal_process)
     #[test]
     fn signal_name_mapping() {
         assert_eq!(signal_from_name("reload"), Some(SIGHUP));
@@ -253,7 +254,7 @@ mod tests {
         assert_eq!(signal_from_name("bogus"), None);
     }
 
-    /// kill 不存在的 pid → ESRCH
+    /// kill a nonexistent pid → ESRCH
     #[test]
     fn kill_missing_pid() {
         // pid 1 之外的大数 pid 不存在（不发真实信号）
@@ -261,7 +262,8 @@ mod tests {
         assert!(r.is_err());
     }
 
-    /// signal_name 全臂覆盖（MASTER_SIGNALS 每个信号有名；未知 → SIG?）
+    /// signal_name arm coverage (every MASTER_SIGNALS member has a
+    /// name; unknown → SIG?)
     #[test]
     fn signal_names_all_master_set() {
         for &sig in &MASTER_SIGNALS {
@@ -278,11 +280,13 @@ mod tests {
         assert_eq!(signal_name(SIGCHLD), "SIGCHLD");
     }
 
-    /// mask_only（SIG_SETMASK）生效：目标信号进入阻塞集。
-    /// 对照 ngx_worker_process_init 掩码重置——master.rs fork_worker
-    /// 依赖此路径（fork 继承 master 块集，须先重置再建 signalfd）。
-    /// 信号掩码为线程局部（pthread_sigmask 语义），测试线程内修改
-    /// 不影响其他测试。
+    /// mask_only (SIG_SETMASK) takes effect: the target signals enter
+    /// the blocked set. Mirrors ngx_worker_process_init's mask reset
+    /// — master.rs's fork_worker relies on this path (a fork inherits
+    /// the master's blocked set and must reset it before creating the
+    /// signalfd). Signal masks are thread-local (pthread_sigmask
+    /// semantics), so changes inside the test thread do not affect
+    /// other tests.
     #[test]
     fn mask_only_blocks_signals() {
         mask_only(&[SIGUSR1, SIGTERM]).expect("mask_only");
@@ -303,7 +307,8 @@ mod tests {
         );
     }
 
-    /// 空信号集 signalfd：合法创建（fd 恒不可读）——防御路径
+    /// Empty-signal-set signalfd: created legally (fd never readable)
+    /// — defensive path
     #[test]
     fn watcher_empty_mask_ok() {
         let w = SignalWatcher::new(&[]).expect("空掩码 signalfd 应合法");

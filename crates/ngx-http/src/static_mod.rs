@@ -549,8 +549,6 @@ pub fn serve_path(
 
 // ---- 分支构造 ----
 
-/// 目录无尾斜杠 → 301 + Location: uri/（对照 static module 目录分支；
-/// args 附于 Location，uri 转义留后续）。
 /// Percent-escape a URI path (mirrors `ngx_escape_uri` with
 /// NGX_ESCAPE_URI: unescaped = RFC 1738 raw-unreserved — alphanumerics
 /// plus `-` `.` `_` `~` — plus the `/` path separator; everything
@@ -590,8 +588,8 @@ fn redirect_dir(req: &StaticRequest, uri_path: &[u8]) -> HttpResponse {
     resp
 }
 
-/// 304 Not Modified（对照 not_modified filter：清 Content-Type/
-/// Content-Length；保留 Last-Modified/ETag；无 body）。
+/// 304 Not Modified (cf. the not_modified filter: clears
+/// Content-Type/Content-Length; keeps Last-Modified/ETag; no body).
 fn not_modified(req: &StaticRequest, mtime: u64, etag: Option<&str>) -> HttpResponse {
     let mut resp = HttpResponse::new(req.version, 304);
     resp.headers
@@ -603,8 +601,6 @@ fn not_modified(req: &StaticRequest, mtime: u64, etag: Option<&str>) -> HttpResp
     resp
 }
 
-/// autoindex 列表（对照 ngx_http_autoindex_module 的 简化：
-/// ul/li 结构，无 Mtime/Size 列）。
 /// Month abbreviations (mirrors the `months[]` table of
 /// ngx_http_autoindex_module.c).
 const AUTOINDEX_MONTHS: [&str; 12] = [
@@ -771,7 +767,7 @@ fn html_escape(s: &str) -> String {
 
 // ---- 条件请求辅助 ----
 
-/// ngx_parse_http_time 失败折算：返回 0（对照 nginx 解析失败 → 0）。
+/// ngx_parse_http_time failure fold: returns 0 (cf. nginx parse failure → 0).
 fn parse_http_time_lossy(v: &[u8]) -> u64 {
     std::str::from_utf8(v)
         .ok()
@@ -779,11 +775,14 @@ fn parse_http_time_lossy(v: &[u8]) -> u64 {
         .unwrap_or(0)
 }
 
-/// etag 匹配（对照 ngx_http_test_if_match）：
-/// - `*` 恒匹配（对照源码：先于 etag NULL 检查）
-/// - 资源无 etag（指令 off）→ 不匹配
-/// - 逗号分隔列表逐项比较；`weak`（INM 路径）剥列表项 `W/` 前缀
-///   （简化：逐项 trim + 全串比较，对照 nginx 前缀 strncmp 循环）
+/// ETag matching (cf. ngx_http_test_if_match):
+/// - `*` always matches (cf. source: checked before the etag NULL
+///   check)
+/// - resource has no etag (directive off) → no match
+/// - comma-separated list compared item by item; `weak` (INM path)
+///   strips the `W/` prefix of each list item (simplification:
+///   per-item trim + full-string comparison, cf. nginx's prefix
+///   strncmp loop)
 fn etag_matches(list: &[u8], etag: Option<&str>, weak: bool) -> bool {
     if list.trim_ascii() == b"*" {
         return true;
@@ -808,28 +807,30 @@ fn etag_matches(list: &[u8], etag: Option<&str>, weak: bool) -> bool {
 // ---- Range 解析 ----
 
 enum RangeResult {
-    /// 单区间 [start, end)（end 为开区间）
+    /// Single interval [start, end) (end is exclusive)
     Single(u64, u64),
-    /// 多有效区间（对照 ctx->ranges.nelts > 1 → multipart/byteranges）
+    /// Multiple valid intervals (cf. ctx->ranges.nelts > 1 → multipart/byteranges)
     Multi(Vec<(u64, u64)>),
-    /// 不可满足 → 416
+    /// Not satisfiable → 416
     NotSatisfiable,
-    /// nginx NGX_DECLINED 折算 → 完整 200
+    /// nginx NGX_DECLINED fold → full 200
     Full,
 }
 
-/// 边界序号（对照 ngx_next_temp_number：进程内单调递增十进制；
-/// 简化：0 起计数，跨 worker 不共享——碰撞概率可忽略）。
+/// Boundary sequence number (cf. ngx_next_temp_number: monotonically
+/// increasing decimal within the process; simplification: counted
+/// from 0, not shared across workers — collision probability is
+/// negligible).
 fn next_boundary() -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQ: AtomicU64 = AtomicU64::new(0);
     SEQ.fetch_add(1, Ordering::Relaxed).to_string()
 }
 
-/// Range 头解析（对照 ngx_http_range_parse 逐条规则；多有效区间 →
-/// Multi）。max = clcf->max_ranges 上限（对照 387 行
-/// `if (ranges-- == 0) return NGX_DECLINED`——有效区间数超限 →
-/// DECLINED 折算完整 200）。
+/// Range header parsing (rule by rule cf. ngx_http_range_parse;
+/// multiple valid intervals → Multi). max = the clcf->max_ranges cap
+/// (cf. line 387 `if (ranges-- == 0) return NGX_DECLINED` — more
+/// valid intervals than the cap → DECLINED folded into a full 200).
 fn parse_range(value: &[u8], size: u64, max: u64) -> RangeResult {
     // "bytes=" 前缀（对照 p = value + 6）；前缀不符 → DECLINED
     let p = match value.strip_prefix(b"bytes=") {
@@ -939,8 +940,9 @@ fn parse_range(value: &[u8], size: u64, max: u64) -> RangeResult {
     }
 }
 
-/// 十进制数字解析（对照 cutoff/cutlim 溢出防护的 u64 简化：溢出饱和，
-/// 后续 clamp/比较折算与 nginx NOT_SAT 结果一致）。
+/// Decimal digit parsing (a u64 simplification of the cutoff/cutlim
+/// overflow guard: overflow saturates; the subsequent
+/// clamp/comparison fold matches nginx's NOT_SAT result).
 fn parse_digits(p: &[u8], mut i: usize) -> Option<(u64, usize)> {
     let mut v: u64 = 0;
     let start = i;
@@ -1416,8 +1418,8 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// 多区间 → 206 multipart/byteranges（对照
-    /// ngx_http_range_multipart_header/body 的字节级格式）
+    /// Multiple intervals → 206 multipart/byteranges (byte-level
+    /// format cf. ngx_http_range_multipart_header/body)
     #[test]
     fn range_multi_multipart_206() {
         let dir = test_dir("rangemulti");
@@ -1453,10 +1455,11 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// max_ranges 指令（对照 ngx_http_range_filter_module 166/387）：
-    /// 0 → Range 处理禁用（完整 200）；多区间超限 → DECLINED 折算
-    /// 完整 200；限额内多区间 → 206 multipart；单区间不受限额影响
-    /// （对照 single_range → ranges = 1）。
+    /// The max_ranges directive (cf. ngx_http_range_filter_module
+    /// 166/387): 0 → Range processing disabled (full 200);
+    /// over-limit multi-range → DECLINED folded into a full 200;
+    /// multi-range within the limit → 206 multipart; a single range
+    /// is unaffected by the limit (cf. single_range → ranges = 1).
     #[test]
     fn max_ranges_directive() {
         let dir = test_dir("maxranges");
@@ -1499,7 +1502,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// 正则 location alias 捕获展开（对照 ngx_http_sub_variables）。
+    /// Regex-location alias capture expansion (cf. ngx_http_sub_variables).
     #[test]
     fn expand_alias_captures_unit() {
         let re = crate::config::compile_regex(r"^/img/(.+)\.txt$", false).unwrap();
@@ -1526,8 +1529,9 @@ mod tests {
         );
     }
 
-    /// 多字符变量名形式（对照 nginx `$10` 多位解析与 `${1}` 花括号）：
-    /// 连续数字 / `${N}` / 字母名字面保留。
+    /// Multi-character variable-name forms (cf. nginx's `$10`
+    /// multi-digit parsing and `${1}` braces): consecutive digits /
+    /// `${N}` / alphabetic names kept literal.
     #[test]
     fn expand_alias_multichar_vars() {
         // 三捕获组正则

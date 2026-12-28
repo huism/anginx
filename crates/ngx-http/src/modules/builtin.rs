@@ -1,8 +1,10 @@
-//! 内置模块（对照 nginx src/http/modules/ 各模块一一对应）。
+//! Built-in modules (one-to-one cf. the modules of nginx
+//! src/http/modules/).
 //!
-//! 注册顺序即组装顺序（对照 ngx_modules[]）：core → ssl → access_log
-//! → gzip → try_files → proxy → static。CONTENT 阶段 proxy 先于
-//! static（static 兜底）；同阶段处理器按注册表顺序执行。
+//! Registration order is the assembly order (cf. ngx_modules[]):
+//! core → ssl → access_log → gzip → try_files → proxy → static. In
+//! the CONTENT phase proxy comes before static (static is the
+//! fallback); same-phase handlers run in registry order.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -534,8 +536,9 @@ impl HttpModule for AccessLogModule {
     }
 }
 
-/// LOG 阶段处理器（对照 ngx_http_log_request 的 combined 布局；
-/// `$request` 由解析结果重组，0.9 无版本段）。
+/// LOG-phase handler (combined layout cf. ngx_http_log_request;
+/// `$request` is reassembled from the parse result; HTTP/0.9 has no
+/// version segment).
 fn log_handler(ctx: &LogCtx<'_>) -> Option<String> {
     let _cfg = ctx.http.access_log.as_ref()?;
     let uri = String::from_utf8_lossy(&ctx.req.line.uri);
@@ -658,7 +661,8 @@ impl HttpModule for GzipModule {
     }
 }
 
-/// gzip 响应过滤器（对照 ngx_http_gzip_module 的 handler 决策链）。
+/// gzip response filter (cf. the handler decision chain of
+/// ngx_http_gzip_module).
 fn gzip_filter(ctx: &FilterCtx<'_>, resp: &mut HttpResponse) {
     // 状态集对照 ngx_http_gzip_filter_header_filter（200/403/404；
     // 206 Range 不在集合 → 不压缩）；GET only（对照 r->header_only
@@ -762,10 +766,14 @@ impl HttpModule for SubFilterModule {
     }
 }
 
-/// sub_filter 响应过滤器（对照 ngx_http_sub_filter_module 的 handler：
-/// 响应体文本替换——types 缺省 text/html、`*` 全类型；once 仅首处；
-/// 声明序逐对应用。流式文件响应物化全量再替换——对照 nginx sub_filter
-/// 需全缓冲（偏差：同步读）。注册序先于 gzip：替换作用于未压缩体）。
+/// sub_filter response filter (cf. the ngx_http_sub_filter_module
+/// handler: response-body text replacement — types default to
+/// text/html, `*` means all types; once replaces only the first
+/// occurrence; pairs applied in declaration order. Streamed file
+/// responses are materialized in full before replacement — cf.
+/// nginx sub_filter requiring full buffering (deviation:
+/// synchronous read). Registered before gzip so the replacement
+/// operates on the uncompressed body).
 fn sub_filter_filter(ctx: &FilterCtx<'_>, resp: &mut HttpResponse) {
     // HEAD：不做替换（对照 header_only——body 不参与过滤，CL 保留原长）
     if ctx.req.line.method != Method::Get {
@@ -882,10 +890,12 @@ impl HttpModule for TryFilesModule {
     }
 }
 
-/// PREACCESS 处理器（对照 ngx_http_try_files_handler 移植）：
-/// 按序探测（末位不探测：`=CODE` → 错误响应；`/uri` → 内部重定向
-/// fallback；`@name` 不支持——warn 后放行）；`$uri` 命中 → Next
-/// （正常流程服务同一文件）；其余命中/`$uri/` → 直接服务该路径。
+/// PREACCESS handler (ported from ngx_http_try_files_handler):
+/// probes in order (the last item is not probed: `=CODE` → error
+/// response; `/uri` → internal-redirect fallback; `@name` is not
+/// supported — warn then pass through); a `$uri` hit → Next (the
+/// normal flow serves the same file); other hits / `$uri/` → serve
+/// that path directly.
 fn try_files_handler(ctx: &PhaseCtx<'_>) -> PhaseOutcome {
     let Some(loc) = ctx.loc else {
         return PhaseOutcome::Next;
@@ -999,9 +1009,10 @@ fn try_files_handler(ctx: &PhaseCtx<'_>) -> PhaseOutcome {
     PhaseOutcome::Next
 }
 
-/// try_files 末位 `/uri` fallback：内部重定向（对照
-/// ngx_http_internal_redirect；简化：当前 root 直接服务、不重匹配
-/// location、无 try_files 递归）。
+/// try_files last-item `/uri` fallback: internal redirect (cf.
+/// ngx_http_internal_redirect; simplification: served directly
+/// under the current root, no location re-matching, no try_files
+/// recursion).
 fn try_files_fallback(
     target: &str,
     root: &std::path::Path,
@@ -1125,8 +1136,8 @@ impl HttpModule for ProxyModule {
         }
     }
 
-    /// proxy 接受任意方法（对照 handler 分派期：proxy_pass 命中时
-    /// 方法不做 GET/HEAD 限制）
+    /// proxy accepts any method (cf. handler dispatch: when
+    /// proxy_pass matches, the method is not restricted to GET/HEAD)
     fn accepts_any_method_for(
         &self,
         server: &ServerConfig,
@@ -1136,9 +1147,10 @@ impl HttpModule for ProxyModule {
     }
 }
 
-/// CONTENT 处理器（对照 ngx_http_proxy_handler 的分派时机与
-/// plcf->location 前缀替换语义——上游 URI 构造）：未配置
-/// proxy_pass → Next（后续处理器/static 兜底）。
+/// CONTENT handler (cf. the dispatch timing of ngx_http_proxy_handler
+/// and the plcf->location prefix-replacement semantics — upstream
+/// URI construction): no proxy_pass configured → Next (following
+/// handlers / static fallback).
 fn proxy_content_handler(ctx: &PhaseCtx<'_>) -> PhaseOutcome {
     let Some(pp) = ctx.server.effective_proxy_pass(ctx.loc) else {
         return PhaseOutcome::Next;
@@ -1220,7 +1232,7 @@ impl HttpModule for StaticModule {
     }
 }
 
-/// CONTENT 处理器（对照 ngx_http_static_handler）。
+/// CONTENT handler (cf. ngx_http_static_handler).
 fn static_content_handler(ctx: &PhaseCtx<'_>) -> PhaseOutcome {
     let sreq = static_request_of(ctx, ctx.req.line.version);
     let resp = match ctx.loc {
@@ -1300,12 +1312,14 @@ impl HttpModule for ConcatModule {
     }
 }
 
-/// CONTENT 处理器（对照 ngx_http_concat_handler 移植）：按
-/// concat_files 列表（unique 去重——对照 concat_unique 缺省 on）逐
-/// 文件读取拼接（间隔 concat_delimiter——对照缺省空）；任一文件缺失
-/// → 404（对照子请求失败整体失败）。Content-Type 取首文件、
-/// Last-Modified 取最新 mtime；ETag 不生成（偏差——nginx 子请求各
-/// 自生成，合并输出无统一 ETag 语义）。
+/// CONTENT handler (ported from ngx_http_concat_handler): reads and
+/// concatenates files per the concat_files list (unique dedup — cf.
+/// concat_unique default on; separator concat_delimiter — cf.
+/// default empty); any missing file → 404 (cf. a failed subrequest
+/// failing the whole). Content-Type comes from the first file,
+/// Last-Modified from the latest mtime; no ETag is generated
+/// (deviation — nginx generates one per subrequest, the merged
+/// output has no unified ETag semantics).
 fn concat_handler(ctx: &PhaseCtx<'_>) -> PhaseOutcome {
     let Some(loc) = ctx.loc else {
         return PhaseOutcome::Next;
@@ -1469,7 +1483,7 @@ mod tests {
         }
     }
 
-    /// 头查找（HttpResponse 无 header() 便捷法——测试侧局部实现）
+    /// Header lookup (HttpResponse has no header() convenience method — local test-side implementation)
     fn hdr<'a>(resp: &'a crate::response::HttpResponse, name: &str) -> Option<&'a str> {
         resp.headers
             .iter()

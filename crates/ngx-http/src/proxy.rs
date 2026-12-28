@@ -37,9 +37,10 @@
 
 use crate::parse::{Method, ParsedHeader};
 
-/// 转发时排除的客户端请求头（对照 ngx_http_proxy_headers 键集：
-/// Host/Connection/Content-Length/Transfer-Encoding 由代理层重建；
-/// TE/Keep-Alive/Expect/Upgrade 空值 → 不发送）。
+/// Client request headers excluded from forwarding (mirrors the key
+/// set of ngx_http_proxy_headers: Host/Connection/Content-Length/
+/// Transfer-Encoding are rebuilt by the proxy layer; TE/Keep-Alive/
+/// Expect/Upgrade with empty values → not sent).
 const EXCLUDED_REQUEST_HEADERS: [&str; 8] = [
     "host",
     "connection",
@@ -51,8 +52,9 @@ const EXCLUDED_REQUEST_HEADERS: [&str; 8] = [
     "upgrade",
 ];
 
-/// 响应侧隐藏/不透传头（对照 ngx_http_proxy_hide_headers +
-/// hop-by-hop/帧头处理；Date/Server 由本端 serialize 重建）。
+/// Response-side hidden / non-pass-through headers (cf.
+/// ngx_http_proxy_hide_headers + hop-by-hop/frame-header handling;
+/// Date/Server are rebuilt by the local serialize step).
 fn is_hidden_response_header(name: &[u8]) -> bool {
     matches!(
         name,

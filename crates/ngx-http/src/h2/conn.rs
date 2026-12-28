@@ -21,8 +21,8 @@
 //!   stream overrun → RST_STREAM(FLOW_CONTROL_ERROR) (mirrors the
 //!   ngx_http_v2 stream error path; the connection continues).
 //!   INITIAL_WINDOW_SIZE takes effect (initial value for new streams
-//!   + delta adjustment for open streams — mirrors
-//!     ngx_http_v2_update_stream_window_size)
+//!   and delta adjustment for open streams — mirrors
+//!   ngx_http_v2_update_stream_window_size)
 //! - PRIORITY: frame parsing (dependency/weight/exclusive — mirrors
 //!   the ngx_http_v2_state_priority byte layout) plus priority-tree
 //!   rank/rel_weight computation (mirrors the set_dependency formula
@@ -54,33 +54,35 @@ use super::frame::{
     FrameType, PREFACE,
 };
 
-/// 连接级默认窗口（RFC 7540 §6.9.2 缺省 65535）
+/// Connection-level default window (RFC 7540 §6.9.2 default 65535)
 const DEFAULT_WINDOW: i32 = 65535;
 
-/// concurrent_streams 缺省（对照 ngx_http_v2_module 的
-/// http2_max_concurrent_streams 缺省——配置指令未实现）。
+/// concurrent_streams default (cf. the http2_max_concurrent_streams
+/// default of ngx_http_v2_module — the config directive is not
+/// implemented yet).
 const V2_CONCURRENT_STREAMS: i64 = 128;
-/// priority_limit 初值（对照 `ngx_max(h2scf->concurrent_streams,
-/// 100)`——250 行）。
+/// priority_limit initial value (cf. `ngx_max(h2scf->concurrent_streams,
+/// 100)` — ngx_http_v2.c around line 250).
 const PRIORITY_BUDGET_INIT: i64 = 128; // max(128, 100)
-/// ENHANCE_YOUR_CALM 错误码（RFC 7540 §7.2）。
+/// ENHANCE_YOUR_CALM error code (RFC 7540 §7.2).
 const GOAWAY_ENHANCE_YOUR_CALM: u32 = 0x0b;
-/// 窗口上限（RFC：2^31-1）
+/// Window upper bound (RFC: 2^31-1)
 const MAX_WINDOW: i32 = 0x7FFF_FFFF;
-/// 缺省最大帧长（RFC §6.5.2：MAX_FRAME_SIZE 只可上调——按 16384
-/// 切块恒合法）
+/// Default max frame length (RFC §6.5.2: MAX_FRAME_SIZE may only be
+/// raised — chunking at 16384 is always legal)
 const MAX_FRAME: usize = 16384;
 
-/// 请求组装中间态。
+/// Request-assembly intermediate state.
 struct Stream {
     id: u32,
-    /// HPACK 块累积（HEADERS + CONTINUATION）
+    /// HPACK block accumulation (HEADERS + CONTINUATION)
     header_block: Vec<u8>,
     body: Vec<u8>,
     headers_done: bool,
     end_stream_seen: bool,
-    /// 流级接收窗口（对照 hirc->window_size；END_STREAM 前守窗强制，
-    /// 超窗 → RST_STREAM FLOW_CONTROL_ERROR）
+    /// Stream-level receive window (mirrors hirc->window_size; the
+    /// window is enforced before END_STREAM — overrun → RST_STREAM
+    /// FLOW_CONTROL_ERROR)
     recv_window: i32,
 }
 
@@ -175,34 +177,42 @@ impl Default for StreamPriority {
 pub struct H2Conn {
     decoder: HpackDecoder,
     preface_seen: bool,
-    /// 本端 SETTINGS 已发出（对照 RFC 7540 §6.5：SETTINGS 应为
-    /// 连接首帧）
+    /// The local SETTINGS frame has been emitted (mirrors RFC 7540
+    /// §6.5: SETTINGS must be the first frame of the connection)
     settings_sent: bool,
     streams: HashMap<u32, Stream>,
-    /// 待回 WINDOW_UPDATE 的已消费字节（连接级批量）
+    /// Consumed bytes awaiting a WINDOW_UPDATE return (connection-level,
+    /// batched)
     pending_window: u32,
-    /// 连接级发送窗口（对照 ngx_http_v2 send window；DATA 受约束）
+    /// Connection-level send window (mirrors the ngx_http_v2 send
+    /// window; constrains DATA)
     send_window: i32,
-    /// 连接级接收窗口（对端守窗强制；负值 → FLOW_CONTROL_ERROR）
+    /// Connection-level receive window (peer window enforcement;
+    /// negative → FLOW_CONTROL_ERROR)
     recv_window: i32,
-    /// 流级发送窗口表（响应流：stream_id → 余量；对照
-    /// ngx_http_v2_stream_t 的 hws 窗口。流定稿（END_STREAM 发尽）
-    /// 即移除；未知流的 WINDOW_UPDATE 忽略——对照 RFC §6.9 流关闭后
-    /// 到达的更新丢弃）
+    /// Stream-level send window table (response streams: stream_id →
+    /// remaining credit; mirrors the hws window of ngx_http_v2_stream_t).
+    /// Removed once the stream is finalized (END_STREAM fully sent);
+    /// WINDOW_UPDATE for unknown streams is ignored — mirroring RFC
+    /// §6.9: updates arriving after the stream closed are dropped.
     send_windows: HashMap<u32, i32>,
-    /// 流级窗口初值（对端 SETTINGS INITIAL_WINDOW_SIZE；对照
-    /// ngx_http_v2 的 stream window size 缺省——RFC §6.9.2 65535）
+    /// Stream-level initial window (peer SETTINGS INITIAL_WINDOW_SIZE;
+    /// mirrors the ngx_http_v2 stream window size default — RFC §6.9.2
+    /// 65535)
     initial_window: i32,
-    /// 流优先级表（PRIORITY 帧解析产物——对照 ngx_http_v2_node_t
-    /// weight/dependency；http_server 队列调度输入）
+    /// Stream priority table (product of PRIORITY frame parsing —
+    /// mirrors the weight/dependency of ngx_http_v2_node_t; input to
+    /// http_server's queue scheduling)
     priorities: HashMap<u32, StreamPriority>,
-    /// PRIORITY 帧预算（对照 ngx_http_v2_connection_t.priority_limit
-    /// DoS 门槛：初值 = max(concurrent_streams, 100)；每 PRIORITY 帧
-    /// 递减 → 0 → ENHANCE_YOUR_CALM 连接错误；流打开 +=
-    /// concurrent_streams——对照 250/1990/3099 行）
+    /// PRIORITY frame budget (mirrors the DoS throttle of
+    /// ngx_http_v2_connection_t.priority_limit: initial value =
+    /// max(concurrent_streams, 100); decremented per PRIORITY frame →
+    /// 0 → ENHANCE_YOUR_CALM connection error; on stream open +=
+    /// concurrent_streams — cf. ngx_http_v2.c lines 250/1990/3099)
     priority_budget: i64,
-    /// 超窗待发的 DATA（(stream_id, 余量)；END_STREAM 随末块——
-    /// WINDOW_UPDATE 后续发，对照 ngx_http_v2_send_chain 窗口判定）
+    /// Over-window DATA awaiting send ((stream_id, remainder);
+    /// END_STREAM rides the last chunk — sent after a WINDOW_UPDATE,
+    /// mirroring the ngx_http_v2_send_chain window check)
     pending_data: Vec<(u32, Vec<u8>)>,
     settings_acked: bool,
     closed: bool,
@@ -361,9 +371,10 @@ impl H2Conn {
         events
     }
 
-    /// 挂起 DATA 续发（对照 ngx_http_v2_send_chain 的窗口检查）：
-    /// 按 min(连接窗, 流窗) 与 MAX_FRAME 切块；末块带 END_STREAM
-    /// （流定稿即移除流窗表项）。
+    /// Resume pending DATA (mirrors the ngx_http_v2_send_chain window
+    /// check): chunks by min(connection window, stream window) and
+    /// MAX_FRAME; the last chunk carries END_STREAM (the stream window
+    /// table entry is removed once the stream is finalized).
     fn flush_pending(&mut self, out: &mut Vec<u8>) {
         loop {
             if self.send_window <= 0 {
@@ -441,11 +452,11 @@ impl H2Conn {
         Some(rec)
     }
 
-    /// PRIORITY 帧（对照 ngx_http_v2_state_priority 逐条校验）：
-    /// 长度 ≠ 8 → SIZE_ERROR；sid == 0 / 依赖自环 → PROTOCOL
-    /// _ERROR；解析 dependency（bit 31 = exclusive）与 weight
-    /// （payload[4] + 1——对照 nginx 字节布局）。偏差：无
-    /// priority_limit 限速。
+    /// PRIORITY frame (mirrors the per-item checks of
+    /// ngx_http_v2_state_priority): length ≠ 8 → SIZE_ERROR;
+    /// sid == 0 / self dependency → PROTOCOL_ERROR; parses dependency
+    /// (bit 31 = exclusive) and weight (payload[4] + 1 — mirrors the
+    /// nginx byte layout).
     fn on_priority(&mut self, frame: &Frame, events: &mut Vec<H2Event>, out: &mut Vec<u8>) {
         if frame.payload.len() != 8 {
             events.push(H2Event::ProtocolError("frame size error"));
@@ -622,8 +633,8 @@ impl H2Conn {
         }
     }
 
-    /// 完成判定：头齐 + END_STREAM → HPACK 解码 + 伪头分解 →
-    /// RequestComplete 事件。
+    /// Completion check: headers done + END_STREAM → HPACK decode +
+    /// pseudo-header decomposition → RequestComplete event.
     fn maybe_complete(&mut self, id: u32, events: &mut Vec<H2Event>) {
         let s = match self.streams.remove(&id) {
             Some(s) => s,
@@ -684,13 +695,15 @@ impl H2Conn {
         });
     }
 
-    /// GOAWAY（对照 ngx_http_v2 的 goaway；last_stream=0 简化）。
+    /// GOAWAY (mirrors the ngx_http_v2 goaway; last_stream=0 is a
+    /// simplification).
     fn send_goaway(&mut self, out: &mut Vec<u8>) {
         self.send_goaway_code(0, out);
     }
 
-    /// GOAWAY（指定错误码——对照 ngx_http_v2_connection_error 的
-    /// error 参数；last_stream_id = 0——对照无流上下文的连接级错误）。
+    /// GOAWAY with an explicit error code (mirrors the error argument
+    /// of ngx_http_v2_connection_error; last_stream_id = 0 — cf.
+    /// connection-level errors without stream context).
     fn send_goaway_code(&mut self, code: u32, out: &mut Vec<u8>) {
         if self.closed {
             return;
@@ -797,7 +810,8 @@ mod tests {
         v
     }
 
-    /// 测试用请求块构造：新名形式字面量（0x00 + name + value 原始字节）。
+    /// Test request-block construction: new-name-form literal
+    /// (0x00 + name + value as raw bytes).
     fn hpack_encode(headers: &[(&[u8], &[u8])]) -> Vec<u8> {
         let mut out = Vec::new();
         for (n, v) in headers {
@@ -1061,9 +1075,10 @@ mod tests {
         assert!(f.has_end_headers());
     }
 
-    /// 发送侧流控（对照 ngx_http_v2_send_chain 窗口检查）：超窗
-    /// body 按 MAX_FRAME/窗口切块，余量挂起，WINDOW_UPDATE 后续发，
-    /// END_STREAM 随末块。
+    /// Send-side flow control (mirrors the ngx_http_v2_send_chain
+    /// window check): an over-window body is chunked by MAX_FRAME /
+    /// window, the remainder held pending, resumed on WINDOW_UPDATE,
+    /// and END_STREAM rides the last chunk.
     #[test]
     fn send_window_splits_large_body() {
         let mut c = H2Conn::new();
@@ -1110,8 +1125,8 @@ mod tests {
         assert!(c.send_windows.is_empty(), "流定稿应移除流窗表项");
     }
 
-    /// 接收侧守窗强制（对照 ngx_http_v2 recv window：对端超窗 →
-    /// CONNECTION_FLOW_CONTROL_ERROR + GOAWAY）。
+    /// Receive-side window enforcement (mirrors the ngx_http_v2 recv
+    /// window: peer overrun → CONNECTION_FLOW_CONTROL_ERROR + GOAWAY).
     #[test]
     fn recv_window_enforcement() {
         let mut c = H2Conn::new();
@@ -1139,9 +1154,10 @@ mod tests {
         assert!(c.is_closed(), "超窗后连接应关闭");
     }
 
-    /// 流级窗口：INITIAL_WINDOW_SIZE 设置生效（流窗初值）+ 超流窗
-    /// 挂起 DATA 待流级 WINDOW_UPDATE 续发（对照 ngx_http_v2 的
-    /// stream window 路径）。
+    /// Stream-level window: INITIAL_WINDOW_SIZE takes effect (initial
+    /// stream window) + over-stream-window DATA held pending until a
+    /// stream-level WINDOW_UPDATE resumes it (mirrors the ngx_http_v2
+    /// stream window path).
     #[test]
     fn stream_window_limits_and_update() {
         let mut c = H2Conn::new();
@@ -1195,9 +1211,10 @@ mod tests {
         assert!(c.send_windows.is_empty(), "流定稿应移除流窗表项");
     }
 
-    /// 流级守窗强制：DATA 超流窗（连接窗仍足）→ RST_STREAM
-    /// (FLOW_CONTROL_ERROR=3)，连接继续（对照 ngx_http_v2 流错误
-    /// 路径——RFC §6.9.1/§7）。
+    /// Stream-level window enforcement: DATA over the stream window
+    /// (connection window still sufficient) → RST_STREAM
+    /// (FLOW_CONTROL_ERROR=3), connection continues (mirrors the
+    /// ngx_http_v2 stream error path — RFC §6.9.1/§7).
     #[test]
     fn stream_flow_control_error_rst() {
         let mut c = H2Conn::new();
@@ -1260,9 +1277,9 @@ mod tests {
         assert!(!c.is_closed(), "流错误不应关闭连接");
     }
 
-    /// PRIORITY 帧解析（对照 ngx_http_v2_state_priority 字节布局：
-    /// dependency bit31 = exclusive；weight = payload[4] + 1）+
-    /// 校验错误路径。
+    /// PRIORITY frame parsing (mirrors the ngx_http_v2_state_priority
+    /// byte layout: dependency bit31 = exclusive; weight =
+    /// payload[4] + 1) + validation error paths.
     #[test]
     fn priority_limit_dos_throttle() {
         // 对照 ngx_http_v2 priority_limit：初值 128（max(concurrent,
@@ -1428,9 +1445,10 @@ mod tests {
         }
     }
 
-    /// 优先级树 rank/rel_weight 计算（对照 ngx_http_v2_set_dependency
-    /// 公式：根之子 rel = (1/256)*weight；深处 = parent.rel/256 *
-    /// weight；rank 逐层 +1）+ 环守护。
+    /// Priority-tree rank/rel_weight computation (mirrors the
+    /// ngx_http_v2_set_dependency formula: child of root rel =
+    /// (1/256)*weight; deeper = parent.rel/256 * weight; rank +1 per
+    /// level) + cycle guard.
     #[test]
     fn priority_tree_rank_rel_weight() {
         let mut c = H2Conn::new();
@@ -1479,7 +1497,8 @@ mod tests {
         assert!(c.stream_priority(999).is_none());
     }
 
-    /// RST_STREAM 丢弃该流挂起 DATA（对照流重置语义）。
+    /// RST_STREAM drops the stream's pending DATA (mirrors the stream
+    /// reset semantics).
     #[test]
     fn rst_drops_pending_data() {
         let mut c = H2Conn::new();

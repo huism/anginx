@@ -130,7 +130,7 @@ pub fn parse(tokens: &[Spanned]) -> Result<Vec<Directive>, ParseError> {
 struct Parser<'a> {
     tokens: &'a [Spanned],
     pos: usize,
-    /// 当前块嵌套深度（防栈溢出，见 MAX_NESTING_DEPTH）
+    /// Current block nesting depth (stack-overflow guard, see MAX_NESTING_DEPTH)
     depth: usize,
 }
 
@@ -145,7 +145,7 @@ impl<'a> Parser<'a> {
         Some(s)
     }
 
-    /// 解析指令序列直到块结束（`}`）或顶层输入结束。
+    /// Parse directives until the block ends (`}`) or top-level input ends.
     fn parse_block(&mut self, top: bool) -> Result<Vec<Directive>, ParseError> {
         let mut dirs = Vec::new();
         loop {
@@ -169,7 +169,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// 解析单条指令：word(args...) (`;` | `{` block `}`)。
+    /// Parse a single directive: word(args...) (`;` | `{` block `}`).
     fn parse_directive(&mut self) -> Result<Directive, ParseError> {
         let name = match self.bump() {
             Some(Spanned {

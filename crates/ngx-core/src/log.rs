@@ -139,18 +139,22 @@ pub fn format_line(now_secs: u64, level: u8, message: &str) -> String {
     )
 }
 
-/// 一路日志输出（对照 nginx 的 per-context 日志——每条 `error_log`
-/// 指令一个 sink；ngx_log_cycle_t 上下文的简化子集）。
+/// One log output stream (mirrors nginx's per-context logging — one
+/// sink per `error_log` directive; a simplified subset of the
+/// ngx_log_cycle_t contexts).
 struct Sink {
-    /// 本路输出阈值：level <= 阈值 才写（数值越小越严重——对照
-    /// ngx_log_write_ctx 的 `level < ctx->log->level` 过滤）。
+    /// Threshold for this output stream: only level <= threshold is
+    /// written (smaller number = more severe — cf. the
+    /// `level < ctx->log->level` filter in ngx_log_write_ctx).
     level: u8,
     writer: Box<dyn Write + Send>,
-    /// 日志文件路径（对照 ngx_log_t->file.name——USR1 reopen 按路径重开）。
+    /// Log file path (cf. ngx_log_t->file.name — USR1 reopen reopens
+    /// by path).
     path: Option<std::path::PathBuf>,
 }
 
-/// 全局 logger 核心（多路输出——对照 cycle->log 的 contexts 链）。
+/// Global logger core (multiple output streams — cf. the contexts
+/// chain of cycle->log).
 struct LogCore {
     sinks: Vec<Sink>,
 }
@@ -169,7 +173,7 @@ fn logger() -> &'static Mutex<LogCore> {
     })
 }
 
-/// 打开一路输出（None = stderr）。
+/// Open one output stream (None = stderr).
 fn open_sink(level: u8, file: Option<&Path>) -> io::Result<Sink> {
     let writer: Box<dyn Write + Send> = match file {
         None => Box::new(io::stderr()),
@@ -413,11 +417,13 @@ mod tests {
         assert_eq!(line, "1970/01/01 00:00:00 [error] boom\n");
     }
 
-    /// 多路 error_log 输出（对照 ngx_core_module error_log 多条
-    /// 语义）：逐路级别过滤 + 失败回退保留旧输出集。
+    /// Multiple error_log output streams (mirrors the multi-error_log
+    /// semantics of ngx_core_module): per-stream level filtering +
+    /// fallback to the old sink set on failure.
     ///
-    /// 注意：全局 LOGGER 进程内单例——本测试经 reconfigure_sinks
-    /// 切换输出并在结束时恢复默认（stderr/ERROR）。
+    /// Note: the global LOGGER is a process-wide singleton — this test
+    /// switches sinks via reconfigure_sinks and restores the default
+    /// (stderr/ERROR) at the end.
     #[test]
     fn multi_sink_filtering() {
         let dir = std::env::temp_dir();

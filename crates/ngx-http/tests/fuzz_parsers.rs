@@ -1,17 +1,23 @@
-//! ngx-http 解析层模糊测试（stable Rust，无 libFuzzer 依赖）。
+//! Fuzz tests for the ngx-http parsing layer (stable Rust, no
+//! libFuzzer dependency).
 //!
-//! 确定性 PRNG（xorshift64*）+ 结构化生成器覆盖：
+//! Deterministic PRNG (xorshift64*) + structured generators cover:
 //!
-//! - [`RequestLineParser`] / [`HeadersParser`] / [`RequestParser`]：
-//!   随机字节、随机分片、逐字节喂入——不崩溃；终态后防御性报错；
-//!   超长行（MAX_HEADER_LINE+1）优雅拒绝；有效请求属性回归
-//! - [`uri::normalize`]：随机字节 + 内容派生 flags——处理路径结构
-//!   不变量（无 fragment、无 `.`/`..` 段、无 `//`）
-//! - [`chunked::decode_chunked`]：随机数据不崩溃；随机合法编码
-//!   往返一致
-//! - [`parse_status_line`]：随机数据不崩溃；有效状态行属性回归
+//! - [`RequestLineParser`] / [`HeadersParser`] / [`RequestParser`]:
+//!   random bytes, random chunking, byte-at-a-time feeding — no
+//!   crashes; defensive errors after terminal states; over-long
+//!   lines (MAX_HEADER_LINE+1) rejected gracefully; valid-request
+//!   property regressions
+//! - [`uri::normalize`]: random bytes + content-derived flags —
+//!   path structure invariants (no fragment, no `.`/`..` segments,
+//!   no `//`)
+//! - [`chunked::decode_chunked`]: random data never crashes; random
+//!   valid encodings round-trip
+//! - [`parse_status_line`]: random data never crashes; valid status
+//!   line property regressions
 //!
-//! 固定种子 → 可复现；失败时携带种子与输入片段。
+//! Fixed seeds → reproducible; failures carry the seed and input
+//! slice.
 
 use ngx_http::parse::{
     FeedResult, HeaderError, HeadersFeed, HeadersParser, Method, ParsedHeader, RequestFeed,
@@ -60,7 +66,8 @@ fn rand_bytes(rng: &mut Rng, max_len: usize) -> Vec<u8> {
 // 请求行解析器
 // ---------------------------------------------------------------------------
 
-/// 喂入数据（随机分片或一次性），返回终态结果与总消费数。
+/// Feed data (randomly chunked or in one shot); returns the terminal
+/// result and total bytes consumed.
 fn feed_line(
     p: &mut RequestLineParser,
     data: &[u8],
@@ -364,7 +371,7 @@ fn trim_spaces(b: &[u8]) -> &[u8] {
     &s[..e]
 }
 
-/// 合法头块用例：(输入字节, 期望 [(名字, 值)])
+/// A valid header-block case: (input bytes, expected [(name, value)]).
 type HeaderCase<'a> = (&'a [u8], Vec<(&'a str, &'a str)>);
 
 #[test]
@@ -611,7 +618,7 @@ fn fuzz_uri_normalize_random() {
 // chunked 解码
 // ---------------------------------------------------------------------------
 
-/// 构造合法 chunked 编码（pieces 均非空）。
+/// Build a valid chunked encoding (all pieces non-empty).
 fn encode_chunked(rng: &mut Rng, pieces: &[Vec<u8>]) -> Vec<u8> {
     let mut out = Vec::new();
     for p in pieces {

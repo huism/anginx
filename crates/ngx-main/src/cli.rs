@@ -69,7 +69,7 @@ pub fn parse(args: &[String]) -> Result<Options, CliError> {
     let mut opts = Options::default();
     let mut i = 0;
 
-    /// 取选项参数值
+    /// Take the option's argument value
     macro_rules! next_arg {
         ($opt:expr) => {{
             i += 1;
@@ -150,7 +150,8 @@ pub fn parse(args: &[String]) -> Result<Options, CliError> {
     Ok(opts)
 }
 
-/// `-s` 信号名设置（对照 ngx_os_signal_process signals 表的可用名）。
+/// `-s` signal-name setup (available names mirror the
+/// ngx_os_signal_process signals table).
 fn set_signal(opts: &mut Options, sig: String) -> Result<(), CliError> {
     if !matches!(sig.as_str(), "stop" | "quit" | "reopen" | "reload") {
         return Err(CliError::InvalidSignal(sig));

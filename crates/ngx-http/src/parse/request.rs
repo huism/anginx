@@ -361,8 +361,9 @@ mod tests {
         }
     }
 
-    /// is_idle：新解析器空闲；收到请求行字节后非空闲（QUIT 排空
-    /// idle 判定，对照 ngx_close_idle_connections）。
+    /// is_idle: a fresh parser is idle; non-idle once request-line
+    /// bytes arrive (QUIT drain idle check, mirrors
+    /// ngx_close_idle_connections).
     #[test]
     fn parser_idle_detection() {
         let mut p = RequestParser::new();

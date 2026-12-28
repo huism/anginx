@@ -158,39 +158,43 @@ pub struct MasterParams {
     pub argv: Vec<OsString>,
 }
 
-/// master 循环状态（对照 ngx_master_process_cycle 的局部变量：
-/// ccf/ccycle/live/ngx_terminate/ngx_quit/ngx_reconfigure/ngx_reopen）。
+/// Master loop state (mirrors ngx_master_process_cycle's locals:
+/// ccf/ccycle/live/ngx_terminate/ngx_quit/ngx_reconfigure/ngx_reopen).
 struct MasterState {
     conf_path: PathBuf,
     prefix: Option<String>,
-    /// -g 全局指令串（reload 重读用——对照 cycle->conf_param）。
+    /// -g global directive string (reload re-read — mirrors
+    /// cycle->conf_param).
     conf_param: Option<String>,
     pid_path: PathBuf,
     listen_addrs: Vec<SocketAddr>,
     /// Per-address SO_REUSEPORT flag (parallel to listen_addrs —
     /// reload rebind uses it)
     listen_reuseport: Vec<bool>,
-    /// master 持有的 listeners（quit 后关闭——对照
-    /// ngx_close_listening_sockets；worker 继承 fd 不受影响）。
+    /// Listeners held by the master (closed after quit — mirrors
+    /// ngx_close_listening_sockets; workers' inherited fds are
+    /// unaffected).
     listeners: Vec<Listener>,
-    /// 当前代配置（reload 后更新）。
+    /// Current-generation config (updated after reload).
     config: Arc<HttpConfig>,
-    /// 每 worker 连接上限（reload 重读更新——对照 ngx_init_cycle 周期级）。
+    /// Per-worker connection cap (re-read on reload — mirrors
+    /// ngx_init_cycle's per-cycle value).
     worker_connections: usize,
-    /// 当前代 worker pids。
+    /// Current-generation worker pids.
     workers: Vec<i32>,
-    /// 旧代 worker pids（reload 优雅退出期）。
+    /// Old-generation worker pids (during reload graceful exit).
     old_workers: Vec<i32>,
-    /// USR2 新二进制进程 pid（0 = 无——对照 ngx_new_binary）。
+    /// USR2 new-binary process pid (0 = none — mirrors
+    /// ngx_new_binary).
     new_binary: i32,
-    /// .oldbin pid 文件路径（USR2 后——对照 ccf->oldpid）。
+    /// .oldbin pid file path (after USR2 — mirrors ccf->oldpid).
     oldbin_path: Option<PathBuf>,
-    /// 完整 argv（USR2 execv——对照 ngx_argv）。
+    /// Full argv (USR2 execv — mirrors ngx_argv).
     argv: Vec<OsString>,
     terminate: bool,
     quit: bool,
-    /// terminate escalation 延迟（毫秒；0 = 未激活——对照
-    /// ngx_master_process_cycle 的 delay 变量）
+    /// terminate escalation delay (milliseconds; 0 = inactive —
+    /// mirrors ngx_master_process_cycle's delay variable)
     term_delay: u32,
 }
 
@@ -373,19 +377,20 @@ pub fn run(params: MasterParams) -> Result<i32, String> {
     Ok(0)
 }
 
-/// .oldbin pid 文件路径（对照 ccf->oldpid / NGX_OLDPID_EXT）。
+/// .oldbin pid file path (mirrors ccf->oldpid / NGX_OLDPID_EXT).
 fn oldbin_path(pid_path: &std::path::Path) -> PathBuf {
     let mut s = pid_path.as_os_str().as_bytes().to_vec();
     s.extend_from_slice(b".oldbin");
     PathBuf::from(OsString::from_vec(s))
 }
 
-/// USR2 新二进制 exec（对照 ngx_exec_new_binary，src/core/nginx.c）：
-/// pid 文件改名 .oldbin → fork → 子进程置 NGINX=<fd1>;<fd2>;... →
-/// execv(argv[0])（对照 ngx_set_environment 的 listening fd 列表）。
-/// master 单线程——fork 安全（对照 fork_worker 注释）。偏差：无
-/// upgrade lock；execv 以 argv[0] 直exec（不解析 PATH——nginx 同为
-/// execv）。
+/// USR2 new-binary exec (mirrors ngx_exec_new_binary,
+/// src/core/nginx.c): rename the pid file to .oldbin → fork → child
+/// sets NGINX=<fd1>;<fd2>;... → execv(argv[0]) (the listening fd list
+/// mirrors ngx_set_environment). The master is single-threaded —
+/// fork-safe (see the fork_worker note). Deviation: no upgrade
+/// lock; execv execs argv[0] directly (no PATH resolution — nginx
+/// does the same).
 fn exec_new_binary(state: &mut MasterState) -> io::Result<i32> {
     if state.listeners.is_empty() {
         return Err(io::Error::new(io::ErrorKind::NotConnected, "no listener"));
@@ -445,9 +450,10 @@ fn exec_new_binary(state: &mut MasterState) -> io::Result<i32> {
     }
 }
 
-/// 收割子进程（对照 ngx_reap_children）：waitpid 循环。当前代 worker
-/// 意外退出且干净（exit 0）→ respawn（对照 NGX_PROCESS_RESPAWN）；
-/// 旧代退出 → 移除。
+/// Reap children (mirrors ngx_reap_children): a waitpid loop. A
+/// current-generation worker that exited unexpectedly and cleanly
+/// (exit 0) → respawn (mirrors NGX_PROCESS_RESPAWN); an old-
+/// generation exit → removal.
 fn reap_children(state: &mut MasterState) {
     loop {
         let mut status: libc::c_int = 0;
@@ -496,18 +502,16 @@ fn reap_children(state: &mut MasterState) {
     }
 }
 
-/// 向全部 worker（当前代 + 旧代）发信号（对照
-/// ngx_signal_worker_processes）。
-/// terminate escalation 步进（对照 ngx_master_process_cycle 的
-/// delay 指数退避：每拍 *= 2；delay ≤ 1000 重发 TERM，> 1000 →
-/// SIGKILL）。返回 (kill?, 下一 delay 毫秒)。
+/// terminate escalation step (mirrors ngx_master_process_cycle's
+/// delay exponential backoff: each tick *= 2; delay ≤ 1000 re-sends
+/// TERM, > 1000 → SIGKILL). Returns (kill?, next delay in ms).
 fn term_step(delay_ms: u32) -> (bool, u32) {
     let next = (delay_ms * 2).min(4000);
     (next > 1000, next)
 }
 
-/// 退避定时器武装（对照 setitimer(ITIMER_REAL) 单发——SIGALRM 经
-/// signalfd 唤醒 master 循环）。
+/// Arm the backoff timer (mirrors a one-shot setitimer(ITIMER_REAL)
+/// — SIGALRM wakes the master loop through signalfd).
 fn arm_term_alarm(delay_ms: u32) {
     let mut itv: libc::itimerval = unsafe { mem::zeroed() };
     itv.it_interval.tv_sec = 0;
@@ -520,6 +524,8 @@ fn arm_term_alarm(delay_ms: u32) {
     }
 }
 
+/// Signal all workers (current + old generations — mirrors
+/// ngx_signal_worker_processes).
 fn broadcast(state: &MasterState, sig: libc::c_int) {
     for &p in state.workers.iter().chain(state.old_workers.iter()) {
         if let Err(e) = signal::kill_pid(p, sig) {
@@ -528,9 +534,10 @@ fn broadcast(state: &MasterState, sig: libc::c_int) {
     }
 }
 
-/// reload（对照 ngx_reconfigure 分支）：重读配置；失败 → 保留旧
-/// worker 继续；成功 → fork 新一代 + 等待 100ms（对照
-/// ngx_msleep(100)）+ 旧代优雅退出（QUIT）。
+/// reload (mirrors the ngx_reconfigure branch): re-read the config;
+/// failure → keep the old workers running; success → fork the new
+/// generation + wait 100ms (mirrors ngx_msleep(100)) + the old
+/// generation exits gracefully (QUIT).
 fn reload(state: &mut MasterState) {
     // quit/terminate 优先（对照 master 循环：terminate/quit 分支先于
     // reconfigure 且 continue）
@@ -659,11 +666,13 @@ fn reload(state: &mut MasterState) {
     }
 }
 
-/// fork 一个 worker（对照 ngx_spawn_process / ngx_worker_process_cycle）。
-/// 子进程：重置信号掩码（继承 master 块集 → worker 集——对照
-/// ngx_worker_process_init）→ 继承 listen fd 构造 HttpServer（独立
-/// io_uring，fork 后创建）→ 事件循环 → exit。
-/// master fork 时单线程（logger 无后台线程）——fork 安全。
+/// Fork one worker (mirrors ngx_spawn_process /
+/// ngx_worker_process_cycle). The child: resets the signal mask
+/// (inherits the master block → the worker set — mirrors
+/// ngx_worker_process_init) → builds an HttpServer from the
+/// inherited listen fds (its own io_uring, created after fork) →
+/// event loop → exit. The master is single-threaded at fork time
+/// (the logger has no background thread) — fork-safe.
 fn fork_worker(
     listeners: &[Listener],
     config: &Arc<HttpConfig>,
@@ -731,8 +740,9 @@ mod tests {
         config::load(path).expect("临时配置加载")
     }
 
-    /// 构造仅含字段的 MasterState（测试 reload 早退/失败路径——
-    /// 这些路径不触碰 listener/workers）。
+    /// Build a fields-only MasterState (testing reload
+    /// early-return/failure paths — those paths never touch
+    /// listeners/workers).
     fn test_state(conf_path: PathBuf, quit: bool) -> MasterState {
         let cpath = tmp_conf("state-base", "http { server { listen 127.0.0.1:18081; } }");
         let built = build_config(&loaded(&cpath), None).unwrap();
@@ -757,8 +767,9 @@ mod tests {
         }
     }
 
-    /// -p prefix：相对 root（server 级 + location 级）以 prefix 为基；
-    /// 绝对 root 原样（对照 nginx prefix/html 语义）。
+    /// -p prefix: relative roots (server-level + location-level)
+    /// resolve against the prefix; absolute roots stay as-is
+    /// (mirrors nginx's prefix/html semantics).
     #[test]
     fn build_config_prefix_join() {
         let path = tmp_conf(
@@ -785,8 +796,9 @@ mod tests {
         std::fs::remove_file(&path).ok();
     }
 
-    /// run() 防御：worker_processes 0 → 报错（正常路径在配置解析期
-    /// 已拒绝，此处为纵深防御——对照 ngx_core_module 消息）。
+    /// run() defense: worker_processes 0 → error (the normal path
+    /// rejects it at config-parse time; this is defense in depth —
+    /// mirrors the ngx_core_module message).
     #[test]
     fn run_zero_workers_rejected() {
         let path = tmp_conf("zero", "http { server { listen 127.0.0.1:0; } }");
@@ -812,8 +824,9 @@ mod tests {
         std::fs::remove_file(&path).ok();
     }
 
-    /// run() pid 写入失败路径：/proc 下建目录必败（非 root）→
-    /// "open() ... failed"（对照 ngx_create_pidfile 报错）。
+    /// run() pid-write failure path: creating a directory under
+    /// /proc always fails (non-root) → "open() ... failed" (mirrors
+    /// ngx_create_pidfile's error).
     #[test]
     fn run_pid_write_failure() {
         let path = tmp_conf("pidfail", "http { server { listen 127.0.0.1:0; } }");
@@ -836,9 +849,10 @@ mod tests {
         std::fs::remove_file(&path).ok();
     }
 
-    /// terminate escalation 步进序列（对照 ngx_master_process_cycle
-    /// 的 delay 指数退避：50 起步每拍 *= 2；初始 TERM 1 次 + 退避拍
-    /// TERM 4 次；delay 1600 > 1000 → KILL 一次性兜底）。
+    /// terminate escalation step sequence (mirrors
+    /// ngx_master_process_cycle's delay exponential backoff: start
+    /// at 50, each tick *= 2; initial TERM once + 4 backoff-tick
+    /// TERMs; delay 1600 > 1000 → a one-shot KILL backstop).
     #[test]
     fn term_escalation_sequence() {
         let mut d = 50u32;
@@ -856,8 +870,9 @@ mod tests {
         assert_eq!(d, 1600);
     }
 
-    /// reload 早退：quit/terminate 期间 HUP 不触发重配置
-    /// （对照 master 循环 terminate/quit 分支先于 reconfigure）。
+    /// reload early return: HUP during quit/terminate does not
+    /// trigger reconfiguration (mirrors the master loop's
+    /// terminate/quit branches preceding reconfigure).
     #[test]
     fn reload_early_return_during_quit() {
         let mut state = test_state(PathBuf::from("/nonexistent.conf"), true);
@@ -874,7 +889,8 @@ mod tests {
         );
     }
 
-    /// reload 失败路径：全部保留旧代（不 fork 新一代、不动 pid）。
+    /// reload failure paths: keep the old generation entirely (no
+    /// new-generation fork, pid untouched).
     #[test]
     fn reload_error_paths_keep_old() {
         // 1. 配置文件不存在 → 270-272 区段
@@ -902,7 +918,8 @@ mod tests {
         std::fs::remove_file(&state.conf_path).ok();
     }
 
-    /// oldbin 路径形态（对照 ngx_exec_new_binary 的 .oldbin 改名）。
+    /// oldbin path shape (mirrors ngx_exec_new_binary's .oldbin
+    /// rename).
     #[test]
     fn oldbin_path_suffix() {
         let p = PathBuf::from("/tmp/anginx-unit.pid");
@@ -912,8 +929,9 @@ mod tests {
         );
     }
 
-    /// exec_new_binary 失败路径（对照 ngx_exec_new_binary 的三段
-    /// 失败：无 listener / pid 改名失败 / argv 缺失）。
+    /// exec_new_binary failure paths (mirrors ngx_exec_new_binary's
+    /// three failure stages: no listener / pid rename failure /
+    /// missing argv).
     #[test]
     fn exec_new_binary_failure_paths() {
         let mut state = test_state(PathBuf::from("/nonexistent.conf"), false);
@@ -943,12 +961,14 @@ mod tests {
         std::fs::remove_file(&pid_file).ok();
     }
 
-    /// fork 类测试互斥（waitpid(-1) 会收割**任意**已退子进程——
-    /// 并发 fork 测试互相偷收割状态；串行化保证各自状态归属）。
+    /// Fork-test mutex (waitpid(-1) reaps **any** exited child —
+    /// concurrent fork tests steal each other's reap status;
+    /// serialization keeps status ownership per test).
     static FORK_TEST_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-    /// 故障注入：fork 真实子进程 → 干净退出（exit 0）→ 收割移除；
-    /// listeners 空 → 不 respawn（对照 NGX_PROCESS_RESPAWN 门槛）。
+    /// Fault injection: fork a real child → clean exit (exit 0) →
+    /// reaped and removed; empty listeners → no respawn (mirrors
+    /// the NGX_PROCESS_RESPAWN gate).
     #[test]
     fn reap_children_clean_exit() {
         let _guard = FORK_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
@@ -970,8 +990,8 @@ mod tests {
         assert!(state.workers.is_empty(), "干净退出应被收割移除");
     }
 
-    /// 故障注入：脏退出（exit 3）→ 移除且不 respawn（对照
-    /// WIFEXITED/WEXITSTATUS 非 0 分支）。
+    /// Fault injection: dirty exit (exit 3) → removed without
+    /// respawn (mirrors the WIFEXITED/WEXITSTATUS non-zero branch).
     #[test]
     fn reap_children_dirty_exit() {
         let _guard = FORK_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
@@ -992,8 +1012,9 @@ mod tests {
         assert!(state.workers.is_empty());
     }
 
-    /// 故障注入：USR2 新二进制提前退出 → 收割分支改名回滚
-    /// （对照 ngx_reap_children 的 ngx_new_binary 分支）。
+    /// Fault injection: USR2 new binary exits early → the reap
+    /// branch renames it back (mirrors ngx_reap_children'
+    /// ngx_new_binary branch).
     #[test]
     fn reap_children_new_binary_rollback() {
         let _guard = FORK_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
@@ -1023,8 +1044,9 @@ mod tests {
         std::fs::remove_file(&pid_file).ok();
     }
 
-    /// broadcast 对已死 pid 的容忍（对照 ngx_signal_worker_processes
-    /// 的 kill 失败告警路径——ESRCH 不 panic）。
+    /// broadcast tolerates dead pids (mirrors
+    /// ngx_signal_worker_processes' kill-failure warn path — ESRCH
+    /// does not panic).
     #[test]
     fn broadcast_dead_pid_tolerated() {
         let _guard = FORK_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
@@ -1042,8 +1064,10 @@ mod tests {
         broadcast(&state, libc::SIGCONT); // 死 pid → warn 路径（不 panic）
     }
 
-    /// arm_term_alarm 长延时武装（对照 setitimer 单发）——1h 延时
-    /// 测试期内不触发（SIGALRM 默认动作会终止进程——不武装短延时）。
+    /// arm_term_alarm with a long delay (mirrors a one-shot
+    /// setitimer) — the 1h delay never fires within the test
+    /// (SIGALRM's default action would kill the process — do not
+    /// arm short delays).
     #[test]
     fn arm_term_alarm_arms_without_fire() {
         arm_term_alarm(3_600_000);

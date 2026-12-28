@@ -166,7 +166,7 @@ fn set_nonblocking(fd: RawFd) -> io::Result<()> {
     Ok(())
 }
 
-/// getsockname 回读本地地址。
+/// Read back the local address via getsockname.
 fn local_addr(fd: RawFd) -> io::Result<SocketAddr> {
     let mut storage: sockaddr_storage = unsafe { mem::zeroed() };
     let mut len: socklen_t = mem::size_of::<sockaddr_storage>() as socklen_t;
@@ -296,8 +296,8 @@ mod tests {
         );
     }
 
-    /// SO_REUSEPORT 置位（对照 listen reuseport 参数——ngx_listening_t
-    /// .reuseport；getsockopt 验证标志）。
+    /// SO_REUSEPORT flag set (cf. the listen reuseport parameter —
+    /// ngx_listening_t.reuseport; verified via getsockopt).
     #[test]
     fn bind_reuseport_flag() {
         let l = Listener::bind_reuseport("127.0.0.1:0".parse().unwrap()).unwrap();

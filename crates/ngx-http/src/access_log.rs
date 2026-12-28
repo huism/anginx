@@ -4,8 +4,9 @@
 //!
 //! # Simplification decisions
 //!
-//! - `log_format` supports a **known-variable subset** (the general
-//!   variable-resolution layer is a separate task): `$remote_addr`,
+//! - `log_format` supports a **known-variable subset** (log
+//!   variables are resolved by the log module itself):
+//!   `$remote_addr`,
 //!   `$remote_user`, `$time_local`, `$time_iso8601`, `$request`,
 //!   `$request_method`, `$request_uri`, `$status`,
 //!   `$body_bytes_sent`, `$http_referer`, `$http_user_agent`;
@@ -52,7 +53,7 @@ pub enum AccessLogFormat {
 }
 
 /// A known log variable (subset of the ngx_http_log_module variable
-/// table — the general variable layer is a separate task).
+/// table — the log module resolves its own variable subset).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LogVar {
     RemoteAddr,
@@ -329,8 +330,9 @@ fn var_value(v: LogVar, f: &LogFields) -> String {
     }
 }
 
-/// JSON string escaping (对照 escape=json 的变量值转义子集：
-/// `"`/`\`/控制字符；nginx 的完整转义表留后续).
+/// JSON string escaping (subset of the escape=json variable-value
+/// escaping: `"`/`\`/control characters; nginx's full escape table is
+/// left for later).
 fn json_escape_into(out: &mut String, s: &str) {
     for c in s.chars() {
         match c {
@@ -418,8 +420,9 @@ mod tests {
         assert!(line.contains(" 404 0 "));
     }
 
-    /// log_format 编译 + 自定义行渲染（对照 ngx_http_log_script
-    /// 的 token 求值；escape=json 变量值转义加引号）。
+    /// log_format compilation + custom line rendering (cf. the token
+    /// evaluation of ngx_http_log_script; escape=json escapes variable
+    /// values and adds quotes).
     #[test]
     fn custom_format_rendering() {
         let f = LogFields {
@@ -465,7 +468,7 @@ mod tests {
         assert_eq!(format_custom(&fmt2, &f), "404 10.0.0.1");
     }
 
-    /// 未知变量 / 非法 escape → 配置期报错。
+    /// Unknown variable / invalid escape → config-time error.
     #[test]
     fn custom_format_errors() {
         let e = parse_log_format(&["$no_such_var".to_string()]).unwrap_err();

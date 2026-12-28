@@ -1,22 +1,28 @@
-//! ngx-http 协议/模块层模糊测试（stable Rust，无 libFuzzer 依赖）。
+//! Fuzz tests for the ngx-http protocol/module layer (stable Rust,
+//! no libFuzzer dependency).
 //!
-//! 确定性 PRNG（xorshift64*）覆盖：
+//! Deterministic PRNG (xorshift64*) covers:
 //!
-//! - **h2 帧**：write_frame → parse_frame 往返一致；随机字节不崩溃；
-//!   parse_settings / parse_window_update 结构与往返
-//! - **HPACK**：encode → decode 往返（:status 伪头 + 头序保持，含
-//!   ≥127 字节值的扩展整数路径）；随机块解码不崩溃
-//! - **HTTP 日期**：format_http_date → parse_http_time 往返；随机
-//!   字符串与极值不崩溃
-//! - **gzip**：compress → GzDecoder 解压往返；should_compress 决策
-//!   矩阵 + 随机 Accept-Encoding 不崩溃
-//! - **response**：serialize 全 u16 状态/随机头/body 不崩溃 + 结构
-//!   断言（状态行前缀/Server/CL/Connection）；error_page 4xx/5xx
-//! - **access_log**：format_combined 与手工拼接一致（属性）；
-//!   format_time_local 极值不崩溃
-//! - **proxy**：build_proxy_request 结构不变量（排除头/CL/body 尾随）；
-//!   body_framing 决策矩阵；filter_response_headers 隐藏头过滤；
-//!   proxy_host_header 端口规则
+//! - **h2 frames**: write_frame → parse_frame round-trip; random
+//!   bytes never crash; parse_settings / parse_window_update
+//!   structure and round-trip
+//! - **HPACK**: encode → decode round-trip (:status pseudo-header +
+//!   header order preserved, including the extended-integer path for
+//!   values ≥127 bytes); random block decoding never crashes
+//! - **HTTP dates**: format_http_date → parse_http_time round-trip;
+//!   random strings and extremes never crash
+//! - **gzip**: compress → GzDecoder decompress round-trip;
+//!   should_compress decision matrix + random Accept-Encoding never
+//!   crash
+//! - **response**: serialize across all u16 statuses / random
+//!   headers / bodies never crashes + structural assertions (status
+//!   line prefix / Server / CL / Connection); error_page 4xx/5xx
+//! - **access_log**: format_combined matches hand-built output
+//!   (property); format_time_local extremes never crash
+//! - **proxy**: build_proxy_request structural invariants (excluded
+//!   headers / CL / body tail); body_framing decision matrix;
+//!   filter_response_headers hidden-header filtering;
+//!   proxy_host_header port rules
 
 use std::io::Read;
 
@@ -70,7 +76,7 @@ fn rand_bytes(rng: &mut Rng, max_len: usize) -> Vec<u8> {
     (0..len).map(|_| rng.byte()).collect()
 }
 
-/// 随机可打印 ASCII 字符串（&str 输入用）。
+/// Random printable ASCII string (for &str inputs).
 fn rand_str(rng: &mut Rng, max_len: usize) -> String {
     let n = rng.below(max_len + 1);
     (0..n).map(|_| (b' ' + rng.byte() % 95) as char).collect()
@@ -678,7 +684,7 @@ const ALL_METHODS: [Method; 16] = [
     Method::Proppatch,
 ];
 
-/// 对照 EXCLUDED_REQUEST_HEADERS（proxy.rs）
+/// Mirrors EXCLUDED_REQUEST_HEADERS (proxy.rs).
 const EXCLUDED: [&str; 8] = [
     "host",
     "connection",

@@ -165,8 +165,9 @@ impl<'a> Lexer<'a> {
 }
 
 impl<'a> Lexer<'a> {
-    /// 读取一个词：非特殊字符序列，引号段并入（对照 ngx_conf_read_token
-    /// 中 quoted 部分与 unquoted 部分拼入同一个 token 的行为）。
+    /// Read one word: a run of non-special characters with quoted
+    /// segments merged in (mirrors ngx_conf_read_token's behaviour of
+    /// joining quoted and unquoted parts into a single token).
     fn read_word(&mut self) -> Result<Token, LexError> {
         let mut out = String::new();
         let mut quoted = false; // 当前是否处于引号内

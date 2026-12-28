@@ -63,7 +63,7 @@ struct Entry<T> {
 #[derive(Debug)]
 pub struct Slab<T> {
     entries: Vec<Entry<T>>,
-    /// 空闲索引栈（LRU 无关，仅复用槽位）
+    /// Free-index stack (LRU-agnostic; slot reuse only)
     free: Vec<u32>,
 }
 
