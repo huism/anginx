@@ -10,7 +10,7 @@ pub mod lexer;
 pub mod parser;
 
 pub use lexer::{tokenize, LexError, Lexer, Spanned, Token};
-pub use parser::{parse, Directive, ParseError};
+pub use parser::{parse, Directive, ParseError, MAX_NESTING_DEPTH};
 
 #[cfg(test)]
 mod tests {

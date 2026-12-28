@@ -33,7 +33,15 @@ pub enum ParseError {
     Eof { expected: &'static str },
     /// 多余的 `}`。
     UnexpectedClose { line: usize },
+    /// 块嵌套过深（对照偏差：nginx 解析器为迭代状态机无栈深限制；
+    /// 本实现为递归下降，须限制深度防止对抗性输入栈溢出——见 fuzz 测试）。
+    NestingTooDeep { line: usize },
 }
+
+/// 最大块嵌套深度。递归下降每层消耗 parse_directive + parse_block
+/// 两个栈帧；512 层在 2MiB 测试线程栈下安全余量充足，且远超
+/// 现实 nginx 配置嵌套（通常 < 10 层）。
+pub const MAX_NESTING_DEPTH: usize = 512;
 
 impl std::fmt::Display for ParseError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -50,6 +58,9 @@ impl std::fmt::Display for ParseError {
             }
             ParseError::UnexpectedClose { line } => {
                 write!(f, "line {}: unexpected `}}`", line)
+            }
+            ParseError::NestingTooDeep { line } => {
+                write!(f, "line {}: nesting too deep", line)
             }
         }
     }
@@ -68,13 +79,19 @@ fn token_desc(tok: &Token) -> String {
 
 /// 解析 token 流为指令树。
 pub fn parse(tokens: &[Spanned]) -> Result<Vec<Directive>, ParseError> {
-    let mut p = Parser { tokens, pos: 0 };
+    let mut p = Parser {
+        tokens,
+        pos: 0,
+        depth: 0,
+    };
     p.parse_block(true)
 }
 
 struct Parser<'a> {
     tokens: &'a [Spanned],
     pos: usize,
+    /// 当前块嵌套深度（防栈溢出，见 MAX_NESTING_DEPTH）
+    depth: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -159,11 +176,18 @@ impl<'a> Parser<'a> {
                     token: Token::Open, ..
                 }) => {
                     self.bump();
-                    let block = self.parse_block(false)?;
+                    // 深度限制：递归下降防栈溢出（nginx 为迭代状态机无此
+                    // 限制——偏差记录于 docs，见 MAX_NESTING_DEPTH 注释）
+                    if self.depth >= MAX_NESTING_DEPTH {
+                        return Err(ParseError::NestingTooDeep { line });
+                    }
+                    self.depth += 1;
+                    let block = self.parse_block(false);
+                    self.depth -= 1;
                     return Ok(Directive {
                         name,
                         args,
-                        block: Some(block),
+                        block: Some(block?),
                         line,
                     });
                 }
@@ -277,6 +301,64 @@ mod tests {
         assert_eq!(dirs[1].line, 3);
         assert_eq!(dirs[1].block.as_ref().unwrap()[0].line, 4);
         assert_eq!(dirs[2].line, 6);
+    }
+
+    #[test]
+    fn nesting_within_limit_ok() {
+        // 100 层嵌套（低于 MAX_NESTING_DEPTH=512）正常解析
+        let depth = 100;
+        let mut src = String::new();
+        for _ in 0..depth {
+            src.push_str("blk {\n");
+        }
+        src.push_str("inner;");
+        for _ in 0..depth {
+            src.push_str("}\n");
+        }
+        let dirs = parse_src(&src).unwrap();
+        // 沿最内层走到底验证结构：dirs[0]=blk1，走 depth-1 步到 blk100，
+        // 其块内首条即 inner
+        let mut cur = &dirs[0];
+        for _ in 0..depth - 1 {
+            cur = &cur.block.as_ref().unwrap()[0];
+        }
+        let inner = &cur.block.as_ref().unwrap()[0];
+        assert_eq!(inner.name, "inner");
+    }
+
+    #[test]
+    fn deep_nesting_rejected_not_crash() {
+        // 对抗性输入：超过深度限制 → 报错而非栈溢出（fuzz 发现的风险点）。
+        // 注意须用 "a{" 形态（指令名 + 块开始）才能进入递归；裸 "{" 序列
+        // 在首 token 即报 Unexpected（directive name 期望），到不了深处。
+        let src = "a{".repeat(MAX_NESTING_DEPTH + 50);
+        let err = parse_src(&src).unwrap_err();
+        assert!(matches!(err, ParseError::NestingTooDeep { .. }), "{:?}", err);
+        assert!(err.to_string().contains("nesting too deep"));
+
+        // 边界确认：恰好 MAX_NESTING_DEPTH 层（正确闭合）解析成功
+        let mut src2 = String::new();
+        for _ in 0..MAX_NESTING_DEPTH {
+            src2.push_str("a{");
+        }
+        src2.push_str("x;");
+        for _ in 0..MAX_NESTING_DEPTH {
+            src2.push('}');
+        }
+        let dirs2 = parse_src(&src2).unwrap();
+        let mut cur = &dirs2[0];
+        for _ in 0..MAX_NESTING_DEPTH - 1 {
+            cur = &cur.block.as_ref().unwrap()[0];
+        }
+        assert_eq!(cur.block.as_ref().unwrap()[0].name, "x");
+    }
+
+    #[test]
+    fn sibling_blocks_do_not_accumulate_depth() {
+        // 兄弟块各自 depth=1，不应累积触发误报
+        let src = "a { x; }\n".repeat(600);
+        let dirs = parse_src(&src).unwrap();
+        assert_eq!(dirs.len(), 600);
     }
 
     #[test]
