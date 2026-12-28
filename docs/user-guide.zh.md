@@ -260,7 +260,7 @@ TLS-h2 与流任务共享 rustls 会话——对照 ssl 会话随连接模型）
 | 项 | 状态 | 说明 |
 |---|---|---|
 | 流式架构 | 大部分实现 | 静态文件 io_uring 异步读（+ `sendfile on` splice 零拷贝路径）+ proxy 流式回传（CL 透传 / chunked 增量解码重编码 / UntilClose EOF 定界→客户端 chunked）已实现；gzip 适用静态文件流式增量压缩（常量内存；Content-Length 清除 → `Transfer-Encoding: chunked` + `Content-Encoding: gzip`——对照 gzip filter 链；206 Range 响应不压缩——对照 vendor 状态集 {200,403,404}）；偏差：无体状态（204/304/1xx）与 0.9 缓冲转发；h2 物化全量——见 `docs/benchmarks/m9-report.md` |
-| h2 × proxy | 已实现（scoped） | 独立 slab 流任务承载上游状态机（单活跃流 + 排队串行；单写者纪律：SETTINGS 先行通道 + busy 期帧延迟代刷；TLS-h2 响应帧经共享 rustls 会话由流任务加密）。上游 keepalive 池复用（命名组 `keepalive N`）与异步主机名解析（resolver 线程 + 缓存——对照 ngx_resolver）已实现。偏差：单活跃流（nginx 每流并发上游）；RST_STREAM 中止活跃流 |
+| h2 × proxy | 已实现（scoped） | 独立 slab 流任务承载上游状态机（单活跃流 + 排队串行；单写者纪律：SETTINGS 先行通道 + busy 期帧延迟代刷；TLS-h2 响应帧经共享 rustls 会话由流任务加密）。上游 keepalive 池复用（命名组 `keepalive N`）与异步主机名解析（resolver 线程 + 缓存——对照 ngx_resolver；解析多地址间连接级失败切换——对照 round_robin naddrs 对等预算）已实现。偏差：单活跃流（nginx 每流并发上游）；RST_STREAM 中止活跃流 |
 | SNI 多证书 | 已实现 | 精确 > 通配（最长后缀/前缀优先——对照 ngx_hash_find_wc_head/wc_tail 链）> 正则 server_name > default 回退（对照 ngx_http_ssl_module）；**SNI server 偏好已实现**：SNI 命中的 server 成为该连接默认虚拟主机（Host 未命中请求回退此 server；未命中 → listener 默认） |
 | close_notify 送达 | best-effort | 连接销毁前发 alert；非阻塞 fd EAGAIN/短写容忍（对照 nginx 亦不保证送达） |
 | daemon 模式 | 已实现（-d） | 对照 ngx_daemon 双 fork/setsid/stdio 重定向；bind 错误在 daemon 内静默退出（偏差） |

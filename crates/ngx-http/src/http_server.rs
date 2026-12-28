@@ -281,6 +281,10 @@ struct H2ProxyStream {
     /// Upstream state machine (**Box**: stable address of timeout_ts —
     /// SQE reference discipline)
     upstream: Box<ProxySession>,
+    /// Remaining resolved addresses for connect-level failover (cf.
+    /// round_robin's naddrs peer budget — multi-address = multi-peer;
+    /// a connect failure retries the next address before 502)
+    dns_candidates: Vec<SocketAddr>,
     op: H2Op,
     /// HEADERS frame already sent (error-path criterion: not sent →
     /// 502 frame; sent → RST)
@@ -1097,6 +1101,17 @@ impl DnsCache {
             v
         };
         Some((addrs[idx], n))
+    }
+
+    /// All fresh addresses for a host (cf. ngx_resolver's cached
+    /// address list — the failover candidate source for multi-address
+    /// peers). Expired/missing → None.
+    fn all_fresh(&self, host: &str) -> Option<Vec<SocketAddr>> {
+        let (addrs, expires, ttl) = self.entries.get(host)?;
+        if expires.elapsed() >= *ttl {
+            return None;
+        }
+        Some(addrs.clone())
     }
 
     /// Insert a resolution result into the cache (mirrors
@@ -3670,6 +3685,15 @@ impl HttpServer {
         // DnsJob 挂起 + 心跳轮询续接；偏差记录：延迟 ≤ 心跳周期）
         if target_host.parse::<std::net::IpAddr>().is_err() {
             if let Some((sa, _naddrs)) = self.dns_cache.pick(&target_host) {
+                // 地址级失败切换候选（对照 round_robin naddrs 预算——
+                // 多地址 = 多对等）
+                let candidates = self
+                    .dns_cache
+                    .all_fresh(&target_host)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|a| *a != sa)
+                    .collect();
                 self.spawn_h2_stream_connect(
                     shared,
                     stream_id,
@@ -3682,6 +3706,7 @@ impl HttpServer {
                     target_host,
                     target_port,
                     sa,
+                    candidates,
                 );
                 return;
             }
@@ -3706,6 +3731,7 @@ impl HttpServer {
                     502,
                     H2Op::ClientWrite,
                     Self::h2_error_frames(stream_id, 502),
+                    Vec::new(),
                 );
                 return;
             }
@@ -3742,6 +3768,7 @@ impl HttpServer {
             target_host,
             target_port,
             sa,
+            Vec::new(),
         );
     }
 
@@ -3759,6 +3786,7 @@ impl HttpServer {
         target_host: String,
         target_port: u16,
         target: SocketAddr,
+        candidates: Vec<SocketAddr>,
     ) {
         // $proxy_host（命名 upstream → 组名；字面 → host[:port]）
         let host_header = if self.config.find_upstream(&pass_host).is_some() {
@@ -3845,6 +3873,7 @@ impl HttpServer {
                         0,
                         H2Op::UpstreamWrite,
                         Vec::new(),
+                        candidates,
                     );
                 }
                 let fd = unsafe { libc::socket(domain, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
@@ -3925,6 +3954,7 @@ impl HttpServer {
             dead_status,
             op,
             out_pending,
+            candidates,
         );
     }
 
@@ -3942,12 +3972,14 @@ impl HttpServer {
         dead_status: u16,
         op: H2Op,
         out_pending: Vec<u8>,
+        dns_candidates: Vec<SocketAddr>,
     ) {
         let mut task = H2ProxyStream {
             shared,
             stream_id,
             req,
             upstream,
+            dns_candidates,
             op,
             hdr_sent: false,
             dead,
@@ -4245,6 +4277,43 @@ impl HttpServer {
                     t.op = H2Op::UpstreamWrite;
                     let nc = self.slab.insert(Task::H2Stream(Box::new(t)));
                     self.register_h2_upstream_write(nc);
+                } else if res != -libc::ETIME && !t.dns_candidates.is_empty() {
+                    // 地址级失败切换（对照 round_robin naddrs 对等预算
+                    // ——多地址 = 多对等；connect 失败 → 下一地址重试，
+                    // 候选尽才 502）
+                    let next = t.dns_candidates.remove(0);
+                    unsafe {
+                        libc::close(t.upstream.fd);
+                    }
+                    let mut reconnected = false;
+                    if let Ok((domain, sa, sa_len)) = to_sockaddr(next) {
+                        let fd = unsafe {
+                            libc::socket(domain, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0)
+                        };
+                        if fd >= 0 {
+                            let flags = unsafe { libc::fcntl(fd, libc::F_GETFL, 0) };
+                            if flags >= 0 {
+                                unsafe {
+                                    libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+                                }
+                            }
+                            set_nodelay(fd);
+                            t.upstream.sockaddr = sa;
+                            t.upstream.sa_len = sa_len;
+                            t.upstream.fd = fd;
+                            t.upstream.phase = ProxyPhase::Connecting;
+                            t.op = H2Op::Connect;
+                            reconnected = true;
+                        }
+                    }
+                    if reconnected {
+                        let nc = self.slab.insert(Task::H2Stream(Box::new(t)));
+                        self.register_h2_connect(nc);
+                        return;
+                    }
+                    let st = 502;
+                    self.h2_fail(&mut t, st);
+                    self.h2_begin_client_write(t);
                 } else {
                     let st = if res == -libc::ETIME { 504 } else { 502 };
                     self.h2_fail(&mut t, st);
@@ -4879,6 +4948,13 @@ impl HttpServer {
                         self.dns_cache.insert(&target_host, addrs.clone(), ttl);
                         match self.dns_cache.pick(&target_host) {
                             Some((sa, _naddrs)) => {
+                                let candidates = self
+                                    .dns_cache
+                                    .all_fresh(&target_host)
+                                    .unwrap_or_default()
+                                    .into_iter()
+                                    .filter(|a| *a != sa)
+                                    .collect();
                                 self.spawn_h2_stream_connect(
                                     shared,
                                     stream_id,
@@ -4891,6 +4967,7 @@ impl HttpServer {
                                     target_host,
                                     target_port,
                                     sa,
+                                    candidates,
                                 );
                             }
                             None => {
@@ -4904,6 +4981,7 @@ impl HttpServer {
                                     502,
                                     H2Op::ClientWrite,
                                     Self::h2_error_frames(stream_id, 502),
+                                    Vec::new(),
                                 );
                             }
                         }
@@ -4919,6 +4997,7 @@ impl HttpServer {
                             502,
                             H2Op::ClientWrite,
                             Self::h2_error_frames(stream_id, 502),
+                            Vec::new(),
                         );
                     }
                 }
