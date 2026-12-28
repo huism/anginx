@@ -212,4 +212,53 @@ mod tests {
         let r = kill_pid(4_000_000, SIGTERM);
         assert!(r.is_err());
     }
+
+    /// signal_name 全臂覆盖（MASTER_SIGNALS 每个信号有名；未知 → SIG?）
+    #[test]
+    fn signal_names_all_master_set() {
+        for &sig in &MASTER_SIGNALS {
+            let name = signal_name(sig);
+            assert_ne!(name, "SIG?", "MASTER_SIGNALS 成员缺名: {}", sig);
+        }
+        assert_eq!(signal_name(SIGHUP), "SIGHUP");
+        assert_eq!(signal_name(SIGQUIT), "SIGQUIT");
+        assert_eq!(signal_name(SIGTERM), "SIGTERM");
+        assert_eq!(signal_name(SIGINT), "SIGINT");
+        assert_eq!(signal_name(SIGUSR1), "SIGUSR1");
+        assert_eq!(signal_name(SIGUSR2), "SIGUSR2");
+        assert_eq!(signal_name(SIGWINCH), "SIGWINCH");
+        assert_eq!(signal_name(SIGCHLD), "SIGCHLD");
+    }
+
+    /// mask_only（SIG_SETMASK）生效：目标信号进入阻塞集。
+    /// 对照 ngx_worker_process_init 掩码重置——master.rs fork_worker
+    /// 依赖此路径（fork 继承 master 块集，须先重置再建 signalfd）。
+    /// 信号掩码为线程局部（pthread_sigmask 语义），测试线程内修改
+    /// 不影响其他测试。
+    #[test]
+    fn mask_only_blocks_signals() {
+        mask_only(&[SIGUSR1, SIGTERM]).expect("mask_only");
+        // 读当前掩码：SIG_UNBLOCK + 空集 = 无操作，仅取回旧掩码
+        let mut empty: libc::sigset_t = unsafe { mem::zeroed() };
+        let mut old: libc::sigset_t = unsafe { mem::zeroed() };
+        unsafe {
+            libc::sigemptyset(&mut empty);
+            libc::sigemptyset(&mut old);
+            assert_eq!(libc::sigprocmask(libc::SIG_UNBLOCK, &empty, &mut old), 0);
+        }
+        assert_eq!(unsafe { libc::sigismember(&old, SIGUSR1) }, 1);
+        assert_eq!(unsafe { libc::sigismember(&old, SIGTERM) }, 1);
+        assert_eq!(
+            unsafe { libc::sigismember(&old, SIGHUP) },
+            0,
+            "SIGHUP 不应在掩码集"
+        );
+    }
+
+    /// 空信号集 signalfd：合法创建（fd 恒不可读）——防御路径
+    #[test]
+    fn watcher_empty_mask_ok() {
+        let w = SignalWatcher::new(&[]).expect("空掩码 signalfd 应合法");
+        assert!(w.fd() >= 0);
+    }
 }
