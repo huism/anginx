@@ -20,8 +20,10 @@
 //!   NGINX 环境继承 listen fd + execv；pid 文件 .oldbin 让位；偏差：
 //!   无 upgrade lock、argv[0] 直 execv（不解析 PATH））；
 //!   WINCH noaccept 已实现（master 广播 → worker 停止接受、在途照常服务）
-//! - terminate 无 SIGALRM 50ms escalation/KILL（本实现 worker 对 TERM
-//!   即时响应，无需重发）
+//! - terminate escalation 已实现（对照 ngx_master_process_cycle 的
+//!   delay 指数退避：50ms 起步 setitimer(ITIMER_REAL) → SIGALRM 唤醒，
+//!   delay *= 2 重发 TERM；delay > 1000 → SIGKILL 一次性兜底。偏差：
+//!   无 sigio 计数限额——每拍全量广播）
 //! - QUIT 优雅（worker 侧已实现排空：停止接受 + 关闭空闲
 //!   keepalive + 在途完成后退出）；h2 空闲连接不单独回收（偏差
 //!   记录于 docs/user-guide.md §8）
@@ -36,6 +38,7 @@
 
 use std::ffi::OsString;
 use std::io;
+use std::mem;
 use std::net::SocketAddr;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::PathBuf;
@@ -153,6 +156,9 @@ struct MasterState {
     argv: Vec<OsString>,
     terminate: bool,
     quit: bool,
+    /// terminate escalation 延迟（毫秒；0 = 未激活——对照
+    /// ngx_master_process_cycle 的 delay 变量）
+    term_delay: u32,
 }
 
 /// master 主进程（对照 ngx_master_process_cycle）。返回退出码。
@@ -235,6 +241,7 @@ pub fn run(params: MasterParams) -> Result<i32, String> {
         argv: params.argv,
         terminate: false,
         quit: false,
+        term_delay: 0,
     };
 
     // 5. 主循环（对照 ngx_master_process_cycle 的 for(;;)：
@@ -251,9 +258,29 @@ pub fn run(params: MasterParams) -> Result<i32, String> {
         match signo {
             libc::SIGCHLD => reap_children(&mut state),
             libc::SIGTERM | libc::SIGINT => {
-                // 对照 ngx_terminate 分支（escalation 省略——偏差记录）
+                // 对照 ngx_terminate 分支：首次激活 escalation
+                // （delay = 50ms 起步——ngx_master_process_cycle 182 行）
                 state.terminate = true;
+                if state.term_delay == 0 {
+                    state.term_delay = 50;
+                    arm_term_alarm(state.term_delay);
+                }
                 broadcast(&state, libc::SIGTERM);
+            }
+            libc::SIGALRM => {
+                // 对照 ngx_sigalrm 处理（140 行）：delay *= 2 指数退避
+                // → 重发 TERM；delay > 1000 → SIGKILL 一次性兜底
+                if !state.terminate {
+                    continue; // 陈旧告警（防御：escalation 未激活）
+                }
+                let (kill, next) = term_step(state.term_delay);
+                state.term_delay = next;
+                if kill {
+                    broadcast(&state, libc::SIGKILL);
+                } else {
+                    arm_term_alarm(state.term_delay);
+                    broadcast(&state, libc::SIGTERM);
+                }
             }
             libc::SIGQUIT => {
                 // 对照 ngx_quit 分支：worker 收 QUIT + master 关监听 fd
@@ -431,6 +458,28 @@ fn reap_children(state: &mut MasterState) {
 
 /// 向全部 worker（当前代 + 旧代）发信号（对照
 /// ngx_signal_worker_processes）。
+/// terminate escalation 步进（对照 ngx_master_process_cycle 的
+/// delay 指数退避：每拍 *= 2；delay ≤ 1000 重发 TERM，> 1000 →
+/// SIGKILL）。返回 (kill?, 下一 delay 毫秒)。
+fn term_step(delay_ms: u32) -> (bool, u32) {
+    let next = (delay_ms * 2).min(4000);
+    (next > 1000, next)
+}
+
+/// 退避定时器武装（对照 setitimer(ITIMER_REAL) 单发——SIGALRM 经
+/// signalfd 唤醒 master 循环）。
+fn arm_term_alarm(delay_ms: u32) {
+    let mut itv: libc::itimerval = unsafe { mem::zeroed() };
+    itv.it_interval.tv_sec = 0;
+    itv.it_interval.tv_usec = 0;
+    itv.it_value.tv_sec = (delay_ms / 1000) as libc::time_t;
+    itv.it_value.tv_usec = ((delay_ms % 1000) * 1000) as libc::suseconds_t;
+    // SAFETY: itv 栈对象；setitimer 内核拷贝值。
+    unsafe {
+        libc::setitimer(libc::ITIMER_REAL, &itv, std::ptr::null_mut());
+    }
+}
+
 fn broadcast(state: &MasterState, sig: libc::c_int) {
     for &p in state.workers.iter().chain(state.old_workers.iter()) {
         if let Err(e) = signal::kill_pid(p, sig) {
@@ -653,6 +702,7 @@ mod tests {
             argv: Vec::new(),
             terminate: false,
             quit,
+            term_delay: 0,
         }
     }
 
@@ -733,6 +783,26 @@ mod tests {
         let err = r.unwrap_err();
         assert!(err.contains("failed"), "错误消息不符: {}", err);
         std::fs::remove_file(&path).ok();
+    }
+
+    /// terminate escalation 步进序列（对照 ngx_master_process_cycle
+    /// 的 delay 指数退避：50 起步每拍 *= 2；初始 TERM 1 次 + 退避拍
+    /// TERM 4 次；delay 1600 > 1000 → KILL 一次性兜底）。
+    #[test]
+    fn term_escalation_sequence() {
+        let mut d = 50u32;
+        let mut term_count = 1; // 初始 TERM（terminate 分支）
+        loop {
+            let (kill, next) = term_step(d);
+            d = next;
+            if kill {
+                break;
+            }
+            term_count += 1;
+            assert!(d <= 1000, "非 KILL 拍 delay 应 ≤ 1000");
+        }
+        assert_eq!(term_count, 5);
+        assert_eq!(d, 1600);
     }
 
     /// reload 早退：quit/terminate 期间 HUP 不触发重配置

@@ -17,16 +17,17 @@ use std::mem;
 use std::os::unix::io::RawFd;
 
 use libc::{
-    sigaddset, sigemptyset, signalfd, signalfd_siginfo, sigprocmask, SIGCHLD, SIGHUP, SIGINT,
-    SIGQUIT, SIGTERM, SIGUSR1, SIGUSR2, SIGWINCH, SIG_BLOCK,
+    sigaddset, sigemptyset, signalfd, signalfd_siginfo, sigprocmask, SIGALRM, SIGCHLD, SIGHUP,
+    SIGINT, SIGQUIT, SIGTERM, SIGUSR1, SIGUSR2, SIGWINCH, SIG_BLOCK,
 };
 
 /// master 进程信号集（对照 ngx_master_process_cycle 的 sigprocmask 块集：
 /// CHLD/INT/HUP(reconfigure)/USR1(reopen)/WINCH(noaccept)/TERM(terminate)/
-/// QUIT(shutdown)/USR2(changebin)；SIGALRM/SIGIO 为 nginx 定时器/异步 IO
-/// 专用，本项目不需要）。
-pub const MASTER_SIGNALS: [libc::c_int; 8] = [
-    SIGHUP, SIGQUIT, SIGTERM, SIGINT, SIGUSR1, SIGUSR2, SIGWINCH, SIGCHLD,
+/// QUIT(shutdown)/USR2(changebin)；SIGALRM 为 terminate escalation 的
+/// 退避定时器（对照 nginx 的 setitimer(ITIMER_REAL) → ngx_sigalrm）；
+/// SIGIO 为 nginx 异步 IO 专用，本项目不需要）。
+pub const MASTER_SIGNALS: [libc::c_int; 9] = [
+    SIGHUP, SIGQUIT, SIGTERM, SIGINT, SIGUSR1, SIGUSR2, SIGWINCH, SIGCHLD, SIGALRM,
 ];
 
 /// worker 进程信号集（对照 ngx_worker_process_init：worker 不处理 SIGHUP/SIGUSR2）。
@@ -148,6 +149,7 @@ pub fn signal_name(sig: libc::c_int) -> &'static str {
         SIGUSR2 => "SIGUSR2",
         SIGWINCH => "SIGWINCH",
         SIGCHLD => "SIGCHLD",
+        SIGALRM => "SIGALRM",
         _ => "SIG?",
     }
 }
