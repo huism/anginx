@@ -101,17 +101,23 @@
       读/写、流式 proxy 回传、chunked 发送（缓冲架构下无功能缺口：
       响应恒 CL 帧化、静态同步读）；pipelining；location 完整匹配
 
-## M6 TLS
+## M6 TLS ✅（29baef3）
 
-- [ ] HTTPS：rustls 集成（`listen 443 ssl`、证书指令）
-- [ ] SNI 虚拟主机
-- [ ] HTTP/1.1 over TLS 集成测试
+- [x] HTTPS：rustls 集成（`listen 443 ssl`、ssl_certificate/
+      ssl_certificate_key 指令；io_uring 非阻塞握手状态机）
+- [ ] SNI 虚拟主机——**偏差留后续**（单证书；M7 ALPN 已按 h2 协商）
+- [x] HTTP/1.1 over TLS 集成测试（rcgen 自签 + rustls 客户端 x2）
 
-## M7 HTTP/2
+## M7 HTTP/2 ✅（230edaf 帧层/状态机 + ad883ee 集成）
 
-- [ ] h2 帧层（对照 nginx `src/http/v2/`）：帧解析、流管理
-- [ ] 多路复用、header 压缩（hpack）
-- [ ] 与 HTTP/1.1 共存（ALPN 可后置）
+- [x] h2 帧层（对照 nginx `src/http/v2/`）：帧解析、流管理
+      （HEADERS/CONTINUATION/DATA 累积、流完成判定、RST/GOAWAY）
+- [x] 多路复用（e2e：单连接双请求）、header 压缩（**自研 HPACK**：
+      静态表对照 ngx_http_v2_table.c；hpack 0.3 crate 编码器不可
+      互通弃用，Huffman 解码复用其公开 HuffmanDecoder）
+- [x] 与 HTTP/1.1 共存：h2c prior-knowledge 检测 + TLS ALPN h2
+      （curl --http2-prior-knowledge / --http2 e2e x4）
+- [ ] 偏差留后续：h2 下 proxy_pass（501）、发送侧流控、PRIORITY
 
 ## M8 进程模型与运维
 

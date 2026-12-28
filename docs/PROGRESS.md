@@ -4,22 +4,25 @@
 
 ## 当前状态
 
-- **里程碑**：M0 ✅ M1 ✅ M2 ✅ M3 ✅ M4 ✅ **M5 ✅**（**反向代理与
-  upstream 完成**：proxy_pass 缓冲转发 + upstream 轮询/keepalive +
-  超时指令组 + chunked 请求体，VM 全量验证），**M6（TLS）待启动**
-- **最后更新**：2026-12-27（会话 4）
-- **测试基线**：VM 内 **279 测试全过**（bin 20 + conf 21 + core 17 +
-  event 21 + http 200）；宿主机纯逻辑全过；clippy --all-targets
-  -D warnings 零警告；cargo fmt 通过
+- **里程碑**：M0 ✅ M1 ✅ M2 ✅ M3 ✅ M4 ✅ M5 ✅ **M6 ✅**（TLS：
+  rustls + io_uring 非阻塞握手/读写），**M7 ✅**（HTTP/2：h2c
+  prior-knowledge + TLS ALPN h2；自研 HPACK 对照 nginx 静态表），
+  **M8（进程模型与运维）待启动**
+- **最后更新**：2026-12-27（会话 4 续）
+- **测试基线**：VM 内 **309 测试全过**（bin 20 + conf 21 + core 17 +
+  event 21 + http 230）；宿主机 h2 纯逻辑 23 跨平台可测；clippy
+  --all-targets -D warnings 零警告；cargo fmt 通过
 
-## 下一步（按顺序，M6 TLS）
+## 下一步（按顺序，M8 进程模型与运维）
 
-1. **rustls 集成**：`listen 443 ssl` + 证书/密钥指令（ssl_certificate/
-   ssl_certificate_key）；握手状态机（非阻塞 fd + 读写字节驱动 rustls）
-2. **SNI 虚拟主机**：握手期 server_name 选择（对照 ngx_http_ssl_module
-   的 SNI 回调）
-3. **HTTP/1.1 over TLS 集成测试**（自签证书 + rustls 客户端验证）
-4. proxy_pass https 上游（M6 内评估，可延后）
+1. **master/worker fork 模型**：对照 `src/os/unix/ngx_process_cycle.c`
+   ——master 负责 bind/listen/fork/信号，worker 独立事件循环；io_uring
+   时代决策记录（worker 数量、accept 分配是否需要 accept_mutex）
+2. **信号控制**：`-s quit|stop|reload|reopen`（对照 nginx.c 信号解析 +
+   ngx_signal_t 表）；signalfd 已有停止机制——扩展为信号组
+3. **pid 文件**：pid 指令 + 写入/删除（对照 ngx_create_pidfile）
+4. **reload/reopen 语义**：HUP 重读配置（fork 新 worker 旧 worker 优雅
+   退出）、USR1 重开日志；worker_connections 指令
 
 ## M5 完成记录（2026-12-27，会话 4）
 
@@ -48,6 +51,50 @@
   发送（缓冲响应恒 CL，无功能缺口）；死空闲连接复用不重试；阻塞 DNS
   resolve（首地址）；加权轮询（weight 已解析未调度）；pipelining；
   location 完整匹配（radix tree/正则）
+
+## M6 完成记录（2026-12-27，会话 4 续）
+
+- **TLS（29baef3）**：rustls 0.23（ring 后端）+ io_uring 集成——
+  `listen ... ssl` 参数 + ssl_certificate/ssl_certificate_key 指令
+  （PEM，bind 期加载）；TlsSession + ConnState::TlsHandshake 专用
+  握手状态机（读/写 SQE 共用 user_data 按 expecting_write 消歧）；
+  握手完成转明文管线（读解密/写加密复用 write_buf；对照
+  ngx_ssl_read 解密后走同一 handler）
+- **调试中固化语义**（代码注释记录）：pump 空 in_buf 即退出
+  （wants_read 空转死锁）；握手完成时 rustls 可能已缓存首请求明文
+  （Finished 同包到达）——立即排空；read_plain 容忍 WouldBlock；
+  应用数据先入 writer() 队列再 write_tls 加密产出
+- 测试 x2：TLS GET 200（rcgen 自签 + AcceptAny）、同连接 keepalive
+  两请求
+- **偏差记录**：单证书无 SNI 多证书选择；无 close_notify；
+  proxy_pass https 上游留后续；ring 后端（PQ 套件需 aws-lc/cmake）
+
+## M7 完成记录（2026-12-27，会话 4 续）
+
+- **M7.1 帧层 + 连接状态机（230edaf，纯逻辑宿主机可测 x18）**：
+  frame.rs 9 字节帧头解析/构造 + padding 剥离 + SETTINGS/
+  WINDOW_UPDATE payload；conn.rs H2Conn——preface 校验、SETTINGS ACK、
+  PING 回显、HEADERS/CONTINUATION 块累积、流完成判定、伪头分解、
+  响应帧构造
+- **M7.2 http_server 集成（ad883ee）**：h2c prior-knowledge 检测
+  （首块 preface 前缀累积）+ TLS ALPN h2（握手完成 alpn_protocol
+  判定；preface 跨记录分片——feed_h2_tls 累积剥离）；
+  serve_h2_request 复用 HTTP/1 校验/静态管线；write_h2_frames
+  TLS 下加密输出；服务器 SETTINGS 首帧（RFC 7540 §6.5）
+- **自研 HPACK（h2/hpack.rs）**：hpack 0.3 crate 编码器与 nghttp2
+  不可互通（静态表 15 错误 + 名字索引碰撞）——自研解码器/编码器；
+  静态表逐项对照 vendor ngx_http_v2_table.c（61 条目）核对无误；
+  **关键修复**：整数逃逸后续字节权重 2^0（对照
+  ngx_http_v2_parse_int 的 shift=0）——此前误自 2^7 起，curl POST
+  头块索引爆炸（InvalidIndex）致 POST 超时；Huffman 解码仍复用
+  crate HuffmanDecoder（公开 API，真实输入验证）
+- 测试：e2e x4（h2c GET/多路复用/POST + TLS ALPN h2，curl 8.5 +
+  nghttp2 驱动）；hpack 回归 x5（真实 curl POST 块/逃逸索引/动态表/
+  roundtrip）；纯逻辑合计 23
+- **偏差记录**：h2 下 proxy_pass → 501（上游状态机按连接组织，与
+  多路复用冲突，留后续）；access log 即时记录（对照 HTTP/1 写完成
+  后）；发送侧流控不约束；PRIORITY/ENABLE_PUSH 忽略；编码器无
+  Huffman/动态表（互操作正确、压缩率略低）
 
 ## 会话 4 日志（2026-12-27）
 
@@ -202,3 +249,21 @@
   零警告基线确立
 - M4 收尾：剩余项（chunked 收发/异步文件读/pipelining/radix tree）
   移入 M5 与流式架构一并设计
+
+### 2026-12-27 会话 4（续：M6 TLS 与 M7 HTTP/2）
+
+- M6 TLS（`29baef3`）：rustls + io_uring 握手状态机；调试固化三语义
+  （pump 空 in_buf 退出 / Finished 同包明文立即排空 / writer() 先入
+  队再 write_tls）；TLS e2e x2
+- M7.1（`230edaf`）：h2 帧层 + H2Conn 纯逻辑 x18（宿主机可测）
+- M7.2（`ad883ee`）：http_server h2 集成——h2c 检测 + TLS ALPN h2 +
+  自研 HPACK；e2e x4（curl 驱动）
+- **HPACK 攻坚记录**：hpack 0.3 crate 编码器不可互通（表 15 错误 +
+  索引碰撞）→ 自研；curl POST 超时根因 = 整数逃逸续字节权重误自
+  2^7 起（对照 vendor ngx_http_v2_parse_int 确认 shift=0）；静态表
+  逐项对照 ngx_http_v2_table.c 核对（61 条目，无 :status 503、含
+  accept-ranges/content-location——与常见 RFC 记忆差异已核实）；
+  TLS ALPN 失败根因 = preface 未剥离直接喂 feed → GOAWAY（新增
+  feed_h2_tls 累积剥离路径）
+- 测试增长：VM 282 → 309（http 200 → 230）；clippy/fmt 干净；
+  scripts/ci.sh 本地 CI 全过
