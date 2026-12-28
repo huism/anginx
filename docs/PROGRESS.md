@@ -4,25 +4,52 @@
 
 ## 当前状态
 
-- **里程碑**：M0 ✅ M1 ✅ M2 ✅ M3 ✅（**HTTP/1.1 静态服务可运行**，
-  VM 端到端验证），**M4 待启动**
-- **最后更新**：2026-12-27（会话 2）
-- **测试基线**：VM 内 **180 测试全过**（core 17 + conf 21 + event 21 +
-  http 101 + bin 20）；宿主机纯逻辑 144 全过；clippy 零警告
+- **里程碑**：M0 ✅ M1 ✅ M2 ✅ M3 ✅ M4 ✅（**HTTP/1.1 全功能静态服务
+  + 代理前置能力齐备**，VM 全量验证），**M5（反向代理）待启动**
+- **最后更新**：2026-12-27（会话 3）
+- **测试基线**：VM 内 **235 测试全过**（core 17 + conf 21 + event 21 +
+  http 156 + bin 20）；宿主机纯逻辑 122+ 全过；clippy --all-targets
+  零警告；cargo fmt 通过
 
-## 下一步（按顺序，M4 HTTP 进阶功能）
+## 下一步（按顺序，M5 反向代理与 upstream）
 
-1. **CI（用户要求：核心功能可运行后补充）**：GitHub Actions——
-   但本项目在 colima VM（无 docker runner）内测试，CI 方案需调研
-   （候选：self-hosted runner / QEMU aarch64 / x86_64 云 runner +
-   io_uring 可用性验证）
-2. **access log**：`access_log` 指令、日志格式、缓冲写
-3. **静态增强**：range 请求、ETag/Last-Modified/304、autoindex、
-   alias、try_files、io_uring 异步文件读
-4. **请求体**：client_max_body_size、body 读取/discard、chunked 接收
-5. **错误页指令** `error_page`、gzip（flate2）
+1. **proxy_pass 基础**：请求转发（对照 ngx_http_proxy_module 的请求
+   构造：Host/Connection/X-Forwarded-For 头处理）、上游连接建立
+   （io_uring connect）、响应回传（流式）
+2. **upstream 块**：server 列表 + round-robin 负载均衡起步
+   （对照 ngx_http_upstream_round_robin.c）
+3. **流式架构**（自 M4 移入，与 proxy 一并设计）：chunked 发送、
+   io_uring 异步文件读/写、请求体转发
+4. **proxy 指令组**：proxy_buffer、proxy_connect_timeout/read_timeout
+   等超时指令
+5. **集成测试**：VM 内搭真实后端（可用本项目自身或 python http.server）
+   验证代理语义
+6. **CI 收尾**：workflow 已编写（.github/workflows/ci.yml），待用户
+   配置 GitHub remote 后生效验证
 
 参考调研文档：**docs/research/nginx-http-parsing.md**（解析语义已验证完毕）
+
+## M4 完成记录（2026-12-27）
+
+- **请求体**：CL body 阶段（consume 偏移区分 header/body；discard
+  语义计数不存储）+ client_max_body_size（三级继承、k/m 后缀、413）
+- **access log**：combined 格式（ngx_http_log_request 对照）、4k 缓冲、
+  心跳兜底 flush、响应写出后记录
+- **静态增强**：条件请求全组（IMS exact/INM/IM/IUS → 304/412）、
+  Last-Modified 恒发、ETag（"%xT-%xO" 格式）、Range 单区间
+  （206/416，ngx_http_range_parse 规则逐条对照）、目录无尾斜杠 301、
+  autoindex、alias（前缀替换）、try_files（$uri/$uri/ =CODE /uri）
+- **error_page**：内部页（err_status 恒覆盖语义）/状态覆盖/外部重定向、
+  三级继承、递归防护（recursive_error_pages off 对照）
+- **gzip**：决策链（AE q 值/类型/长度）+ flate2 执行 + 指令组三级合并
+- **http_date.rs**：IMF-fixdate 解析（与 ngx-core civil_from_days 互逆）
+- **解析管线扩展**：HeadersParser/RequestParser feed_progress（消费
+  进度——body 阶段依赖）；build_response 拆分 validate_request/
+  serve_response/finish_request（对照 nginx header 期/handler 期时序）
+- **CI**：.github/workflows/ci.yml（ubuntu-latest x86_64 与开发环境
+  aarch64 双架构；build/test/clippy -D warnings/fmt）；待 remote 配置
+- **移入 M5**：chunked 收发、io_uring 异步文件读、pipelining、
+  location 完整匹配
 
 ## M3 完成记录（2026-12-27）
 
@@ -127,3 +154,21 @@
   request_line ASCII 检查惯用法、ngx-conf 未用依赖移除
 - 提交：`04620da`（0.9 fix）、`21e42ef`（http_server feat）、
   `fb47a93`（chore 清理）+ 本 docs 提交
+### 2026-12-27 会话 3（M4 完成：HTTP 进阶功能全齐）
+
+- 按特性逐个提交（每个对照 vendor/nginx-1.27.4 源码核语义）：
+  - `ef4cdc8` access log（combined + 4k 缓冲写）
+  - `6b2eb0e` 静态增强（条件请求全组/Range/目录 301/autoindex/etag）
+  - `bbd6464` error_page（内部页/覆盖/外部重定向 + 三级继承）
+  - `e865cfa` 请求体 discard（body 阶段 + client_max_body_size）
+  - `1e61fba` alias（前缀替换映射）
+  - `c617742` try_files（$uri/$uri/ =CODE /uri fallback）
+  - `200b917` gzip（决策链 + flate2 + 指令组三级合并）
+  - `2ebcc49`/`890d14c` fmt 清理 + CI workflow
+- 会话内语义修复：etag 格式含引号（对照 "%xT-%xO"）、AE q=0 解析、
+  $uri/ 双斜杠逃逸、try_files 末位参数不 stat（vendor handler 循环
+  逐行核对）、HEAD 统一处理推广（304 例外）
+- 测试增长：VM 180 → 235（http 101 → 156）；clippy --all-targets
+  零警告基线确立
+- M4 收尾：剩余项（chunked 收发/异步文件读/pipelining/radix tree）
+  移入 M5 与流式架构一并设计

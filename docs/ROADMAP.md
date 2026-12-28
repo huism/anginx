@@ -65,18 +65,24 @@
 - [x] 集成测试：200/404/405/400/501/505、HEAD、keepalive、
       Connection: close、HTTP/0.9、分片请求、路径遍历、多连接轮转（15 测试）
 
-## M4 HTTP 进阶功能
+## M4 HTTP 进阶功能 ✅（2026-12-27 完成，VM 全量测试通过）
 
-- [ ] **自 M3 移入**：chunked 发送（随 gzip/range）、请求体读取/discard、
-      io_uring 异步文件读、pipelining、location 完整匹配（radix tree/正则）
+- [x] 请求体读取/discard（CL body 阶段 + consumed 偏移区分 header/body）
+- [x] client_max_body_size（三级继承，缺省 1m，k/m 后缀；超限 413）
 - [x] access log（`access_log` 指令、combined 格式、4k 缓冲写）
 - [x] range 请求（单区间 206/416；multipart 留后续）
 - [x] ETag / Last-Modified / 304（条件请求全组：IMS/INM/IM/IUS）
-- [ ] gzip（可后置，用 flate2）
-- [x] autoindex（简化列表）；alias、try_files 留后续
-- [ ] client_max_body_size、body 限制类指令
-- [ ] 错误页（`error_page`）
-- [ ] **里程碑出口：核心功能可运行 → 开始补充 CI（GitHub Actions：VM 内 build+test）**
+- [x] gzip（flate2；gzip/gzip_types/min_length/comp_level 指令组，
+      三级合并；通配 types/gzip_vary 留后续）
+- [x] autoindex（简化列表）、alias（前缀替换）、try_files
+      （$uri/$uri/ =CODE /uri fallback；@name 留后续）
+- [x] 错误页（`error_page`：内部页/状态覆盖/外部重定向；三级继承）
+- [x] **里程碑出口：CI workflow 已编写（.github/workflows/ci.yml，
+      ubuntu-latest x86_64 双架构验证）；仓库推送 GitHub 后生效
+      （待用户配置 remote）**
+- [ ] **移入 M5**：chunked 发送（随 proxy 流式响应）、io_uring 异步
+      文件读（随 proxy 流式架构一并设计）、pipelining、location
+      完整匹配（radix tree/正则，随 M7 HTTP/2 需求评估）
 
 ## M5 反向代理与 upstream
 
@@ -86,6 +92,8 @@
 - [ ] upstream 块：server 列表、负载均衡（round-robin 起步）
 - [ ] proxy buffer、超时指令（proxy_connect_timeout 等）
 - [ ] keepalive 到 upstream
+- [ ] **自 M4 移入**：chunked 发送（流式响应必需）、io_uring 异步
+      文件读/写（流式架构）、chunked 接收（请求体）
 - [ ] 集成测试：搭真实后端验证代理语义
 
 ## M6 TLS
