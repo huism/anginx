@@ -1,6 +1,6 @@
 # 架构设计
 
-> 🌐 **English** (default): [architecture](architecture.zh.md) | 中文
+> 🌐 **English** (default): [architecture](architecture.md) | 中文
 
 > 本文档随开发演进。重大设计决策在此记录；对照 nginx 源码时注明文件路径。
 

@@ -1,6 +1,6 @@
 # 模块系统：编写、组装与增删
 
-> 🌐 **English** (default): [modules](modules.zh.md) | 中文
+> 🌐 **English** (default): [modules](modules.md) | 中文
 
 > nginx 的核心竞争力是模块插件化——功能以模块为单位组装，可随意增删。
 > 本文档记录本项目的模块体系：与 nginx 的对照映射、自定义模块编写指南、

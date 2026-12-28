@@ -1,6 +1,6 @@
 # 开发进度日志
 
-> 🌐 **English** (default): [PROGRESS](PROGRESS.zh.md) | 中文
+> 🌐 **English** (default): [PROGRESS](PROGRESS.md) | 中文
 
 > **每次开发会话结束必须更新本文件。** 续作时先读本文件的"当前状态"和"下一步"。
 

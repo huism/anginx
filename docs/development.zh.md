@@ -1,6 +1,6 @@
 # 开发环境
 
-> 🌐 **English** (default): [development](development.zh.md) | 中文
+> 🌐 **English** (default): [development](development.md) | 中文
 
 > **项目约定：所有脚本/测试/压测直接在 Linux 上运行**（cargo 原生，
 > 无中间层）。io_uring 为 Linux 专属内核特性（需 ≥ 5.10，推荐 ≥ 6.x）。

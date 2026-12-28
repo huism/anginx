@@ -1,6 +1,6 @@
 # 功能特性示例
 
-> 🌐 **English** (default): [examples](examples.zh.md) | 中文
+> 🌐 **English** (default): [examples](examples.md) | 中文
 
 > 本文档按功能特性给出**可直接使用的配置示例 + 验证命令**。
 > 每个特性在代码库中都有对应的完备测试（单元 / 集成 e2e / 模糊测试，

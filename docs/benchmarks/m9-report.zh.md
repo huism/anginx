@@ -1,6 +1,6 @@
 # M9 基准测试报告：anginx vs nginx 1.27.4
 
-> 🌐 **English** (default): [m9-report](m9-report.zh.md) | 中文
+> 🌐 **English** (default): [m9-report](m9-report.md) | 中文
 
 > 日期：2026-12-27（会话 4 续）
 > 脚本：`scripts/bench-m9.sh`（Linux 运行，可复现）
