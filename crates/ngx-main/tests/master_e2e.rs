@@ -5,8 +5,12 @@
 //! - fork：worker_processes N → N 个子进程
 //! - QUIT/TERM：干净退出 + pid 文件删除
 //! - `-s stop`：对照 ngx_signal_process（读 pid 文件 → kill）
-//! - HUP reload：新旧代切换 + 新配置生效（对照 ngx_reconfigure）
+//! - HUP reload：新旧代切换 + 新配置生效（对照 ngx_reconfigure）；
+//!   listen 地址变化重绑；重绑失败保留旧代；pid 路径变化创新删旧
 //! - USR1 日志轮转重开（对照 ngx_reopen：改名后新文件重建、旧内容留存）
+//! - USR2/WINCH：deferred 告警不重启（M8 偏差记录）
+//! - respawn 分支（对照 ngx_reap_children）：worker 干净退出 → 重生；
+//!   崩溃（SIGKILL）→ 不重生
 
 #[cfg(target_os = "linux")]
 mod e2e {
@@ -199,6 +203,53 @@ mod e2e {
         );
     }
 
+    /// master 直接子进程 pid 列表（respawn/崩溃分支测试用）。
+    fn worker_pids(master_pid: i32) -> Vec<i32> {
+        let out = Command::new("pgrep")
+            .args(["-P", &master_pid.to_string()])
+            .output()
+            .expect("pgrep");
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| l.trim().parse().expect("pid 解析"))
+            .collect()
+    }
+
+    /// 向指定 pid 发信号（直接操作 worker——绕过 master 广播）。
+    fn signal_pid(pid: i32, sig: &str) {
+        let out = Command::new("kill")
+            .arg(format!("-{}", sig))
+            .arg(pid.to_string())
+            .output()
+            .expect("kill");
+        assert!(
+            out.status.success(),
+            "kill -{} {} 失败: {:?}",
+            sig,
+            pid,
+            out
+        );
+    }
+
+    /// 轮询等待 stderr 文件出现指定标记（master 日志断言）。
+    fn wait_stderr_contains(env: &Env, marker: &str, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if env.stderr_tail().contains(marker) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "stderr 未在 {:?} 内出现 {:?}；当前: {}",
+                timeout,
+                marker,
+                env.stderr_tail()
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
     /// fork N worker + 服务可用 + QUIT 干净退出（pid 文件删除）。
     #[test]
     fn forks_workers_and_quits() {
@@ -331,6 +382,226 @@ mod e2e {
             "新文件应含重开后请求行: {:?}",
             new_content
         );
+        env.cleanup();
+    }
+
+    /// respawn 分支（对照 ngx_reap_children）：worker 干净退出（QUIT，
+    /// exit 0）→ 重生；SIGKILL 崩溃（非干净）→ 不重生。
+    #[test]
+    fn respawn_clean_exit_and_not_on_crash() {
+        let mut env = setup("respawn", "2", false);
+        wait_ready(&env);
+        let master = env.master_pid();
+        assert_eq!(worker_count(master), 2);
+
+        // 1. 直接 QUIT 一个 worker → 干净退出 → master 重生 → 数量恢复 2
+        let wps = worker_pids(master);
+        assert_eq!(wps.len(), 2);
+        signal_pid(wps[0], "QUIT");
+        wait_stderr_contains(&env, "exited, respawning", Duration::from_secs(5));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let pids = worker_pids(master);
+            if pids.len() == 2 && !pids.contains(&wps[0]) {
+                break; // 新 pid 顶替
+            }
+            assert!(
+                Instant::now() < deadline,
+                "respawn 未完成: {:?}",
+                worker_pids(master)
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+
+        // 2. SIGKILL 另一个 → 非干净退出 → 不重生 → 数量 1
+        let wps = worker_pids(master);
+        signal_pid(wps[0], "KILL");
+        wait_stderr_contains(&env, "not respawning", Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(worker_count(master), 1, "崩溃不应重生");
+
+        // 3. QUIT master → 干净退出（崩溃 worker 已收割）
+        signal_master(&env, "QUIT");
+        env.wait_exit(Duration::from_secs(5));
+        env.cleanup();
+    }
+
+    /// USR2/WINCH：deferred（M8 偏差——仅告警），master 不退出、服务
+    /// 持续、worker 数不变。
+    #[test]
+    fn usr2_winch_deferred_no_restart() {
+        let mut env = setup("usr2winch", "1", false);
+        wait_ready(&env);
+        signal_master(&env, "USR2");
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(
+            env.child.try_wait().ok().flatten().is_none(),
+            "USR2 不应终止 master"
+        );
+        signal_master(&env, "WINCH");
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(
+            env.child.try_wait().ok().flatten().is_none(),
+            "WINCH 不应终止 master"
+        );
+        assert!(curl_get(env.port, "/hello.txt").contains("hello"));
+        assert_eq!(worker_count(env.master_pid()), 1);
+
+        signal_master(&env, "QUIT");
+        env.wait_exit(Duration::from_secs(5));
+        let err = env.stderr_tail();
+        assert!(err.contains("SIGUSR2"), "stderr 缺 USR2 告警: {}", err);
+        assert!(err.contains("SIGWINCH"), "stderr 缺 WINCH 告警: {}", err);
+        env.cleanup();
+    }
+
+    /// reload listen 地址变化（对照 ngx_init_cycle listening 重绑）：
+    /// master 重绑新端口服务；旧端口随旧代退出关闭。
+    #[test]
+    fn reload_listens_on_new_port() {
+        let mut env = setup("portchange", "1", false);
+        wait_ready(&env);
+        let old_port = env.port;
+        let new_port = free_port();
+
+        write_conf(
+            &env.conf,
+            &env.dir.join("www"),
+            new_port,
+            "1",
+            None,
+            &env.pid_path,
+        );
+        signal_master(&env, "HUP");
+
+        // 新端口可用且服务正确
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let conn = TcpStream::connect(("127.0.0.1", new_port)).is_ok();
+            let body = if conn {
+                curl_get(new_port, "/hello.txt")
+            } else {
+                String::new()
+            };
+            if conn && body.contains("hello world") {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "新端口未生效: conn={} body={}",
+                conn,
+                body
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+
+        // 旧端口随旧代 worker 退出关闭（继承 fd 释放）
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if TcpStream::connect(("127.0.0.1", old_port)).is_err() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "旧端口应在旧代退出后关闭"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(worker_count(env.master_pid()), 1, "新一代 worker 数");
+
+        signal_master(&env, "QUIT");
+        env.wait_exit(Duration::from_secs(5));
+        env.cleanup();
+    }
+
+    /// reload listen 重绑失败（端口被占）：保留旧代继续服务，
+    /// stderr 报 listen error（对照失败回滚——偏差：master 直接 return）。
+    #[test]
+    fn reload_listen_busy_keeps_old_generation() {
+        let mut env = setup("busyport", "1", false);
+        wait_ready(&env);
+
+        // 测试进程占用目标端口
+        let blocker = TcpListener::bind("127.0.0.1:0").unwrap();
+        let busy_port = blocker.local_addr().unwrap().port();
+
+        write_conf(
+            &env.conf,
+            &env.dir.join("www"),
+            busy_port,
+            "1",
+            None,
+            &env.pid_path,
+        );
+        signal_master(&env, "HUP");
+        std::thread::sleep(Duration::from_millis(500));
+
+        // master 存活、旧端口仍服务、旧代未被替换
+        assert!(
+            env.child.try_wait().ok().flatten().is_none(),
+            "重绑失败不应退出 master"
+        );
+        assert!(curl_get(env.port, "/hello.txt").contains("hello world"));
+        assert_eq!(worker_count(env.master_pid()), 1, "旧代应保留");
+        let err = env.stderr_tail();
+        assert!(err.contains("listen error"), "stderr 缺重绑失败日志: {}", err);
+
+        signal_master(&env, "QUIT");
+        env.wait_exit(Duration::from_secs(5));
+        drop(blocker);
+        env.cleanup();
+    }
+
+    /// reload pid 路径变化（对照 ngx_init_cycle 创新删旧）：新 pid
+    /// 文件创建、旧删除、内容正确；退出清理走新路径。
+    #[test]
+    fn reload_pid_path_change() {
+        let mut env = setup("pidchange", "1", false);
+        wait_ready(&env);
+        let old_pid_path = env.pid_path.clone();
+        let new_pid_path = env.dir.join("run2").join("nginx.pid");
+
+        write_conf(
+            &env.conf,
+            &env.dir.join("www"),
+            env.port,
+            "1",
+            None,
+            &new_pid_path,
+        );
+        signal_master(&env, "HUP");
+
+        // 新 pid 文件出现 + 旧删除
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if new_pid_path.exists() && !old_pid_path.exists() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "pid 迁移未完成: new={} old={}",
+                new_pid_path.exists(),
+                old_pid_path.exists()
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+
+        // 服务持续（新一代）；新 pid 内容 = master pid
+        assert!(curl_get(env.port, "/hello.txt").contains("hello world"));
+        let pid_text = fs::read_to_string(&new_pid_path).unwrap();
+        assert_eq!(
+            pid_text.trim().parse::<u32>().unwrap(),
+            env.child.id(),
+            "新 pid 文件应为 master pid"
+        );
+
+        // 退出清理走新路径
+        env.pid_path = new_pid_path.clone();
+        signal_master(&env, "QUIT");
+        env.wait_exit(Duration::from_secs(5));
+        assert!(!new_pid_path.exists(), "退出应删除新路径 pid 文件");
         env.cleanup();
     }
 }

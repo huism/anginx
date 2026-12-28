@@ -380,3 +380,173 @@ fn fork_worker(listener: &Listener, config: &Arc<HttpConfig>) -> Result<i32, Str
         Ok(pid)
     }
 }
+
+// ---------------------------------------------------------------------------
+// 单元测试（VM 内运行——master 模块仅 Linux）。
+// fork/事件循环路径由 tests/master_e2e.rs 覆盖；此处覆盖纯逻辑分支：
+// prefix 校正、防御性错误、reload 早退与失败路径。
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    fn tmp_conf(name: &str, content: &str) -> PathBuf {
+        // 含线程 id：并行测试间不冲突（libtest 每测试一线程）
+        let path = std::env::temp_dir().join(format!(
+            "ioring-nginx-master-unit-{}-{:?}-{}.conf",
+            std::process::id(),
+            std::thread::current().id(),
+            name
+        ));
+        std::fs::write(&path, content).unwrap();
+        path
+    }
+
+    fn loaded(path: &Path) -> LoadedConfig {
+        config::load(path).expect("临时配置加载")
+    }
+
+    /// 构造仅含字段的 MasterState（测试 reload 早退/失败路径——
+    /// 这些路径不触碰 listener/workers）。
+    fn test_state(conf_path: PathBuf, quit: bool) -> MasterState {
+        let cpath = tmp_conf("state-base", "http { server { listen 127.0.0.1:18081; } }");
+        let built = build_config(&loaded(&cpath), None).unwrap();
+        MasterState {
+            conf_path,
+            prefix: None,
+            pid_path: PathBuf::from("/tmp/ioring-nginx-unit-test.pid"),
+            listen: built.listen,
+            listener: None,
+            config: built.config,
+            workers: Vec::new(),
+            old_workers: Vec::new(),
+            terminate: false,
+            quit,
+        }
+    }
+
+    /// -p prefix：相对 root（server 级 + location 级）以 prefix 为基；
+    /// 绝对 root 原样（对照 nginx prefix/html 语义）。
+    #[test]
+    fn build_config_prefix_join() {
+        let path = tmp_conf(
+            "prefix",
+            "http { server { listen 127.0.0.1:18082; root html; \
+             location /x/ { root loc_html; } \
+             location /y/ { root /abs/y; } } }",
+        );
+        let cfg = loaded(&path);
+
+        // 带 prefix：相对 root 拼接
+        let built = build_config(&cfg, Some("/opt/pfx")).unwrap();
+        let srv = &built.config.servers[0];
+        assert_eq!(srv.root, PathBuf::from("/opt/pfx/html"));
+        let x = srv.locations.iter().find(|l| l.prefix == "/x/").unwrap();
+        assert_eq!(x.root, Some(PathBuf::from("/opt/pfx/loc_html")));
+        let y = srv.locations.iter().find(|l| l.prefix == "/y/").unwrap();
+        assert_eq!(y.root, Some(PathBuf::from("/abs/y")), "绝对 root 不拼接");
+
+        // 无 prefix：相对 root 原样
+        let built2 = build_config(&cfg, None).unwrap();
+        assert_eq!(built2.config.servers[0].root, PathBuf::from("html"));
+
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// run() 防御：worker_processes 0 → 报错（正常路径在配置解析期
+    /// 已拒绝，此处为纵深防御——对照 ngx_core_module 消息）。
+    #[test]
+    fn run_zero_workers_rejected() {
+        let path = tmp_conf("zero", "http { server { listen 127.0.0.1:0; } }");
+        let cfg = loaded(&path);
+        let built = build_config(&cfg, None).unwrap();
+        let pid_path = std::env::temp_dir().join(format!(
+            "ioring-nginx-master-unit-{}.pid",
+            std::process::id()
+        ));
+        let r = run(MasterParams {
+            config: built.config,
+            listen_addr: built.listen,
+            pid_path: pid_path.clone(),
+            worker_processes: 0,
+            conf_path: path.clone(),
+            prefix: None,
+        });
+        let err = r.unwrap_err();
+        assert!(
+            err.contains("greater than 0"),
+            "错误消息不符: {}",
+            err
+        );
+        std::fs::remove_file(&pid_path).ok();
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// run() pid 写入失败路径：/proc 下建目录必败（非 root）→
+    /// "open() ... failed"（对照 ngx_create_pidfile 报错）。
+    #[test]
+    fn run_pid_write_failure() {
+        let path = tmp_conf("pidfail", "http { server { listen 127.0.0.1:0; } }");
+        let cfg = loaded(&path);
+        let built = build_config(&cfg, None).unwrap();
+        let r = run(MasterParams {
+            config: built.config,
+            listen_addr: built.listen,
+            pid_path: PathBuf::from("/proc/ioring-nginx-unit-test/x.pid"),
+            worker_processes: 1,
+            conf_path: path.clone(),
+            prefix: None,
+        });
+        let err = r.unwrap_err();
+        assert!(err.contains("failed"), "错误消息不符: {}", err);
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// reload 早退：quit/terminate 期间 HUP 不触发重配置
+    /// （对照 master 循环 terminate/quit 分支先于 reconfigure）。
+    #[test]
+    fn reload_early_return_during_quit() {
+        let mut state = test_state(PathBuf::from("/nonexistent.conf"), true);
+        reload(&mut state);
+        assert!(state.old_workers.is_empty(), "quit 期 reload 应为 no-op");
+        assert!(state.workers.is_empty());
+
+        state.quit = false;
+        state.terminate = true;
+        reload(&mut state);
+        assert!(state.old_workers.is_empty(), "terminate 期 reload 应为 no-op");
+    }
+
+    /// reload 失败路径：全部保留旧代（不 fork 新一代、不动 pid）。
+    #[test]
+    fn reload_error_paths_keep_old() {
+        // 1. 配置文件不存在 → 270-272 区段
+        let mut state = test_state(PathBuf::from("/nonexistent/nginx.conf"), false);
+        reload(&mut state);
+        assert!(state.old_workers.is_empty());
+
+        // 2. worker_processes 非法（0）→ 280-282 区段
+        let p2 = tmp_conf(
+            "rel-wp0",
+            "worker_processes 0;\nhttp { server { listen 127.0.0.1:18083; } }",
+        );
+        state.conf_path = p2.clone();
+        reload(&mut state);
+        assert!(state.old_workers.is_empty());
+
+        // 3. 无 http 块 → build_config 失败 287-289 区段
+        let p3 = tmp_conf("rel-nohttp", "worker_processes 1;");
+        state.conf_path = p3;
+        reload(&mut state);
+        assert!(
+            state.old_workers.is_empty(),
+            "失败路径不得 fork 新一代"
+        );
+        assert!(state.workers.is_empty());
+
+        std::fs::remove_file(&p2).ok();
+        std::fs::remove_file(&state.conf_path).ok();
+    }
+}
