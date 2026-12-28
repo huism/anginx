@@ -22,7 +22,7 @@
   插件化、流式三件套、h2c proxy_pass、USR2 升级链、死连接重试、
   multipart range、h2 双层流控/PRIORITY scoped 等），详见
   `docs/ROADMAP.md`
-- 测试基线：VM 内 459 测试全过；覆盖率 92.93%（会话 6 后测）
+- 测试基线：VM 内 467 测试全过；覆盖率 92.93%（会话 6 后测）
 - 进度日志：`docs/PROGRESS.md`（每次开发结束必须更新）
 - 下一步：见 `docs/PROGRESS.md` 顶部"下一步"一节（仅剩外部依赖项：
   CI remote 化、wrk 基准）

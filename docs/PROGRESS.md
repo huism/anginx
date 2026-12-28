@@ -9,15 +9,17 @@
   匹配、HTTP/1.1 pipelining）。架构性遗留项（流式三件套、h2
   proxy_pass 等）移入长期 backlog——依据见基准报告（缓冲架构无
   功能缺口，吞吐达 nginx 84%–98%）
-- **最后更新**：2026-12-28（会话 8：长期 backlog 第二批——upstream
-  死连接重试、multipart range、h2 流级窗口、h2 PRIORITY scoped
-  调度、-g 全局指令、error_log reload/USR1 重开、≥300 状态流式
-  回传、terminate escalation；本地 CI 五步全过含 release）
+- **最后更新**：2026-12-28（会话 9：长期 backlog 第三批收官——h2
+  PRIORITY 优先级树、alias 多字符/花括号变量、DNS TTL 缓存 +
+  多地址轮询、sub_filter、concat（scoped）；结构化模块配置评估
+  （维持现状）、动态模块加载/kqueue/HTTP/3 延后分析；本地 CI
+  五步全过含 release。**远期 backlog 至此全部了结**——余留仅
+  外部依赖项（CI remote 化、wrk 基准））
 - **crate 命名**：内部 crate 统一 `ngx-*` 功能域命名——
   原 `crates/ioring-nginx` 已更名 `crates/ngx-main`；产物二进制名即
   产品名 **`iouring-nginx`**（2026-12-27 用户要求全局更名；版本横幅 /
   Server 头 / 文档一致；仓库目录名不变）
-- **测试基线**：VM 内 **459 测试全过**（conf 24+5fuzz、core 18+2
+- **测试基线**：VM 内 **467 测试全过**（conf 24+5fuzz、core 18+2
   集成、
   event 26、http 单元+fuzz+组装集成、main e2e 等）；
   宿主机纯逻辑子集跨平台；clippy --all-targets -D warnings 双侧
@@ -25,7 +27,7 @@
   后重测；最低 ngx-main/main.rs 84.65%——残余为不可注入的 fork/
   kill 错误分支）**
 
-## 下一步（里程碑已全部完成——长期 backlog，不承诺时间）
+## 下一步（里程碑与长期 backlog 已全部了结——仅剩外部依赖项）
 
 1. ~~流式架构三件套~~ **已完成（会话 6/7）**：io_uring 异步文件读、
    流式 proxy 回传（CL/chunked/UntilClose）、chunked 响应发送
@@ -41,8 +43,12 @@
    流控、worker_connections 强制；USR2 二进制升级（会话 7——
    execv + listen fd 继承 + .oldbin 让位）。余留：h2 PRIORITY
    调度（会话 8 scoped 完成）
-4. CI remote 化（GitHub Actions 生效）；基准换 wrk/wrk2（外部仓库
-   构建受安全策略限制时维持 ab）
+4. CI remote 化（GitHub Actions 生效——待配置 git remote，用户已
+   排除）；基准换 wrk/wrk2（外部仓库构建受安全策略限制，维持 ab）
+5. 远期 backlog 其余项**已评估收官（会话 9）**：h2 PRIORITY 树 /
+   alias 变量 / DNS TTL / sub_filter / concat 已完成；结构化模块
+   配置维持现状（modules.md §4.1）；动态模块加载 / kqueue /
+   HTTP/3 延后分析见 ROADMAP"远期延后项分析"
 
 ## M5 完成记录（2026-12-27，会话 4）
 
@@ -182,6 +188,47 @@
     ngx_http_keepalive_handler）；e2e x2（同段双 GET、POST(CL)+GET
     上游 body 纯净断言）；偏差：chunked 终止块后超出字节仍丢弃
 - 测试增长：VM 326 → 336（http 230 → 240）；宿主机纯逻辑 179
+
+## 会话 9 记录（2026-12-28，长期 backlog 第三批·收官）
+
+- **h2 PRIORITY 优先级树**（a9c7e74）：`StreamPriority` 扩展
+  （rank/rel_weight）+ `stream_priority(id)`——依赖链上溯（环保护
+  64 层 + 未知 dep → ROOT 兜底，对照 ngx_http_v2 set_dependency
+  4799/4806）；rel = 自根向下 `(parent.rel/256)*weight` 逐层折减；
+  串行队列排序升级（rank 升序 + 同 rank rel_weight 降序——对照
+  waiting_queue 序）；测试 x2（链式 rank/rel、环依赖）
+- **alias 多字符/花括号捕获变量**（fb4e03a）：`expand_alias_captures`
+  升级——连续数字（`$12` → 变量 12 而非 `$1`+"2"）、`${N}`/`${NN}`
+  花括号形式、`${name}` 字母名保留字面（变量解析层未建）、越界/`$0`
+  → 空；测试 x1
+- **DNS TTL 缓存 + 多地址轮询**（7cd5df4）：`DnsCache`（30s TTL 固
+  定——对照 resolver valid= 语义；轮询 rr + 过期逐出 + 空结果忽略）；
+  解析器收集全部地址（对照 getaddrinfo 全量）；缓存命中直连 +
+  `peer_tries = max(naddrs)`（地址级失败切换预算——对照 round_robin
+  naddrs）；drain 入缓存即选；偏差：通知延迟 ≤100ms（心跳轮询）、
+  h2 流任务仍同步首地址；测试 x2（轮询+TTL、主机名缓存切换）
+- **sub_filter**（e33b2d8 + 3affec3 文档）：指令组
+  sub_filter/sub_filter_types/sub_filter_once（三级继承
+  SubFilterOverride + effective 合并，缺省 text/html/once on）；
+  SubFilterModule 过滤器（注册序先于 gzip）：Content-Type 媒体段
+  匹配（`*` 全类型）、声明序逐对替换、流式文件物化 + CL 重算、
+  HEAD 不替换（header_only）；测试 x2 + 装配测试更新；偏差：
+  物化同步读、无变量替换（user-guide §8）
+- **concat**（32b862d + fee95d6 文档）：指令组 concat/concat_files/
+  concat_unique/concat_delimiter（仅 location 级——偏差）；
+  ConcatModule CONTENT 处理器（注册序 proxy → concat → static）：
+  root 相对拼接（前导 `/` 剥离——Path::join 绝对路径坑）、unique
+  去重、delimiter 间隔、缺失 404、CT 首文件/LM 最新；测试 x2 +
+  装配测试更新；偏差：物化合并、无 ETag（user-guide §8）
+- **远期 backlog 评估收官**（20227ee）：结构化模块配置——维持
+  "类型化字段 + module_kv" 双层（modules.md §4.1：Any 槽/GAT 方案
+  分析）；动态模块加载——不做（Rust 无稳定 ABI；ModuleRegistry
+  运行期组装已等价）；kqueue——不做（io_uring 深度耦合，重构级）；
+  HTTP/3 quiche——延后（UDP 传输 + QUIC TLS + QPACK/h3 里程碑级，
+  ROADMAP 附推进路径）
+- **基线**：463 → 467；本地 CI 五步全过（含 release）；排障记录：
+  Vec\<u8\> 无 replace_range（String 方法——splice 替代）；
+  `static_mod::` 短路径不可解析（modules 子模块需 `crate::` 全路径）
 
 ## 会话 8 记录（2026-12-28，长期 backlog 第二批）
 
