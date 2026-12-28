@@ -92,10 +92,30 @@ pub fn map_uri_to_path(root: &Path, uri_path: &[u8]) -> Option<PathBuf> {
 /// 静态服务主入口：返回完整 HttpResponse（含 200/206/301/304/
 /// 403/404/412/416）。HEAD 的 body 清空由 http 层统一处理。
 pub fn serve(root: &Path, index: &[String], uri_path: &[u8], req: &StaticRequest) -> HttpResponse {
-    let path = match map_uri_to_path(root, uri_path) {
-        Some(p) => p,
-        None => return error_page(req.version, 403, req.keep_alive),
-    };
+    match map_uri_to_path(root, uri_path) {
+        Some(p) => serve_path(&p, uri_path, index, req),
+        None => error_page(req.version, 403, req.keep_alive),
+    }
+}
+
+/// alias 路径映射（对照 ngx_http_map_uri_to_path 的 `uri[alias..]`
+/// 替换）：uri 去掉 location 前缀长度后拼接 alias 路径。
+/// M4 约定：alias 与 location 前缀均以 `/` 结尾（对照 nginx 配置
+/// 期检查的宽松子集）。
+pub fn map_alias_path(alias: &Path, uri_path: &[u8], prefix_len: usize) -> PathBuf {
+    let rest = uri_path.get(prefix_len..).unwrap_or(b"");
+    alias.join(std::ffi::OsStr::from_bytes(rest))
+}
+
+/// 路径 → 响应主流程（root/alias 共用；对照 ngx_http_static_handler
+/// 映射之后的部分：目录分支 → 元数据 → 条件请求 → Range → 读文件）。
+pub fn serve_path(
+    fs_path: &Path,
+    uri_path: &[u8],
+    index: &[String],
+    req: &StaticRequest,
+) -> HttpResponse {
+    let path = fs_path.to_path_buf();
 
     // 目录分支（对照 static module：无尾斜杠 → 301；有尾斜杠 →
     // index 查找 → autoindex → 403）
@@ -907,6 +927,26 @@ mod tests {
         let resp = serve(&dir, &["index.html".into()], b"/hello.html", &req);
         assert_eq!(resp.status, 405);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn map_alias_path_unit() {
+        // uri 去 location 前缀长度后拼接 alias（对照 uri[alias..]）
+        let alias = Path::new("/data/pic/");
+        assert_eq!(
+            map_alias_path(alias, b"/images/a.png", 8),
+            PathBuf::from("/data/pic/a.png")
+        );
+        // 目录（rest 为空）→ alias 本身
+        assert_eq!(
+            map_alias_path(alias, b"/images/", 8),
+            PathBuf::from("/data/pic/")
+        );
+        // 前缀越界防御（rest 空）
+        assert_eq!(
+            map_alias_path(alias, b"/im", 8),
+            PathBuf::from("/data/pic/")
+        );
     }
 
     #[test]

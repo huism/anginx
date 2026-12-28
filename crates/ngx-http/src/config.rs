@@ -98,6 +98,10 @@ pub struct LocationConfig {
     pub error_pages: Option<Vec<ErrorPageConfig>>,
     /// 覆盖 server 级 client_max_body_size（None = 继承）
     pub client_max_body_size: Option<u64>,
+    /// `alias` 路径（对照 NGX_HTTP_LOC_CONF：仅 location 级；
+    /// 语义：uri 去掉 location 前缀长度后拼接此路径——对照
+    /// ngx_http_map_uri_to_path 的 uri[alias..] 替换）
+    pub alias: Option<PathBuf>,
 }
 
 impl ServerConfig {
@@ -443,6 +447,7 @@ fn parse_location(d: &Directive) -> Result<LocationConfig, ConfigError> {
     let mut autoindex = None;
     let mut error_pages: Option<Vec<ErrorPageConfig>> = None;
     let mut client_max_body_size: Option<u64> = None;
+    let mut alias: Option<PathBuf> = None;
     if let Some(block) = &d.block {
         for inner in block {
             match inner.name.as_str() {
@@ -462,6 +467,8 @@ fn parse_location(d: &Directive) -> Result<LocationConfig, ConfigError> {
                 "client_max_body_size" => {
                     client_max_body_size = Some(parse_size(inner, "client_max_body_size")?);
                 }
+                // 对照 NGX_HTTP_LOC_CONF：alias 仅 location 级
+                "alias" => alias = Some(PathBuf::from(first_arg(inner, "alias")?)),
                 _ => {
                     ngx_core::ngx_warn!("location: ignoring unknown directive '{}'", inner.name);
                 }
@@ -476,6 +483,7 @@ fn parse_location(d: &Directive) -> Result<LocationConfig, ConfigError> {
         autoindex,
         error_pages,
         client_max_body_size,
+        alias,
     })
 }
 
@@ -735,6 +743,31 @@ mod tests {
             "client_max_body_size abc; server { listen 80; }"
         ))
         .is_err());
+    }
+
+    #[test]
+    fn alias_directive() {
+        // location 级 alias
+        let block = http_block(
+            r#"
+            server {
+                listen 80;
+                location /images/ {
+                    alias /data/pic/;
+                }
+            }
+        "#,
+        );
+        let cfg = parse_http(&block).unwrap();
+        let s = &cfg.servers[0];
+        let loc = cfg.find_location(s, "/images/a.png").unwrap();
+        assert_eq!(loc.alias, Some(PathBuf::from("/data/pic/")));
+
+        // 无 alias → None（root 路径）
+        let block = http_block("server { listen 80; location / { root /srv; } }");
+        let cfg = parse_http(&block).unwrap();
+        let loc = cfg.find_location(&cfg.servers[0], "/x").unwrap();
+        assert_eq!(loc.alias, None);
     }
 
     #[test]

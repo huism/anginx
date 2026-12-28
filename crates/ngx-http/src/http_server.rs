@@ -863,7 +863,15 @@ impl HttpServer {
             if_match: req.header("if-match"),
             if_unmodified_since: req.header("if-unmodified-since"),
         };
-        let mut resp = static_mod::serve(&root, &index, &normalized, &sreq);
+        // root/alias 分派（对照 map_uri_to_path 的 root/alias 双路径）
+        let mut resp = match loc {
+            Some(l) if l.alias.is_some() => {
+                let alias = l.alias.as_ref().unwrap();
+                let fs = static_mod::map_alias_path(alias, &normalized, l.prefix.len());
+                static_mod::serve_path(&fs, &normalized, &index, &sreq)
+            }
+            _ => static_mod::serve(&root, &index, &normalized, &sreq),
+        };
 
         // error_page 后处理（对照 ngx_http_special_response_handler：
         // 状态码命中配置 → 内部错误页/外部重定向；M4：仅一层，
@@ -1056,7 +1064,7 @@ fn set_nodelay(fd: RawFd) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::AccessLogConfig;
+    use crate::config::{AccessLogConfig, LocationConfig};
     use std::fs;
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpStream;
@@ -1961,6 +1969,75 @@ mod tests {
         let resp = read_message(&mut r);
         assert_eq!(resp.status, 200);
         assert_eq!(resp.body, b"<h1>index</h1>");
+
+        handle.stop();
+        jh.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // ---- M4 alias 端到端 ----
+
+    #[test]
+    fn alias_location_end_to_end() {
+        let root = test_root("alias");
+        let alias_dir = root.join("pic");
+        fs::create_dir_all(&alias_dir).unwrap();
+        fs::write(alias_dir.join("a.txt"), b"alias body").unwrap();
+        fs::write(alias_dir.join("index.html"), b"alias index").unwrap();
+
+        let config = Arc::new(HttpConfig {
+            servers: vec![ServerConfig {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                server_name: vec![],
+                root: root.to_path_buf(),
+                index: vec!["index.html".into()],
+                locations: vec![LocationConfig {
+                    prefix: "/images/".into(),
+                    root: None,
+                    index: None,
+                    etag: None,
+                    autoindex: None,
+                    error_pages: None,
+                    client_max_body_size: None,
+                    alias: Some(alias_dir.clone()),
+                }],
+                etag: false,
+                autoindex: false,
+                error_pages: None,
+                client_max_body_size: None,
+            }],
+            access_log: None,
+            error_pages: vec![],
+            client_max_body_size: crate::config::DEFAULT_CLIENT_MAX_BODY_SIZE,
+        });
+        let (jh, handle, addr) = spawn_config(config);
+
+        // /images/a.txt → alias 目录内 a.txt（前缀替换）
+        let mut s = connect(addr);
+        s.write_all(b"GET /images/a.txt HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut r = BufReader::new(s);
+        let resp = read_message(&mut r);
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body, b"alias body");
+
+        // /images/（目录）→ alias 目录 index（继承 server 级 index）
+        let mut s2 = connect(addr);
+        s2.write_all(b"GET /images/ HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut r2 = BufReader::new(s2);
+        let resp2 = read_message(&mut r2);
+        assert_eq!(resp2.status, 200);
+        assert_eq!(resp2.body, b"alias index");
+
+        // location 外 → root 路径（对照 root/alias 双路径分派）
+        let mut s3 = connect(addr);
+        s3.write_all(b"GET /index.html HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut r3 = BufReader::new(s3);
+        let resp3 = read_message(&mut r3);
+        assert_eq!(resp3.status, 200);
+        assert_eq!(resp3.body, b"<h1>index</h1>");
 
         handle.stop();
         jh.join().unwrap();
