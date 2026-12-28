@@ -9,6 +9,8 @@ ngx-core = { path = "../ngx-core" }
 ngx-conf = { path = "../ngx-conf" }
 # gzip 压缩（对照 ngx_http_gzip_module；纯 Rust 后端跨平台）
 flate2 = "1"
+# HPACK（对照 ngx_http_v2 的头部压缩；M7 h2——纯逻辑跨平台）
+hpack = "0.3"
 
 # 事件层仅 Linux 可编译（io_uring）；HTTP 纯逻辑模块（解析/响应/URI）
 # 跨平台，可在宿主机开发测试。http_server 集成模块用 cfg 门控。

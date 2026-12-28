@@ -1,0 +1,277 @@
+//! HTTP/2 帧编解码（对照 nginx `src/http/v2/ngx_http_v2.c` 的帧处理
+//! 子集；RFC 7540 §4.1 帧格式）。
+//!
+//! 帧头 9 字节：length(24) | type(8) | flags(8) | R(1) | stream-id(31)。
+
+/// h2 连接前言（对照 ngx_http_v2 的 preface 校验；RFC 7540 §3.5）。
+pub const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+
+/// 帧头长度。
+pub const FRAME_HEADER_LEN: usize = 9;
+
+/// 帧类型（对照 ngx_http_v2_frame_types）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum FrameType {
+    Data = 0x0,
+    Headers = 0x1,
+    Priority = 0x2,
+    RstStream = 0x3,
+    Settings = 0x4,
+    PushPromise = 0x5,
+    Ping = 0x6,
+    GoAway = 0x7,
+    WindowUpdate = 0x8,
+    Continuation = 0x9,
+}
+
+impl FrameType {
+    pub fn from_u8(v: u8) -> Option<FrameType> {
+        Some(match v {
+            0x0 => FrameType::Data,
+            0x1 => FrameType::Headers,
+            0x2 => FrameType::Priority,
+            0x3 => FrameType::RstStream,
+            0x4 => FrameType::Settings,
+            0x5 => FrameType::PushPromise,
+            0x6 => FrameType::Ping,
+            0x7 => FrameType::GoAway,
+            0x8 => FrameType::WindowUpdate,
+            0x9 => FrameType::Continuation,
+            _ => return None,
+        })
+    }
+}
+
+/// 帧标志位（对照 RFC 7540 §4）。
+pub mod flags {
+    pub const END_STREAM: u8 = 0x1;
+    pub const END_HEADERS: u8 = 0x4;
+    pub const ACK: u8 = 0x1;
+    pub const PADDING: u8 = 0x8;
+    pub const PRIORITY: u8 = 0x20;
+}
+
+/// SETTINGS 标识（对照 ngx_http_v2_settings）。
+pub mod setting {
+    pub const HEADER_TABLE_SIZE: u16 = 0x1;
+    pub const ENABLE_PUSH: u16 = 0x2;
+    pub const MAX_CONCURRENT_STREAMS: u16 = 0x3;
+    pub const INITIAL_WINDOW_SIZE: u16 = 0x4;
+    pub const MAX_FRAME_SIZE: u16 = 0x5;
+}
+
+/// 解析出的帧。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Frame {
+    pub stream_id: u32,
+    pub kind: FrameType,
+    pub flags: u8,
+    pub payload: Vec<u8>,
+}
+
+impl Frame {
+    pub fn has_end_stream(&self) -> bool {
+        self.flags & flags::END_STREAM != 0
+    }
+    pub fn has_end_headers(&self) -> bool {
+        self.flags & flags::END_HEADERS != 0
+    }
+}
+
+/// 帧解析错误（对照 CONNECTION_ERROR/FRAME_SIZE_ERROR 路径）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameError {
+    /// 帧类型未知（对照 NGHTTP2_FRAME_TYPE → connection error）
+    UnknownType,
+    /// length 超上限（对照 max_frame_size 65535 缺省）
+    TooLarge,
+    /// stream 0 之外的保留位非零（RFC 7540 §4.1 R bit）
+    ReservedBit,
+}
+
+/// 从缓冲解析一帧。返回 (frame, 消费字节数)；缓冲不足一帧 → None
+/// （调用方等待更多数据）。
+pub fn parse_frame(buf: &[u8]) -> Result<Option<Frame>, FrameError> {
+    if buf.len() < FRAME_HEADER_LEN {
+        return Ok(None);
+    }
+    let length = ((buf[0] as usize) << 16) | ((buf[1] as usize) << 8) | buf[2] as usize;
+    let kind = FrameType::from_u8(buf[3]).ok_or(FrameError::UnknownType)?;
+    let fl = buf[4];
+    let stream_id = u32::from_be_bytes([buf[5], buf[6], buf[7], buf[8] & 0x7f]);
+    if buf[8] & 0x80 != 0 {
+        return Err(FrameError::ReservedBit);
+    }
+    if length > 0xffff {
+        // u24 上限内；对照 max_frame_size 校验留 h2 层（INITIAL 缺省）
+        return Err(FrameError::TooLarge);
+    }
+    if buf.len() < FRAME_HEADER_LEN + length {
+        return Ok(None);
+    }
+    let mut payload = buf[FRAME_HEADER_LEN..FRAME_HEADER_LEN + length].to_vec();
+    // PADDING：首字节为 padding 长度，剥离
+    if fl & flags::PADDING != 0 {
+        if payload.is_empty() {
+            return Err(FrameError::TooLarge);
+        }
+        let pad = payload[0] as usize;
+        if pad + 1 > payload.len() {
+            return Err(FrameError::TooLarge);
+        }
+        // 布局：[pad_len][data][padding×pad]——截尾 padding 再剥首字节
+        let data_end = payload.len() - pad;
+        payload.truncate(data_end);
+        payload.remove(0);
+    }
+    Ok(Some(Frame {
+        stream_id,
+        kind,
+        flags: fl,
+        payload,
+    }))
+}
+
+/// 写一帧（无 padding；对照 ngx_http_v2 各帧构造）。
+pub fn write_frame(kind: FrameType, fl: u8, stream_id: u32, payload: &[u8], out: &mut Vec<u8>) {
+    let len = payload.len();
+    out.push((len >> 16) as u8);
+    out.push((len >> 8) as u8);
+    out.push(len as u8);
+    out.push(kind as u8);
+    out.push(fl);
+    out.extend_from_slice(&stream_id.to_be_bytes()); // R bit = 0（id < 2^31）
+    out.extend_from_slice(payload);
+}
+
+/// SETTINGS 帧 payload 解析（对照 ngx_http_v2_process_settings）。
+pub fn parse_settings(payload: &[u8]) -> Vec<(u16, u32)> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i + 6 <= payload.len() {
+        let id = u16::from_be_bytes([payload[i], payload[i + 1]]);
+        let val = u32::from_be_bytes([
+            payload[i + 2],
+            payload[i + 3],
+            payload[i + 4],
+            payload[i + 5],
+        ]);
+        out.push((id, val));
+        i += 6;
+    }
+    out
+}
+
+/// WINDOW_UPDATE payload（增量，u31；对照 RFC 7540 §6.9）。
+pub fn parse_window_update(payload: &[u8]) -> Option<u32> {
+    if payload.len() != 4 {
+        return None;
+    }
+    Some(u32::from_be_bytes([
+        payload[0] & 0x7f,
+        payload[1],
+        payload[2],
+        payload[3],
+    ]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_basic_frame() {
+        // DATA 帧 stream 1，payload "hi"
+        let mut buf = Vec::new();
+        write_frame(FrameType::Data, 0, 1, b"hi", &mut buf);
+        assert_eq!(buf.len(), 9 + 2);
+        let f = parse_frame(&buf).unwrap().unwrap();
+        assert_eq!(f.kind, FrameType::Data);
+        assert_eq!(f.stream_id, 1);
+        assert_eq!(f.payload, b"hi");
+    }
+
+    #[test]
+    fn parse_partial_returns_none() {
+        let mut buf = Vec::new();
+        write_frame(FrameType::Data, 0, 1, b"hello", &mut buf);
+        buf.truncate(12); // payload 不全
+        assert!(parse_frame(&buf).unwrap().is_none());
+        assert!(parse_frame(&buf[..5]).unwrap().is_none());
+    }
+
+    #[test]
+    fn parse_unknown_type_error() {
+        let mut buf = vec![0, 0, 0, 0x63, 0, 0, 0, 0, 1]; // type 0x63 未知
+        assert_eq!(parse_frame(&buf), Err(FrameError::UnknownType));
+    }
+
+    #[test]
+    fn parse_padding_stripped() {
+        // DATA + PADDING：payload = [pad_len=2, "a", pad, pad]
+        let mut buf = Vec::new();
+        write_frame(
+            FrameType::Data,
+            flags::PADDING,
+            1,
+            &[2, b'a', 0, 0],
+            &mut buf,
+        );
+        let f = parse_frame(&buf).unwrap().unwrap();
+        assert_eq!(f.payload, b"a");
+    }
+
+    #[test]
+    fn reserved_bit_error() {
+        let mut buf = vec![0, 0, 0, 0, 0, 0, 0, 0, 0x81]; // R bit 置位
+        assert_eq!(parse_frame(&buf), Err(FrameError::ReservedBit));
+    }
+
+    #[test]
+    fn settings_and_window_update_payloads() {
+        // 构造标准 6 字节条目
+        let mut p: Vec<u8> = Vec::new();
+        p.extend_from_slice(&setting::HEADER_TABLE_SIZE.to_be_bytes());
+        p.extend_from_slice(&4096u32.to_be_bytes());
+        p.extend_from_slice(&setting::MAX_CONCURRENT_STREAMS.to_be_bytes());
+        p.extend_from_slice(&100u32.to_be_bytes());
+        let parsed = parse_settings(&p);
+        assert_eq!(
+            parsed,
+            vec![
+                (setting::HEADER_TABLE_SIZE, 4096),
+                (setting::MAX_CONCURRENT_STREAMS, 100)
+            ]
+        );
+
+        let mut w: Vec<u8> = Vec::new();
+        w.extend_from_slice(&1024u32.to_be_bytes());
+        assert_eq!(parse_window_update(&w), Some(1024));
+        // R bit 剥离
+        let w2: [u8; 4] = [0x80, 0, 0, 0];
+        assert_eq!(parse_window_update(&w2), Some(0));
+    }
+
+    #[test]
+    fn flags_helpers() {
+        let mut buf = Vec::new();
+        write_frame(
+            FrameType::Headers,
+            flags::END_STREAM | flags::END_HEADERS,
+            3,
+            b"x",
+            &mut buf,
+        );
+        let f = parse_frame(&buf).unwrap().unwrap();
+        assert!(f.has_end_stream());
+        assert!(f.has_end_headers());
+        assert_eq!(f.stream_id, 3);
+    }
+
+    #[test]
+    fn preface_constant() {
+        assert_eq!(PREFACE, b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
+        assert_eq!(PREFACE.len(), 24);
+    }
+}
