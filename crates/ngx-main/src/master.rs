@@ -16,8 +16,9 @@
 //! - USR2 二进制升级、WINCH noaccept：留后续（仅告警）
 //! - terminate 无 SIGALRM 50ms escalation/KILL（本实现 worker 对 TERM
 //!   即时响应，无需重发）
-//! - QUIT 优雅 = 停止接受并退出；在途连接不排空（对照
-//!   ngx_http_close_connection 排空语义——留 M9 流式阶段）
+//! - QUIT 优雅（worker 侧已实现排空：停止接受 + 关闭空闲
+//!   keepalive + 在途完成后退出）；h2 空闲连接不单独回收（偏差
+//!   记录于 docs/user-guide.md §8）
 //! - reload 不重初始化 error_log（logger 为进程级 OnceLock——对照
 //!   ngx_init_cycle 的 cycle 级文件重开）
 //! - worker_connections 不强制、accept_mutex 不需要（single-shot 链式

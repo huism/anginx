@@ -26,7 +26,7 @@ use std::mem;
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::os::unix::io::RawFd;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -510,6 +510,9 @@ pub struct HttpServer {
     registry: ModuleRegistry,
     stop: Arc<AtomicBool>,
     running: bool,
+    /// QUIT 优雅排空（对照 ngx_exiting：停止接受 + 关闭空闲
+    /// keepalive 连接 + 等待在途连接完成后退出的中间态）
+    draining: bool,
     accept_cookie: Cookie,
     heartbeat_cookie: Cookie,
     signal_cookie: Cookie,
@@ -668,6 +671,7 @@ impl HttpServer {
             registry,
             stop: Arc::new(AtomicBool::new(false)),
             running: false,
+            draining: false,
             accept_cookie,
             heartbeat_cookie,
             signal_cookie,
@@ -1040,9 +1044,17 @@ impl HttpServer {
             return;
         }
 
+        let fd = res;
+        // 排空期不再接受（对照 ngx_close_listening_sockets 停止接受；
+        // 已提交 SQE 仍会完成 → 新连接直接关闭）
+        if self.draining {
+            unsafe {
+                libc::close(fd);
+            }
+            return;
+        }
         // single-shot 链式：立即注册下一个 accept SQE
         self.register_accept();
-        let fd = res;
         let peer = match peer_addr_of(fd) {
             Ok(p) => p,
             Err(_) => {
@@ -1082,6 +1094,29 @@ impl HttpServer {
         self.register_read(cookie);
     }
 
+    /// 关闭空闲连接（对照 ngx_close_idle_connections：QUIT 时的批量
+    /// 清理）。idle = HTTP/1 等待下一请求的连接（解析器回到请求行
+    /// 起点、无在途请求/响应/代理）。h2 多路复用连接不在此列
+    /// （偏差记录：nginx 的 v2 idle 判定按 stream，h2 空闲连接排空
+    /// 期等待客户端断开）。
+    fn close_idle_connections(&mut self) {
+        let n = self.slab.remove_if(|t| match t {
+            Task::Conn(c) => {
+                c.state == ConnState::Reading
+                    && c.h2.is_none()
+                    && c.pending_request.is_none()
+                    && c.body_left == 0
+                    && c.proxy.is_none()
+                    && c.write_buf.is_empty()
+                    && c.parser.is_idle()
+            }
+            _ => false,
+        });
+        if n > 0 {
+            ngx_core::ngx_notice!("closed {} idle connections", n);
+        }
+    }
+
     fn on_heartbeat(&mut self, res: i32) {
         if res < 0 && res != -libc::ETIME {
             ngx_core::ngx_error!("heartbeat error: {}", res);
@@ -1090,6 +1125,13 @@ impl HttpServer {
         self.flush_log();
         if self.stop.load(Ordering::Relaxed) {
             self.running = false;
+        } else if self.draining {
+            // 在途排空完成（对照 ngx_exiting 退出路径：无活跃连接；
+            // 常驻任务 3 个：accept/heartbeat/signal）
+            if self.slab.len() <= 3 {
+                ngx_core::ngx_notice!("worker exiting (drained)");
+                self.running = false;
+            }
         }
         // periodic multishot：内核自动重复，无需重注册
     }
@@ -1113,7 +1155,14 @@ impl HttpServer {
             // 退出循环）；TERM/INT → 立即终止（ngx_terminate）；USR1 →
             // 重开日志（ngx_reopen，M8）
             match signo {
-                libc::SIGQUIT => self.stop.store(true, Ordering::Relaxed),
+                libc::SIGQUIT => {
+                    // 优雅停止（对照 ngx_worker_process_cycle 的
+                    // ngx_quit 分支：gracefully shutting down →
+                    // 停止接受 + 关闭空闲连接 + 在途排空后退出）
+                    ngx_core::ngx_notice!("gracefully shutting down");
+                    self.draining = true;
+                    self.close_idle_connections();
+                }
                 libc::SIGTERM | libc::SIGINT => {
                     self.flush_log();
                     std::process::exit(0);
@@ -1757,8 +1806,10 @@ impl HttpServer {
                 if let Some(line) = conn.log_line.take() {
                     self.log_line_to_buf(&line);
                 }
-                // 写完成 → keepalive 决策（对照 ngx_http_keepalive_handler）
-                if conn.keep_alive {
+                // 写完成 → keepalive 决策（对照 ngx_http_keepalive_handler；
+                // 排空期不再复用连接——对照 ngx_exiting 下 finalize 走
+                // ngx_http_close_connection：请求完成即关，排空不悬挂）
+                if conn.keep_alive && !self.draining {
                     conn.write_buf.clear();
                     conn.write_off = 0;
                     // TLS：待发消息（rare 多 record 场景）先排空再转读

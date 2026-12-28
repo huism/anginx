@@ -605,4 +605,81 @@ mod e2e {
         assert!(!new_pid_path.exists(), "退出应删除新路径 pid 文件");
         env.cleanup();
     }
+
+    /// QUIT 排空（对照 ngx_worker_process_cycle 的 ngx_quit 分支）：
+    /// ① 空闲 keepalive 连接被关（EOF，对照 ngx_close_idle_connections）
+    /// ② 在途请求（header 未完成）不被切断——补全后响应照常送达
+    ///    （对照 ngx_exiting 下请求完成即关，排空不悬挂）
+    /// ③ 排空完成后 worker 退出（旧 pid 消失）
+    #[test]
+    fn quit_drains_inflight_and_closes_idle() {
+        use std::io::{Read, Write};
+        let mut env = setup("quit-drain", "1", false);
+        wait_ready(&env);
+
+        // 连接 A：keepalive 请求/响应一轮后进入空闲
+        let mut a = TcpStream::connect(("127.0.0.1", env.port)).unwrap();
+        a.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        a.write_all(b"GET /hello.txt HTTP/1.1\r\nHost: t\r\n\r\n")
+            .unwrap();
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 256];
+        while !String::from_utf8_lossy(&buf).contains("hello world") {
+            let n = a.read(&mut chunk).unwrap();
+            assert!(n > 0, "A 响应中断");
+            buf.extend_from_slice(&chunk[..n]);
+        }
+
+        // 连接 B：在途请求（header 未完成，缺尾空行）
+        let mut b = TcpStream::connect(("127.0.0.1", env.port)).unwrap();
+        b.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        b.write_all(b"GET /hello.txt HTTP/1.1\r\nHost: t\r\n")
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(300)); // 确保已受理并解析
+
+        // 直接向 worker 发 QUIT（绕过 master 广播）
+        let wpid = worker_pids(env.master_pid())[0];
+        signal_pid(wpid, "QUIT");
+
+        // ① A 空闲 → 服务端关闭 → EOF
+        let mut eof = [0u8; 64];
+        let n = a.read(&mut eof).unwrap_or(0);
+        assert_eq!(n, 0, "空闲连接应被 QUIT 排空关闭（EOF）");
+
+        // ② B 在途 → 不切断；补全请求 → 响应送达
+        b.write_all(b"\r\n").unwrap();
+        let mut got = Vec::new();
+        loop {
+            let mut chunk = [0u8; 256];
+            match b.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    got.extend_from_slice(&chunk[..n]);
+                    if String::from_utf8_lossy(&got).contains("hello world") {
+                        break;
+                    }
+                }
+                Err(e) => panic!("B 在途请求被切断: {}", e),
+            }
+        }
+        assert!(
+            String::from_utf8_lossy(&got).contains("hello world"),
+            "在途请求应排空完成"
+        );
+
+        // ③ 排空完成 → 旧 worker 退出（respawn 为新 pid，不影响断言）
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while worker_pids(env.master_pid()).contains(&wpid) {
+            assert!(
+                Instant::now() < deadline,
+                "worker 应在排空完成后退出；stderr: {}",
+                env.stderr_tail()
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+
+        signal_master(&env, "QUIT");
+        env.wait_exit(Duration::from_secs(5));
+        env.cleanup();
+    }
 }

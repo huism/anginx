@@ -82,6 +82,16 @@ impl Default for RequestParser {
 }
 
 impl RequestParser {
+    /// 空闲判定（对照 ngx_close_idle_connections 的 idle 语义：请求
+    /// 周期重建后解析器复位、尚未收到任何请求行字节）。QUIT 排空时
+    /// 用于识别"等待下一请求"的 keepalive 连接。
+    pub fn is_idle(&self) -> bool {
+        matches!(self.phase, Phase::Line)
+            && self.line.is_none()
+            && self.headers.is_empty()
+            && self.rl.is_idle()
+    }
+
     pub fn new() -> Self {
         RequestParser {
             rl: RequestLineParser::new(),
@@ -315,5 +325,21 @@ mod tests {
             }
             other => panic!("意外: {:?}", other),
         }
+    }
+
+    /// is_idle：新解析器空闲；收到请求行字节后非空闲（QUIT 排空
+    /// idle 判定，对照 ngx_close_idle_connections）。
+    #[test]
+    fn parser_idle_detection() {
+        let mut p = RequestParser::new();
+        assert!(p.is_idle(), "新建解析器应空闲");
+        p.feed(b"GET ");
+        assert!(!p.is_idle(), "部分请求行应非空闲");
+        let mut q = RequestParser::new();
+        let _ = q.feed(b"GET /x HTTP/1.1\r\nHost: t\r\n\r\n");
+        assert!(!q.is_idle(), "完成请求后（未重建）非空闲");
+        // keepalive 转换重建后恢复空闲
+        let r = RequestParser::new();
+        assert!(r.is_idle());
     }
 }

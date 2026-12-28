@@ -200,6 +200,12 @@ impl Default for RequestLineParser {
 }
 
 impl RequestLineParser {
+    /// 空闲判定辅助（请求行解析器未收到任何字节且未完成；QUIT 排空
+    /// 的 idle 连接识别用——对照 ngx_close_idle_connections）。
+    pub fn is_idle(&self) -> bool {
+        self.line_len == 0 && !self.done
+    }
+
     pub fn new() -> Self {
         RequestLineParser {
             state: State::Start,

@@ -100,6 +100,22 @@ impl<T> Slab<T> {
         value
     }
 
+    /// 遍历全表移除满足谓词的对象（对照 ngx_close_idle_connections
+    /// 的批量清理语义）。返回移除数。
+    pub fn remove_if(&mut self, mut pred: impl FnMut(&T) -> bool) -> usize {
+        let mut removed = 0;
+        for (idx, e) in self.entries.iter_mut().enumerate() {
+            if let Some(v) = &e.value {
+                if pred(v) {
+                    e.value = None;
+                    self.free.push(idx as u32);
+                    removed += 1;
+                }
+            }
+        }
+        removed
+    }
+
     /// 当前存活对象数（诊断/测试）。
     pub fn len(&self) -> usize {
         self.entries.iter().filter(|e| e.value.is_some()).count()
@@ -181,6 +197,21 @@ mod tests {
         assert!(slab.is_empty());
         let c_new = slab.insert(42);
         assert_eq!(slab.get(c_new).map(|v| *v), Some(42));
+    }
+
+    #[test]
+    fn remove_if_filters() {
+        let mut slab: Slab<i32> = Slab::new();
+        let cs: Vec<_> = (0..6).map(|i| slab.insert(i)).collect();
+        let n = slab.remove_if(|&v| v % 2 == 0);
+        assert_eq!(n, 3);
+        assert_eq!(slab.len(), 3);
+        assert!(slab.get(cs[0]).is_none(), "移除的 cookie 失效");
+        assert!(slab.get(cs[1]).is_some());
+        // 无命中 → 0；移除后可复用槽位
+        assert_eq!(slab.remove_if(|&v| v > 100), 0);
+        let c_new = slab.insert(42);
+        assert_ne!(c_new, cs[0]);
     }
 
     #[test]

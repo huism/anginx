@@ -169,7 +169,7 @@ ngx_http_core_location：`location = /x` 与 `location =/x` 等价；
 | 信号 / `-s` | 行为 |
 |---|---|
 | `TERM` / `stop` | 快速停止：worker 即时退出，master 收尸后删 pid 文件退出 |
-| `QUIT` / `quit` | 优雅停止：master 关监听 fd，worker 停止接受后退出（在途连接不排空——§8） |
+| `QUIT` / `quit` | 优雅停止：worker 停止接受、关闭空闲 keepalive 连接、在途请求排空后退出（对照 ngx_worker_process_cycle） |
 | `HUP` / `reload` | 平滑重启：重读配置（失败保留旧 worker 并报错）→ fork 新一代 → 100ms → 旧代 QUIT；listen 地址不变复用 fd、变化重绑；pid 路径变化创新删旧 |
 | `USR1` / `reopen` | 重开日志：access/error log 按路径 close+open（轮转场景旧内容留存改名文件） |
 | `USR2` | 二进制升级：**未实现**（告警忽略——§8） |
@@ -216,7 +216,7 @@ PING 回显、WINDOW_UPDATE 消费回补、RST/GOAWAY 错误路径。
 | close_notify 送达 | best-effort | 连接销毁前发 alert；非阻塞 fd EAGAIN/短写容忍（对照 nginx 亦不保证送达） |
 | daemon 模式 | 未实现 | 前台运行（容器友好） |
 | USR2 / WINCH | 未实现 | 告警忽略 |
-| QUIT 排空 | 未实现 | 在途连接随 worker 退出关闭 |
+| QUIT 排空 | 已实现 | h2 空闲连接不单独回收（对照 v2 stream 级 idle 判定） |
 | worker_connections | 不强制 | accept_mutex 不需要（共享 listen fd + 内核分发） |
 | pipelining | 已实现 | CL 与 chunked 终止块后的超出字节均留存重喂（对照 keepalive handler） |
 | location 匹配 | 精确/^~/正则已实现（M9） | 命名 location `@name`、正则捕获变量（alias `$1`）未实现 |
