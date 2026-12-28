@@ -1,0 +1,401 @@
+//! HTTP 配置解析：Directive 树 → 语义配置。
+//!
+//! 对照 nginx `src/http/ngx_http_core_module.c` 的 http/server/location/
+//! listen/root/index 指令处理。
+//!
+//! # M3 简化决策（记录于 docs/PROGRESS.md）
+//!
+//! - `listen`：支持 `port` 与 `host:port`（unix socket / 默认端口继承等
+//!   对照 ngx_listen 的完整语义留后续里程碑）
+//! - `location`：仅前缀匹配（最长优先，对照 find_static_location 语义核心）；
+//!   精确/通配/正则与 radix tree 留 M4+
+//! - `server_name`：精确匹配优先，否则第一个 server 为默认（nginx 的
+//!   通配/正则/完整优先级树留后续）
+//! - 未知指令：warn 并忽略（对照 nginx 报错；M3 宽松以支持增量开发）
+
+use std::fmt;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+
+use ngx_conf::Directive;
+
+/// 对照 nginx 编译期默认（prefix/html、index.html、default_type）。
+pub const DEFAULT_ROOT: &str = "html";
+pub const DEFAULT_INDEX: &str = "index.html";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HttpConfig {
+    pub servers: Vec<ServerConfig>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerConfig {
+    pub listen: SocketAddr,
+    pub server_name: Vec<String>,
+    pub root: PathBuf,
+    pub index: Vec<String>,
+    pub locations: Vec<LocationConfig>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocationConfig {
+    /// location 前缀（如 "/"；M3 仅前缀匹配）
+    pub prefix: String,
+    /// 覆盖 server 级 root（None = 继承）
+    pub root: Option<PathBuf>,
+    /// 覆盖 server 级 index（None = 继承）
+    pub index: Option<Vec<String>>,
+}
+
+impl ServerConfig {
+    /// 解析 location 继承后的有效 root/index。
+    pub fn effective_root(&self, loc: Option<&LocationConfig>) -> PathBuf {
+        loc.and_then(|l| l.root.clone()).unwrap_or_else(|| self.root.clone())
+    }
+
+    pub fn effective_index(&self, loc: Option<&LocationConfig>) -> Vec<String> {
+        loc.and_then(|l| l.index.clone()).unwrap_or_else(|| self.index.clone())
+    }
+}
+
+impl HttpConfig {
+    /// server 选择（对照 ngx_http_find_virtual_server，M3 简化）：
+    /// Host 精确匹配优先；否则第一个 server（默认 server）。
+    pub fn find_server(&self, host: Option<&str>) -> &ServerConfig {
+        if let Some(h) = host {
+            for s in &self.servers {
+                if s.server_name.iter().any(|n| n == h) {
+                    return s;
+                }
+            }
+        }
+        &self.servers[0]
+    }
+
+    /// location 最长前缀匹配（对照 find_static_location 的最长优先语义，
+    /// M3：仅前缀；未配置任何 location 时返回 None → http 层用 server 默认）。
+    pub fn find_location<'a>(
+        &self,
+        server: &'a ServerConfig,
+        uri_path: &str,
+    ) -> Option<&'a LocationConfig> {
+        let mut best: Option<&LocationConfig> = None;
+        for loc in &server.locations {
+            if uri_path.starts_with(loc.prefix.as_str()) {
+                best = match best {
+                    None => Some(loc),
+                    Some(b) if loc.prefix.len() > b.prefix.len() => Some(loc),
+                    Some(b) => Some(b),
+                };
+            }
+        }
+        best
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfigError {
+    NoServer,
+    ServerNoBlock,
+    ListenMissing,
+    ListenInvalid(String),
+    LocationNoPrefix,
+    LocationNoBlockArg(String),
+}
+
+impl fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ConfigError::NoServer => write!(f, "no server directive in http block"),
+            ConfigError::ServerNoBlock => write!(f, "server directive requires a block"),
+            ConfigError::ListenMissing => write!(f, "server requires a listen directive"),
+            ConfigError::ListenInvalid(s) => write!(f, "invalid listen address '{}'", s),
+            ConfigError::LocationNoPrefix => write!(f, "location requires a prefix argument"),
+            ConfigError::LocationNoBlockArg(s) => {
+                write!(f, "invalid directive argument in location: {}", s)
+            }
+        }
+    }
+}
+
+impl std::error::Error for ConfigError {}
+
+/// 解析 http 块内容（调用方负责从顶层树找到 `http` 指令并传入其块）。
+pub fn parse_http(block: &[Directive]) -> Result<HttpConfig, ConfigError> {
+    let mut servers = Vec::new();
+    for d in block {
+        match d.name.as_str() {
+            "server" => {
+                let dirs = d.block.as_ref().ok_or(ConfigError::ServerNoBlock)?;
+                servers.push(parse_server(dirs)?);
+            }
+            _ => {
+                // M3：warn 并忽略（对照 nginx 未知指令报错）
+                ngx_core::ngx_warn!("http: ignoring unknown directive '{}'", d.name);
+            }
+        }
+    }
+    if servers.is_empty() {
+        return Err(ConfigError::NoServer);
+    }
+    Ok(HttpConfig { servers })
+}
+
+fn parse_server(block: &[Directive]) -> Result<ServerConfig, ConfigError> {
+    let mut listen: Option<SocketAddr> = None;
+    let mut server_name = Vec::new();
+    let mut root: Option<PathBuf> = None;
+    let mut index: Option<Vec<String>> = None;
+    let mut locations = Vec::new();
+
+    for d in block {
+        match d.name.as_str() {
+            "listen" => {
+                listen = Some(parse_listen(d)?);
+            }
+            "server_name" => {
+                server_name = d.args.clone();
+            }
+            "root" => {
+                root = Some(PathBuf::from(first_arg(d, "root")?));
+            }
+            "index" => {
+                if d.args.is_empty() {
+                    return Err(ConfigError::LocationNoBlockArg("index".into()));
+                }
+                index = Some(d.args.clone());
+            }
+            "location" => {
+                locations.push(parse_location(d)?);
+            }
+            _ => {
+                ngx_core::ngx_warn!("server: ignoring unknown directive '{}'", d.name);
+            }
+        }
+    }
+
+    let listen = listen.ok_or(ConfigError::ListenMissing)?;
+    Ok(ServerConfig {
+        listen,
+        server_name,
+        root: root.unwrap_or_else(|| PathBuf::from(DEFAULT_ROOT)),
+        index: index.unwrap_or_else(|| vec![DEFAULT_INDEX.to_string()]),
+        locations,
+    })
+}
+
+/// listen 解析（对照 ngx_listen 语义子集）：
+/// - `8080` → 0.0.0.0:8080（对照 nginx 缺省地址行为）
+/// - `127.0.0.1:8080` / `[::1]:8080` → 显式地址
+fn parse_listen(d: &Directive) -> Result<SocketAddr, ConfigError> {
+    let s = first_arg(d, "listen")?;
+    // 纯端口
+    if let Ok(port) = s.parse::<u16>() {
+        return Ok(SocketAddr::from(([0, 0, 0, 0], port)));
+    }
+    s.parse::<SocketAddr>().map_err(|_| ConfigError::ListenInvalid(s))
+}
+
+fn parse_location(d: &Directive) -> Result<LocationConfig, ConfigError> {
+    let prefix = first_arg(d, "location")?;
+    let mut root = None;
+    let mut index = None;
+    if let Some(block) = &d.block {
+        for inner in block {
+            match inner.name.as_str() {
+                "root" => root = Some(PathBuf::from(first_arg(inner, "root")?)),
+                "index" => {
+                    if !inner.args.is_empty() {
+                        index = Some(inner.args.clone());
+                    }
+                }
+                _ => {
+                    ngx_core::ngx_warn!("location: ignoring unknown directive '{}'", inner.name);
+                }
+            }
+        }
+    }
+    Ok(LocationConfig { prefix, root, index })
+}
+
+fn first_arg(d: &Directive, what: &str) -> Result<String, ConfigError> {
+    d.args
+        .first()
+        .cloned()
+        .ok_or_else(|| ConfigError::LocationNoBlockArg(what.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ngx_conf::{parse, tokenize};
+
+    fn dirs(src: &str) -> Vec<Directive> {
+        parse(&tokenize(src).unwrap()).unwrap()
+    }
+
+    fn http_block(src: &str) -> Vec<Directive> {
+        // src 为 http 块**内部**内容
+        dirs(src)
+    }
+
+    #[test]
+    fn typical_config() {
+        let block = http_block(
+            r#"
+            server {
+                listen       8080;
+                server_name  localhost;
+                root         html;
+
+                location /api {
+                    root /srv/api;
+                }
+
+                location / {
+                    index index.html;
+                }
+            }
+        "#,
+        );
+        let cfg = parse_http(&block).unwrap();
+        assert_eq!(cfg.servers.len(), 1);
+        let s = &cfg.servers[0];
+        assert_eq!(
+            s.listen,
+            ([0, 0, 0, 0], 8080).into(),
+            "纯端口 → 0.0.0.0:8080（对照 nginx 缺省地址行为）"
+        );
+        assert_eq!(s.listen.to_string(), "0.0.0.0:8080");
+        assert_eq!(s.server_name, vec!["localhost"]);
+        assert_eq!(s.root, PathBuf::from("html"));
+        assert_eq!(s.index, vec!["index.html"]);
+        assert_eq!(s.locations.len(), 2);
+    }
+
+    #[test]
+    fn listen_variants() {
+        let block = http_block("server { listen 127.0.0.1:9090; }");
+        let cfg = parse_http(&block).unwrap();
+        assert_eq!(cfg.servers[0].listen.to_string(), "127.0.0.1:9090");
+
+        let block = http_block("server { listen [::1]:80; }");
+        let cfg = parse_http(&block).unwrap();
+        assert_eq!(cfg.servers[0].listen.to_string(), "[::1]:80");
+    }
+
+    #[test]
+    fn listen_invalid() {
+        let block = http_block("server { listen not_an_addr; }");
+        assert!(matches!(
+            parse_http(&block),
+            Err(ConfigError::ListenInvalid(_))
+        ));
+    }
+
+    #[test]
+    fn listen_missing() {
+        let block = http_block("server { root html; }");
+        assert_eq!(parse_http(&block), Err(ConfigError::ListenMissing));
+    }
+
+    #[test]
+    fn location_inheritance() {
+        let block = http_block(
+            r#"
+            server {
+                listen 80;
+                root /srv;
+                index a.html b.html;
+                location /x {
+                    root /other;
+                }
+            }
+        "#,
+        );
+        let cfg = parse_http(&block).unwrap();
+        let s = &cfg.servers[0];
+        let loc = cfg.find_location(s, "/x/y").unwrap();
+        assert_eq!(s.effective_root(Some(loc)), PathBuf::from("/other"));
+        assert_eq!(
+            s.effective_index(Some(loc)),
+            vec!["a.html", "b.html"],
+            "index 未覆盖 → 继承 server"
+        );
+    }
+
+    #[test]
+    fn longest_prefix_wins() {
+        let block = http_block(
+            r#"
+            server {
+                listen 80;
+                location / { root /a; }
+                location /api { root /b; }
+                location /api/v2 { root /c; }
+            }
+        "#,
+        );
+        let cfg = parse_http(&block).unwrap();
+        let s = &cfg.servers[0];
+        assert_eq!(
+            cfg.find_location(s, "/api/v2/x").unwrap().prefix,
+            "/api/v2",
+            "最长前缀优先"
+        );
+        assert_eq!(cfg.find_location(s, "/api/x").unwrap().prefix, "/api");
+        assert_eq!(cfg.find_location(s, "/other").unwrap().prefix, "/");
+    }
+
+    #[test]
+    fn server_name_exact_match_and_default() {
+        let block = http_block(
+            r#"
+            server {
+                listen 80;
+                server_name first.example;
+            }
+            server {
+                listen 80;
+                server_name second.example;
+            }
+        "#,
+        );
+        let cfg = parse_http(&block).unwrap();
+        assert_eq!(
+            cfg.find_server(Some("second.example")).server_name,
+            vec!["second.example"]
+        );
+        assert_eq!(
+            cfg.find_server(Some("unknown.example")).server_name,
+            vec!["first.example"],
+            "未匹配 → 第一个 server（默认）"
+        );
+        assert_eq!(
+            cfg.find_server(None).server_name,
+            vec!["first.example"],
+            "无 Host → 默认 server"
+        );
+    }
+
+    #[test]
+    fn no_server_error() {
+        let block = http_block("keepalive_timeout 65;");
+        assert_eq!(parse_http(&block), Err(ConfigError::NoServer));
+    }
+
+    #[test]
+    fn unknown_directives_ignored_with_warn() {
+        let block = http_block(
+            r#"
+            gzip on;
+            server {
+                listen 80;
+                some_future_directive x;
+            }
+        "#,
+        );
+        let cfg = parse_http(&block).unwrap();
+        assert_eq!(cfg.servers.len(), 1);
+    }
+}

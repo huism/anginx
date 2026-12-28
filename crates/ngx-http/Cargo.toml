@@ -6,6 +6,7 @@ edition.workspace = true
 
 [dependencies]
 ngx-core = { path = "../ngx-core" }
+ngx-conf = { path = "../ngx-conf" }
 
 # 事件层仅 Linux 可编译（io_uring）；HTTP 纯逻辑模块（解析/响应/URI）
 # 跨平台，可在宿主机开发测试。http_server 集成模块用 cfg 门控。

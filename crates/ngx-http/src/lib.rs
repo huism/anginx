@@ -9,8 +9,10 @@
 //!
 //! 调研参考：docs/research/nginx-http-parsing.md
 
+pub mod config;
 pub mod parse;
 pub mod response;
+pub mod static_mod;
 pub mod uri;
 
 #[cfg(target_os = "linux")]
