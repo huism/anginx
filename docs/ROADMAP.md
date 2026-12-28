@@ -178,7 +178,9 @@
 - **外部依赖项**：CI remote 化（GitHub Actions 生效——待配置
   git remote）；基准换 wrk/wrk2（外部仓库构建受安全策略限制，
   维持 ab）
-- h2 PRIORITY 调度（无请求队列——受理不调度）；h2 流级窗口
+- h2 PRIORITY 调度（无请求队列——受理不调度）；~~h2 流级窗口~~
+  （**已完成——远期 backlog 批次**：连接/流双层窗口 + INITIAL_
+  WINDOW_SIZE 设置生效）
 - ~~正则捕获变量~~（alias `$1..$9` **已完成——远期 backlog 批次**；
   `${name}` 多字符变量名余留）
 - ~~多 listener/多 server 路由~~、~~命名 location `@name`~~——
