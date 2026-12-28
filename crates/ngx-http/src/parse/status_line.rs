@@ -291,4 +291,25 @@ mod tests {
         let (sl, _) = parse_status_line(b"HTTP/1.1 500 Internal Server Error\r\n").unwrap();
         assert_eq!(sl.text, b"Internal Server Error");
     }
+
+    #[test]
+    fn version_and_code_edge_forms() {
+        // major 累计 >99 → 错（对照 sw_major_digit 上限路径）
+        assert!(parse_status_line(b"HTTP/100.1 200 x\r\n").is_err());
+        // minor 非数字 → 错
+        assert!(parse_status_line(b"HTTP/1.a 200 x\r\n").is_err());
+        // 状态码数字间空格容忍（对照 sw_status 的 ' ' 路径）
+        let (sl, _) = parse_status_line(b"HTTP/1.1 2 0 0 OK\r\n").unwrap();
+        assert_eq!(sl.status, 200);
+        assert_eq!(sl.text, b"OK");
+        // 无文本 + LF 行尾（对照 sw_space_after_status 的 LF → done 路径）
+        let (sl, _) = parse_status_line(b"HTTP/1.1 204\n").unwrap();
+        assert_eq!(sl.status, 204);
+        assert!(sl.text.is_empty());
+        // 状态码后即 EOF（无行尾）→ 错
+        assert!(parse_status_line(b"HTTP/1.1 200").is_err());
+        // major 多位数合法形态
+        let (sl, _) = parse_status_line(b"HTTP/10.1 200 x\r\n").unwrap();
+        assert_eq!(sl.version.major, 10);
+    }
 }

@@ -359,11 +359,14 @@ fn trim_spaces(b: &[u8]) -> &[u8] {
     &s[..e]
 }
 
+/// 合法头块用例：(输入字节, 期望 [(名字, 值)])
+type HeaderCase<'a> = (&'a [u8], Vec<(&'a str, &'a str)>);
+
 #[test]
 fn fuzz_headers_valid_property() {
     // 属性回归：合法头块 → done + 名字小写 + 值空格 trim（tab 保留——
     // 对照 vendor sw_value/sw_space_after_value 仅处理 ' '）
-    let cases: Vec<(&[u8], Vec<(&str, &str)>)> = vec![
+    let cases: Vec<HeaderCase<'_>> = vec![
         (b"Host: example.com\r\n\r\n", vec![("host", "example.com")]),
         (
             b"X-Test: v v\r\nX-Test2:\r\n\r\n",
@@ -565,40 +568,38 @@ fn fuzz_uri_normalize_random() {
             };
             let processing = flags.complex || flags.quoted;
             let snapshot = uri.clone();
-            match uri::normalize(&uri, flags) {
-                Ok(out) => {
-                    if !processing {
-                        // 快路径：原样借用
-                        assert_eq!(out.as_ref(), snapshot.as_slice());
-                        continue;
-                    }
-                    // 处理路径结构不变量。'#' 断言仅在输入无 '%' 时成立：
-                    // 字面 '#' 截断，但 '%23' 解码产物 '#' 保留为数据
-                    // （对照 nginx goto done 只读字面 '#'——uri.rs 文档语义）
-                    if !snapshot.contains(&b'%') {
-                        assert!(
-                            !out.contains(&b'#'),
-                            "fragment 未截断: {:?} ← {:?}",
-                            out,
-                            snapshot
-                        );
-                    }
+            // Err(NullByte / DotDotOverflow) 是合法结局，不断言
+            if let Ok(out) = uri::normalize(&uri, flags) {
+                if !processing {
+                    // 快路径：原样借用
+                    assert_eq!(out.as_ref(), snapshot.as_slice());
+                    continue;
+                }
+                // 处理路径结构不变量。'#' 断言仅在输入无 '%' 时成立：
+                // 字面 '#' 截断，但 '%23' 解码产物 '#' 保留为数据
+                // （对照 nginx goto done 只读字面 '#'——uri.rs 文档语义）
+                if !snapshot.contains(&b'%') {
                     assert!(
-                        !out.windows(2).any(|w| w == b"//"),
-                        "merge_slashes 失效: {:?} ← {:?}",
+                        !out.contains(&b'#'),
+                        "fragment 未截断: {:?} ← {:?}",
                         out,
                         snapshot
                     );
-                    for seg in out.split(|&b| b == b'/') {
-                        assert!(
-                            seg != b"." && seg != b"..",
-                            "折叠失效: {:?} ← {:?}",
-                            out,
-                            snapshot
-                        );
-                    }
                 }
-                Err(_) => {} // NullByte / DotDotOverflow 是合法结局
+                assert!(
+                    !out.windows(2).any(|w| w == b"//"),
+                    "merge_slashes 失效: {:?} ← {:?}",
+                    out,
+                    snapshot
+                );
+                for seg in out.split(|&b| b == b'/') {
+                    assert!(
+                        seg != b"." && seg != b"..",
+                        "折叠失效: {:?} ← {:?}",
+                        out,
+                        snapshot
+                    );
+                }
             }
         }
     }
