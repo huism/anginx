@@ -158,7 +158,7 @@ crate 适配 multishot 后切回。
 
 - 单元测试：纯逻辑（buffer、conf 词法、HTTP 解析状态机）覆盖率优先
 - 集成测试：启动真实 server（随机端口），用 std::net / reqwest 客户端验证
-- 所有测试在 colima VM（Linux）内运行；CI 阶段（M4 后）用 GitHub Actions runner
+- 所有测试在 Linux 内直接运行；CI 阶段（M4 后）用 GitHub Actions runner
 - 与 nginx 行为对齐测试：同一请求打 nginx 与本项目，比对状态行/关键 header
 
 ## 已定决策记录

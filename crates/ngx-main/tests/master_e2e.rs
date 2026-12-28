@@ -1,4 +1,4 @@
-//! master/worker 进程模型 e2e（colima VM 内运行——fork/io_uring/信号
+//! master/worker 进程模型 e2e（Linux 运行——fork/io_uring/信号
 //! 仅 Linux）。
 //!
 //! 覆盖（对照 ngx_master_process_cycle 各信号分支）：

@@ -28,8 +28,9 @@
 ## 平台说明
 
 io_uring 是 **Linux 专属**内核特性（需要内核 ≥ 5.10，推荐 ≥ 6.x）。
-开发环境为 macOS + colima Linux VM（Apple Silicon aarch64 Ubuntu），
-所有构建与测试均在 VM 内执行，详见 `docs/development.md`。
+**所有脚本/测试/压测直接在 Linux 上运行**（cargo 原生，无中间层）；
+macOS 宿主机开发可经本地 colima VM 辅助（辅助脚本不入库），详见
+`docs/development.md`。
 
 ## 目录结构
 
@@ -58,27 +59,21 @@ ioring_nginx/
 │   └── README.md       # 功能地图与使用指南
 ├── scripts/
 │   ├── fetch-nginx.sh  # 下载 nginx 参考源码到 vendor/
-│   ├── vm-setup.sh     # colima VM 内环境初始化（幂等）
-│   ├── dev.sh          # 在 VM 内执行 cargo 命令的助手脚本
 │   ├── ci.sh           # 本地 CI（build/test/clippy/fmt/release）
-│   └── bench-m9.sh     # 基准压测（ab vs nginx，VM 内）
+│   └── bench-m9.sh     # 基准压测（ab vs nginx，Linux 直接运行）
+│       # （vm-setup.sh / dev.sh 为 colima 本地辅助——不入库）
 └── vendor/             # nginx 参考源码（gitignored）
 ```
 
 ## 快速开始
 
 ```bash
-# 1. 启动 Linux VM（首次需先执行，见 docs/development.md）
-colima start
+# Linux 上直接构建与测试（需 Rust 工具链，见 docs/development.md）
+cargo build --workspace
+cargo test --workspace
 
-# 2. 初始化 VM 内工具链（幂等）
-scripts/vm-setup.sh
-
-# 3. 在 VM 内构建
-scripts/dev.sh build
-
-# 4. 在 VM 内测试
-scripts/dev.sh test
+# 或一键本地 CI
+scripts/ci.sh
 ```
 
 ## 文档

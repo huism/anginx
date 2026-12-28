@@ -4,8 +4,8 @@
 > 每个特性在代码库中都有对应的完备测试（单元 / 集成 e2e / 模糊测试，
 > 见 `docs/development.md` 测试章节）；示例行为与测试断言一致。
 >
-> 约定：示例在 Linux（或 colima VM）内运行；`./target/release/iouring-nginx`
-> 为构建产物（`scripts/dev.sh build --release`）；端口避开常用服务。
+> 约定：示例在 Linux 内直接运行；`./target/release/iouring-nginx`
+> 为构建产物（`cargo build --release`）；端口避开常用服务。
 
 ## 目录
 

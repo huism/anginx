@@ -1,76 +1,62 @@
 # 开发环境
 
-## 宿主机（macOS）
+> **项目约定：所有脚本/测试/压测直接在 Linux 上运行**（cargo 原生，
+> 无中间层）。io_uring 为 Linux 专属内核特性（需 ≥ 5.10，推荐 ≥ 6.x）。
 
-- macOS 26 arm64（Apple Silicon M1）
-- 工具：Homebrew、git、Rust（宿主机可选，仅用于编辑器支持/语法检查；
-  **构建与测试必须在 Linux VM 内**，因为 io_uring 是 Linux 专属）
+## Linux 环境准备
 
-## Linux VM：colima
+1. 内核版本：`uname -r`（需 ≥ 5.10；io_uring 完整功能建议 ≥ 6.1）
+2. 构建依赖：`build-essential`（gcc/make，rustc 链接器需要）
+3. Rust 工具链：rustup（stable，`x86_64-unknown-linux-gnu` 或
+   `aarch64-unknown-linux-gnu`）
+4. 验证 io_uring：`cargo test -p ngx-event`（crate 自带探测）
 
-colima 是轻量级容器/虚拟机工具（基于 lima），在 Apple Silicon 上运行原生 aarch64 Linux。
-
-### 宿主机侧
+可选（压测/覆盖率）：
 
 ```bash
-brew install colima          # 首次安装
-colima start --cpu 4 --memory 4 --disk 20 --runtime none --mount /Users/huism:w
-colima status                # 查看状态
-colima stop                  # 停止（不用时建议停止以省资源）
+sudo apt-get install apache2-utils        # ab（scripts/bench-m9.sh）
+rustup component add llvm-tools-preview
+cargo install cargo-llvm-cov --locked     # 覆盖率
 ```
-
-**两个必须参数**（踩坑记录）：
-
-1. `--runtime none`：colima 默认配置 docker 运行时，宿主机无 docker CLI 时
-   `colima start` 直接失败。本项目只用 VM 作构建/测试环境，不需要容器运行时。
-2. `--mount /Users/huism:w`：colima 默认把宿主机 $HOME **只读**挂载进 VM，
-   构建（cargo 写 target/）需要可写，必须加 `:w` 后缀。
-
-挂载进 VM 后，项目目录路径不变：`/Users/huism/code/ioring_nginx`。
-VM 规格：aarch64 Ubuntu 24.04、内核 6.8.0、4 CPU、4GB 内存、20GB 磁盘、
-macOS Virtualization.Framework（vz）+ virtiofs 挂载。
-
-### VM 内环境（由 scripts/vm-setup.sh 幂等完成）
-
-1. 验证内核版本：`uname -r`（需 ≥ 5.10；io_uring 完整功能建议 ≥ 6.1）
-2. 安装构建依赖：`build-essential`（gcc/make，rustc 链接器需要）
-3. 安装 Rust 工具链：rustup（stable aarch64-unknown-linux-gnu）
-4. 验证 io_uring 可用性：编译运行最小探测程序
-
-VM 内进入方式：`colima ssh`。
 
 ## 日常工作流
 
 ```bash
-# 宿主机
-colima start --cpu 4 --memory 4 --disk 20 --runtime none   # 首次创建/启动
-scripts/vm-setup.sh                   # 仅首次（幂等）
+cargo build --workspace            # 构建
+cargo test --workspace             # 全量测试
+cargo fmt --all                    # 格式化
+cargo clippy --workspace --all-targets -- -D warnings
+cargo run -- -c conf/nginx.conf    # 运行
 
-scripts/dev.sh build                  # = VM 内 cargo build
-scripts/dev.sh test                   # = VM 内 cargo test
-scripts/dev.sh fmt                    # = VM 内 cargo fmt
-scripts/dev.sh clippy                 # = VM 内 cargo clippy
-scripts/dev.sh run -- -c conf/nginx.conf   # 任意参数透传
+scripts/ci.sh                      # 一键本地 CI（build/test/clippy/fmt/release）
+bash scripts/bench-m9.sh           # 基准压测（需 nginx vendor 构建 + ab）
 ```
-
-**注意**：`colima start` 必须带 `--runtime none`——colima 默认尝试配置 docker
-运行时，宿主机无 docker CLI 时启动失败。本项目只用 VM 作 Linux 构建/测试环境，
-不需要容器运行时。
 
 ## 平台限制（重要）
 
-- `ngx-event` 依赖 io_uring，**仅 Linux 可编译**（crate 内有 compile_error 门禁）；
-  在依赖表中为 `[target.'cfg(target_os = "linux")'.dependencies]`，
-  故 `ngx-http` / `ngx-main` 在宿主机可编译（其 io_uring/fork 模块
-  由 `#[cfg(target_os = "linux")]` 门禁跳过）。
-- 宿主机（macOS）上整个 workspace `cargo build` 会失败（ngx-event 门禁），属预期行为。
-- 宿主机可开发/测试平台无关 crate（纯逻辑 + fuzz 全覆盖）：
+- `ngx-event` 依赖 io_uring，**仅 Linux 可编译**（crate 内有
+  compile_error 门禁）；在依赖表中为
+  `[target.'cfg(target_os = "linux")'.dependencies]`，故
+  `ngx-http` / `ngx-main` 在非 Linux 平台可编译（其 io_uring/fork
+  模块由 `#[cfg(target_os = "linux")]` 门禁跳过）。
+- 非 Linux 平台（如 macOS）上整个 workspace `cargo build` 会失败
+  （ngx-event 门禁），属预期行为。
+- 非 Linux 平台可开发/测试平台无关 crate（纯逻辑 + fuzz 全覆盖）：
   ```bash
-  cargo test -p ngx-core -p ngx-conf -p ngx-http -p ngx-main   # 宿主机可跑
+  cargo test -p ngx-core -p ngx-conf -p ngx-http -p ngx-main
   ```
-- 全量构建/测试（含 ngx-event、io_uring/fork 路径）必须在 VM 内：`scripts/dev.sh test`。
+- 全量构建/测试（含 ngx-event、io_uring/fork 路径）必须在 Linux。
 
-`scripts/dev.sh` 通过 `colima ssh` 在 VM 内执行命令，工作目录为项目根。
+## macOS 宿主机开发（可选，本地辅助）
+
+在 macOS 宿主机开发时，可经本地 colima Linux VM 作为构建/测试环境
+（**辅助脚本与说明不入库**，gitignored——项目本体工作流如上，全部
+Linux 直接运行）：
+
+- 本地辅助脚本：`scripts/vm-setup.sh`（VM 工具链初始化，幂等）、
+  `scripts/dev.sh`（= 经 colima ssh 在 VM 内执行 cargo 命令的包装器）
+- 配置要点与踩坑记录：本地文件 `docs/development-colima.md`
+  （不入 git；含 `--runtime none` / `:w` 挂载等必选参数说明）
 
 ## 测试体系
 
@@ -79,9 +65,8 @@ scripts/dev.sh run -- -c conf/nginx.conf   # 任意参数透传
 
 ### 1. 单元测试（`#[cfg(test)]`，跟随源码）
 
-纯逻辑（解析器/归一化/构造器/决策矩阵）双平台可测：宿主机与 VM
-行为一致。进程/内核交互（fork、io_uring、signalfd）仅 VM 可测
-（cfg 门禁）。
+纯逻辑（解析器/归一化/构造器/决策矩阵）跨平台可测；进程/内核交互
+（fork、io_uring、signalfd）仅 Linux 可测（cfg 门禁）。
 
 ### 2. 集成测试 / e2e（`crates/*/tests/`）
 
@@ -105,8 +90,8 @@ stable Rust 实现，**无 libFuzzer/nightly 依赖**：xorshift64*
   HTTP/0.9 三形态、header trim 仅空格）
 
 ```bash
-cargo test -p ngx-conf --test fuzz          # 宿主机或 VM
-scripts/dev.sh test                          # VM 全量（含全部 fuzz）
+cargo test -p ngx-conf --test fuzz     # 单 fuzz crate
+cargo test --workspace                 # 全量（含全部 fuzz）
 ```
 
 已发现并修复的真实 bug（fuzz 价值示例）：
@@ -114,34 +99,24 @@ scripts/dev.sh test                          # VM 全量（含全部 fuzz）
 - ngx-http h2 帧 R 位检查字节位错误（误拒合法 stream_id ≥ 0x80）
   → 对照 vendor `parse_sid` 改为屏蔽语义
 
-### 4. 覆盖率（cargo-llvm-cov，VM 内）
+### 4. 覆盖率（cargo-llvm-cov）
 
 ```bash
-# 工具链（一次性安装，记录于宿主机 ~/Desktop/README.md）：
-#   colima ssh -- bash -lc 'rustup component add llvm-tools-preview
-#                            && cargo install cargo-llvm-cov --locked'
-scripts/dev.sh llvm-cov --workspace              # 按文件覆盖率表
-scripts/dev.sh llvm-cov --workspace --lcov --output-path /tmp/coverage.lcov
-# 未覆盖行提取：对 lcov 的 DA:<line>,<count> 记录过滤 count=0
+cargo llvm-cov --workspace                            # 按文件覆盖率表
+cargo llvm-cov --workspace --json --output-path /tmp/cov.json
+# JSON segments 提取未覆盖行：count==0 的 execute_at 区段
 ```
 
-**当前基线**（2026-12-28，会话 6/7 backlog 后重测）：VM **432 测试
-全过**；行覆盖率 **92.93%**（TOTAL，cargo-llvm-cov）；最低
-ngx-main/main.rs **84.65%**——残余为不可注入的 fork/kill 错误分支。
-其余未覆盖 = OS 错误分支（signalfd 读错、kill 竞态、fork 失败）
-与防御性死代码，均有注释说明。
+**当前基线**（2026-12-28，会话 10 复测）：Linux **480 测试全过**；
+行覆盖率 **92.34%**（TOTAL，cargo-llvm-cov）；最低
+ngx-main/master.rs **81.56%**——残余为不可注入的 fork/kill/signal
+错误分支。其余未覆盖 = OS 错误分支与防御性死代码，均有注释说明。
 
 ### 运行方式速查
 
 ```bash
-scripts/dev.sh test                                   # VM 全量（432）
-cargo test -p ngx-core -p ngx-conf -p ngx-http -p ngx-main   # 宿主机子集
-cargo test -p ngx-http --test fuzz_parsers --test fuzz_protocol   # 单 fuzz 文件
-scripts/ci.sh                                         # 本地 CI 全流程
+cargo test --workspace                           # 全量（480）
+cargo test -p ngx-core -p ngx-conf -p ngx-http -p ngx-main   # 非 Linux 子集
+cargo test -p ngx-http --test fuzz_parsers --test fuzz_protocol   # 单 fuzz
+scripts/ci.sh                                    # 本地 CI 全流程
 ```
-
-## 注意事项
-
-- 挂载目录上的编译 I/O 较慢属正常现象；如成为瓶颈，可改为 rsync 到 VM 内路径编译（未决优化）
-- VM 重启后 cargo 缓存仍在 VM 磁盘内，无需重装
-- 修改代码在宿主机（macOS 编辑器）进行，构建测试进 VM —— 同一份文件，双向可见

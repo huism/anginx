@@ -5,8 +5,8 @@
 
 ## 快速开始（一键）
 
-前提：macOS 宿主机 + colima（io_uring 仅 Linux，构建/运行都在
-colima VM 内；colima 已把 VM 端口转发到宿主机 localhost）。
+前提：**Linux**（io_uring 仅 Linux；需 Rust 工具链 + python3 +
+curl/openssl，见 `docs/development.md`）。
 
 ```bash
 example/deploy.sh    # 一键：构建 → 证书/大文件 → 启动后端 → 启动服务 → 自检
@@ -20,7 +20,7 @@ example/stop.sh      # 停止
 
 ```
 example/
-├── deploy.sh          一键部署（宿主机执行，内部经 colima ssh 进 VM）
+├── deploy.sh          一键部署（Linux 直接执行）
 ├── stop.sh            停止（TERM → 兜底 KILL；幂等）
 ├── test.sh            功能测试套件（curl 断言，A–H 八组）
 ├── conf/nginx.conf    演示配置（逐条注释对应特性）
@@ -90,6 +90,6 @@ example/
 
 - `deploy.sh` 报端口未就绪：查看 `example/run/error.log` 与
   `example/run/backend.log`
-- colima 未运行：`deploy.sh` 会自动 `colima start --runtime none`
-  （首次较慢）；详见 docs/development.md
+- 非 Linux 平台：`deploy.sh` 直接拒绝（io_uring 门禁）；macOS 宿主
+  经本地 colima 辅助的用法见 docs/development.md
 - 证书浏览器告警：自签证书，确认继续访问即可

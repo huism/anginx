@@ -12,7 +12,7 @@
 |---|---|
 | 语言 | Rust（用户指定） |
 | 异步框架 | 自研事件循环，基于 io_uring 系统调用（`io-uring` crate 或原始 syscall 绑定），不用 tokio 调度器 |
-| 开发平台 | macOS 宿主机 + colima Linux VM（aarch64 Ubuntu），构建/测试全部在 VM 内 |
+| 开发平台 | **Linux 直接运行**——所有脚本/测试/压测无中间层（cargo 原生）；colima 仅为 macOS 宿主机本地辅助（辅助脚本/说明不入库，gitignored）（2026-12-28 用户决策：解构 colima 依赖） |
 | 参考源码 | nginx 1.27.4（stable），位于 `vendor/nginx-1.27.4/`，gitignored，用 `scripts/fetch-nginx.sh` 获取 |
 | CI | 本地 CI（`scripts/ci.sh` 五步：build/test/clippy/fmt/release）；GitHub Actions workflow 已备（`.github/workflows/ci.yml`，配置 remote 后生效） |
 
@@ -35,23 +35,26 @@
 2. **测试**：每个功能特性必须有完备测试。
    - 单元测试：`#[cfg(test)]` 模块，跟随源码
    - 集成测试：`crates/*/tests/` 或 workspace 级 `tests/`
-   - 所有测试必须在 colima VM（Linux）内通过；macOS 上无法运行 io_uring 相关测试
+   - 所有测试必须在 Linux 内通过；非 Linux 平台无法运行 io_uring 相关测试
 3. **文档**：随开发同步完善。改动公共 API / 架构决策时更新 `docs/architecture.md`；
    每个会话结束更新 `docs/PROGRESS.md`。
 4. **代码风格**：`cargo fmt`；尽量 `cargo clippy` 无警告。
 5. **对照 nginx**：复刻某 nginx 模块/行为时，在代码注释中注明对应的 nginx 源文件
    （如 `// 对照: nginx src/http/ngx_http_request.c ngx_http_process_request_line`）。
 
-## 构建与测试（在 colima VM 内）
+## 构建与测试（Linux 直接运行）
 
 ```bash
-# 宿主机无 docker CLI 时必须 --runtime none（见 docs/development.md）
-colima start --cpu 4 --memory 4 --disk 20 --runtime none
-scripts/vm-setup.sh               # 首次：VM 内安装工具链（幂等）
-scripts/dev.sh build              # cargo build
-scripts/dev.sh test               # cargo test
-scripts/dev.sh <任意cargo命令>
+cargo build --workspace           # 构建
+cargo test --workspace            # 全量测试
+scripts/ci.sh                     # 一键本地 CI（build/test/clippy/fmt/release）
+bash scripts/bench-m9.sh          # 基准压测
 ```
+
+macOS 宿主机开发（当前会话环境）：经本地 colima 辅助——
+`scripts/vm-setup.sh`（首次）+ `scripts/dev.sh <cargo 命令>`
+（= colima ssh 包装器）。两脚本与 colima 详解均**不入 git**
+（见本地 `docs/development-colima.md`）。
 
 ## 目录与模块映射（对照 nginx 源码）
 

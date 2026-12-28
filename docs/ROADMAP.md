@@ -213,9 +213,10 @@
   直接织入 http_server/h2/master 的信号与连接状态机，抽象出
   epoll/kqueue/io_uring 三态事件接口是对 ngx-event 及全部使用方的
   重构级改动（nginx 的 `ngx_event_module_t` 抽象层无对应物）；
-  (2) 边际价值低——开发/测试工作流已固化在 colima Linux VM
-  （CLAUDE.md），macOS 原生运行非需求。若未来需要，前置工作 =
-  ngx-event 事件原语抽象层 + 各使用方改造清单。
+  (2) 边际价值低——项目工作流即 Linux 直接运行（CLAUDE.md，
+  2026-12-28 决策解构 colima），非 Linux 平台原生运行非需求。
+  若未来需要，前置工作 = ngx-event 事件原语抽象层 + 各使用方
+  改造清单。
 - **HTTP/3（quiche）**：**延后**（里程碑级工程，非 backlog 增量）。
   评估：(1) 传输层——QUIC 面向 UDP 数据报（recvmsg/sendmsg + 每包
   AEAD + 丢包/拥塞由 quiche 管理），与现有 io_uring TCP 请求/响应

@@ -1,5 +1,5 @@
 #!/bin/sh
-# M9 基准测试：iouring-nginx vs nginx 1.27.4（colima VM 内运行）。
+# M9 基准测试：iouring-nginx vs nginx 1.27.4（Linux 直接运行）。
 #
 # 前提（见 docs/PROGRESS.md M9 记录与宿主机 ~/Desktop/README.md 安装记录）：
 # - nginx 1.27.4 已构建：vendor/nginx-1.27.4 内
@@ -19,8 +19,8 @@
 # 公平性说明：同机回环、同压测器、同 worker 数；顺序执行（先 nginx 后
 #       被测），未做温度/调度对冲——报告注明。
 #
-# 用法（宿主机）：
-#   colima ssh -- bash /Users/huism/code/ioring_nginx/scripts/bench-m9.sh
+# 用法（Linux）：
+#   bash scripts/bench-m9.sh
 set -eu
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"

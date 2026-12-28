@@ -14,3 +14,9 @@
 /example/run/
 /example/certs/
 /example/www/downloads/large.bin
+
+# colima 本地辅助脚本（仅 macOS 宿主机开发便利——不入 git 管理；
+# 项目脚本/测试/压测均在 Linux 直接运行，见 docs/development.md）
+/scripts/dev.sh
+/scripts/vm-setup.sh
+/docs/development-colima.md

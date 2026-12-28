@@ -11,14 +11,13 @@ HTTP 服务器：master/worker 多进程模型、HTTP/1.1 与 HTTP/2
 upstream、TLS（rustls）。
 
 **平台要求**：Linux（内核 ≥ 5.x，io_uring；开发验证于 6.8）。
-macOS 宿主机仅可跑纯逻辑测试（h2 帧/HPACK/解析器），服务器主体
-须在 Linux 内构建运行（开发流程：colima VM，见
-`docs/development.md`）。
+非 Linux 平台仅可跑纯逻辑测试（h2 帧/HPACK/解析器），服务器主体
+须在 Linux 内构建运行（见 `docs/development.md`）。
 
 ## 2. 构建与运行
 
 ```bash
-# Linux 内（或 colima VM：scripts/dev.sh <cargo 命令>）
+# Linux 内直接执行
 cargo build --release          # 产物 target/release/iouring-nginx
 ./target/release/iouring-nginx -t -c conf/nginx.conf   # 配置测试
 ./target/release/iouring-nginx -c conf/nginx.conf      # 前台启动
@@ -265,6 +264,6 @@ scripts/dev.sh llvm-cov --workspace   # 覆盖率（cargo-llvm-cov，VM 内）
 [development.md](development.md) 测试章节；各功能特性的可用示例见
 [examples.md](examples.md)。
 
-测试须在 colima VM（Linux）内全量运行；宿主机可跑平台无关子集
+测试须在 Linux 内全量运行；非 Linux 平台可跑平台无关子集
 （`cargo test -p ngx-core -p ngx-conf -p ngx-http -p ngx-main`——
 io_uring/fork 相关模块有 cfg 门禁自动跳过）。

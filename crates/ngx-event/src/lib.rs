@@ -11,7 +11,7 @@
 
 #[cfg(not(target_os = "linux"))]
 compile_error!(
-    "ngx-event 依赖 io_uring，仅支持 Linux。请在 colima VM 内构建/测试（见 docs/development.md）"
+    "ngx-event 依赖 io_uring，仅支持 Linux。请在 Linux 上构建/测试（见 docs/development.md）"
 );
 
 pub mod echo;

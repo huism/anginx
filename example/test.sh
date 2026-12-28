@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ============================================================
-# iouring-nginx 演示站功能测试套件（宿主机执行，curl 断言）。
+# iouring-nginx 演示站功能测试套件（Linux 直接执行，curl 断言）。
 # 覆盖：静态/缓存/Range/multipart/gzip/路由/代理/h2/TLS/
 #       连接行为/并发/日志/运维信号。
 # 前置：先运行 example/deploy.sh。
@@ -37,7 +37,6 @@ hdrs() { curl -sI -m 10 "$@"; }
 gethdrs() { curl -s -D - -o /dev/null -m 10 "$@" | tr -d '\r'; }
 
 # ---- 前置检查 ----
-colima status >/dev/null 2>&1 || { echo "colima 未运行——先执行 example/deploy.sh"; exit 1; }
 if [ "$(code "$BASE/")" != "200" ]; then
     echo "服务未就绪（$BASE/ 非 200）——先执行 example/deploy.sh"
     exit 1
@@ -75,11 +74,14 @@ expect "multipart 含两段 Content-Range" "$mp" "Content-Range: bytes 200-299/$
 
 c=$(code -H "Range: bytes=99999999-" "$BASE/downloads/large.bin"); expect_eq "越界 Range → 416" "$c" "416"
 
-# 大文件下载完整性（发送文件）：VM 内 sha256 与宿主机下载比对
+# 大文件下载完整性（发送文件）：源文件 sha256 与下载比对
+sha256() {
+    if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1"; else shasum -a 256 "$1"; fi
+}
 curl -s -m 20 -o /tmp/ngx-demo-big.bin "$BASE/downloads/large.bin"
-h_host=$(shasum -a 256 /tmp/ngx-demo-big.bin | awk '{print $1}')
-h_vm=$(colima ssh -- sha256sum "$HERE/www/downloads/large.bin" | awk '{print $1}')
-expect_eq "1MiB 大文件下载 sha256 一致" "$h_host" "$h_vm"
+h_host=$(sha256 /tmp/ngx-demo-big.bin | awk '{print $1}')
+h_src=$(sha256 "$HERE/www/downloads/large.bin" | awk '{print $1}')
+expect_eq "1MiB 大文件下载 sha256 一致" "$h_host" "$h_src"
 
 expect "autoindex 目录列表" "$(body "$BASE/files/")" "a.txt"
 c=$(code "$BASE/files"); expect_eq "目录无尾斜杠 → 301" "$c" "301"
@@ -241,7 +243,7 @@ fi
 mv "$HERE/run/access.log" "$HERE/run/access.log.old" 2>/dev/null || true
 npid=$(cat "$HERE/run/nginx.pid" 2>/dev/null)
 if [ -n "$npid" ]; then
-    colima ssh -- kill -USR1 "$npid"
+    kill -USR1 "$npid"
     sleep 0.5
     curl -s -o /dev/null -m 5 "$BASE/usr1-probe" || true
     sleep 0.5
@@ -259,7 +261,7 @@ fi
 
 # HUP reload：重配置后服务照常
 if [ -n "$npid" ]; then
-    colima ssh -- kill -HUP "$npid"
+    kill -HUP "$npid"
     sleep 1
     c=$(code "$BASE/"); expect_eq "HUP reload 后服务照常" "$c" "200"
     if grep -q 'reconfiguring' "$HERE/run/error.log" 2>/dev/null; then
