@@ -14,13 +14,17 @@
 | 异步框架 | 自研事件循环，基于 io_uring 系统调用（`io-uring` crate 或原始 syscall 绑定），不用 tokio 调度器 |
 | 开发平台 | macOS 宿主机 + colima Linux VM（aarch64 Ubuntu），构建/测试全部在 VM 内 |
 | 参考源码 | nginx 1.27.4（stable），位于 `vendor/nginx-1.27.4/`，gitignored，用 `scripts/fetch-nginx.sh` 获取 |
-| CI | 初始阶段不做；核心功能可运行后（M4 之后）补充 GitHub Actions |
+| CI | 本地 CI（`scripts/ci.sh` 五步：build/test/clippy/fmt/release）；GitHub Actions workflow 已备（`.github/workflows/ci.yml`，配置 remote 后生效） |
 
 ## 当前状态速查
 
-- 里程碑：**M0（环境与骨架）**，详见 `docs/ROADMAP.md`
+- 里程碑：**M0–M9 全部 ✅ + 长期 backlog 完成**（会话 6/7：模块
+  插件化、流式三件套、h2c proxy_pass、USR2 升级链等），详见
+  `docs/ROADMAP.md`
+- 测试基线：VM 内 432 测试全过；覆盖率 92.93%
 - 进度日志：`docs/PROGRESS.md`（每次开发结束必须更新）
-- 下一步：见 `docs/PROGRESS.md` 顶部"下一步"一节
+- 下一步：见 `docs/PROGRESS.md` 顶部"下一步"一节（仅剩外部依赖项：
+  CI remote 化、wrk 基准、h2 PRIORITY 调度）
 
 ## 开发约定（必须遵守）
 
@@ -40,7 +44,8 @@
 ## 构建与测试（在 colima VM 内）
 
 ```bash
-colima start                      # 启动 VM（宿主机执行）
+# 宿主机无 docker CLI 时必须 --runtime none（见 docs/development.md）
+colima start --cpu 4 --memory 4 --disk 20 --runtime none
 scripts/vm-setup.sh               # 首次：VM 内安装工具链（幂等）
 scripts/dev.sh build              # cargo build
 scripts/dev.sh test               # cargo test

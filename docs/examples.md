@@ -35,7 +35,7 @@
 worker_processes auto;        # worker 数 = CPU 并行度（缺省 1）
 pid logs/nginx.pid;           # master pid 文件（相对 prefix）
 
-events { }                    # 占位块（worker_connections 不强制）
+events { }                    # 占位块（worker_connections 缺省 1024，已强制）
 
 http {
     server {
@@ -194,8 +194,9 @@ curl -s http://127.0.0.1:8080/raw/users      # 后端收到 /raw/users（透传�
 ```
 
 限制（对照 §8 偏差表）：正则/命名 location 中的 proxy_pass **不允许带
-URI 部分**（对照 nginx EMERG，启动即报错）；HTTP/2 连接下 proxy_pass
-返回 501；上游失败 → 502（error_page 可接管）。
+URI 部分**（对照 nginx EMERG，启动即报错）；h2c 连接下 proxy_pass
+已支持（scoped：单活跃流 + 排队）；TLS-h2 连接下返回 501；上游失败
+→ 502（error_page 可接管）。
 
 测试覆盖：`proxy.rs`（纯逻辑层单测）+ `http_server.rs` e2e x8
 （代理状态机：连接/发送/接收/502/超时）。
@@ -206,7 +207,7 @@ URI 部分**（对照 nginx EMERG，启动即报错）；HTTP/2 连接下 proxy_
 http {
     upstream backend {
         server 127.0.0.1:9001;
-        server 127.0.0.1:9002 weight=2;   # weight 已解析（调度未参与——§8）
+        server 127.0.0.1:9002 weight=2;   # 加权轮询（对照 ngx_http_upstream_get_round_robin_peer）
         keepalive 32;                     # 空闲连接池
     }
 
@@ -222,11 +223,13 @@ http {
 验证：
 
 ```bash
-# 轮询：连续请求交替打到 9001/9002（后端各自回显端口）
-for i in 1 2 3 4; do curl -s http://127.0.0.1:8080/; done
+# 加权轮询：weight 1:2 → 每 3 个请求中 9002 占 2（对照 ngx
+# round-robin effective_weight 递增语义）
+for i in 1 2 3 4 5 6; do curl -s http://127.0.0.1:8080/; done
 ```
 
-对照 nginx：`ngx_http_upstream_module.c`（取模轮询）；
+对照 nginx：`ngx_http_upstream_module.c` /
+`ngx_http_upstream_round_robin.c`（加权轮询 rr_pick）；
 `ngx_http_proxy_module.c:1141`（`$proxy_host` = upstream 组名）。
 
 ## 7. gzip 压缩
@@ -350,7 +353,8 @@ curl -s --http2 https://127.0.0.1:8443/ -k
 实现要点（对照 `ngx_http_v2.c` / RFC 7540）：服务端**先发自身
 SETTINGS**（§6.5）；HPACK 自研实现（静态表对照
 `ngx_http_v2_table.c`）；TLS ALPN 协商 h2 后 **preface 仍须剥离**
-（可跨 TLS 记录分片）。限制：h2 连接下 proxy_pass → 501（§8）。
+（可跨 TLS 记录分片）。h2c 下 proxy_pass 已支持（scoped：单活跃流
++ 排队串行）；TLS-h2 下 proxy_pass → 501（§8 偏差行）。
 
 测试覆盖：`h2/`（frame/hpack/conn 单测 + fuzz 往返）+
 `http_server.rs` e2e（h2c GET/多路复用/POST、TLS ALPN）。
@@ -422,6 +426,14 @@ kill -HUP  "$MASTER"     # reload：fork 新代 + 旧代 QUIT（对照 ngx_reloa
 kill -USR1 "$MASTER"     # reopen logs（对照 ngx_reopen_logs）
 kill -QUIT "$MASTER"     # 优雅退出：关监听 + 排空（对照 ngx_quit）
 kill -TERM "$MASTER"     # 快速退出
+kill -WINCH "$MASTER"    # noaccept：worker 停止接受、在途照常（ngx_noaccepting）
+
+# USR2 二进制升级（对照 ngx_exec_new_binary）：execv 新二进制 +
+# listen fd 继承（NGINX 环境）+ pid 文件 .oldbin 让位；随后
+# WINCH + QUIT 旧代让位（升级链 e2e：usr2_binary_upgrade_handoff）
+kill -USR2 "$MASTER"
+ls logs/                          # nginx.pid.oldbin 出现；nginx.pid = 新代
+kill -WINCH "$MASTER"; kill -QUIT "$MASTER"   # 旧代优雅退出
 
 # worker 意外死亡 → master  reap 后重新 fork（对照 CHLD 处理）
 WPID=$(pgrep -P "$MASTER" | head -1); kill -9 "$WPID"; sleep 0.5
@@ -430,8 +442,9 @@ ps -o pid,ppid --ppid "$MASTER"        # worker 数恢复
 ./target/release/iouring-nginx -s quit  # -s：读 pidfile → 发信号（ngx_signal_process）
 ```
 
-测试覆盖：`ngx-main/tests/master_e2e.rs` x5（fork 数、QUIT/TERM 干净
-退出、-s stop、HUP reload 配置热更、USR1 日志轮转）。
+测试覆盖：`ngx-main/tests/master_e2e.rs` x14（fork 数、QUIT/TERM 干净
+退出、-s stop、HUP reload 配置热更、USR1 日志轮转、USR2 升级链、
+WINCH noaccept、respawn/崩溃、worker_connections、daemon 等）。
 
 ## 14. keepalive 与 pipelining
 

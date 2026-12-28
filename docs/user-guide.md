@@ -1,7 +1,7 @@
 # iouring-nginx 用户手册
 
-> 版本对应：仓库 main（M0–M9 开发中）。对照 nginx 1.27.4 语义；
-> 偏差与限制见 [§8](#8-已知偏差与限制)。
+> 版本对应：仓库 main（M0–M9 与长期 backlog 已完成）。对照 nginx
+> 1.27.4 语义；偏差与限制见 [§8](#8-已知偏差与限制)。
 
 ## 1. 概述
 
@@ -105,7 +105,7 @@ server 级（对照 nginx 合并语义；gzip/client_max_body_size/error_page
 | `gzip_types` | `type...`，缺省 **text/html** | 压缩 MIME 列表 |
 | `gzip_min_length` | `size`，缺省 **20** | 小于此长度不压缩 |
 | `gzip_comp_level` | `1..9`，缺省 **1** | flate2 压缩级别 |
-| `upstream` | `upstream name { server addr[:port] [weight=N]; keepalive N; }` | 上游组；轮询调度（weight 已解析未参与调度——§8）；keepalive 空闲连接池 |
+| `upstream` | `upstream name { server addr[:port] [weight=N]; keepalive N; }` | 上游组；加权轮询调度（对照 ngx_http_upstream_get_round_robin_peer）；keepalive 空闲连接池 |
 
 ### server 上下文
 
@@ -121,7 +121,7 @@ server 级（对照 nginx 合并语义；gzip/client_max_body_size/error_page
 | `autoindex` | `on\|off`，缺省 off | 目录列表 |
 | `error_page` | 见下 | server 级错误页 |
 | `client_max_body_size` / `gzip*` | 同 http 级 | 继承覆盖 |
-| `proxy_pass` | `URL`（`http://host[:port][/uri]` 或 `http://upstream名[/uri]`） | 反向代理；带 URI 时 location 前缀替换（对照 plcf->uri 语义）；**h2 连接下不支持（501）** |
+| `proxy_pass` | `URL`（`http://host[:port][/uri]` 或 `http://upstream名[/uri]`） | 反向代理；带 URI 时 location 前缀替换（对照 plcf->uri 语义）；h2c 已支持（scoped——§8）；TLS-h2 → 501 |
 | `proxy_connect_timeout` / `proxy_read_timeout` / `proxy_send_timeout` | `time`，缺省 **60s** | 代理超时（s/m/h/ms/裸数秒）；超时 → 504 |
 
 ### location 上下文
@@ -194,10 +194,11 @@ If-Unmodified-Since → 304/412）、Last-Modified、ETag、Range 单区间
 error_page、gzip（AE q 值决策链）、access log（combined，4k 缓冲 +
 心跳 flush）、HEAD、HTTP/0.9。
 
-**反向代理**：缓冲转发（请求/响应全缓冲）、upstream 轮询 +
-keepalive 连接池、代理超时组（504）、502 失败路径 + error_page、
-请求头过滤（hop-by-hop / hide）、`$proxy_host` 语义（对照
-proxy_create_request set_vars）。
+**反向代理**：**流式回传**（CL 透传 / chunked 增量解码重编码 /
+UntilClose EOF 定界——ping-pong 分块直送）、缓冲回退（≥300 状态 /
+HTTP/0.9）、upstream 加权轮询 + keepalive 连接池、代理超时组
+（504）、502 失败路径 + error_page、请求头过滤（hop-by-hop /
+hide）、`$proxy_host` 语义（对照 proxy_create_request set_vars）。
 
 **TLS**：rustls（ring 后端）TLS 1.2/1.3；io_uring 非阻塞握手；
 ALPN（h2）。
@@ -223,19 +224,19 @@ PING 回显、WINDOW_UPDATE 消费回补、RST/GOAWAY 错误路径；
 | pipelining | 已实现 | CL 与 chunked 终止块后的超出字节均留存重喂（对照 keepalive handler） |
 | location 匹配 | 精确/^~/正则已实现（M9） | 命名 location `@name`、正则捕获变量（alias `$1`）未实现 |
 | server_name 路由 | 未实现 | 解析存储但不参与路由 |
-| upstream weight | 未调度 | 解析存储，轮询等权 |
+| upstream weight | 已调度 | 加权轮询（rr_pick 忠实移植 ngx_http_upstream_get_round_robin_peer；等权 = 严格交替）；偏差：least_conn/hash 等其它算法未实现 |
 | DNS | 异步解析（后台线程） | 对照 ngx_resolver 简化：getaddrinfo 线程池 + 心跳轮询收集（通知延迟 ≤100ms——偏差）；首地址语义；无 resolver TTL/多地址轮询 |
 | h2 流控 | 已实现（连接级） | 发送侧 DATA 受 send_window 约束（超窗挂起，WINDOW_UPDATE 续发）；接收侧对端守窗强制（超窗 → FLOW_CONTROL_ERROR）；偏差：无流级窗口、MAX_FRAME_SIZE 按 16384 切块；PRIORITY 受理不调度（无请求队列） |
 | 错误日志 reload | 不重开 | logger 进程级 OnceLock（access_log 可重开） |
 | TLS 证书加载失败 | 宽容回退明文 | nginx 为配置期报错 |
 | PQ 加密套件 | 无 | ring 后端（aws-lc 需 cmake，未引入） |
-| keepalive_timeout | 仅校验 | 指令解析校验值；连接恒 close，超时执行留 backlog（`docs/modules.md` D6） |
+| keepalive_timeout | 仅校验 | 指令解析校验值；连接复用按 HTTP/1.1 keep-alive 语义已实现，但空闲超时关闭未执行（无 idle 定时器——留 backlog） |
 | 模块自定义 conf | `module_kv` 扩展槽 | nginx `void*` conf 槽的过渡替代（`docs/modules.md` D2） |
 
 ## 9. 测试与基准
 
 ```bash
-scripts/dev.sh test            # VM 内全量测试（当前基线 391）
+scripts/dev.sh test            # VM 内全量测试（当前基线 432）
 scripts/ci.sh                  # 本地 CI：build/test/clippy -D warnings/fmt/release
 scripts/bench-m9.sh            # 基准（VM 内；nginx 对比报告见
                                # docs/benchmarks/m9-report.md）

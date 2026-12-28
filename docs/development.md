@@ -86,7 +86,8 @@ scripts/dev.sh run -- -c conf/nginx.conf   # 任意参数透传
 ### 2. 集成测试 / e2e（`crates/*/tests/`）
 
 - `ngx-main/tests/master_e2e.rs`：master/worker 进程模型（fork 数、
-  信号语义、reload/reopen、respawn、pid 文件）——spawn 真实二进制
+  信号语义、reload/reopen、USR2 升级链、WINCH noaccept、respawn、
+  pid 文件、daemon）——spawn 真实二进制
 - `ngx-http` e2e（内置于 `http_server.rs`）：真实 HTTP 语义
   （静态/proxy/location/gzip/TLS/h2/pipelining 等）
 
@@ -124,17 +125,16 @@ scripts/dev.sh llvm-cov --workspace --lcov --output-path /tmp/coverage.lcov
 # 未覆盖行提取：对 lcov 的 DA:<line>,<count> 记录过滤 count=0
 ```
 
-**当前基线**（2026-12-27，会话 6 重测）：VM **404 测试全过**；行覆盖率
-**93.13%**（TOTAL，cargo-llvm-cov；regions 95.62%、functions
-93.54%）；**全部文件 ≥ 85%**（最低 ngx-http/modules/builtin.rs
-85.99%）。
-残余未覆盖 = 不可注入的 OS 错误分支（signalfd 读错、kill 竞态、
-fork 失败）与防御性死代码，均有注释说明。
+**当前基线**（2026-12-28，会话 6/7 backlog 后重测）：VM **432 测试
+全过**；行覆盖率 **92.93%**（TOTAL，cargo-llvm-cov）；最低
+ngx-main/main.rs **84.65%**——残余为不可注入的 fork/kill 错误分支。
+其余未覆盖 = OS 错误分支（signalfd 读错、kill 竞态、fork 失败）
+与防御性死代码，均有注释说明。
 
 ### 运行方式速查
 
 ```bash
-scripts/dev.sh test                                   # VM 全量（404）
+scripts/dev.sh test                                   # VM 全量（432）
 cargo test -p ngx-core -p ngx-conf -p ngx-http -p ngx-main   # 宿主机子集
 cargo test -p ngx-http --test fuzz_parsers --test fuzz_protocol   # 单 fuzz 文件
 scripts/ci.sh                                         # 本地 CI 全流程

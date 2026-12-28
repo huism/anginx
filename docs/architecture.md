@@ -174,15 +174,17 @@ crate 适配 multishot 后切回。
 | 2026-12-27 | read_buf 用 UnsafeCell + no-alias 纪律 | SQE 需要 *mut；状态机保证在途期间无人访问；单线程事件循环（与 nginx worker 同构） |
 | 2026-12-27 | Connection 手动 impl Send/Sync（thread confinement） | slab 中 Arc<Connection> 需 Send；对象移入事件循环线程后不再跨线程共享 |
 | 2026-12-27 | master 无事件循环（阻塞 signalfd 读，对照 sigsuspend）；worker 各自独立 io_uring（fork 后创建） | master 仅编排（bind/pid/fork/信号）无 I/O；io_uring fd 不跨 fork 共享（内核绑定创建进程） |
-| 2026-12-27 | accept_mutex 不需要；worker_connections 不强制（M8） | single-shot 链式 accept + 多 worker 共享同一 listen fd（master fork 前绑定），内核 io_uring 唤醒自然分发、无惊群；连接数限额留 M9 资源治理 |
-| 2026-12-27 | 前台运行（无 daemonize/setsid）；-d/-g 留后续 | 开发/测试前景性直观；daemonize = fork+setsid+fd 重定向，随时可补 |
+| 2026-12-27 | accept_mutex 不需要；worker_connections ~~不强制~~ **已强制（会话 6 更新）** | single-shot 链式 accept + 多 worker 共享同一 listen fd（master fork 前绑定），内核 io_uring 唤醒自然分发、无惊群；限额已实现（缺省 1024，对照 ngx_get_connection） |
+| 2026-12-27 | ~~前台运行~~ **-d daemon 已实现（会话 6 更新）**；-g 留偏差 | 对照 ngx_daemon 双 fork/setsid/stdio 重定向；bind 错误在 daemon 内静默退出（偏差） |
 | 2026-12-27 | worker 仅"非停止期干净退出"respawn（对照 NGX_PROCESS_RESPAWN 无条件重生——偏差） | 防崩溃循环；非零退出/信号崩溃记 error 不重生 |
+| 2026-12-28 | h2 proxy：独立 slab 流任务（Task::H2Stream）承载按流上游状态机（会话 7） | HttpConn 所有权墙（同一 fd 不能双 slab 条目变更）；H2Shared 单活跃流 + 排队串行；单写者纪律：lead_frames SETTINGS 先行通道（RFC 7540 §6.5）+ busy 期 pending_frames 代刷。偏差：仅 h2c、无池复用、同步 resolve |
+| 2026-12-28 | USR2：execv 经 std Command::exec + NGINX 环境继承 listen fd（会话 7） | 对照 ngx_exec_new_binary/ngx_add_inherited_sockets；不重绑（新旧代共享 open file description）；execv 手动构造 argv 曾致 EFAULT（OsStr::as_bytes 无 NUL 终止符） |
 
 ## 未决问题（随开发记录决策）
 
 | 问题 | 状态 | 决策 |
 |---|---|---|
 | 定时器：per-conn TIMEOUT op vs 时间轮 | **已决（M1）** | per-task IORING_OP_TIMEOUT + TimeoutRemove |
-| phase engine 是否复刻 | 未决 | M3 |
-| 日志时间戳：UTC（手写 civil-from-days）vs 引入 chrono 对齐 nginx localtime | 未决 | M1 先 UTC |
-| multishot accept 何时切回 | 未决 | M9（待 crate 适配 kernel 6.8+ ABI 或自构造 SQE） |
+| phase engine 是否复刻 | **已决（会话 6）** | PreAccess/Access/Content 三阶段 + 过滤器链 + LOG 链（docs/modules.md D4） |
+| 日志时间戳：UTC（手写 civil-from-days）vs 引入 chrono 对齐 nginx localtime | 未决 | M1 先 UTC（access log combined 时间戳为 UTC +0000） |
+| multishot accept 何时切回 | 未决 | 待 crate 适配 kernel 6.8+ ABI 或自构造 SQE（M9 基准未触发切回需求） |

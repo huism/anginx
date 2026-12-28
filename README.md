@@ -2,6 +2,12 @@
 
 使用 **Rust + io_uring** 复刻 nginx 全部功能的异步 Web 服务器。
 
+> **当前状态**：里程碑 M0–M9 与长期 backlog 全部完成
+> （模块插件化 / 流式架构 / h2c proxy_pass / USR2 升级链等）；
+> VM 内 432 测试全过。进度与偏差详见
+> [docs/PROGRESS.md](docs/PROGRESS.md) 与
+> [docs/user-guide.md](docs/user-guide.md) §8。
+
 ## 项目目标
 
 以 nginx 为功能蓝本（参考源码：nginx 1.27.4，见 `vendor/`，通过 `scripts/fetch-nginx.sh` 获取），
@@ -16,7 +22,8 @@
 - 反向代理与 upstream 负载均衡
 - TLS（HTTPS）
 - HTTP/2
-- master/worker 多进程模型与信号控制（reload / reopen / quit）
+- master/worker 多进程模型与信号控制（reload / reopen / quit /
+  USR2 二进制升级 / WINCH noaccept）
 
 ## 平台说明
 
@@ -37,6 +44,7 @@ ioring_nginx/
 │   ├── development.md  # 开发环境、测试体系与日常工作流
 │   ├── user-guide.md   # 用户手册（指令参考/运维/偏差表）
 │   ├── examples.md     # 功能特性示例（配置 + 验证命令）
+│   ├── modules.md      # 模块系统（编写/组装/增删/nginx 对照）
 │   └── benchmarks/     # 基准测试报告（ab vs nginx 1.27.4）
 ├── crates/
 │   ├── ngx-core/       # 基础设施：buffer、chain、链表、日志、工具

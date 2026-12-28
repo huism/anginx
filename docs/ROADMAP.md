@@ -88,9 +88,10 @@
 
 对照 `src/http/modules/ngx_http_proxy_module.c`、`ngx_http_upstream*.c`：
 
-- [x] proxy_pass：请求转发、响应回传（M5.1 缓冲转发；流式移 M9）
+- [x] proxy_pass：请求转发、响应回传（M5.1 缓冲转发；流式**已完成
+      ——会话 6/7**：CL/chunked/UntilClose + io_uring 异步文件读）
 - [x] upstream 块：server 列表、负载均衡（M5.2 round-robin；加权
-      调度移后续——weight 已解析）
+      调度**已完成——会话 6**：rr_pick 忠实移植加权轮询）
 - [x] 超时指令（M5.4 proxy_connect/read/send_timeout → 504；
       proxy_buffer 随流式架构移 M9）
 - [x] keepalive 到 upstream（M5.5 空闲连接池；死连接重试留后续）
@@ -105,7 +106,8 @@
 
 - [x] HTTPS：rustls 集成（`listen 443 ssl`、ssl_certificate/
       ssl_certificate_key 指令；io_uring 非阻塞握手状态机）
-- [ ] SNI 虚拟主机——**偏差留后续**（单证书；M7 ALPN 已按 h2 协商）
+- [x] SNI 虚拟主机——**已完成（会话 6）**：精确 + 首段通配 + default
+      回退（对照 ngx_http_ssl_module；正则 server_name 留偏差）
 - [x] HTTP/1.1 over TLS 集成测试（rcgen 自签 + rustls 客户端 x2）
 
 ## M7 HTTP/2 ✅（230edaf 帧层/状态机 + ad883ee 集成）
@@ -117,24 +119,29 @@
       互通弃用，Huffman 解码复用其公开 HuffmanDecoder）
 - [x] 与 HTTP/1.1 共存：h2c prior-knowledge 检测 + TLS ALPN h2
       （curl --http2-prior-knowledge / --http2 e2e x4）
-- [ ] 偏差留后续：h2 下 proxy_pass（501）、发送侧流控、PRIORITY
+- [x] h2 下 proxy_pass——**h2c scoped 已完成（会话 7）**：独立流
+      任务 + 单活跃流排队（TLS-h2 → 501 偏差）；发送侧流控——
+      **已完成（会话 6）**；余留：PRIORITY 调度（无请求队列）
 
 ## M8 进程模型与运维 ✅（ef00128）
 
 对照 `src/os/unix/ngx_process_cycle.c`、`src/core/nginx.c`：
 
 - [x] master/worker fork 模型（master 绑定 listen/pid/fork/信号；
-      worker 继承 fd + 独立 io_uring；前台运行——daemonize/-d/-g
-      留后续，偏差记录）
+      worker 继承 fd + 独立 io_uring；daemon 模式 **-d 已完成
+      （会话 6）**：对照 ngx_daemon 双 fork/setsid/stdio；-g 留偏差）
 - [x] 信号控制：`reload`（HUP）、`reopen logs`（USR1）、`quit`
       （QUIT）、`stop`（TERM）+ `-s` 选项（对照 ngx_signal_process）；
-      USR2 二进制升级 / WINCH noaccept 留后续（偏差记录）
+      USR2 二进制升级 / WINCH noaccept——**均已完成（会话 6/7）**
+      （WINCH：noaccept 广播；USR2：execv + listen fd 继承 +
+      .oldbin 让位）
 - [x] pid 文件（pid 指令 + 写入/删除/`-s` 读取）、平滑重启（HUP
       新一代 fork + 100ms + 旧代优雅退出；listen 复用/重绑；pid 路径
       变化创新删旧——对照 ngx_init_cycle）
-- [x] worker_connections、accept_mutex——**决策记录**：不强制 /
-      不需要（single-shot 链式 accept + 多 worker 共享同一 listen
-      fd，内核 io_uring 唤醒自然分发，无惊群语义）
+- [x] worker_connections、accept_mutex——**决策记录**：worker_connections
+      **已强制（会话 6**，缺省 1024，对照 ngx_get_connection）/
+      accept_mutex 不需要（single-shot 链式 accept + 多 worker 共享
+      同一 listen fd，内核 io_uring 唤醒自然分发，无惊群语义）
 
 ## M9 质量与性能 ✅
 
@@ -147,20 +154,23 @@
       表；5cae1bf）；开发者文档 = architecture.md/PROGRESS 同步
 - [x] 附加功能：TLS close_notify（5318676）、location 精确/^~/正则
       匹配（39467bd）、HTTP/1.1 pipelining（8044c36）
-- [ ] 移入长期 backlog：流式架构三件套、h2 proxy_pass、SNI、
-      daemon、USR2/WINCH、QUIT 排空、加权轮询、异步 DNS、h2 流控
-      ——全部记录于 user-guide §8 偏差表
+- [x] 原移入长期 backlog 项——**会话 6/7 全部完成**：流式架构
+      三件套、h2c proxy_pass、SNI 多证书、daemon（-d）、USR2、
+      WINCH、QUIT 排空、加权轮询、异步 DNS、h2 流控、
+      worker_connections、chunked pipelining 超出字节
+      ——偏差记录于 user-guide §8
 
 ## 远期 backlog（不承诺时间）
 
-- **流式架构三件套**（M5 移入、M9 再移入）：io_uring 异步文件
-  读/写、流式 proxy 回传、chunked 发送——基准量化差距（大文件
-  84% nginx）；缓冲架构无功能缺口
-- **h2 下 proxy_pass**：每流独立上游状态机设计（M7 偏差 501）
-- SNI 多证书、daemon 模式（-d/-g）、USR2 二进制升级、WINCH
-  noaccept、QUIT 在途连接排空、chunked pipelining 超出字节
-- upstream 加权轮询、异步 DNS resolve、h2 发送侧流控/PRIORITY、
-  worker_connections 强制、多 listener/多 server 路由
+已完成项不再列出（状态见上方里程碑注记与 docs/PROGRESS.md）。
+余留：
+
+- **外部依赖项**：CI remote 化（GitHub Actions 生效——待配置
+  git remote）；基准换 wrk/wrk2（外部仓库构建受安全策略限制，
+  维持 ab）
+- h2 PRIORITY 调度（无请求队列——受理不调度）；h2 流级窗口
+- 多 listener/多 server 路由（server_name Host 路由）、
+  命名 location `@name`、正则捕获变量
 - HTTP/3（quiche）
 - sub_filter、concat 等第三方模块等价物
 - 动态模块加载

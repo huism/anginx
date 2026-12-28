@@ -116,10 +116,10 @@ let reg = ModuleRegistry::new(
 |---|---|---|---|
 | D1 | 模块结构收敛 | `ngx_module_t`（指令表/钩子）与 `ngx_http_module_t`（11 个 conf 回调）两个结构 | 合并为一个 `HttpModule` trait；conf 回调由 `apply_command` + 类型化字段替代（D2） |
 | D2 | conf 承载 | 每模块 `void*` conf 槽 + merge 回调（`ngx_conf_merge_*`） | 内置模块 conf 为 `HttpConfig`/`ServerConfig`/`LocationConfig` 类型化字段（继承合并已在 `effective_*` 实现）；自定义模块 conf 走 `HttpConfig.module_kv: Vec<(String,String)>` 扩展槽——过渡替代，结构化 conf 留 backlog |
-| D3 | upstream 独立模块 | `ngx_http_upstream_module`（`upstream {}` 块 + 负载均衡） | 并入 proxy 模块（`upstream` 指令由 ProxyModule 拥有；加权轮询等留 backlog） |
+| D3 | upstream 独立模块 | `ngx_http_upstream_module`（`upstream {}` 块 + 负载均衡） | 并入 proxy 模块（`upstream` 指令由 ProxyModule 拥有；加权轮询已实现——会话 6 rr_pick；least_conn/hash 等留 backlog） |
 | D4 | 阶段子集 | 11 阶段（POST_READ/SERVER_REWRITE/FIND_CONFIG/REWRITE/PREACCESS/ACCESS/POST_ACCESS/CONTENT/FINAL/LOG） | 实现 PreAccess/Access/Content + 过滤器链 + LOG 链；其余阶段无对应功能需求，指令解析期已完成 location 匹配（FIND_CONFIG 语义前置） |
 | D5 | 决策/执行分层 | proxy 模块 handler 内直接驱动上游状态机 | 模块产出 `ProxyPlan`（决策），http_server io_uring 状态机执行（传输）——对照 `ngx_http_proxy_module` 与 `ngx_http_upstream` 的分层，适配 Rust 所有权 |
-| D6 | keepalive_timeout | 控制连接 keepalive 时长 | 指令已注册并校验值（配置合法性），但连接恒 close——超时执行留 backlog |
+| D6 | keepalive_timeout | 控制连接 keepalive 时长 | 指令已注册并校验值（配置合法性）；连接复用按 HTTP/1.1 keep-alive 语义已实现，但空闲超时关闭未执行（无 idle 定时器）——留 backlog |
 
 ## 5. 测试
 
