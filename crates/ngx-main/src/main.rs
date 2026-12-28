@@ -56,7 +56,7 @@ fn run(args: &[String]) -> Result<i32, String> {
         .clone()
         .unwrap_or_else(|| DEFAULT_CONFIG.to_string());
 
-    match config::load(Path::new(&config_path)) {
+    match config::load_with_param(Path::new(&config_path), opts.conf_param.as_deref()) {
         Ok(cfg) => {
             // -s 模式（对照 ngx_signal_process：init_cycle 之后向 master
             // 发信号即退出——pid 路径取自配置）
@@ -147,6 +147,8 @@ fn run_http(opts: &Options, cfg: &config::LoadedConfig) -> Result<i32, String> {
         worker_connections: max_conns,
         conf_path: cfg.path.clone(),
         prefix: opts.prefix.clone(),
+        // -g global directives string (reread on reload — compare cycle->conf_param)
+        conf_param: opts.conf_param.clone(),
         // 完整 argv（USR2 execv 重执行——对照 ngx_argv）
         argv: std::env::args_os().collect(),
     })
@@ -268,6 +270,33 @@ mod tests {
         let path = tmp_config("success", "worker_processes 1;\nevents { }\n");
         let code = run(&args(&["-t", "-c", path.to_str().unwrap()])).unwrap();
         assert_eq!(code, 0);
+        fs::remove_file(&path).ok();
+    }
+
+    /// -g global directive string participating in -t test (contrast ngx_conf_param:
+    /// syntax errors in the string → test fails)
+    #[test]
+    fn test_mode_with_g_param() {
+        let path = tmp_config("gparam_t", "worker_processes 1;\n");
+        let code = run(&args(&[
+            "-t",
+            "-c",
+            path.to_str().unwrap(),
+            "-g",
+            "worker_processes 4;",
+        ]))
+        .unwrap();
+        assert_eq!(code, 0);
+        // String syntax error → 1
+        let code = run(&args(&[
+            "-t",
+            "-c",
+            path.to_str().unwrap(),
+            "-g",
+            "worker_processes 4",
+        ]))
+        .unwrap();
+        assert_eq!(code, 1);
         fs::remove_file(&path).ok();
     }
 

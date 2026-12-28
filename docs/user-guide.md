@@ -41,6 +41,7 @@ prefix/conf/nginx.conf——简化记录）。
 | `-v` / `-V` | 版本 / 版本与构建信息 |
 | `-d` | daemon 模式：fork → setsid → 二次 fork → stdio 重定向 /dev/null（对照 ngx_daemon） |
 | `-h` / `-?` | 帮助 |
+| `-g directives` | 全局指令串（对照 ngx_conf_params → ngx_conf_param：内存串经同一解析器，先于配置文件解析；支持 `-g"v"` 合并形；reload 重读沿用）。偏差：同名标量指令文件值生效（对照 nginx 文件后解析胜——语义一致）；块指令重复不报 duplicate 错（-g 块被首命中忽略） |
 | `-s signal` | 向运行中的 master 发信号：`stop`\|`quit`\|`reopen`\|`reload`（对照 ngx_signal_process：读 pid 文件 → kill） |
 
 ## 4. 配置文件结构

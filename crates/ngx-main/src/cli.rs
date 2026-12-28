@@ -1,8 +1,9 @@
 //! 命令行解析。
 //!
-//! 对照 nginx `src/core/nginx.c` 的 getopt 处理（选项串 "hv?Vtqe:c:p:s:"）：
+//! 对照 nginx `src/core/nginx.c` 的 getopt 处理（选项串 "hv?Vtqe:c:p:sg:"）：
 //! M8 起支持 -s（发信号给 master：stop/quit/reopen/reload，对照
-//! ngx_os_signal_process 的 signals 表名）。
+//! ngx_os_signal_process 的 signals 表名）；-g 全局指令串
+//! （对照 ngx_conf_params → cycle->conf_param）。
 //! 决策：暂不支持 getopt 合并短选项（如 `-tc`），需要时再实现。
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -27,6 +28,10 @@ pub struct Options {
     pub signal: Option<String>,
     /// -d：daemon 模式（对照 ngx_daemon）
     pub daemon: bool,
+    /// -g：全局指令串（对照 ngx_conf_params → cycle->conf_param——
+    /// ngx_conf_param 以同一解析器处理内存串；支持 `-g"value"`
+    /// 与 `-g "value"` 两形）
+    pub conf_param: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -82,6 +87,11 @@ pub fn parse(args: &[String]) -> Result<Options, CliError> {
             "-V" => opts.version_full = true,
             "-h" | "-?" => opts.help = true,
             "-d" => opts.daemon = true,
+            "-g" => opts.conf_param = Some(next_arg!("-g")),
+            // -g"value" 合并形（对照 nginx `if (*p)` 分支）
+            other if other.starts_with("-g") && other.len() > 2 => {
+                opts.conf_param = Some(other[2..].to_string())
+            }
             "-s" => {
                 let sig = next_arg!("-s");
                 // 对照 ngx_os_signal_process signals 表的 -s 可用名
@@ -104,7 +114,7 @@ pub fn parse(args: &[String]) -> Result<Options, CliError> {
 /// 帮助文本（对照 nginx -h 输出风格）。
 pub fn help_text() -> String {
     concat!(
-        "nginx: usage: iouring-nginx [-?hvVtqde] [-s signal] [-e file] [-c file] [-p prefix]\n",
+        "nginx: usage: iouring-nginx [-?hvVtqde] [-s signal] [-e file] [-c file] [-p prefix] [-g directives]\n",
         "\n",
         "Options:\n",
         "  -d: run in daemon mode (fork, setsid, stdio to /dev/null)\n",
@@ -116,6 +126,7 @@ pub fn help_text() -> String {
         "  -e file: set an error log file to write to\n",
         "  -c file: set an alternative configuration file\n",
         "  -p prefix: set an alternative prefix path\n",
+        "  -g directives: set global directives out of configuration file\n",
     )
     .to_string()
 }
@@ -162,6 +173,24 @@ mod tests {
         assert_eq!(o.config.as_deref(), Some("/etc/nginx.conf"));
         assert_eq!(o.prefix.as_deref(), Some("/usr/local"));
         assert_eq!(o.error_log.as_deref(), Some("logs/e.log"));
+    }
+
+    /// -g global directive string (contrast ngx_conf_params: two forms,
+    /// `-g "value"` and `-g"value"`; missing argument → error)
+    #[test]
+    fn conf_param_option() {
+        let o = parse(&args(&["-g", "worker_processes 4;"])).unwrap();
+        assert_eq!(o.conf_param.as_deref(), Some("worker_processes 4;"));
+        // merged form (getopt `if (*p)` branch)
+        let o = parse(&args(&["-gerror_log /tmp/e.log notice;"])).unwrap();
+        assert_eq!(
+            o.conf_param.as_deref(),
+            Some("error_log /tmp/e.log notice;")
+        );
+        // missing argument
+        let err = parse(&args(&["-g"])).unwrap_err();
+        assert!(matches!(err, CliError::MissingArgument(_)));
+        assert!(help_text().contains("-g directives"));
     }
 
     #[test]

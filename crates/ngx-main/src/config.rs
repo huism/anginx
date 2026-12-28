@@ -58,6 +58,29 @@ pub fn load(path: &Path) -> Result<LoadedConfig, ConfigError> {
     })
 }
 
+/// 加载并解析配置文件 + `-g` 全局指令串（对照 ngx_init_cycle：
+/// ngx_conf_param 先行（内存串经同一 tokenizer/parser），随后
+/// ngx_conf_parse 配置文件）。
+///
+/// 合并语义（偏差记录）：-g 指令追加于文件指令之后——本项目指令
+/// 查找为首命中，同名标量指令文件值生效（对照 nginx 后解析覆盖：
+/// 文件后解析 → 文件胜，语义一致）；块指令重复（如双 http 块）
+/// nginx 报 "directive is duplicate"，此处 -g 块被忽略（首命中）。
+pub fn load_with_param(path: &Path, param: Option<&str>) -> Result<LoadedConfig, ConfigError> {
+    // -g 串先行解析（对照 ngx_conf_param 前置——语法错误先于文件
+    // 错误浮现）
+    let g_directives = match param {
+        Some(p) if !p.trim().is_empty() => {
+            let tokens = tokenize(p).map_err(ConfigError::Lex)?;
+            parse(&tokens).map_err(ConfigError::Parse)?
+        }
+        _ => Vec::new(),
+    };
+    let mut cfg = load(path)?;
+    cfg.directives.extend(g_directives);
+    Ok(cfg)
+}
+
 // 以下三个函数仅被 Linux 运行路径（run_http / signal_process）调用；
 // 非 Linux 平台只有单元测试引用它们，按平台静默 dead_code，保持
 // 宿主机与 VM 双侧零警告（函数本身平台无关，测试跨平台有效）。
@@ -168,6 +191,44 @@ mod tests {
     fn load_missing_file() {
         let err = load(Path::new("/nonexistent/nginx.conf")).unwrap_err();
         assert!(matches!(err, ConfigError::Io(_)));
+    }
+
+    /// -g 全局指令串（对照 ngx_conf_param）：解析并入指令树；
+    /// 同名标量文件值生效（首命中查找——对照 nginx 文件后解析胜）；
+    /// 串语法错误先行浮现。
+    #[test]
+    fn load_with_param_merges() {
+        let path = tmp_config(
+            "gparam",
+            "worker_processes 2;\nevents { worker_connections 512; }\n",
+        );
+        // -g 补充指令 + 同名覆盖尝试
+        let cfg = load_with_param(
+            &path,
+            Some("worker_processes 99; error_log /tmp/x.log notice;"),
+        )
+        .unwrap();
+        // 文件指令在前 → 首命中 = 文件值（对照 nginx 文件后解析胜）
+        assert_eq!(
+            main_directive(&cfg.directives, "worker_processes"),
+            Some("2")
+        );
+        // -g 独有指令并入
+        assert_eq!(
+            main_directive(&cfg.directives, "error_log"),
+            Some("/tmp/x.log")
+        );
+        // 指令总数 = 文件 2 + -g 2
+        assert_eq!(cfg.directives.len(), 4);
+
+        // 空串/None → 等同 load
+        let cfg2 = load_with_param(&path, Some("  ")).unwrap();
+        assert_eq!(cfg2.directives.len(), 2);
+
+        // -g 串语法错误（先于文件解析浮现——对照 ngx_conf_param 前置）
+        let err = load_with_param(&path, Some("worker_processes 2")).unwrap_err();
+        assert!(matches!(err, ConfigError::Parse(_)));
+        fs::remove_file(&path).ok();
     }
 
     #[test]

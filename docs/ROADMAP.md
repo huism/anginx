@@ -140,7 +140,8 @@
 
 - [x] master/worker fork 模型（master 绑定 listen/pid/fork/信号；
       worker 继承 fd + 独立 io_uring；daemon 模式 **-d 已完成
-      （会话 6）**：对照 ngx_daemon 双 fork/setsid/stdio；-g 留偏差）
+      （会话 6）**：对照 ngx_daemon 双 fork/setsid/stdio；-g 全局指令
+      **已完成（会话 8）**：对照 ngx_conf_param 内存串解析 + reload 沿用）
 - [x] 信号控制：`reload`（HUP）、`reopen logs`（USR1）、`quit`
       （QUIT）、`stop`（TERM）+ `-s` 选项（对照 ngx_signal_process）；
       USR2 二进制升级 / WINCH noaccept——**均已完成（会话 6/7）**

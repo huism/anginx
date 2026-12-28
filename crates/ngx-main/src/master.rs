@@ -118,6 +118,8 @@ pub struct MasterParams {
     pub conf_path: PathBuf,
     /// -p prefix（reload 重读时用）。
     pub prefix: Option<String>,
+    /// -g 全局指令串（reload 重读用——对照 cycle->conf_param）。
+    pub conf_param: Option<String>,
     /// 完整 argv（含 argv[0]——USR2 execv 重执行用；对照 ngx_argv）。
     pub argv: Vec<OsString>,
 }
@@ -127,6 +129,8 @@ pub struct MasterParams {
 struct MasterState {
     conf_path: PathBuf,
     prefix: Option<String>,
+    /// -g 全局指令串（reload 重读用——对照 cycle->conf_param）。
+    conf_param: Option<String>,
     pid_path: PathBuf,
     listen_addrs: Vec<SocketAddr>,
     /// master 持有的 listeners（quit 后关闭——对照
@@ -217,6 +221,7 @@ pub fn run(params: MasterParams) -> Result<i32, String> {
     let mut state = MasterState {
         conf_path: params.conf_path,
         prefix: params.prefix,
+        conf_param: params.conf_param,
         pid_path: params.pid_path,
         listen_addrs,
         listeners,
@@ -442,7 +447,7 @@ fn reload(state: &mut MasterState) {
 
     // 重读 + 解释（对照 ngx_init_cycle；error_log/logger 不重初始化——
     // 偏差记录）
-    let cfg = match config::load(&state.conf_path) {
+    let cfg = match config::load_with_param(&state.conf_path, state.conf_param.as_deref()) {
         Ok(c) => c,
         Err(e) => {
             ngx_core::ngx_error!("reconfiguring failed: {} (keeping old workers)", e);
@@ -614,6 +619,7 @@ mod tests {
         MasterState {
             conf_path,
             prefix: None,
+            conf_param: None,
             pid_path: PathBuf::from("/tmp/iouring-nginx-unit-test.pid"),
             listen_addrs: built.listen_addrs,
             listeners: Vec::new(),
@@ -676,6 +682,7 @@ mod tests {
             worker_connections: config::DEFAULT_WORKER_CONNECTIONS,
             conf_path: path.clone(),
             prefix: None,
+            conf_param: None,
             argv: Vec::new(),
         });
         let err = r.unwrap_err();
@@ -699,6 +706,7 @@ mod tests {
             worker_connections: config::DEFAULT_WORKER_CONNECTIONS,
             conf_path: path.clone(),
             prefix: None,
+            conf_param: None,
             argv: Vec::new(),
         });
         let err = r.unwrap_err();
