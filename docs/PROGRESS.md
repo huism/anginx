@@ -9,10 +9,10 @@
   匹配、HTTP/1.1 pipelining）。架构性遗留项（流式三件套、h2
   proxy_pass 等）移入长期 backlog——依据见基准报告（缓冲架构无
   功能缺口，吞吐达 nginx 84%–98%）
-- **最后更新**：2026-12-28（会话 10：测试补强 + 压测——覆盖率
-  91.64%→92.34%、新测试 13 项（buf/log 缺陷修复 1、过滤器/指令/
-  解析边缘、try_files 边缘）；bench-m9 扩展 E concat/F sub_filter
-  场景并复测（bisect 核查无热路径回归；sub_filter 达 nginx ~97%））
+- **最后更新**：2026-12-28（会话 10：测试补强 + 压测 + colima
+  解构——覆盖率 91.64%→92.34%、新测试 13 项；bench-m9 扩展
+  E/F 场景并复测（无热路径回归）；**脚本/测试/压测改为 Linux
+  直接运行，colima 支持仅本地辅助不入 git**）
 - **crate 命名**：内部 crate 统一 `ngx-*` 功能域命名——
   原 `crates/ioring-nginx` 已更名 `crates/ngx-main`；产物二进制名即
   产品名 **`iouring-nginx`**（2026-12-27 用户要求全局更名；版本横幅 /
@@ -186,7 +186,7 @@
     上游 body 纯净断言）；偏差：chunked 终止块后超出字节仍丢弃
 - 测试增长：VM 326 → 336（http 230 → 240）；宿主机纯逻辑 179
 
-## 会话 10 记录（2026-12-28，测试补强 + 压测）
+## 会话 10 记录（2026-12-28，测试补强 + 压测 + colima 解构）
 
 - **覆盖率驱动补测**（8152e47 / 1b838e8 / 5e51791）：以
   `llvm-cov --json` segments 定位未覆盖区域逐项补测——
@@ -216,6 +216,15 @@
   - 排障记录：共享 CARGO_TARGET_DIR 的 worktree 构建会污染
     主 target 缓存（旧二进制被 cargo 指纹判定 fresh 不重编）
     ——对照构建须独立 target 目录或事后 clean 重建
+- **colima 解构**（1ab2cb1，用户决策）：项目所有脚本/测试/压测
+  改为 **Linux 直接运行**（cargo 原生）；colima 支持仅限 macOS
+  宿主机本地辅助且**不入 git**——dev.sh/vm-setup.sh git rm
+  --cached + gitignore（本地保留），colima 详解移至本地
+  development-colima.md（gitignored）；ci.sh 去包装直跑 cargo；
+  example deploy/stop/test 去 colima ssh 层（deploy 修复
+  stop.sh TERM 异步的 bind 竞态：后端就绪等待 + 冒烟重试）；
+  全链文档措辞同步。**验证**：VM 内原生 ci.sh 五步全过 +
+  deploy → test 53/53 → stop 全链路
 
 ## 会话 9 记录（2026-12-28，长期 backlog 第三批·收官）
 
