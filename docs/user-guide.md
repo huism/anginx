@@ -154,6 +154,10 @@ ngx_http_core_location：`location = /x` 与 `location =/x` 等价；
 | `alias` | 路径映射（前缀替换：location 前缀 → alias 目录） |
 | `try_files` | `file... [=/uri\|=code]`：按序 stat（`$uri`/`$uri/` 变量），末位参数不 stat；全失 → fallback（内部 URI 或状态码；对照 try_files handler 循环） |
 | `error_page` / `client_max_body_size` / `gzip*` / `sub_filter*` | 同 server 级语义 |
+| `concat` | `on\|off`，缺省 off | 多文件合并交付（对照 ngx_http_concat_module；仅 location 级） |
+| `concat_files` | `file...`（root 相对） | 参与合并的文件列表；任一缺失 → 404 |
+| `concat_unique` | `on\|off`，缺省 **on** | on = 重复文件仅合并一次 |
+| `concat_delimiter` | `string`，缺省 **空** | 文件间隔符 |
 | `proxy_pass` + `proxy_*_timeout` | 同 server 级语义 |
 
 ### error_page 语义（对照 ngx_http_error_page）
@@ -200,8 +204,9 @@ ngx_http_keepalive_handler；CL 超出字节与 chunked 终止块后超出字节
 413/400）、条件请求全组（If-Modified-Since / If-None-Match / If-Range /
 If-Unmodified-Since → 304/412）、Last-Modified、ETag、Range 单区间
 （206/416）、目录无尾斜杠 301、autoindex、alias、try_files、
-error_page、gzip（AE q 值决策链）、sub_filter（响应体替换）、access
-log（combined，4k 缓冲 + 心跳 flush）、HEAD、HTTP/0.9。
+error_page、gzip（AE q 值决策链）、sub_filter（响应体替换）、concat
+（多文件合并）、access log（combined，4k 缓冲 + 心跳 flush）、HEAD、
+HTTP/0.9。
 
 **反向代理**：**流式回传**（CL 透传 / chunked 增量解码重编码 /
 UntilClose EOF 定界——ping-pong 分块直送；**全状态码**——≥300
@@ -244,11 +249,12 @@ PING 回显、WINDOW_UPDATE 消费回补、RST/GOAWAY 错误路径；
 | keepalive_timeout | 已实现 | 空闲超时关闭已执行（对照 ngx_http_keepalive 的 idle 定时器；io_uring Timeout SQE + shutdown 发 FIN）。三级继承（location→server→http，缺省 75s 对照 nginx）。偏差：超时值按 accept 时 listener 默认 server 取值（Host 路由的 server/location 级覆盖不参与）；h2 连接不适用（多路复用空闲语义不同）；`0` 值（nginx 禁 keepalive）不强制 |
 | 模块自定义 conf | `module_kv` 扩展槽 | nginx `void*` conf 槽的过渡替代（`docs/modules.md` D2） |
 | sub_filter | 已实现（scoped） | 对照 ngx_http_sub_filter_module：types/once/声明序逐对替换、HEAD 不替换（header_only）、Content-Type 媒体段匹配。偏差：流式文件响应物化全量再替换（同步读——nginx 为输出过滤链全缓冲）；替换串不递归重扫（与 nginx 一致）；变量替换（`sub_filter $var`）不支持 |
+| concat | 已实现（scoped） | 对照 ngx_http_concat_module：concat_files 列表合并交付（root 相对拼接）、unique 去重、delimiter 间隔、缺失文件 404。偏差：物化合并（同步读拼接单 body——nginx 为子请求链流式合并）；指令仅 location 级（nginx 的 unique/delimiter 允许 http/server）；Content-Type 取首文件、Last-Modified 取最新 mtime、无 ETag；子请求语义（gzip 各文件独立压缩等）不参与 |
 
 ## 9. 测试与基准
 
 ```bash
-scripts/dev.sh test            # VM 内全量测试（当前基线 465）
+scripts/dev.sh test            # VM 内全量测试（当前基线 467）
 scripts/ci.sh                  # 本地 CI：build/test/clippy -D warnings/fmt/release
 scripts/bench-m9.sh            # 基准（VM 内；nginx 对比报告见
                                # docs/benchmarks/m9-report.md）
