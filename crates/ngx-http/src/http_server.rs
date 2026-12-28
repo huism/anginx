@@ -1,23 +1,31 @@
-//! HTTP 连接处理与服务器（仅 Linux，io_uring）。
+//! HTTP connection handling and server (Linux only, io_uring).
 //!
-//! 对照 nginx：
-//! - 请求处理驱动：`ngx_http_request.c` 的 process_request_line →
-//!   process_request_headers → handler 流程（对照
-//!   ngx_http_request_handler）
-//! - 语义校验（Host/TE/CL/Connection）：`ngx_http_process_request_headers`
-//!   各分支（对照 docs/research/nginx-http-parsing.md 第 3 节错误码表）
-//! - keepalive 决策：`ngx_http_keepalive_handler` + 强制关闭状态码集
-//! - worker 事件循环骨架：扩展 echo server 框架（M2）为 HTTP 管线
+//! Mirrors nginx:
+//! - Request-processing driver: the process_request_line →
+//!   process_request_headers → handler flow of `ngx_http_request.c`
+//!   (mirrors ngx_http_request_handler)
+//! - Semantic validation (Host/TE/CL/Connection): the branches of
+//!   `ngx_http_process_request_headers` (see the error-code table in
+//!   section 3 of docs/research/nginx-http-parsing.md)
+//! - Keepalive decisions: `ngx_http_keepalive_handler` + the
+//!   force-close status-code set
+//! - Worker event-loop skeleton: the echo-server framework (M2)
+//!   extended into an HTTP pipeline
 //!
-//! # M3 简化决策（记录于 docs/PROGRESS.md）
+//! # M3 simplification decisions (recorded in docs/PROGRESS.md)
 //!
-//! - 单 server/单 listener（多 server 完整匹配留 M4）
-//! - 请求 body 不支持：CL>0 → 400，chunked → 501（discard body 留 M4/M5）
-//! - pipelining 不支持：客户端须等响应再发下一请求（同一读分片中
-//!   第二个请求的字节被丢弃；keepalive 顺序请求正常）
-//! - 静态文件同步读（io_uring 异步读 M4）
-//! - 信号：signalfd（SIGINT/SIGTERM/SIGQUIT → 优雅停止，对照
-//!   ngx_signal_process 语义）；master/worker 进程模型留 M8
+//! - Single server / single listener (full multi-server matching
+//!   deferred to M4)
+//! - Request bodies unsupported: CL>0 → 400, chunked → 501 (body
+//!   discard deferred to M4/M5)
+//! - Pipelining unsupported: the client must wait for a response
+//!   before sending the next request (bytes of a second request in
+//!   the same read fragment are dropped; sequential keepalive
+//!   requests work)
+//! - Static files read synchronously (io_uring async reads in M4)
+//! - Signals: signalfd (SIGINT/SIGTERM/SIGQUIT → graceful stop,
+//!   mirroring ngx_signal_process semantics); the master/worker
+//!   process model is deferred to M8
 
 use std::cell::UnsafeCell;
 use std::collections::{HashMap, VecDeque};
@@ -81,11 +89,12 @@ const PERSISTENT_TASKS_BASE: usize = 2;
 /// 的 ngx_add_timer(r->connection, ...) 空闲定时器。
 const KA_TIMEOUT_BIT: u64 = 1 << 63;
 
-/// M3 停止信号集（对照 ngx_signal.c：单进程即 worker 角色子集）。
-/// worker 信号集（对照 ngx_worker_process_init：QUIT 优雅停止、
-/// TERM/INT 立即终止、USR1 重开日志、WINCH noaccept——ngx_noaccept；
-/// M8 master/worker 模型）。master.rs fork 子进程前以此重置继承掩码
-/// （ngx-event mask_only）。
+/// The M3 stop-signal set (mirrors ngx_signal.c: single process
+/// acting in the worker role). The worker signal set (mirrors
+/// ngx_worker_process_init: QUIT graceful stop, TERM/INT immediate
+/// termination, USR1 log reopen, WINCH noaccept — ngx_noaccept;
+/// M8 master/worker model). master.rs resets the inherited mask to
+/// this set before forking children (ngx-event mask_only).
 pub const WORKER_SIGNAL_SET: [libc::c_int; 5] = [
     libc::SIGINT,
     libc::SIGTERM,
@@ -935,13 +944,14 @@ fn rr_pick(weights: &[u32], st: &mut RrGroup) -> usize {
     i
 }
 
-/// 跨线程停止句柄。
+/// A cross-thread stop handle.
 pub struct ServerHandle {
     stop: Arc<AtomicBool>,
 }
 
 impl ServerHandle {
-    /// 请求服务器退出（下次心跳生效，≤ HEARTBEAT_MS 延迟）。
+    /// Request the server to exit (effective on the next heartbeat,
+    /// delay <= HEARTBEAT_MS).
     pub fn stop(&self) {
         self.stop.store(true, Ordering::Relaxed);
     }
@@ -1031,9 +1041,10 @@ impl Drop for HttpServer {
 const LOG_BUFFER_CAP: usize = 4096;
 
 impl HttpServer {
-    /// 绑定全部 listen 地址（去重、按 server 声明序——对照
-    /// ngx_open_listening_sockets 的 listening 数组；同地址多 server
-    /// 共享一个 socket，Host/SNI 路由区分）。
+    /// Bind all listen addresses (deduplicated, in server declaration
+    /// order — mirrors the listening array of
+    /// ngx_open_listening_sockets; multiple servers on one address
+    /// share a socket, distinguished by Host/SNI routing).
     pub fn bind(config: Arc<HttpConfig>) -> io::Result<Self> {
         let mut addrs: Vec<SocketAddr> = Vec::new();
         for s in &config.servers {
@@ -1050,20 +1061,25 @@ impl HttpServer {
         Self::with_listeners_for(config, listeners, default_registry())
     }
 
-    /// 以预绑定 listener 构造（单 listener 便捷入口——master/worker
-    /// fork 继承与测试用；多 listener 走 [`Self::with_listeners`]）。
+    /// Construct from pre-bound listeners (single-listener
+    /// convenience entry — master/worker fork inheritance and
+    /// tests; for multiple listeners use [`Self::with_listeners`]).
     pub fn with_listener(config: Arc<HttpConfig>, listener: Listener) -> io::Result<Self> {
         Self::with_listeners(config, vec![listener])
     }
 
-    /// 以预绑定 listener 列表构造（对照 ngx_open_listening_sockets
-    /// 继承路径——master 绑定后 worker 子进程持同一批 listen fd）。
+    /// Construct from a list of pre-bound listeners (mirrors the
+    /// ngx_open_listening_sockets inheritance path — after the
+    /// master binds, worker children hold the same set of listen
+    /// fds).
     pub fn with_listeners(config: Arc<HttpConfig>, listeners: Vec<Listener>) -> io::Result<Self> {
         Self::with_listeners_for(config, listeners, default_registry())
     }
 
-    /// 自定义模块注册表构造（**组装入口**——对照 ngx_modules[] 选择：
-    /// 增删模块改变可用指令与阶段行为；配置侧配合 parse_http_with）。
+    /// Construct with a custom module registry (**assembly entry
+    /// point** — mirrors the ngx_modules[] selection: adding or
+    /// removing modules changes the available directives and phase
+    /// behavior; pair with `parse_http_with` on the config side).
     pub fn with_modules(
         config: Arc<HttpConfig>,
         listener: Listener,
@@ -1072,7 +1088,7 @@ impl HttpServer {
         Self::with_modules_listeners(config, vec![listener], registry)
     }
 
-    /// 自定义注册表 + 多 listener。
+    /// Custom registry + multiple listeners.
     pub fn with_modules_listeners(
         config: Arc<HttpConfig>,
         listeners: Vec<Listener>,
@@ -1241,18 +1257,21 @@ impl HttpServer {
             .unwrap_or(0)
     }
 
-    /// 实际监听地址（`:0` 端口场景，集成测试使用——首个 listener）。
+    /// The actual listening address (for the `:0` port scenario,
+    /// used by integration tests — the first listener).
     pub fn local_addr(&self) -> SocketAddr {
         self.listeners[0].addr
     }
 
-    /// 全部实际监听地址（多 listener——集成测试使用）。
+    /// All actual listening addresses (multi-listener — used by
+    /// integration tests).
     pub fn local_addrs(&self) -> Vec<SocketAddr> {
         self.listeners.iter().map(|l| l.addr).collect()
     }
 
-    /// 设置每 worker 连接上限（worker_connections 指令；对照
-    /// ngx_get_connection 的 connection_n 判定）。0 = 不限制。
+    /// Set the per-worker connection limit (the
+    /// `worker_connections` directive; mirrors the connection_n
+    /// check in ngx_get_connection). 0 = unlimited.
     pub fn set_connection_limit(&mut self, n: usize) {
         self.max_connections = n;
     }
@@ -1266,15 +1285,15 @@ impl HttpServer {
             + self.dns_waiters.len()
     }
 
-    /// 取跨线程停止句柄。
+    /// Take a cross-thread stop handle.
     pub fn handle(&self) -> ServerHandle {
         ServerHandle {
             stop: self.stop.clone(),
         }
     }
 
-    /// 运行事件循环直到停止（对照 `ngx_process_events_and_timers`
-    /// 的 worker 主循环）。
+    /// Run the event loop until stopped (mirrors the worker main
+    /// loop of `ngx_process_events_and_timers`).
     pub fn run(&mut self) -> io::Result<()> {
         self.running = true;
         while self.running {
