@@ -131,6 +131,9 @@ enum ConnState {
     ProxySending,
     /// proxy：上游响应接收中
     ProxyReceiving,
+    /// 流式静态文件读取中（io_uring 文件读 SQE 在途——对照
+    /// ngx_http output filter chain 的读循环）
+    FileReading,
 }
 
 /// proxy 会话相位（ProxySession 内部细态；ConnState 为粗粒度分发键）。
@@ -383,6 +386,8 @@ struct HttpConn {
     h2_checked: bool,
     /// h2c preface 部分累积（<24 字节前缀等待）
     h2_pre: Vec<u8>,
+    /// 流式文件会话（Some = body 经 io_uring 异步读分块发送）
+    file_sess: Option<FileSess>,
 }
 
 impl HttpConn {
@@ -411,6 +416,7 @@ impl HttpConn {
             h2: None,
             h2_checked: false,
             h2_pre: Vec::new(),
+            file_sess: None,
         }
     }
 
@@ -422,6 +428,12 @@ impl HttpConn {
 
 impl Drop for HttpConn {
     fn drop(&mut self) {
+        // 流式文件 fd 关闭（对照 ngx_http finalize 的资源清理）
+        if let Some(f) = self.file_sess.take() {
+            unsafe {
+                libc::close(f.fd);
+            }
+        }
         // TLS close_notify（对照 ngx_ssl_shutdown / SSL_shutdown 优雅
         // 关闭）：alert 记录入队 → write_tls 产出 → best-effort 写 fd
         // （非阻塞 fd：EAGAIN/短写容忍——nginx 亦不保证送达）
@@ -446,6 +458,16 @@ impl Drop for HttpConn {
             libc::close(self.fd);
         }
     }
+}
+
+/// 流式文件会话（对照 ngx_http output filter 的文件源发送循环：
+/// 读一块 → 写一块 → 续读）。
+struct FileSess {
+    fd: RawFd,
+    /// 当前读偏移（io_uring Read SQE offset）
+    offset: u64,
+    /// 剩余未发送字节
+    remaining: u64,
 }
 
 /// DNS 解析作业（对照 ngx_resolver 的请求单元——本项目后台线程池
@@ -1084,6 +1106,7 @@ impl HttpServer {
             ProxyConnect,
             ProxyWrite,
             ProxyRead,
+            FileRead,
         }
         let action = match self.slab.get(ud) {
             Some(t) => match &*t {
@@ -1097,6 +1120,7 @@ impl HttpServer {
                     ConnState::ProxyConnecting => Action::ProxyConnect,
                     ConnState::ProxySending => Action::ProxyWrite,
                     ConnState::ProxyReceiving => Action::ProxyRead,
+                    ConnState::FileReading => Action::FileRead,
                 },
             },
             // 陈旧 cookie（世代不匹配）：忽略
@@ -1112,6 +1136,7 @@ impl HttpServer {
             Action::ProxyConnect => self.on_proxy_connect(res, ud),
             Action::ProxyWrite => self.on_proxy_write(res, ud),
             Action::ProxyRead => self.on_proxy_read(res, ud),
+            Action::FileRead => self.on_file_read(res, ud),
         }
     }
 
@@ -1854,6 +1879,9 @@ impl HttpServer {
         // 后处理链（error_page → 过滤器 → HEAD；LOG 阶段由调用方执行
         // ——h2 响应构造即记录，M7 偏差）
         let resp = self.postprocess_response(&req, resp);
+        // 流式文件 → 物化为全量 body（偏差记录：h2 流式发送留后续；
+        // 帧构造需全量 body）
+        let resp = static_mod::materialize(resp);
         (resp, req)
     }
 
@@ -1900,57 +1928,17 @@ impl HttpServer {
         if res >= 0 {
             conn.write_off += res as usize;
             if conn.write_off >= conn.write_buf.len() {
-                // 响应完整发出 → access log（对照 ngx_http_log_handler
-                // 在请求 finalize 阶段记录的时机）
-                if let Some(line) = conn.log_line.take() {
-                    self.log_line_to_buf(&line);
-                }
-                // 写完成 → keepalive 决策（对照 ngx_http_keepalive_handler；
-                // 排空期不再复用连接——对照 ngx_exiting 下 finalize 走
-                // ngx_http_close_connection：请求完成即关，排空不悬挂）
-                if conn.keep_alive && !self.draining {
-                    conn.write_buf.clear();
-                    conn.write_off = 0;
-                    // TLS：待发消息（rare 多 record 场景）先排空再转读
-                    if let Some(tls) = conn.tls.as_mut() {
-                        if tls.inner.wants_write() {
-                            tls.out_buf.clear();
-                            tls.write_off = 0;
-                            if tls.inner.write_tls(&mut tls.out_buf).is_ok()
-                                && !tls.out_buf.is_empty()
-                            {
-                                conn.write_buf = std::mem::take(&mut tls.out_buf);
-                                let nc = self.slab.insert(Task::Conn(conn));
-                                self.register_write(nc);
-                                return;
-                            }
-                        }
-                    }
-                    conn.state = ConnState::Reading;
-                    // keepalive 下一请求：重置解析管线
-                    // （对照 ngx_http_set_keepalive：请求周期重建）
-                    conn.parser = RequestParser::new();
-                    // 请求周期残留清理（对照 r 重建：pending body/proxy
-                    // 状态不得跨请求——proxy 无 body 路径会留
-                    // pending_request）
-                    conn.pending_request = None;
-                    conn.proxy_body_store = false;
-                    conn.body_buf.clear();
-                    conn.body_left = 0;
-                    conn.chunked_body = false;
-                    conn.body_limit = 0;
-                    // pipelining 重喂（对照 ngx_http_keepalive_handler：
-                    // finalize 后继续读下一请求）：前一请求同段尾字节
-                    // 已在解析期留存
-                    if !conn.pipeline_buf.is_empty() {
-                        let buf = std::mem::take(&mut conn.pipeline_buf);
-                        self.feed_read_data(conn, &buf);
+                // 流式文件续读（对照 ngx_http output filter chain 的
+                // 读循环：写完成 → 下一块文件读）
+                if let Some(f) = &conn.file_sess {
+                    if f.remaining > 0 {
+                        conn.state = ConnState::FileReading;
+                        let nc = self.slab.insert(Task::Conn(conn));
+                        self.register_file_read(nc);
                         return;
                     }
-                    let nc = self.slab.insert(Task::Conn(conn));
-                    self.register_read(nc);
                 }
-                // else: 关闭（conn drop 关 fd）
+                self.finish_response(conn);
             } else {
                 // 部分写：余量重提交（对照 ngx_writev_chain 循环）
                 let nc = self.slab.insert(Task::Conn(conn));
@@ -2042,6 +2030,134 @@ impl HttpServer {
             resp = self.apply_error_page(&self.config.error_pages, resp, version, server);
         }
         self.apply_response(conn, &resp, false, None);
+    }
+
+    /// 响应写完成收尾（对照 ngx_http_log_handler + keepalive handler）：
+    /// access log 记录 → keepalive 转换（重置请求周期 + pipelining
+    /// 重喂）或关闭。排空期不复用连接（对照 ngx_exiting 下 finalize
+    /// 走 ngx_http_close_connection）。
+    fn finish_response(&mut self, mut conn: HttpConn) {
+        // 响应完整发出 → access log（对照 ngx_http_log_handler
+        // 在请求 finalize 阶段记录的时机）
+        if let Some(line) = conn.log_line.take() {
+            self.log_line_to_buf(&line);
+        }
+        // 写完成 → keepalive 决策（对照 ngx_http_keepalive_handler）
+        if conn.keep_alive && !self.draining {
+            conn.write_buf.clear();
+            conn.write_off = 0;
+            // TLS：待发消息（rare 多 record 场景）先排空再转读
+            if let Some(tls) = conn.tls.as_mut() {
+                if tls.inner.wants_write() {
+                    tls.out_buf.clear();
+                    tls.write_off = 0;
+                    if tls.inner.write_tls(&mut tls.out_buf).is_ok() && !tls.out_buf.is_empty() {
+                        conn.write_buf = std::mem::take(&mut tls.out_buf);
+                        let nc = self.slab.insert(Task::Conn(conn));
+                        self.register_write(nc);
+                        return;
+                    }
+                }
+            }
+            conn.state = ConnState::Reading;
+            // keepalive 下一请求：重置解析管线
+            // （对照 ngx_http_set_keepalive：请求周期重建）
+            conn.parser = RequestParser::new();
+            // 请求周期残留清理（对照 r 重建：pending body/proxy
+            // 状态不得跨请求——proxy 无 body 路径会留
+            // pending_request）
+            conn.pending_request = None;
+            conn.proxy_body_store = false;
+            conn.body_buf.clear();
+            conn.body_left = 0;
+            conn.chunked_body = false;
+            conn.body_limit = 0;
+            // 流式文件会话收尾（EOF 路径已关 fd；此处防御性清理）
+            if let Some(f) = conn.file_sess.take() {
+                unsafe {
+                    libc::close(f.fd);
+                }
+            }
+            // pipelining 重喂（对照 ngx_http_keepalive_handler：
+            // finalize 后继续读下一请求）：前一请求同段尾字节
+            // 已在解析期留存
+            if !conn.pipeline_buf.is_empty() {
+                let buf = std::mem::take(&mut conn.pipeline_buf);
+                self.feed_read_data(conn, &buf);
+                return;
+            }
+            let nc = self.slab.insert(Task::Conn(conn));
+            self.register_read(nc);
+        }
+        // else: 关闭（conn drop 关 fd）
+    }
+
+    /// 流式文件读 CQE（对照 ngx_http output filter chain 的读循环）：
+    /// res > 0 → 块写入管线；res == 0（EOF）→ 收尾；< 0 → 告警关闭。
+    fn on_file_read(&mut self, res: i32, cookie: Cookie) {
+        let task = match self.slab.remove(cookie) {
+            Some(t) => t,
+            None => return,
+        };
+        let mut conn = match Arc::try_unwrap(task) {
+            Ok(Task::Conn(c)) => c,
+            Ok(_) | Err(_) => return,
+        };
+        let f = match conn.file_sess.as_mut() {
+            Some(f) => f,
+            None => return,
+        };
+        if res > 0 {
+            let n = res as usize;
+            // SAFETY: Read CQE 已完成（内核写毕），缓冲可读。
+            conn.write_buf =
+                unsafe { std::slice::from_raw_parts(conn.read_buf.get() as *const u8, n) }.to_vec();
+            f.offset += n as u64;
+            f.remaining -= n as u64;
+            self.commit_write(conn);
+        } else if res == 0 {
+            // EOF：关 fd → 响应收尾（log/keepalive/关闭）
+            if let Some(f) = conn.file_sess.take() {
+                unsafe {
+                    libc::close(f.fd);
+                }
+            }
+            self.finish_response(conn);
+        } else {
+            ngx_core::ngx_warn!("file read error: {}", res);
+            // conn drop：关客户端 fd + 文件 fd（Drop 清理）
+        }
+    }
+
+    /// 注册文件读 SQE（对照 ngx_read_file 的 io_uring 化：pread 语义
+    /// 经 SQE offset；缓冲 = conn.read_buf——Box 地址稳定）。
+    fn register_file_read(&mut self, cookie: Cookie) {
+        let task = match self.slab.get(cookie) {
+            Some(t) => t,
+            None => return,
+        };
+        let (fd, buf, offset, cap) = match &*task {
+            Task::Conn(c) => match &c.file_sess {
+                // 读长上限 = min(缓冲, 剩余)——Range 场景文件尾界
+                Some(f) => (
+                    f.fd,
+                    c.read_buf.get() as *mut u8,
+                    f.offset,
+                    (READ_BUF_CAP as u64).min(f.remaining),
+                ),
+                None => return,
+            },
+            _ => return,
+        };
+        drop(task);
+        let sqe = opcode::Read::new(Fd(fd), buf, cap as u32)
+            .offset(offset)
+            .build()
+            .user_data(cookie);
+        // SAFETY: buf 为 conn.read_buf（Box 堆对象，存活至任务结束）。
+        unsafe {
+            assert!(self.ring.push(sqe), "file read SQE push 失败");
+        }
     }
 
     // ---- proxy 状态机（对照 ngx_http_upstream.c 相位子集） ----
@@ -2596,10 +2712,27 @@ impl HttpServer {
         } else {
             resp.serialize(now)
         };
+        // 0.9 无 keepalive 概念（对照 nginx：0.9 响应后关闭）
+        conn.keep_alive = resp.keep_alive && !body_only;
+        conn.log_line = log_line;
+        self.commit_write(conn);
+    }
+
+    /// 写提交（对照 ngx_write_chain 提交）：TLS 加密 → Writing 态 →
+    /// Write SQE。流式文件分块与完整响应共用。
+    fn commit_write(&mut self, mut conn: HttpConn) {
         conn.write_off = 0;
         // TLS：响应加密（对照 ngx_ssl 写层）——明文先入 rustls 发送
         // 队列（writer），write_tls 加密产出记录；密文经 write_buf
         // 机制发送（Writing 态分发键不变）
+        self.encrypt_write_buf(&mut conn);
+        conn.state = ConnState::Writing;
+        let nc = self.slab.insert(Task::Conn(conn));
+        self.register_write(nc);
+    }
+
+    /// write_buf 明文 → TLS 加密（对照 ngx_ssl_write；无 TLS 直通）。
+    fn encrypt_write_buf(&mut self, conn: &mut HttpConn) {
         if let Some(tls) = conn.tls.as_mut() {
             {
                 let mut w = tls.inner.writer();
@@ -2617,12 +2750,6 @@ impl HttpServer {
                 }
             }
         }
-        // 0.9 无 keepalive 概念（对照 nginx：0.9 响应后关闭）
-        conn.keep_alive = resp.keep_alive && !body_only;
-        conn.state = ConnState::Writing;
-        conn.log_line = log_line;
-        let nc = self.slab.insert(Task::Conn(conn));
-        self.register_write(nc);
     }
 
     /// body 读尽分派（对照 ngx_http_read_client_request_body 完成回调）：
@@ -2686,10 +2813,61 @@ impl HttpServer {
         };
         self.registry.run_filters(&fctx, &mut resp);
 
+        // 流式文件 + gzip 适用 → 回退同步读压缩（gzip 需全量 body；
+        // 偏差记录：流式与 gzip 互斥——nginx gzip 流式压缩留后续）
+        if let Some(f) = resp.file.clone() {
+            let gz = self.config.effective_gzip(server, loc);
+            let ct = resp
+                .headers
+                .iter()
+                .find(|(n, _)| n.eq_ignore_ascii_case("Content-Type"))
+                .map(|(_, v)| v.as_str());
+            let applies = req.line.method == Method::Get
+                && resp.status == 200
+                && !resp
+                    .headers
+                    .iter()
+                    .any(|(n, _)| n.eq_ignore_ascii_case("Content-Encoding"))
+                && crate::gzip::should_compress(
+                    &gz,
+                    ct,
+                    f.len as usize,
+                    req.header("accept-encoding"),
+                );
+            if applies {
+                match static_mod::read_range(&f.path, f.offset, f.len) {
+                    Ok(data) => {
+                        resp.file = None;
+                        // 显式 CL 去除（serialize 按压缩后长度自动补）
+                        resp.headers
+                            .retain(|(n, _)| !n.eq_ignore_ascii_case("content-length"));
+                        // 压缩（对照 gzip filter 链替换 content_length；
+                        // 失败宽容回退原文）
+                        match crate::gzip::compress(&data, gz.comp_level) {
+                            Ok(compressed) => {
+                                resp.body = compressed;
+                                resp.headers
+                                    .push(("Content-Encoding".into(), "gzip".into()));
+                            }
+                            Err(e) => {
+                                ngx_core::ngx_warn!("gzip fallback failed: {}", e);
+                                resp.body = data;
+                            }
+                        }
+                    }
+                    Err(_) => return error_page(version, 404, resp.keep_alive),
+                }
+            }
+        }
+
         // HEAD：空 body + Content-Length = 原始大小（对照 header_only
-        // 语义：长度头保留，body 不发；304 例外——无 CL/无 body）
+        // 语义：长度头保留，body 不发；304 例外——无 CL/无 body；
+        // 流式文件：长度 = 计划发送字节）
         if req.line.method == Method::Head && resp.status != 304 {
-            let len = resp.body.len();
+            let len = match &resp.file {
+                Some(f) => f.len as usize,
+                None => resp.body.len(),
+            };
             resp.body.clear();
             resp.headers
                 .push(("Content-Length".into(), len.to_string()));
@@ -2706,7 +2884,68 @@ impl HttpServer {
         // finalize 记录）
         let log_line = self.run_log_phase(&conn, req, &resp);
         let body_only = req.line.version.is_09();
+        // 流式文件（对照 ngx_http output filter chain 文件源：
+        // io_uring 异步读分块发送——M4 同步读偏差修复）
+        if let Some(f) = resp.file.clone() {
+            // HEAD / 空文件：仅头部（CL 显式 = len；body 不发）
+            if req.line.method == Method::Head || f.len == 0 {
+                let mut r = resp;
+                r.file = None;
+                self.apply_response(conn, &r, body_only, log_line);
+                return;
+            }
+            self.start_file_stream(conn, resp, body_only, log_line, f, req);
+            return;
+        }
         self.apply_response(conn, &resp, body_only, log_line);
+    }
+
+    /// 流式文件发送启动（对照 ngx_http output filter chain 文件源
+    /// open + 读循环）：open fd → 头部写出 → FileReading 读循环。
+    /// open 失败（权限等）→ 404（对照旧同步读失败语义）。
+    fn start_file_stream(
+        &mut self,
+        mut conn: HttpConn,
+        resp: HttpResponse,
+        body_only: bool,
+        log_line: Option<String>,
+        f: crate::response::StreamedFile,
+        req: &ParsedRequest,
+    ) {
+        let c_path =
+            std::ffi::CString::new(std::os::unix::ffi::OsStrExt::as_bytes(f.path.as_os_str()))
+                .expect("路径无 NUL");
+        let fd = unsafe { libc::open(c_path.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC, 0) };
+        if fd < 0 {
+            ngx_core::ngx_warn!(
+                "open {} failed: {}",
+                f.path.display(),
+                std::io::Error::last_os_error()
+            );
+            let mut r = crate::response::error_page(req.line.version, 404, resp.keep_alive);
+            let ll = self.run_log_phase(&conn, req, &r);
+            r.keep_alive = resp.keep_alive;
+            self.apply_response(conn, &r, body_only, ll);
+            return;
+        }
+        conn.file_sess = Some(FileSess {
+            fd,
+            offset: f.offset,
+            remaining: f.len,
+        });
+        // 头部（0.9 body_only → 无头部）；body 空 → serialize 即头部
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        conn.write_buf = if body_only {
+            Vec::new()
+        } else {
+            resp.serialize(now)
+        };
+        conn.keep_alive = resp.keep_alive && !body_only;
+        conn.log_line = log_line;
+        self.commit_write(conn);
     }
 
     /// 加权轮询选择（组内服务器下标；对照
@@ -3733,6 +3972,60 @@ mod tests {
         handle.stop();
         jh.join().unwrap();
         let _ = fs::remove_dir_all(&root);
+    }
+
+    /// 流式大文件（io_uring 异步读分块发送——M4 同步读偏差修复）：
+    /// 多块 ping-pong（读→写→续读）完整性 + keepalive 续请求。
+    #[test]
+    fn streamed_large_file_integrity() {
+        let root = test_root("stream-big");
+        // 1 MiB 可识别内容（块序校验：每 4KiB 段首字节 = 段号）
+        let big: Vec<u8> = (0..(1024 * 1024)).map(|i| (i / 4096) as u8).collect();
+        fs::write(root.join("big.bin"), &big).unwrap();
+        let (jh, handle, addr) = spawn(&root);
+        let mut s = connect(addr);
+        s.write_all(b"GET /big.bin HTTP/1.1\r\nHost: t\r\n\r\n")
+            .unwrap();
+        let mut r = BufReader::new(s.try_clone().unwrap());
+        let resp = read_message(&mut r);
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body.len(), big.len());
+        assert_eq!(resp.body, big, "分块流式内容应完整有序");
+        // keepalive：同连接第二请求（流式完成后连接复用）
+        s.write_all(b"GET /hello.txt HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let resp2 = read_message(&mut r);
+        assert_eq!(resp2.status, 200);
+        assert_eq!(resp2.body, b"hello world");
+        handle.stop();
+        jh.join().unwrap();
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// HEAD 流式文件：仅头部（CL = 计划长度；无 body）。
+    #[test]
+    fn head_streamed_file_headers_only() {
+        let root = test_root("stream-head");
+        fs::write(root.join("data.bin"), vec![7u8; 5000]).unwrap();
+        let (jh, handle, addr) = spawn(&root);
+        let mut s = connect(addr);
+        s.write_all(b"HEAD /data.bin HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut r = BufReader::new(s);
+        let (status, headers) = read_head(&mut r);
+        assert_eq!(status, 200);
+        let cl: usize = headers
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case("content-length"))
+            .and_then(|(_, v)| v.parse().ok())
+            .expect("CL 头");
+        assert_eq!(cl, 5000);
+        // EOF（无 body）
+        let mut byte = [0u8; 1];
+        assert_eq!(r.read(&mut byte).unwrap(), 0, "HEAD 响应不应有 body");
+        handle.stop();
+        jh.join().unwrap();
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]

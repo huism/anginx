@@ -212,7 +212,7 @@ PING 回显、WINDOW_UPDATE 消费回补、RST/GOAWAY 错误路径。
 
 | 项 | 状态 | 说明 |
 |---|---|---|
-| 流式架构 | 未实现 | 静态同步读、代理缓冲转发、响应恒 CL——缓冲架构无功能缺口；性能差距见 `docs/benchmarks/m9-report.md`（大文件 84%） |
+| 流式架构 | 部分实现 | 静态文件 io_uring 异步读已实现（分块发送；偏差：gzip 适用时回退同步读——流式与 gzip 互斥；h2 物化全量）；代理仍缓冲转发、响应恒 CL——见 `docs/benchmarks/m9-report.md` |
 | h2 × proxy | 501 | 多路复用与按连接上游状态机冲突，留后续设计 |
 | SNI 多证书 | 已实现 | 精确 + 首段通配 `*.name` + default 回退（对照 ngx_http_ssl_module）；偏差：正则 server_name / 最长后缀优先未实现 |
 | close_notify 送达 | best-effort | 连接销毁前发 alert；非阻塞 fd EAGAIN/短写容忍（对照 nginx 亦不保证送达） |

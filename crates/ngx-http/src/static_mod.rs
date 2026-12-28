@@ -29,7 +29,7 @@ use std::time::UNIX_EPOCH;
 
 use crate::http_date::parse_http_time;
 use crate::parse::{HttpVersion, Method};
-use crate::response::{error_page, format_http_date, server_string, HttpResponse};
+use crate::response::{error_page, format_http_date, server_string, HttpResponse, StreamedFile};
 
 /// serve 的请求上下文（http 层从 ParsedRequest + 配置组装）。
 pub struct StaticRequest<'a> {
@@ -89,13 +89,52 @@ pub fn map_uri_to_path(root: &Path, uri_path: &[u8]) -> Option<PathBuf> {
     Some(root.join(rel))
 }
 
-/// 静态服务主入口：返回完整 HttpResponse（含 200/206/301/304/
-/// 403/404/412/416）。HEAD 的 body 清空由 http 层统一处理。
-pub fn serve(root: &Path, index: &[String], uri_path: &[u8], req: &StaticRequest) -> HttpResponse {
+/// 静态服务主入口（流式文件模式）：返回 HttpResponse——200/206 携带
+/// [`StreamedFile`]（body 空、CL 显式；http_server io_uring 异步分块
+/// 发送），其余状态（301/304/403/404/412/416）完整响应。HEAD 的
+/// body 清空由 http 层统一处理。
+pub fn serve_file(
+    root: &Path,
+    index: &[String],
+    uri_path: &[u8],
+    req: &StaticRequest,
+) -> HttpResponse {
     match map_uri_to_path(root, uri_path) {
         Some(p) => serve_path(&p, uri_path, index, req),
         None => error_page(req.version, 403, req.keep_alive),
     }
+}
+
+/// 全缓冲静态服务（同步读回退路径：测试断言/需要 body 全量的消费方；
+/// 流式服务用 [`serve_file`]）。
+pub fn serve(root: &Path, index: &[String], uri_path: &[u8], req: &StaticRequest) -> HttpResponse {
+    materialize(serve_file(root, index, uri_path, req))
+}
+
+/// 物化流式响应为全量 body（同步读 [offset, offset+len)；读失败 →
+/// 404——对照旧同步读语义）。
+pub fn materialize(resp: HttpResponse) -> HttpResponse {
+    let f = match resp.file.clone() {
+        Some(f) => f,
+        None => return resp,
+    };
+    let mut resp = resp;
+    resp.file = None;
+    match read_range(&f.path, f.offset, f.len) {
+        Ok(data) => resp.body = data,
+        Err(_) => return error_page(resp.version, 404, resp.keep_alive),
+    }
+    resp
+}
+
+/// 范围读取（物化/gzip 回退共用）。
+pub fn read_range(path: &Path, offset: u64, len: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::{Read, Seek};
+    let mut fh = std::fs::File::open(path)?;
+    fh.seek(std::io::SeekFrom::Start(offset))?;
+    let mut buf = vec![0u8; len as usize];
+    fh.read_exact(&mut buf)?;
+    Ok(buf)
 }
 
 /// alias 路径映射（对照 ngx_http_map_uri_to_path 的 `uri[alias..]`
@@ -225,16 +264,22 @@ pub fn serve_path(
             match parse_range(range_hdr, size) {
                 RangeResult::Single(start, end) => {
                     // 206 Partial Content（对照 singlepart_header；
-                    // Content-Length 由 serialize 按 body 长度自动补）
-                    let data = std::fs::read(&file_path).unwrap_or_default();
-                    let end = (end as usize).min(data.len());
+                    // 流式发送 [start, end)——io_uring 异步读）
+                    let end = (end as usize).min(size as usize);
                     let start = (start as usize).min(end);
+                    let len = (end - start) as u64;
                     resp.status = 206;
                     resp.headers.push((
                         "Content-Range".into(),
                         format!("bytes {}-{}/{}", start, end.saturating_sub(1), size),
                     ));
-                    resp.body = data[start..end].to_vec();
+                    resp.headers
+                        .push(("Content-Length".into(), len.to_string()));
+                    resp.file = Some(StreamedFile {
+                        path: file_path.clone(),
+                        offset: start as u64,
+                        len,
+                    });
                     return resp;
                 }
                 RangeResult::NotSatisfiable => {
@@ -256,15 +301,17 @@ pub fn serve_path(
         }
     }
 
-    // 同步读（M4 简化：io_uring 异步读留后续）
-    match std::fs::read(&file_path) {
-        Ok(body) => {
-            resp.body = body;
-            resp
-        }
-        // 读取失败（权限等）：对照 nginx open 失败 → 404 路径
-        Err(_) => error_page(req.version, 404, req.keep_alive),
-    }
+    // 流式文件源（对照 ngx_http 输出过滤链文件源：Content-Length
+    // 显式 = size；http_server io_uring 异步读分块发送——M4 同步读
+    // 偏差修复；open 失败（权限等）由 http_server 发送侧 → 404）
+    resp.headers
+        .push(("Content-Length".into(), size.to_string()));
+    resp.file = Some(StreamedFile {
+        path: file_path.clone(),
+        offset: 0,
+        len: size,
+    });
+    resp
 }
 
 // ---- 分支构造 ----

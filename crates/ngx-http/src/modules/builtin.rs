@@ -340,7 +340,11 @@ fn log_handler(ctx: &LogCtx<'_>) -> Option<String> {
             time_secs: ctx.now_secs,
             request: &request,
             status: ctx.resp.status,
-            body_bytes_sent: ctx.resp.body.len(),
+            // 流式文件：字节数 = 计划发送长度（对照 r->sent 语义）
+            body_bytes_sent: match &ctx.resp.file {
+                Some(f) => f.len as usize,
+                None => ctx.resp.body.len(),
+            },
             referer: referer.as_deref(),
             user_agent: user_agent.as_deref(),
         },
@@ -412,6 +416,11 @@ impl HttpModule for GzipModule {
 /// gzip 响应过滤器（对照 ngx_http_gzip_module 的 handler 决策链）。
 fn gzip_filter(ctx: &FilterCtx<'_>, resp: &mut HttpResponse) {
     if resp.status != 200 || ctx.req.line.method != Method::Get {
+        return;
+    }
+    // 流式文件响应：gzip 需全量 body——回退在 http 层 postprocess
+    // （偏差记录：流式与 gzip 互斥，nginx gzip 流式压缩留后续）
+    if resp.file.is_some() {
         return;
     }
     if resp
@@ -592,7 +601,7 @@ fn try_files_fallback(
         plus: path_part.contains('+'),
     };
     match crate::uri::normalize(path_part.as_bytes(), flags) {
-        Ok(normalized) => crate::static_mod::serve(root, index, &normalized, sreq),
+        Ok(normalized) => crate::static_mod::serve_file(root, index, &normalized, sreq),
         Err(_) => error_page(sreq.version, 404, sreq.keep_alive),
     }
 }
@@ -765,7 +774,7 @@ fn static_content_handler(ctx: &PhaseCtx<'_>) -> PhaseOutcome {
             );
             crate::static_mod::serve_path(&fs, ctx.normalized, &ctx.index, &sreq)
         }
-        _ => crate::static_mod::serve(&ctx.root, &ctx.index, ctx.normalized, &sreq),
+        _ => crate::static_mod::serve_file(&ctx.root, &ctx.index, ctx.normalized, &sreq),
     };
     PhaseOutcome::Response(resp)
 }

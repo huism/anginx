@@ -56,6 +56,18 @@ pub fn reason_phrase(status: u16) -> &'static str {
     }
 }
 
+/// 流式静态文件源（对照 ngx_http 输出过滤链的文件源语义：body 不
+/// 全量入内存——http_server 经 io_uring 异步读分块发送；
+/// Content-Length 与 len 一致，由产出方显式设置）。
+#[derive(Debug, Clone)]
+pub struct StreamedFile {
+    pub path: std::path::PathBuf,
+    /// 读取起始偏移（Range start）
+    pub offset: u64,
+    /// 发送字节数
+    pub len: u64,
+}
+
 /// HTTP 响应。
 #[derive(Debug, Clone)]
 pub struct HttpResponse {
@@ -68,6 +80,9 @@ pub struct HttpResponse {
     /// keepalive 意图（决定 Connection 头与连接复用；对照
     /// ngx_http_keepalive_handler 决策，http 层传入）
     pub keep_alive: bool,
+    /// 流式文件源（Some = body 不在内存，http_server 异步分块发送；
+    /// body 为空且 Content-Length 显式 = len）
+    pub file: Option<StreamedFile>,
 }
 
 impl HttpResponse {
@@ -78,6 +93,7 @@ impl HttpResponse {
             headers: Vec::new(),
             body: Vec::new(),
             keep_alive: true,
+            file: None,
         }
     }
 
