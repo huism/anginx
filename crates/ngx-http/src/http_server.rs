@@ -43,7 +43,7 @@ use crate::parse::{
     RequestParser,
 };
 use crate::response::{error_page, HttpResponse};
-use crate::static_mod::{self, ServeOutcome};
+use crate::static_mod;
 use crate::uri::{normalize, NormalizeError};
 
 /// 读缓冲容量（对照 nginx `client_header_buffer_size`/大缓冲升级机制的
@@ -728,22 +728,32 @@ impl HttpServer {
         let root = server.effective_root(loc);
         let index = server.effective_index(loc);
 
-        // 8. 静态服务（对照 ngx_http_static_handler）
-        match static_mod::serve(&root, &index, &normalized, version, keep_alive) {
-            ServeOutcome::File(mut resp) => {
-                // HEAD：空 body + Content-Length = 原始大小
-                // （对照 header_only 语义：长度头保留，body 不发）
-                if req.line.method == Method::Head {
-                    let len = resp.body.len();
-                    resp.body.clear();
-                    resp.headers
-                        .push(("Content-Length".into(), len.to_string()));
-                }
-                resp
-            }
-            ServeOutcome::Forbidden => error_page(version, 403, keep_alive),
-            ServeOutcome::NotFound => error_page(version, 404, keep_alive),
+        // 8. 静态服务（对照 ngx_http_static_handler + M4 扩展：
+        //    条件请求/Range/目录跳转/autoindex 在 serve 内处理）
+        let sreq = static_mod::StaticRequest {
+            method: req.line.method,
+            version,
+            keep_alive,
+            etag_enabled: server.effective_etag(loc),
+            autoindex: server.effective_autoindex(loc),
+            args: req.line.args.as_deref(),
+            range: req.header("range"),
+            if_modified_since: req.header("if-modified-since"),
+            if_none_match: req.header("if-none-match"),
+            if_match: req.header("if-match"),
+            if_unmodified_since: req.header("if-unmodified-since"),
+        };
+        let mut resp = static_mod::serve(&root, &index, &normalized, &sreq);
+
+        // HEAD：空 body + Content-Length = 原始大小（对照 header_only
+        // 语义：长度头保留，body 不发；304 例外——无 CL/无 body）
+        if req.line.method == Method::Head && resp.status != 304 {
+            let len = resp.body.len();
+            resp.body.clear();
+            resp.headers
+                .push(("Content-Length".into(), len.to_string()));
         }
+        resp
     }
 
     /// 解析错误 → 状态码映射（对照 research 文档第 3 节；
@@ -835,6 +845,15 @@ mod tests {
     }
 
     fn test_config_with_log(root: &Path, access_log: Option<AccessLogConfig>) -> Arc<HttpConfig> {
+        test_config_full(root, access_log, false, false)
+    }
+
+    fn test_config_full(
+        root: &Path,
+        access_log: Option<AccessLogConfig>,
+        etag: bool,
+        autoindex: bool,
+    ) -> Arc<HttpConfig> {
         Arc::new(HttpConfig {
             servers: vec![ServerConfig {
                 listen: "127.0.0.1:0".parse().unwrap(),
@@ -842,6 +861,8 @@ mod tests {
                 root: root.to_path_buf(),
                 index: vec!["index.html".into()],
                 locations: vec![],
+                etag,
+                autoindex,
             }],
             access_log,
         })
@@ -1303,6 +1324,126 @@ mod tests {
             .unwrap();
         let mut r = BufReader::new(s);
         assert_eq!(read_message(&mut r).status, 200, "日志禁用不影响服务");
+
+        handle.stop();
+        jh.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // ---- M4 静态增强端到端 ----
+
+    #[test]
+    fn dir_redirect_301_end_to_end() {
+        let root = test_root("e2e301");
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::write(root.join("sub").join("index.html"), b"idx").unwrap();
+        let (jh, handle, addr) = spawn(&root);
+
+        // /sub（无尾斜杠）→ 301 + Location: /sub/
+        let mut s = connect(addr);
+        s.write_all(b"GET /sub HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut r = BufReader::new(s);
+        let (status, headers) = read_head(&mut r);
+        assert_eq!(status, 301);
+        assert!(headers
+            .iter()
+            .any(|(n, v)| n.eq_ignore_ascii_case("location") && v == "/sub/"));
+
+        handle.stop();
+        jh.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn conditional_304_end_to_end() {
+        let root = test_root("e2e304");
+        let (jh, handle, addr) = spawn(&root);
+
+        // 取 hello.txt 的 mtime → If-Modified-Since（exact 语义 → 304）
+        let meta = fs::metadata(root.join("hello.txt")).unwrap();
+        let lm = crate::response::format_http_date(
+            meta.modified()
+                .unwrap()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+        );
+
+        let mut s = connect(addr);
+        s.write_all(format!("GET /hello.txt HTTP/1.1\r\nHost: t\r\nIf-Modified-Since: {}\r\nConnection: close\r\n\r\n", lm).as_bytes())
+            .unwrap();
+        let mut r = BufReader::new(s);
+        let (status, headers) = read_head(&mut r);
+        assert_eq!(status, 304);
+        // 304 无 Content-Length（对照 clear_content_length）
+        assert!(!headers
+            .iter()
+            .any(|(n, _)| n.eq_ignore_ascii_case("content-length")));
+        // Last-Modified 保留
+        assert!(headers
+            .iter()
+            .any(|(n, _)| n.eq_ignore_ascii_case("last-modified")));
+
+        handle.stop();
+        jh.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn range_206_end_to_end() {
+        let root = test_root("e2e206");
+        let (jh, handle, addr) = spawn(&root);
+
+        // hello.txt = "hello world"（11 字节）；bytes=0-4 → "hello"
+        let mut s = connect(addr);
+        s.write_all(
+            b"GET /hello.txt HTTP/1.1\r\nHost: t\r\nRange: bytes=0-4\r\nConnection: close\r\n\r\n",
+        )
+        .unwrap();
+        let mut r = BufReader::new(s.try_clone().unwrap());
+        let resp = read_message(&mut r);
+        assert_eq!(resp.status, 206);
+        assert_eq!(resp.body, b"hello");
+        assert_eq!(resp.header("Content-Range"), Some("bytes 0-4/11"));
+        assert_eq!(resp.header("Content-Length"), Some("5"));
+
+        handle.stop();
+        jh.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn etag_on_end_to_end() {
+        let root = test_root("e2eetag");
+        let config = test_config_full(&root, None, true, false);
+        let mut server = HttpServer::bind(config).unwrap();
+        let addr = server.local_addr();
+        let handle = server.handle();
+        let jh = std::thread::spawn(move || {
+            server.run().expect("server run failed");
+        });
+
+        // etag on → 响应带 ETag
+        let mut s = connect(addr);
+        s.write_all(b"GET /hello.txt HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut r = BufReader::new(s.try_clone().unwrap());
+        let resp = read_message(&mut r);
+        assert_eq!(resp.status, 200);
+        let etag = resp.header("etag").expect("ETag 头").to_string();
+        assert!(etag.starts_with('"') && etag.ends_with('"'));
+
+        // If-None-Match 匹配 → 304（新连接：首请求 Connection: close
+        // 已令服务端写后关闭）
+        drop(r);
+        drop(s);
+        let mut s2 = connect(addr);
+        s2.write_all(format!("GET /hello.txt HTTP/1.1\r\nHost: t\r\nIf-None-Match: {}\r\nConnection: close\r\n\r\n", etag).as_bytes())
+            .unwrap();
+        let mut r2 = BufReader::new(s2);
+        let (status, _) = read_head(&mut r2);
+        assert_eq!(status, 304);
 
         handle.stop();
         jh.join().unwrap();

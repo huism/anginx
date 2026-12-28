@@ -5,6 +5,7 @@
 //! - [`uri`]：URI 归一化（`ngx_http_parse_complex_uri`：解码/折叠/合并斜杠）
 //! - [`response`]：响应构造（状态行/头部/body）
 //! - [`access_log`]：access log 行格式（`ngx_http_log_module`）
+//! - [`http_date`]：HTTP 日期解析（`ngx_parse_time.c`）
 //! - [`http_server`]：HTTP 连接处理（基于 ngx-event 框架，仅 Linux）
 //! - 功能模块（static/proxy/...）→ M3-M5
 //!
@@ -12,6 +13,7 @@
 
 pub mod access_log;
 pub mod config;
+pub mod http_date;
 pub mod parse;
 pub mod response;
 pub mod static_mod;

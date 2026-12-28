@@ -1,23 +1,54 @@
-//! 静态文件服务。
+//! 静态文件服务（M4 扩展：条件请求 / Range / 目录跳转 / autoindex）。
 //!
-//! 对照 nginx `src/http/modules/ngx_http_static_module.c` +
-//! `ngx_http_map_uri_to_path`（src/http/ngx_http_request.c）+
-//! index 模块（目录 → index.html）。
+//! 对照 nginx：
+//! - 主处理：`src/http/modules/ngx_http_static_module.c`
+//!   （last_modified_time 恒设、etag 按指令、POST → 405、
+//!   allow_ranges = 1、目录无尾斜杠 → 301）
+//! - 条件请求：`src/http/modules/ngx_http_not_modified_filter_module.c`
+//!   （If-Unmodified-Since/If-Match → 412；If-Modified-Since/
+//!   If-None-Match → 304；304 清 Content-Type/Content-Length）
+//! - Range：`src/http/modules/ngx_http_range_filter_module.c`
+//!   （解析规则逐条对照 ngx_http_range_parse；206/416/Accept-Ranges）
+//! - URI → 路径：`ngx_http_map_uri_to_path`（src/http/ngx_http_request.c）
+//! - autoindex：`ngx_http_autoindex_module.c`（M4 简化列表格式）
 //!
-//! # M3 简化决策
+//! # M4 简化决策
 //!
-//! - **同步文件读**（std::fs；io_uring 异步读 M4 切换——单线程事件循环
-//!   下大文件会阻塞，记录为已知限制）
-//! - 无 ETag/Last-Modified/304（M4）
-//! - 无 autoindex（目录无 index → 403，对照 `autoindex off` 默认）
-//! - 方法支持 GET/HEAD（其余 → 405，由 http 层判定；对照 static module
-//!   只处理 GET/HEAD 后 NGX_DECLINED 的语义）
+//! - **同步文件读**（io_uring 异步读留后续；单线程事件循环下大文件
+//!   阻塞为已知限制）
+//! - Range 仅单区间（多区间 multipart/byteranges 留后续：多区间 →
+//!   忽略 Range 回退完整 200）；`If-Range` 头不处理
+//! - IMS 语义按 nginx 缺省 `if_modified_since exact`（指令化留后续）
+//! - autoindex 列表为简化 HTML（nginx 的表格/Mtime/Size 列留后续）
+//! - 301 Location 用归一化路径 + "/"（nginx 对原始 uri 转义；args
+//!   已附、转义留后续）
 
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
 
-use crate::parse::HttpVersion;
-use crate::response::HttpResponse;
+use crate::http_date::parse_http_time;
+use crate::parse::{HttpVersion, Method};
+use crate::response::{error_page, format_http_date, server_string, HttpResponse};
+
+/// serve 的请求上下文（http 层从 ParsedRequest + 配置组装）。
+pub struct StaticRequest<'a> {
+    pub method: Method,
+    pub version: HttpVersion,
+    pub keep_alive: bool,
+    /// `etag` 指令（对照 clcf->etag，缺省 off）
+    pub etag_enabled: bool,
+    /// `autoindex` 指令（对照 clcf->autoindex，缺省 off）
+    pub autoindex: bool,
+    /// 查询串（301 Location 拼接用）
+    pub args: Option<&'a [u8]>,
+    /// Range 头原始值
+    pub range: Option<&'a [u8]>,
+    pub if_modified_since: Option<&'a [u8]>,
+    pub if_none_match: Option<&'a [u8]>,
+    pub if_match: Option<&'a [u8]>,
+    pub if_unmodified_since: Option<&'a [u8]>,
+}
 
 /// Content-Type 推断（对照 vendor conf/mime.types 常用子集 +
 /// `default_type application/octet-stream`）。
@@ -58,33 +89,20 @@ pub fn map_uri_to_path(root: &Path, uri_path: &[u8]) -> Option<PathBuf> {
     Some(root.join(rel))
 }
 
-/// serve 结果。
-pub enum ServeOutcome {
-    /// 200 + 文件内容
-    File(HttpResponse),
-    /// 目录无 index（对照 autoindex off → 403）或路径拒绝
-    Forbidden,
-    /// 不存在 / 读取失败
-    NotFound,
-}
-
-/// 静态服务主入口（对照 ngx_http_static_handler 的 GET/HEAD 路径）。
-///
-/// `uri_path`：归一化后的路径段（含前导 `/`）。
-pub fn serve(
-    root: &Path,
-    index: &[String],
-    uri_path: &[u8],
-    version: HttpVersion,
-    keep_alive: bool,
-) -> ServeOutcome {
+/// 静态服务主入口：返回完整 HttpResponse（含 200/206/301/304/
+/// 403/404/412/416）。HEAD 的 body 清空由 http 层统一处理。
+pub fn serve(root: &Path, index: &[String], uri_path: &[u8], req: &StaticRequest) -> HttpResponse {
     let path = match map_uri_to_path(root, uri_path) {
         Some(p) => p,
-        None => return ServeOutcome::Forbidden,
+        None => return error_page(req.version, 403, req.keep_alive),
     };
 
-    // 目录 → index 查找（对照 index 模块 + static handler 目录分支）
-    let path = if path.is_dir() {
+    // 目录分支（对照 static module：无尾斜杠 → 301；有尾斜杠 →
+    // index 查找 → autoindex → 403）
+    let file_path = if path.is_dir() {
+        if !uri_path.ends_with(b"/") {
+            return redirect_dir(req, uri_path);
+        }
         let mut found = None;
         for idx in index {
             let candidate = path.join(idx);
@@ -95,33 +113,446 @@ pub fn serve(
         }
         match found {
             Some(f) => f,
-            None => return ServeOutcome::Forbidden, // autoindex off 默认
+            None => {
+                if req.autoindex {
+                    return autoindex_listing(req, uri_path, &path);
+                }
+                return error_page(req.version, 403, req.keep_alive); // autoindex off 缺省
+            }
         }
     } else if !path.is_file() {
-        return ServeOutcome::NotFound;
+        return error_page(req.version, 404, req.keep_alive);
     } else {
         path
     };
 
-    // M3：同步读（io_uring 异步读 M4）
-    match std::fs::read(&path) {
+    // POST → 405（对照 static module 显式拒绝；http 层已挡非 GET/HEAD，
+    // 此分支为纵深防御）
+    if req.method == Method::Post {
+        return error_page(req.version, 405, false);
+    }
+
+    // 文件元数据（对照 of.size / of.mtime）
+    let meta = match std::fs::metadata(&file_path) {
+        Ok(m) => m,
+        Err(_) => return error_page(req.version, 404, req.keep_alive),
+    };
+    let size = meta.len();
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+
+    // ETag（对照 ngx_http_set_etag：`"<mtime hex>-<size hex>"`（含引号，
+    // 对照格式串 "\"%xT-%xO\""），指令缺省 off）
+    let etag = if req.etag_enabled {
+        Some(format!("\"{:x}-{:x}\"", mtime, size))
+    } else {
+        None
+    };
+
+    // ---- 条件请求（对照 ngx_http_not_modified_filter_module，顺序一致）----
+    if req.version.major >= 1 {
+        // If-Unmodified-Since：失效 → 412
+        if let Some(ius) = req.if_unmodified_since {
+            let ius_secs = parse_http_time_lossy(ius);
+            if ius_secs < mtime {
+                return error_page(req.version, 412, req.keep_alive);
+            }
+        }
+        // If-Match：不匹配 → 412（weak=0：不剥 W/ 前缀）
+        if let Some(im) = req.if_match {
+            if !etag_matches(im, etag.as_deref(), false) {
+                return error_page(req.version, 412, req.keep_alive);
+            }
+        }
+        // If-Modified-Since / If-None-Match → 304 判定
+        if req.if_modified_since.is_some() || req.if_none_match.is_some() {
+            // test_if_modified（exact 缺省）：ims == lm → 304；
+            // ims < lm → serve；ims > lm → 304
+            let ims_modified = req
+                .if_modified_since
+                .map(|v| parse_http_time_lossy(v) < mtime)
+                .unwrap_or(false);
+            // test_if_match(weak=1)：INM 匹配 → 304；不匹配 → serve
+            let inm_modified = req
+                .if_none_match
+                .map(|v| !etag_matches(v, etag.as_deref(), true))
+                .unwrap_or(false);
+            if !ims_modified && !inm_modified {
+                return not_modified(req, mtime, etag.as_deref());
+            }
+        }
+    }
+
+    // ---- Range（对照 ngx_http_range_filter_module：仅 200 候选 +
+    // version >= 1.0；304/412 已在上游返回）----
+    let mut resp = HttpResponse::new(req.version, 200);
+    resp.headers
+        .push(("Content-Type".into(), content_type(&file_path).into()));
+    // Last-Modified 恒发（对照 static module last_modified_time = of.mtime）
+    resp.headers
+        .push(("Last-Modified".into(), format_http_date(mtime)));
+    if let Some(e) = &etag {
+        resp.headers.push(("ETag".into(), e.clone()));
+    }
+    resp.keep_alive = req.keep_alive;
+
+    if req.version.major >= 1 {
+        if let Some(range_hdr) = req.range {
+            match parse_range(range_hdr, size) {
+                RangeResult::Single(start, end) => {
+                    // 206 Partial Content（对照 singlepart_header；
+                    // Content-Length 由 serialize 按 body 长度自动补）
+                    let data = std::fs::read(&file_path).unwrap_or_default();
+                    let end = (end as usize).min(data.len());
+                    let start = (start as usize).min(end);
+                    resp.status = 206;
+                    resp.headers.push((
+                        "Content-Range".into(),
+                        format!("bytes {}-{}/{}", start, end.saturating_sub(1), size),
+                    ));
+                    resp.body = data[start..end].to_vec();
+                    return resp;
+                }
+                RangeResult::NotSatisfiable => {
+                    // 416（对照 range_not_satisfiable：Content-Range: bytes */size）
+                    let mut r = error_page(req.version, 416, req.keep_alive);
+                    r.headers
+                        .push(("Content-Range".into(), format!("bytes */{}", size)));
+                    return r;
+                }
+                RangeResult::Full => {
+                    // DECLINED（多区间/越界折算）→ 完整 200 + Accept-Ranges
+                    // （对照 filter next_filter 路径）
+                    resp.headers.push(("Accept-Ranges".into(), "bytes".into()));
+                }
+            }
+        } else {
+            // 无 Range 头：200 + Accept-Ranges（对照 allow_ranges=1）
+            resp.headers.push(("Accept-Ranges".into(), "bytes".into()));
+        }
+    }
+
+    // 同步读（M4 简化：io_uring 异步读留后续）
+    match std::fs::read(&file_path) {
         Ok(body) => {
-            let mut resp = HttpResponse::new(version, 200);
-            resp.headers
-                .push(("Content-Type".into(), content_type(&path).into()));
             resp.body = body;
-            resp.keep_alive = keep_alive;
-            ServeOutcome::File(resp)
+            resp
         }
         // 读取失败（权限等）：对照 nginx open 失败 → 404 路径
-        Err(_) => ServeOutcome::NotFound,
+        Err(_) => error_page(req.version, 404, req.keep_alive),
     }
+}
+
+// ---- 分支构造 ----
+
+/// 目录无尾斜杠 → 301 + Location: uri/（对照 static module 目录分支；
+/// M4：args 附于 Location，uri 转义留后续）。
+fn redirect_dir(req: &StaticRequest, uri_path: &[u8]) -> HttpResponse {
+    let mut loc = Vec::with_capacity(uri_path.len() + 2);
+    loc.extend_from_slice(uri_path);
+    loc.push(b'/');
+    if let Some(args) = req.args {
+        if !args.is_empty() {
+            loc.push(b'?');
+            loc.extend_from_slice(args);
+        }
+    }
+    let mut resp = error_page(req.version, 301, req.keep_alive);
+    resp.headers.push((
+        "Location".into(),
+        String::from_utf8_lossy(&loc).into_owned(),
+    ));
+    resp
+}
+
+/// 304 Not Modified（对照 not_modified filter：清 Content-Type/
+/// Content-Length；保留 Last-Modified/ETag；无 body）。
+fn not_modified(req: &StaticRequest, mtime: u64, etag: Option<&str>) -> HttpResponse {
+    let mut resp = HttpResponse::new(req.version, 304);
+    resp.headers
+        .push(("Last-Modified".into(), format_http_date(mtime)));
+    if let Some(e) = etag {
+        resp.headers.push(("ETag".into(), e.to_string()));
+    }
+    resp.keep_alive = req.keep_alive;
+    resp
+}
+
+/// autoindex 列表（对照 ngx_http_autoindex_module 的 M4 简化：
+/// ul/li 结构，无 Mtime/Size 列）。
+fn autoindex_listing(req: &StaticRequest, uri_path: &[u8], dir: &Path) -> HttpResponse {
+    let uri = String::from_utf8_lossy(uri_path).into_owned();
+    let mut entries: Vec<String> = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for e in rd.flatten() {
+            entries.push(e.file_name().to_string_lossy().into_owned());
+        }
+    }
+    entries.sort();
+
+    let mut body = String::new();
+    body.push_str(&format!(
+        "<!DOCTYPE html>\r\n<html>\r\n<head><title>Index of {}</title></head>\r\n\
+         <body>\r\n<h1>Index of {}</h1>\r\n<ul>\r\n",
+        html_escape(&uri),
+        html_escape(&uri)
+    ));
+    // 父目录链接（非根时）
+    if uri != "/" {
+        let parent = match uri.rfind('/') {
+            Some(0) | None => "/".to_string(),
+            Some(p) => uri[..p].to_string(),
+        };
+        body.push_str(&format!(
+            "<li><a href=\"{}\">../a></li>\r\n",
+            html_escape(&parent)
+        ));
+    }
+    for name in &entries {
+        body.push_str(&format!(
+            "<li><a href=\"{}{}\">{}</a></li>\r\n",
+            html_escape(&uri),
+            html_escape(name),
+            html_escape(name)
+        ));
+    }
+    body.push_str(&format!(
+        "</ul>\r\n<hr><center>{}</center>\r\n</body>\r\n</html>\r\n",
+        server_string()
+    ));
+
+    let mut resp = HttpResponse::new(req.version, 200);
+    resp.headers
+        .push(("Content-Type".into(), "text/html".into()));
+    resp.body = body.into_bytes();
+    resp.keep_alive = req.keep_alive;
+    resp
+}
+
+fn html_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '&' => out.push_str("&amp;"),
+            '"' => out.push_str("&quot;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+// ---- 条件请求辅助 ----
+
+/// ngx_parse_http_time 失败折算：返回 0（对照 nginx 解析失败 → 0）。
+fn parse_http_time_lossy(v: &[u8]) -> u64 {
+    std::str::from_utf8(v)
+        .ok()
+        .and_then(parse_http_time)
+        .unwrap_or(0)
+}
+
+/// etag 匹配（对照 ngx_http_test_if_match）：
+/// - `*` 恒匹配（对照源码：先于 etag NULL 检查）
+/// - 资源无 etag（指令 off）→ 不匹配
+/// - 逗号分隔列表逐项比较；`weak`（INM 路径）剥列表项 `W/` 前缀
+///   （M4 简化：逐项 trim + 全串比较，对照 nginx 前缀 strncmp 循环）
+fn etag_matches(list: &[u8], etag: Option<&str>, weak: bool) -> bool {
+    if list.trim_ascii() == b"*" {
+        return true;
+    }
+    let etag = match etag {
+        Some(e) => e,
+        None => return false,
+    };
+    let list_str = String::from_utf8_lossy(list);
+    for item in list_str.split(',') {
+        let mut item = item.trim();
+        if weak && item.len() > 2 && item.starts_with("W/") {
+            item = &item[2..];
+        }
+        if item == etag {
+            return true;
+        }
+    }
+    false
+}
+
+// ---- Range 解析 ----
+
+enum RangeResult {
+    /// 单区间 [start, end)（end 为开区间）
+    Single(u64, u64),
+    /// 不可满足 → 416
+    NotSatisfiable,
+    /// nginx NGX_DECLINED 折算 → 完整 200
+    Full,
+}
+
+/// Range 头解析（对照 ngx_http_range_parse 逐条规则；M4 仅单区间：
+/// 第二个有效区间 → Full（multipart 留后续））。
+fn parse_range(value: &[u8], size: u64) -> RangeResult {
+    // "bytes=" 前缀（对照 p = value + 6）；前缀不符 → DECLINED
+    let p = match value.strip_prefix(b"bytes=") {
+        Some(p) => p,
+        None => return RangeResult::Full,
+    };
+
+    let mut i = 0;
+    let mut ranges_found = 0usize;
+
+    loop {
+        let start: u64;
+        let mut end: u64;
+
+        while i < p.len() && p[i] == b' ' {
+            i += 1;
+        }
+        if i >= p.len() {
+            return RangeResult::NotSatisfiable;
+        }
+
+        let suffix = p[i] == b'-';
+        if !suffix {
+            // start-end 形式
+            let (s, ni) = match parse_digits(p, i) {
+                Some(r) => r,
+                None => return RangeResult::NotSatisfiable,
+            };
+            start = s;
+            i = ni;
+            while i < p.len() && p[i] == b' ' {
+                i += 1;
+            }
+            if i >= p.len() || p[i] != b'-' {
+                return RangeResult::NotSatisfiable;
+            }
+            i += 1;
+            while i < p.len() && p[i] == b' ' {
+                i += 1;
+            }
+            if i >= p.len() || p[i] == b',' {
+                // "start-"（空 end）或 "start," → end = size
+                // （对照 *p == ',' || *p == '\0' → end = content_length）
+                end = size;
+            } else {
+                let (e, ni) = match parse_digits(p, i) {
+                    Some(r) => r,
+                    None => return RangeResult::NotSatisfiable,
+                };
+                end = e;
+                i = ni;
+                while i < p.len() && p[i] == b' ' {
+                    i += 1;
+                }
+                if i < p.len() && p[i] != b',' {
+                    return RangeResult::NotSatisfiable;
+                }
+            }
+        } else {
+            // "-suffix" 形式
+            i += 1;
+            let (e, ni) = match parse_digits(p, i) {
+                Some(r) => r,
+                None => return RangeResult::NotSatisfiable,
+            };
+            end = e;
+            i = ni;
+            while i < p.len() && p[i] == b' ' {
+                i += 1;
+            }
+            if i < p.len() && p[i] != b',' {
+                return RangeResult::NotSatisfiable;
+            }
+            start = size.saturating_sub(end);
+            end = size;
+        }
+
+        // found：clamp（对照 end >= CL → end = CL; else end++）
+        if end >= size {
+            end = size;
+        } else {
+            end += 1;
+        }
+        if start < end {
+            ranges_found += 1;
+            if ranges_found > 1 {
+                // M4：多区间 → DECLINED（multipart 留后续）
+                return RangeResult::Full;
+            }
+            let (rs, re) = (start, end);
+            if i < p.len() && p[i] == b',' {
+                i += 1;
+                continue;
+            }
+            return RangeResult::Single(rs, re);
+        } else if start == 0 {
+            // 对照：start == 0 且 start >= end → DECLINED
+            return RangeResult::Full;
+        }
+
+        if i < p.len() && p[i] == b',' {
+            i += 1;
+            continue;
+        }
+        break;
+    }
+
+    if ranges_found == 0 {
+        return RangeResult::NotSatisfiable;
+    }
+    RangeResult::Full
+}
+
+/// 十进制数字解析（对照 cutoff/cutlim 溢出防护的 u64 简化：溢出饱和，
+/// 后续 clamp/比较折算与 nginx NOT_SAT 结果一致）。
+fn parse_digits(p: &[u8], mut i: usize) -> Option<(u64, usize)> {
+    let mut v: u64 = 0;
+    let start = i;
+    while i < p.len() && p[i].is_ascii_digit() {
+        v = v.saturating_mul(10).saturating_add((p[i] - b'0') as u64);
+        i += 1;
+    }
+    if i == start {
+        return None;
+    }
+    Some((v, i))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;
+
+    fn base_req<'a>() -> StaticRequest<'a> {
+        StaticRequest {
+            method: Method::Get,
+            version: HttpVersion::HTTP_1_1,
+            keep_alive: true,
+            etag_enabled: false,
+            autoindex: false,
+            args: None,
+            range: None,
+            if_modified_since: None,
+            if_none_match: None,
+            if_match: None,
+            if_unmodified_since: None,
+        }
+    }
+
+    fn test_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("ioring-ngx-static-test-{}", name));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("hello.html"), b"<h1>hi</h1>").unwrap();
+        fs::write(dir.join("big.txt"), b"0123456789").unwrap();
+        dir
+    }
 
     #[test]
     fn content_type_table() {
@@ -155,86 +586,342 @@ mod tests {
 
     #[test]
     fn map_uri_rejects_dotdot() {
-        // 纵深防御：.. 段拒绝（normalize 应已折叠，此处双保险）
         assert_eq!(map_uri_to_path(Path::new("/srv"), b"/../etc/passwd"), None);
         assert_eq!(map_uri_to_path(Path::new("/srv"), b"/a/../../b"), None);
     }
 
     #[test]
-    fn serve_file_200() {
-        let dir = std::env::temp_dir().join("ioring-ngx-static-test-200");
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join("hello.html"), b"<h1>hi</h1>").unwrap();
-
-        match serve(
-            &dir,
-            &["index.html".into()],
-            b"/hello.html",
-            HttpVersion::HTTP_1_1,
-            true,
-        ) {
-            ServeOutcome::File(resp) => {
-                assert_eq!(resp.status, 200);
-                assert_eq!(resp.body, b"<h1>hi</h1>");
-                assert!(resp
-                    .headers
-                    .iter()
-                    .any(|(n, v)| n == "Content-Type" && v == "text/html"));
-            }
-            other => panic!("意外: {:?}", matches!(other, ServeOutcome::File(_))),
-        }
+    fn serve_file_200_with_headers() {
+        let dir = test_dir("200");
+        let resp = serve(&dir, &["index.html".into()], b"/hello.html", &base_req());
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body, b"<h1>hi</h1>");
+        assert!(resp
+            .headers
+            .iter()
+            .any(|(n, v)| n == "Content-Type" && v == "text/html"));
+        // Last-Modified 恒发（对照 static module）
+        assert!(resp.headers.iter().any(|(n, _)| n == "Last-Modified"));
+        // Accept-Ranges: bytes（对照 allow_ranges=1）
+        assert!(resp
+            .headers
+            .iter()
+            .any(|(n, v)| n == "Accept-Ranges" && v == "bytes"));
+        // etag 缺省 off → 无 ETag
+        assert!(!resp.headers.iter().any(|(n, _)| n == "ETag"));
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn serve_directory_index() {
-        let dir = std::env::temp_dir().join("ioring-ngx-static-test-dir");
+    fn serve_etag_on() {
+        let dir = test_dir("etag");
+        let mut req = base_req();
+        req.etag_enabled = true;
+        let resp = serve(&dir, &["index.html".into()], b"/hello.html", &req);
+        // 格式 "<mtime hex>-<size hex>"（对照 ngx_http_set_etag "%xT-%xO"）
+        let e = resp
+            .headers
+            .iter()
+            .find(|(n, _)| n == "ETag")
+            .map(|(_, v)| v.clone())
+            .expect("ETag 头");
+        assert!(e.starts_with('"') && e.ends_with('"'));
+        let inner = &e[1..e.len() - 1];
+        let (m, s) = inner.split_once('-').expect("mtime-size");
+        // hello.html = b"<h1>hi</h1>" = 11 字节
+        assert_eq!(u64::from_str_radix(s, 16).unwrap(), 11, "size hex = 0xb");
+        assert!(!m.is_empty());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn serve_directory_301_without_slash() {
+        // 目录存在但 uri 无尾斜杠 → 301（对照 static module 目录分支）
+        let dir = test_dir("dir301");
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        fs::write(dir.join("sub").join("index.html"), b"idx").unwrap();
+        let resp = serve(&dir, &["index.html".into()], b"/sub", &base_req());
+        assert_eq!(resp.status, 301);
+        let loc = resp
+            .headers
+            .iter()
+            .find(|(n, _)| n == "Location")
+            .map(|(_, v)| v.clone())
+            .expect("Location");
+        assert_eq!(loc, "/sub/");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn serve_directory_301_with_args() {
+        let dir = test_dir("dir301args");
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        let mut req = base_req();
+        req.args = Some(b"a=1");
+        let resp = serve(&dir, &["index.html".into()], b"/sub", &req);
+        assert_eq!(resp.status, 301);
+        let loc = resp
+            .headers
+            .iter()
+            .find(|(n, _)| n == "Location")
+            .map(|(_, v)| v.clone())
+            .unwrap();
+        assert_eq!(loc, "/sub/?a=1");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn serve_directory_index_and_403() {
+        let dir = test_dir("diridx");
         fs::create_dir_all(dir.join("sub")).unwrap();
         fs::write(dir.join("sub").join("index.html"), b"idx").unwrap();
 
-        // 目录 → index 命中
-        match serve(
-            &dir,
-            &["index.html".into()],
-            b"/sub",
-            HttpVersion::HTTP_1_1,
-            true,
-        ) {
-            ServeOutcome::File(resp) => assert_eq!(resp.body, b"idx"),
-            other => panic!("意外: {:?}", matches!(other, ServeOutcome::File(_))),
-        }
-        // 无 index 的目录 → 403（autoindex off 默认）
+        // 尾斜杠 + index 命中
+        let resp = serve(&dir, &["index.html".into()], b"/sub/", &base_req());
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body, b"idx");
+
+        // 尾斜杠 + 无 index + autoindex off → 403
         fs::remove_file(dir.join("sub").join("index.html")).unwrap();
-        assert!(matches!(
-            serve(
-                &dir,
-                &["index.html".into()],
-                b"/sub",
-                HttpVersion::HTTP_1_1,
-                true
-            ),
-            ServeOutcome::Forbidden
-        ));
+        let resp = serve(&dir, &["index.html".into()], b"/sub/", &base_req());
+        assert_eq!(resp.status, 403);
+
+        // autoindex on → 200 列表
+        let mut req = base_req();
+        req.autoindex = true;
+        let resp = serve(&dir, &["index.html".into()], b"/sub/", &req);
+        assert_eq!(resp.status, 200);
+        let body = String::from_utf8_lossy(&resp.body).into_owned();
+        assert!(body.contains("Index of /sub/"));
+        assert!(body.contains("<ul>"));
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn serve_missing_404() {
-        let dir = std::env::temp_dir().join("ioring-ngx-static-test-404");
+        let dir = test_dir("404");
+        let resp = serve(&dir, &["index.html".into()], b"/nope.txt", &base_req());
+        assert_eq!(resp.status, 404);
         let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        assert!(matches!(
-            serve(
-                &dir,
-                &["index.html".into()],
-                b"/nope.txt",
-                HttpVersion::HTTP_1_1,
-                true
-            ),
-            ServeOutcome::NotFound
-        ));
+    }
+
+    #[test]
+    fn conditional_if_modified_since_304() {
+        let dir = test_dir("ims");
+        let meta = fs::metadata(dir.join("hello.html")).unwrap();
+        let lm = format_http_date(
+            meta.modified()
+                .unwrap()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+        );
+
+        // If-Modified-Since == mtime → 304（exact 语义）
+        let mut req = base_req();
+        req.if_modified_since = Some(lm.as_bytes());
+        let resp = serve(&dir, &["index.html".into()], b"/hello.html", &req);
+        assert_eq!(resp.status, 304);
+        assert!(resp.body.is_empty());
+        // 304 无 Content-Type（对照 clear_content_type/length）
+        assert!(!resp.headers.iter().any(|(n, _)| n == "Content-Type"));
+        // Last-Modified 保留
+        assert!(resp.headers.iter().any(|(n, _)| n == "Last-Modified"));
+
+        // If-Modified-Since 早于 mtime → 200（ims < lm → modified）
+        let mut req2 = base_req();
+        req2.if_modified_since = Some(b"Thu, 01 Jan 1970 00:00:00 GMT");
+        let resp2 = serve(&dir, &["index.html".into()], b"/hello.html", &req2);
+        assert_eq!(resp2.status, 200);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn conditional_if_none_match_304() {
+        let dir = test_dir("inm");
+        let mut req = base_req();
+        req.etag_enabled = true;
+
+        // 先取真实 etag
+        let resp = serve(&dir, &["index.html".into()], b"/hello.html", &req);
+        let etag = resp
+            .headers
+            .iter()
+            .find(|(n, _)| n == "ETag")
+            .map(|(_, v)| v.clone())
+            .expect("ETag");
+
+        // INM 匹配 → 304
+        req.if_none_match = Some(etag.as_bytes());
+        let resp = serve(&dir, &["index.html".into()], b"/hello.html", &req);
+        assert_eq!(resp.status, 304);
+
+        // INM 不匹配 → 200
+        req.if_none_match = Some(b"\"deadbeef-dead\"");
+        let resp = serve(&dir, &["index.html".into()], b"/hello.html", &req);
+        assert_eq!(resp.status, 200);
+
+        // INM "*" → 恒匹配 → 304（对照 test_if_match 先于 etag NULL 检查）
+        req.if_none_match = Some(b"*");
+        let resp = serve(&dir, &["index.html".into()], b"/hello.html", &req);
+        assert_eq!(resp.status, 304);
+
+        // INM 列表含匹配项 → 304
+        let mut list = b"\"nope-nope\", ".to_vec();
+        list.extend_from_slice(etag.as_bytes());
+        req.if_none_match = Some(&list);
+        let resp = serve(&dir, &["index.html".into()], b"/hello.html", &req);
+        assert_eq!(resp.status, 304);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn conditional_if_match_412() {
+        let dir = test_dir("im412");
+        let mut req = base_req();
+
+        // etag off + If-Match → 412（对照 etag NULL → test 0）
+        req.if_match = Some(b"\"anything\"");
+        let resp = serve(&dir, &["index.html".into()], b"/hello.html", &req);
+        assert_eq!(resp.status, 412);
+
+        // etag on + 匹配 → 200；"*" → 200
+        req.etag_enabled = true;
+        req.if_match = None; // 清除旧值，先取真实 etag
+        let resp0 = serve(&dir, &["index.html".into()], b"/hello.html", &req);
+        let etag = resp0
+            .headers
+            .iter()
+            .find(|(n, _)| n == "ETag")
+            .map(|(_, v)| v.clone())
+            .expect("ETag");
+        req.if_match = Some(etag.as_bytes());
+        let resp = serve(&dir, &["index.html".into()], b"/hello.html", &req);
+        assert_eq!(resp.status, 200);
+        req.if_match = Some(b"*");
+        let resp = serve(&dir, &["index.html".into()], b"/hello.html", &req);
+        assert_eq!(resp.status, 200);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn conditional_if_unmodified_since_412() {
+        let dir = test_dir("ius");
+        let mut req = base_req();
+        // IUS 早于 mtime → 412
+        req.if_unmodified_since = Some(b"Thu, 01 Jan 1970 00:00:00 GMT");
+        let resp = serve(&dir, &["index.html".into()], b"/hello.html", &req);
+        assert_eq!(resp.status, 412);
+        // IUS 未来 → 继续服务
+        req.if_unmodified_since = Some(b"Tue, 01 Jan 2080 00:00:00 GMT");
+        let resp = serve(&dir, &["index.html".into()], b"/hello.html", &req);
+        assert_eq!(resp.status, 200);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn range_single_206() {
+        let dir = test_dir("range206");
+        let mut req = base_req();
+        req.range = Some(b"bytes=2-5");
+        let resp = serve(&dir, &["index.html".into()], b"/big.txt", &req);
+        assert_eq!(resp.status, 206);
+        assert_eq!(resp.body, b"2345");
+        let cr = resp
+            .headers
+            .iter()
+            .find(|(n, _)| n == "Content-Range")
+            .map(|(_, v)| v.clone())
+            .expect("Content-Range");
+        assert_eq!(cr, "bytes 2-5/10");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn range_open_end_and_suffix() {
+        let dir = test_dir("rangeopen");
+        // "bytes=8-" → 最后 2 字节
+        let mut req = base_req();
+        req.range = Some(b"bytes=8-");
+        let resp = serve(&dir, &["index.html".into()], b"/big.txt", &req);
+        assert_eq!(resp.status, 206);
+        assert_eq!(resp.body, b"89");
+        assert!(resp
+            .headers
+            .iter()
+            .any(|(n, v)| n == "Content-Range" && v == "bytes 8-9/10"));
+
+        // "bytes=-3" → 最后 3 字节
+        let mut req2 = base_req();
+        req2.range = Some(b"bytes=-3");
+        let resp2 = serve(&dir, &["index.html".into()], b"/big.txt", &req2);
+        assert_eq!(resp2.status, 206);
+        assert_eq!(resp2.body, b"789");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn range_not_satisfiable_416() {
+        let dir = test_dir("range416");
+        let mut req = base_req();
+        // start >= size → 416 + Content-Range: bytes */size
+        req.range = Some(b"bytes=20-30");
+        let resp = serve(&dir, &["index.html".into()], b"/big.txt", &req);
+        assert_eq!(resp.status, 416);
+        assert!(resp
+            .headers
+            .iter()
+            .any(|(n, v)| n == "Content-Range" && v == "bytes */10"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn range_invalid_or_multi_falls_back() {
+        let dir = test_dir("rangefull");
+        // 多区间 → M4 简化：完整 200
+        let mut req = base_req();
+        req.range = Some(b"bytes=0-1,4-5");
+        let resp = serve(&dir, &["index.html".into()], b"/big.txt", &req);
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body, b"0123456789");
+
+        // 非法语法（无数字）→ 416（对照 parse 首字符非数字 → NOT_SAT）
+        let mut req2 = base_req();
+        req2.range = Some(b"bytes=abc");
+        let resp2 = serve(&dir, &["index.html".into()], b"/big.txt", &req2);
+        assert_eq!(resp2.status, 416);
+
+        // 无前缀 → 忽略（完整 200）
+        let mut req3 = base_req();
+        req3.range = Some(b"items=0-1");
+        let resp3 = serve(&dir, &["index.html".into()], b"/big.txt", &req3);
+        assert_eq!(resp3.status, 200);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn post_405_defense() {
+        let dir = test_dir("post405");
+        let mut req = base_req();
+        req.method = Method::Post;
+        let resp = serve(&dir, &["index.html".into()], b"/hello.html", &req);
+        assert_eq!(resp.status, 405);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn etag_matches_unit() {
+        // "*" 恒匹配（含无 etag）
+        assert!(etag_matches(b"*", None, false));
+        assert!(etag_matches(b"*", Some("\"a-b\""), true));
+        // 无 etag → 不匹配
+        assert!(!etag_matches(b"\"a-b\"", None, false));
+        // 精确匹配
+        assert!(etag_matches(b"\"a-b\"", Some("\"a-b\""), false));
+        // 列表匹配
+        assert!(etag_matches(b"\"x-y\", \"a-b\"", Some("\"a-b\""), false));
+        // W/ 剥前缀（weak=1）
+        assert!(etag_matches(b"W/\"a-b\"", Some("\"a-b\""), true));
+        assert!(!etag_matches(b"W/\"a-b\"", Some("\"a-b\""), false));
     }
 }

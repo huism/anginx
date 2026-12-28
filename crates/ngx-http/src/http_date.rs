@@ -1,0 +1,187 @@
+//! HTTP 日期解析（对照 nginx `src/core/ngx_parse_time.c` 的
+//! `ngx_parse_http_time`）。
+//!
+//! # M4 简化决策
+//!
+//! - 仅支持 IMF-fixdate（RFC 7231，如 `Sun, 27 Dec 2026 16:20:00 GMT`）；
+//!   nginx 还接受 RFC 850 与 asctime 格式（现代客户端条件请求一律发
+//!   IMF-fixdate；其余格式留后续）
+//! - 解析失败 → None（调用方按 nginx 语义折算：ngx_parse_http_time
+//!   失败返回 0）
+//! - 仅 UTC（GMT/Z 后缀；nginx 同）
+
+const MONTHS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+
+/// civil date → days since 1970-01-01（[`civil_from_days`] 的逆运算，
+/// Howard Hinnant days_from_civil 算法）。
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = y - i64::from(m <= 2);
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400; // [0, 399]
+    let mp = if m > 2 { m as i64 - 3 } else { m as i64 + 9 }; // [0, 11]（3月起）
+    let doy = (153 * mp + 2) / 5 + d as i64 - 1; // [0, 365]
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn month_index(name: &[u8]) -> Option<u32> {
+    for (i, m) in MONTHS.iter().enumerate() {
+        if name.len() >= 3 && name[..3].eq_ignore_ascii_case(m.as_bytes()) {
+            return Some(i as u32 + 1);
+        }
+    }
+    None
+}
+
+/// 解析 IMF-fixdate → Unix 秒（1970 前日期 → None）。
+///
+/// 容错（对照 ngx_parse_http_time 的宽松度子集）：星期前缀可缺省、
+/// 空白容忍、月份名大小写不敏感（仅前 3 字符）。
+pub fn parse_http_time(s: &str) -> Option<u64> {
+    let b = s.as_bytes();
+    let mut i = 0;
+
+    // 可选星期前缀："Sun, " / "Sunday,"（找逗号跳过；逗号须在前 10 字节内）
+    if let Some(comma_pos) = b.iter().position(|&c| c == b',') {
+        if comma_pos <= 9 {
+            i = comma_pos + 1;
+        }
+    }
+    // 跳过空白
+    while i < b.len() && (b[i] == b' ' || b[i] == b'\t') {
+        i += 1;
+    }
+
+    // day：1-2 位数字
+    let (day, ni) = parse_u32_range(b, i, 1, 31)?;
+    i = ni;
+    skip_spaces(b, &mut i);
+
+    // month：3 字符名
+    if i + 3 > b.len() {
+        return None;
+    }
+    let month = month_index(&b[i..i + 3])?;
+    i += 3;
+    skip_spaces(b, &mut i);
+
+    // year：4 位数字
+    let (year, ni) = parse_u32_range(b, i, 1970, 9999)?;
+    i = ni;
+    skip_spaces(b, &mut i);
+
+    // time：HH:MM:SS
+    let (hh, ni) = parse_u32_range(b, i, 0, 23)?;
+    i = ni;
+    if i >= b.len() || b[i] != b':' {
+        return None;
+    }
+    i += 1;
+    let (mm, ni) = parse_u32_range(b, i, 0, 59)?;
+    i = ni;
+    if i >= b.len() || b[i] != b':' {
+        return None;
+    }
+    i += 1;
+    let (ss, ni) = parse_u32_range(b, i, 0, 59)?;
+    i = ni;
+
+    // 尾部容忍空白 + "GMT"/"Z"/空（M4：时区后缀不校验偏移）
+    skip_spaces(b, &mut i);
+    let _ = i;
+
+    let days = days_from_civil(year as i64, month, day);
+    if days < 0 {
+        return None;
+    }
+    Some(days as u64 * 86_400 + hh as u64 * 3600 + mm as u64 * 60 + ss as u64)
+}
+
+fn skip_spaces(b: &[u8], i: &mut usize) {
+    while *i < b.len() && (b[*i] == b' ' || b[*i] == b'\t') {
+        *i += 1;
+    }
+}
+
+/// 解析 1-4 位十进制数字并校验范围。
+fn parse_u32_range(b: &[u8], mut i: usize, min: u32, max: u32) -> Option<(u32, usize)> {
+    let mut v: u32 = 0;
+    let mut digits = 0;
+    while i < b.len() && b[i].is_ascii_digit() && digits < 4 {
+        v = v * 10 + (b[i] - b'0') as u32;
+        i += 1;
+        digits += 1;
+    }
+    if digits == 0 || v < min || v > max {
+        return None;
+    }
+    Some((v, i))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ngx_core::log::civil_from_days;
+
+    #[test]
+    fn days_roundtrip_with_ngx_core() {
+        // days_from_civil 与 ngx-core civil_from_days 互逆
+        for days in [-719_468i64, 0, 1, 19_000, 20_814, 25_000] {
+            let (y, m, d) = civil_from_days(days);
+            assert_eq!(days_from_civil(y, m, d), days, "days={}", days);
+        }
+    }
+
+    #[test]
+    fn parse_imf_fixdate() {
+        assert_eq!(
+            parse_http_time("Sun, 27 Dec 2026 16:20:00 GMT"),
+            Some(1_798_329_600 + 58_800)
+        );
+        assert_eq!(parse_http_time("Thu, 01 Jan 1970 00:00:00 GMT"), Some(0));
+    }
+
+    #[test]
+    fn parse_tolerant_forms() {
+        // 无星期前缀
+        assert_eq!(
+            parse_http_time("27 Dec 2026 16:20:00 GMT"),
+            Some(1_798_329_600 + 58_800)
+        );
+        // 多空白
+        assert_eq!(
+            parse_http_time("  27  Dec  2026  16:20:00  GMT"),
+            Some(1_798_329_600 + 58_800)
+        );
+        // 月份大小写
+        assert_eq!(
+            parse_http_time("27 dec 2026 16:20:00 GMT"),
+            Some(1_798_329_600 + 58_800)
+        );
+        // 完整星期名
+        assert_eq!(
+            parse_http_time("Sunday, 27 Dec 2026 16:20:00 GMT"),
+            Some(1_798_329_600 + 58_800)
+        );
+    }
+
+    #[test]
+    fn parse_failures() {
+        assert_eq!(parse_http_time(""), None);
+        assert_eq!(parse_http_time("not a date"), None);
+        assert_eq!(parse_http_time("32 Dec 2026 00:00:00 GMT"), None); // day 越界
+        assert_eq!(parse_http_time("27 Xxx 2026 00:00:00 GMT"), None); // 月名非法
+        assert_eq!(parse_http_time("27 Dec 2026 25:00:00 GMT"), None); // hour 越界
+        assert_eq!(parse_http_time("27 Dec 1969 00:00:00 GMT"), None); // 1970 前
+    }
+
+    #[test]
+    fn parse_known_values() {
+        // 与 response.rs format_http_date 互逆验证
+        let secs = 1_704_067_200; // 2024-01-01 00:00:00 UTC
+        let formatted = crate::response::format_http_date(secs);
+        assert_eq!(parse_http_time(&formatted), Some(secs));
+    }
+}

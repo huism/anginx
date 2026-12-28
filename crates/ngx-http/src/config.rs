@@ -46,6 +46,10 @@ pub struct ServerConfig {
     pub root: PathBuf,
     pub index: Vec<String>,
     pub locations: Vec<LocationConfig>,
+    /// `etag` 指令（对照 ngx_http_core_module etag，缺省 off）
+    pub etag: bool,
+    /// `autoindex` 指令（对照 ngx_http_autoindex_module，缺省 off）
+    pub autoindex: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,6 +60,10 @@ pub struct LocationConfig {
     pub root: Option<PathBuf>,
     /// 覆盖 server 级 index（None = 继承）
     pub index: Option<Vec<String>>,
+    /// 覆盖 server 级 etag（None = 继承）
+    pub etag: Option<bool>,
+    /// 覆盖 server 级 autoindex（None = 继承）
+    pub autoindex: Option<bool>,
 }
 
 impl ServerConfig {
@@ -68,6 +76,16 @@ impl ServerConfig {
     pub fn effective_index(&self, loc: Option<&LocationConfig>) -> Vec<String> {
         loc.and_then(|l| l.index.clone())
             .unwrap_or_else(|| self.index.clone())
+    }
+
+    /// etag 指令继承（对照 ngx_conf_merge_uint_value 语义）。
+    pub fn effective_etag(&self, loc: Option<&LocationConfig>) -> bool {
+        loc.and_then(|l| l.etag).unwrap_or(self.etag)
+    }
+
+    /// autoindex 指令继承。
+    pub fn effective_autoindex(&self, loc: Option<&LocationConfig>) -> bool {
+        loc.and_then(|l| l.autoindex).unwrap_or(self.autoindex)
     }
 }
 
@@ -199,6 +217,8 @@ fn parse_server(block: &[Directive]) -> Result<ServerConfig, ConfigError> {
     let mut root: Option<PathBuf> = None;
     let mut index: Option<Vec<String>> = None;
     let mut locations = Vec::new();
+    let mut etag = false;
+    let mut autoindex = false;
 
     for d in block {
         match d.name.as_str() {
@@ -217,6 +237,13 @@ fn parse_server(block: &[Directive]) -> Result<ServerConfig, ConfigError> {
                 }
                 index = Some(d.args.clone());
             }
+            // 对照 ngx_http_core_module etag / ngx_http_autoindex_module
+            "etag" => {
+                etag = parse_bool_flag(d, "etag")?;
+            }
+            "autoindex" => {
+                autoindex = parse_bool_flag(d, "autoindex")?;
+            }
             "location" => {
                 locations.push(parse_location(d)?);
             }
@@ -233,7 +260,18 @@ fn parse_server(block: &[Directive]) -> Result<ServerConfig, ConfigError> {
         root: root.unwrap_or_else(|| PathBuf::from(DEFAULT_ROOT)),
         index: index.unwrap_or_else(|| vec![DEFAULT_INDEX.to_string()]),
         locations,
+        etag,
+        autoindex,
     })
+}
+
+/// on/off 布尔指令解析（对照 ngx_conf_parse 的 on/off flag）。
+fn parse_bool_flag(d: &Directive, what: &str) -> Result<bool, ConfigError> {
+    match d.args.first().map(String::as_str) {
+        Some("on") => Ok(true),
+        Some("off") => Ok(false),
+        _ => Err(ConfigError::LocationNoBlockArg(what.to_string())),
+    }
 }
 
 /// listen 解析（对照 ngx_listen 语义子集）：
@@ -253,6 +291,8 @@ fn parse_location(d: &Directive) -> Result<LocationConfig, ConfigError> {
     let prefix = first_arg(d, "location")?;
     let mut root = None;
     let mut index = None;
+    let mut etag = None;
+    let mut autoindex = None;
     if let Some(block) = &d.block {
         for inner in block {
             match inner.name.as_str() {
@@ -262,6 +302,8 @@ fn parse_location(d: &Directive) -> Result<LocationConfig, ConfigError> {
                         index = Some(inner.args.clone());
                     }
                 }
+                "etag" => etag = Some(parse_bool_flag(inner, "etag")?),
+                "autoindex" => autoindex = Some(parse_bool_flag(inner, "autoindex")?),
                 _ => {
                     ngx_core::ngx_warn!("location: ignoring unknown directive '{}'", inner.name);
                 }
@@ -272,6 +314,8 @@ fn parse_location(d: &Directive) -> Result<LocationConfig, ConfigError> {
         prefix,
         root,
         index,
+        etag,
+        autoindex,
     })
 }
 
@@ -439,6 +483,52 @@ mod tests {
     fn no_server_error() {
         let block = http_block("keepalive_timeout 65;");
         assert_eq!(parse_http(&block), Err(ConfigError::NoServer));
+    }
+
+    #[test]
+    fn etag_autoindex_directives() {
+        // 缺省 off
+        let block = http_block("server { listen 80; }");
+        let cfg = parse_http(&block).unwrap();
+        assert!(!cfg.servers[0].etag);
+        assert!(!cfg.servers[0].autoindex);
+
+        // server 级 on
+        let block = http_block("server { listen 80; etag on; autoindex on; }");
+        let cfg = parse_http(&block).unwrap();
+        assert!(cfg.servers[0].etag);
+        assert!(cfg.servers[0].autoindex);
+
+        // location 级覆盖 + 继承（server：etag on、autoindex off）
+        let block = http_block(
+            r#"
+            server {
+                listen 80;
+                etag on;
+                location /files {
+                    autoindex on;
+                }
+                location /api {
+                    etag off;
+                }
+            }
+        "#,
+        );
+        let cfg = parse_http(&block).unwrap();
+        let s = &cfg.servers[0];
+        let files = cfg.find_location(s, "/files/x").unwrap();
+        assert!(s.effective_etag(Some(files)), "etag 继承 server");
+        assert!(s.effective_autoindex(Some(files)), "autoindex 覆盖 on");
+        let api = cfg.find_location(s, "/api/x").unwrap();
+        assert!(!s.effective_etag(Some(api)), "etag 覆盖 off");
+        assert!(
+            !s.effective_autoindex(Some(api)),
+            "autoindex 继承 server（off）"
+        );
+
+        // 非法 flag → 错误
+        let block = http_block("server { listen 80; etag yes; }");
+        assert!(parse_http(&block).is_err());
     }
 
     #[test]

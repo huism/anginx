@@ -129,8 +129,12 @@ impl HttpResponse {
             out.extend_from_slice(format!("{}: {}\r\n", n, v).as_bytes());
         }
         // Content-Length（对照 header filter：未显式设置时按 body 长度；
-        // HEAD 请求由 http 层保留原始长度语义，M3 简化为 body 实际长度）
-        if !self.has_header("Content-Length") && !self.has_header("Transfer-Encoding") {
+        // 304 例外——对照 ngx_http_clear_content_length：Not Modified
+        // 不发 Content-Length；HEAD 的原始长度由 http 层显式设置）
+        if !self.has_header("Content-Length")
+            && !self.has_header("Transfer-Encoding")
+            && self.status != 304
+        {
             out.extend_from_slice(format!("Content-Length: {}\r\n", self.body.len()).as_bytes());
         }
         // Connection（对照 nginx keepalive 决策：keep-alive / close）
