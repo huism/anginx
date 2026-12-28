@@ -93,17 +93,51 @@ pub fn parse(args: &[String]) -> Result<Options, CliError> {
             "-h" | "-?" => opts.help = true,
             "-d" => opts.daemon = true,
             "-g" => opts.conf_param = Some(next_arg!("-g")),
-            // -g"value" 合并形（对照 nginx `if (*p)` 分支）
-            other if other.starts_with("-g") && other.len() > 2 => {
-                opts.conf_param = Some(other[2..].to_string())
-            }
             "-s" => {
                 let sig = next_arg!("-s");
-                // 对照 ngx_os_signal_process signals 表的 -s 可用名
-                if !matches!(sig.as_str(), "stop" | "quit" | "reopen" | "reload") {
-                    return Err(CliError::InvalidSignal(sig));
+                set_signal(&mut opts, sig)?;
+            }
+            // getopt 合并短选项（对照 nginx getopt 循环：`-tc`、
+            // `-qV`、`-cfile`、`-g"value"` 等——带参选项吃余下字符，
+            // 余下为空则取下一 argv）
+            other if other.starts_with('-') && !other.starts_with("--") && other.len() > 2 => {
+                let chars: Vec<char> = other[1..].chars().collect();
+                let mut j = 0;
+                while j < chars.len() {
+                    let c = chars[j];
+                    j += 1;
+                    match c {
+                        'h' | '?' => opts.help = true,
+                        'V' => opts.version_full = true,
+                        'v' => opts.version = true,
+                        't' => opts.test = true,
+                        'q' => opts.quiet = true,
+                        'd' => opts.daemon = true,
+                        'c' | 'p' | 'e' | 's' | 'g' => {
+                            let rest: String = chars[j..].iter().collect();
+                            let val = if rest.is_empty() {
+                                i += 1;
+                                match args.get(i) {
+                                    Some(v) => v.clone(),
+                                    None => {
+                                        return Err(CliError::MissingArgument(format!("-{}", c)))
+                                    }
+                                }
+                            } else {
+                                rest
+                            };
+                            j = chars.len(); // 余下字符已消费
+                            match c {
+                                'c' => opts.config = Some(val),
+                                'p' => opts.prefix = Some(val),
+                                'e' => opts.error_log = Some(val),
+                                's' => set_signal(&mut opts, val)?,
+                                _ => opts.conf_param = Some(val),
+                            }
+                        }
+                        _ => return Err(CliError::UnknownOption(format!("-{}", c))),
+                    }
                 }
-                opts.signal = Some(sig);
             }
             other if other.starts_with('-') && other.len() > 1 => {
                 return Err(CliError::UnknownOption(other.to_string()))
@@ -114,6 +148,15 @@ pub fn parse(args: &[String]) -> Result<Options, CliError> {
     }
 
     Ok(opts)
+}
+
+/// `-s` 信号名设置（对照 ngx_os_signal_process signals 表的可用名）。
+fn set_signal(opts: &mut Options, sig: String) -> Result<(), CliError> {
+    if !matches!(sig.as_str(), "stop" | "quit" | "reopen" | "reload") {
+        return Err(CliError::InvalidSignal(sig));
+    }
+    opts.signal = Some(sig);
+    Ok(())
 }
 
 /// Help text (mirrors the nginx `-h` output style).
@@ -162,6 +205,37 @@ mod tests {
     fn simple_flags() {
         let o = parse(&args(&["-t", "-q"])).unwrap();
         assert!(o.test && o.quiet);
+    }
+
+    #[test]
+    fn merged_short_options() {
+        // getopt 合并形（对照 nginx getopt 循环）：布尔连写
+        let o = parse(&args(&["-tq"])).unwrap();
+        assert!(o.test && o.quiet);
+        // 带参选项吃余下字符
+        let o = parse(&args(&["-c/etc/nginx.conf"])).unwrap();
+        assert_eq!(o.config.as_deref(), Some("/etc/nginx.conf"));
+        // 布尔 + 带参混合（-tc file：c 余下为空 → 取下一 argv）
+        let o = parse(&args(&["-tc", "conf.conf"])).unwrap();
+        assert!(o.test);
+        assert_eq!(o.config.as_deref(), Some("conf.conf"));
+        // -g"value" 合并形（回归：原专用分支语义）
+        let o = parse(&args(&["-gworker_processes 2;"])).unwrap();
+        assert_eq!(o.conf_param.as_deref(), Some("worker_processes 2;"));
+        // -s 合并形 + 信号校验
+        let o = parse(&args(&["-sstop"])).unwrap();
+        assert_eq!(o.signal.as_deref(), Some("stop"));
+        assert!(parse(&args(&["-sbin"])).is_err());
+        // 合并形中的未知字符 → 该字符报未知选项
+        let e = parse(&args(&["-tz"])).unwrap_err();
+        assert!(
+            matches!(e, CliError::UnknownOption(ref s) if s == "-z"),
+            "{:?}",
+            e
+        );
+        // 带参选项余下为空且无下一 argv → 缺参
+        let e = parse(&args(&["-c"])).unwrap_err();
+        assert!(matches!(e, CliError::MissingArgument(_)), "{:?}", e);
     }
 
     #[test]

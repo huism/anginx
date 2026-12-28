@@ -34,7 +34,7 @@ directory; nginx uses prefix/conf/nginx.conf — simplification note).
 ## 3. Command line
 
 Mirrors nginx.c getopt (option string `hv?Vtqde:c:p:s:`; merged short
-options not supported yet):
+options supported, e.g. `-tq`, `-cfile`, `-tc file`, `-g"value"`):
 
 | Option | Description |
 |---|---|

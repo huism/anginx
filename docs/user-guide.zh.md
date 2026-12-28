@@ -30,7 +30,7 @@ prefix/conf/nginx.conf——简化记录）。
 
 ## 3. 命令行
 
-对照 nginx.c getopt（选项串 `hv?Vtqde:c:p:s:`；暂不支持合并短选项）：
+对照 nginx.c getopt（选项串 `hv?Vtqde:c:p:s:`；支持合并短选项：`-tq`、`-cfile`、`-tc file`、`-g"value"` 等）：
 
 | 选项 | 说明 |
 |---|---|
