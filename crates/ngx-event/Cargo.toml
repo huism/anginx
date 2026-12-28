@@ -1,6 +1,6 @@
 [package]
 name = "ngx-event"
-description = "iouring-nginx 事件层：io_uring 事件循环、定时器、信号（对照 nginx src/event）"
+description = "anginx 事件层：io_uring 事件循环、定时器、信号（对照 nginx src/event）"
 version.workspace = true
 edition.workspace = true
 

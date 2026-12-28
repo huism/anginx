@@ -1,4 +1,4 @@
-// iouring-nginx 演示：前端调用代理端点（proxy_pass → upstream 后端）
+// anginx 演示：前端调用代理端点（proxy_pass → upstream 后端）
 (function () {
   var out = document.getElementById("api-out");
 

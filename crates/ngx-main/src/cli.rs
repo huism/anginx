@@ -119,7 +119,7 @@ pub fn parse(args: &[String]) -> Result<Options, CliError> {
 /// Help text (mirrors the nginx `-h` output style).
 pub fn help_text() -> String {
     concat!(
-        "nginx: usage: iouring-nginx [-?hvVtqde] [-s signal] [-e file] [-c file] [-p prefix] [-g directives]\n",
+        "anginx: usage: anginx [-?hvVtqde] [-s signal] [-e file] [-c file] [-p prefix] [-g directives]\n",
         "\n",
         "Options:\n",
         "  -d: run in daemon mode (fork, setsid, stdio to /dev/null)\n",

@@ -1,11 +1,11 @@
-# iouring-nginx 用户手册
+# anginx 用户手册
 
 > 版本对应：仓库 main（M0–M9 与长期 backlog 已完成）。对照 nginx
 > 1.27.4 语义；偏差与限制见 [§8](#8-已知偏差与限制)。
 
 ## 1. 概述
 
-iouring-nginx 是用 Rust + io_uring（Linux 专属）复刻 nginx 的异步
+anginx 是用 Rust + io_uring（Linux 专属）复刻 nginx 的异步
 HTTP 服务器：master/worker 多进程模型、HTTP/1.1 与 HTTP/2
 （h2c prior-knowledge + TLS ALPN）、静态文件服务、反向代理与
 upstream、TLS（rustls）。
@@ -18,9 +18,9 @@ upstream、TLS（rustls）。
 
 ```bash
 # Linux 内直接执行
-cargo build --release          # 产物 target/release/iouring-nginx
-./target/release/iouring-nginx -t -c conf/nginx.conf   # 配置测试
-./target/release/iouring-nginx -c conf/nginx.conf      # 前台启动
+cargo build --release          # 产物 target/release/anginx
+./target/release/anginx -t -c conf/nginx.conf   # 配置测试
+./target/release/anginx -c conf/nginx.conf      # 前台启动
 ```
 
 默认配置文件 `conf/nginx.conf`（相对当前目录；nginx 为

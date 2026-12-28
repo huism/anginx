@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ============================================================
-# iouring-nginx 演示站功能测试套件（Linux 直接执行，curl 断言）。
+# anginx 演示站功能测试套件（Linux 直接执行，curl 断言）。
 # 覆盖：静态/缓存/Range/multipart/gzip/路由/代理/h2/TLS/
 #       连接行为/并发/日志/运维信号。
 # 前置：先运行 example/deploy.sh。
@@ -46,7 +46,7 @@ fi
 head2 "A. 静态服务与缓存"
 # ============================================================
 c=$(code "$BASE/"); expect_eq "首页 200" "$c" "200"
-expect "首页内容（iouring-nginx 标题）" "$(body "$BASE/")" "iouring-nginx"
+expect "首页内容（anginx 标题）" "$(body "$BASE/")" "anginx"
 expect "Server 响应头" "$(hdrs "$BASE/" | tr -d '\r')" "Server:"
 expect "css 200 + text/css" "$(hdrs "$BASE/css/style.css" | tr -d '\r')" "text/css"
 
@@ -103,11 +103,11 @@ if echo "$tiny" | grep -qi 'content-encoding'; then bad "gzip_min_length：小�
 head2 "D. location 匹配与路由"
 # ============================================================
 expect "server_name 路由（Host: alt.local）" "$(body -H 'Host: alt.local' "$BASE/")" "ALT-SITE-OK"
-expect "默认 server（Host: localhost）" "$(body "$BASE/")" "iouring-nginx"
+expect "默认 server（Host: localhost）" "$(body "$BASE/")" "anginx"
 expect "第二 listener（18081）" "$(body "$ALT/")" "ALT-SITE-OK"
 c=$(code "$BASE/avatar/1"); expect_eq "正则 + alias 捕获（/avatar/1）→ 200" "$c" "200"
 expect "avatar 内容" "$(body "$BASE/avatar/1")" "avatar 1"
-expect "try_files fallback（/probe/x → index）" "$(body "$BASE/probe/spa/route")" "iouring-nginx"
+expect "try_files fallback（/probe/x → index）" "$(body "$BASE/probe/spa/route")" "anginx"
 
 c404=$(code "$BASE/nope-such-page"); expect_eq "不存在路径 → 404" "$c404" "404"
 expect "自定义 404 页" "$(body "$BASE/nope-such-page")" "自定义错误页"
@@ -119,8 +119,8 @@ curl -s -X POST "$BASE/api/stats/reset" -o /dev/null
 echo_j=$(body "$BASE/api/echo")
 expect "代理 GET /api/echo（method）" "$echo_j" '"method": "GET"'
 expect "代理透传 path" "$echo_j" '"/api/echo"'
-pj=$(body -X POST -d '你好 iouring-nginx' "$BASE/api/echo")
-expect "代理 POST body 回显" "$pj" "你好 iouring-nginx"
+pj=$(body -X POST -d '你好 anginx' "$BASE/api/echo")
+expect "代理 POST body 回显" "$pj" "你好 anginx"
 cj=$(curl -s -m 10 -H 'Transfer-Encoding: chunked' -d 'chunked-body-demo' "$BASE/api/echo")
 expect "chunked 请求体解码回显" "$cj" "chunked-body-demo"
 vj=$(body "$BASE/v1/echo")

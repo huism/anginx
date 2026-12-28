@@ -6347,7 +6347,7 @@ mod tests {
         let mut r = BufReader::new(s);
         let resp = read_message(&mut r);
         assert_eq!(resp.status, 404);
-        // 内置页含 iouring-nginx 签名（对照 special_response 格式）
+        // 内置页含 anginx 签名（对照 special_response 格式）
         assert!(String::from_utf8_lossy(&resp.body).contains("404 Not Found"));
 
         handle.stop();

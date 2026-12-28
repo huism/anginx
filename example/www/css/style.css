@@ -1,4 +1,4 @@
-/* iouring-nginx 演示站点样式（> gzip_min_length，演示压缩 + Vary） */
+/* anginx 演示站点样式（> gzip_min_length，演示压缩 + Vary） */
 
 :root {
   --fg: #e6e6e6;

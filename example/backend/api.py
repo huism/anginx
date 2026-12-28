@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""iouring-nginx 演示后端 API 服务（Python 标准库，无第三方依赖）。
+"""anginx 演示后端 API 服务（Python 标准库，无第三方依赖）。
 
 为 example/conf/nginx.conf 的 upstream api_backend 提供：
   GET|POST|... /api/echo        回显 method/path/query/headers/body

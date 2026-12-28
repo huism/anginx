@@ -1,4 +1,4 @@
-//! The iouring-nginx main program.
+//! The anginx main program.
 //!
 //! Mirrors nginx `src/core/nginx.c`: the main entry, command-line
 //! parsing, the master/worker process model (M8), signal dispatch
@@ -24,7 +24,7 @@ fn main() {
     match run(&args) {
         Ok(code) => std::process::exit(code),
         Err(e) => {
-            eprintln!("iouring-nginx: {}", e);
+            eprintln!("anginx: {}", e);
             std::process::exit(1);
         }
     }
@@ -43,11 +43,11 @@ fn run(args: &[String]) -> Result<i32, String> {
     }
     if opts.version {
         // 对照 nginx -v："nginx version: nginx/1.27.4"
-        println!("nginx version: iouring-nginx/{}", env!("CARGO_PKG_VERSION"));
+        println!("anginx version: anginx/{}", env!("CARGO_PKG_VERSION"));
         return Ok(0);
     }
     if opts.version_full {
-        println!("nginx version: iouring-nginx/{}", env!("CARGO_PKG_VERSION"));
+        println!("anginx version: anginx/{}", env!("CARGO_PKG_VERSION"));
         println!("built with: rust (io_uring async nginx)");
         // 对照 nginx -V 输出 configure arguments；M9 补充构建信息
         return Ok(0);
@@ -69,11 +69,11 @@ fn run(args: &[String]) -> Result<i32, String> {
                 // 对照 nginx -t 输出格式
                 if !opts.quiet {
                     println!(
-                        "iouring-nginx: the configuration file {} syntax is ok",
+                        "anginx: the configuration file {} syntax is ok",
                         config_path
                     );
                     println!(
-                        "iouring-nginx: configuration file {} test is successful",
+                        "anginx: configuration file {} test is successful",
                         config_path
                     );
                 }
@@ -83,10 +83,7 @@ fn run(args: &[String]) -> Result<i32, String> {
             }
         }
         Err(e) => {
-            eprintln!(
-                "iouring-nginx: configuration file {} test failed",
-                config_path
-            );
+            eprintln!("anginx: configuration file {} test failed", config_path);
             eprintln!("{}", e);
             Ok(1)
         }
@@ -116,7 +113,7 @@ fn run_server(opts: &Options, cfg: &config::LoadedConfig) -> Result<i32, String>
     }
 
     ngx_core::ngx_notice!(
-        "iouring-nginx {} starting, config: {} ({} directives)",
+        "anginx {} starting, config: {} ({} directives)",
         env!("CARGO_PKG_VERSION"),
         cfg.path.display(),
         cfg.directives.len()
@@ -258,7 +255,7 @@ mod tests {
     /// 每个测试用唯一文件名，避免并行测试间相互覆盖/删除。
     fn tmp_config(name: &str, content: &str) -> PathBuf {
         let path = std::env::temp_dir().join(format!(
-            "iouring-nginx-main-test-{}-{}.conf",
+            "anginx-main-test-{}-{}.conf",
             std::process::id(),
             name
         ));

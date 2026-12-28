@@ -689,7 +689,7 @@ mod tests {
     fn tmp_conf(name: &str, content: &str) -> PathBuf {
         // 含线程 id：并行测试间不冲突（libtest 每测试一线程）
         let path = std::env::temp_dir().join(format!(
-            "iouring-nginx-master-unit-{}-{:?}-{}.conf",
+            "anginx-master-unit-{}-{:?}-{}.conf",
             std::process::id(),
             std::thread::current().id(),
             name
@@ -711,7 +711,7 @@ mod tests {
             conf_path,
             prefix: None,
             conf_param: None,
-            pid_path: PathBuf::from("/tmp/iouring-nginx-unit-test.pid"),
+            pid_path: PathBuf::from("/tmp/anginx-unit-test.pid"),
             listen_addrs: built.listen_addrs,
             listeners: Vec::new(),
             config: built.config,
@@ -762,10 +762,8 @@ mod tests {
         let path = tmp_conf("zero", "http { server { listen 127.0.0.1:0; } }");
         let cfg = loaded(&path);
         let built = build_config(&cfg, None).unwrap();
-        let pid_path = std::env::temp_dir().join(format!(
-            "iouring-nginx-master-unit-{}.pid",
-            std::process::id()
-        ));
+        let pid_path =
+            std::env::temp_dir().join(format!("anginx-master-unit-{}.pid", std::process::id()));
         let r = run(MasterParams {
             config: built.config,
             listen_addrs: built.listen_addrs,
@@ -793,7 +791,7 @@ mod tests {
         let r = run(MasterParams {
             config: built.config,
             listen_addrs: built.listen_addrs,
-            pid_path: PathBuf::from("/proc/iouring-nginx-unit-test/x.pid"),
+            pid_path: PathBuf::from("/proc/anginx-unit-test/x.pid"),
             worker_processes: 1,
             worker_connections: config::DEFAULT_WORKER_CONNECTIONS,
             conf_path: path.clone(),

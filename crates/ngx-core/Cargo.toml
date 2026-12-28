@@ -1,6 +1,6 @@
 [package]
 name = "ngx-core"
-description = "iouring-nginx 基础设施：buffer/chain、日志、工具（对照 nginx src/core）"
+description = "anginx 基础设施：buffer/chain、日志、工具（对照 nginx src/core）"
 version.workspace = true
 edition.workspace = true
 

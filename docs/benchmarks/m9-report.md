@@ -1,4 +1,4 @@
-# M9 基准测试报告：iouring-nginx vs nginx 1.27.4
+# M9 基准测试报告：anginx vs nginx 1.27.4
 
 > 日期：2026-12-27（会话 4 续）
 > 脚本：`scripts/bench-m9.sh`（Linux 运行，可复现）
@@ -12,12 +12,12 @@
 | 宿主机 | macOS（Darwin 25.6），Linux 环境：4 CPU / 4GB / aarch64 |
 | Linux 内核 | Ubuntu 24.04，6.8.0（io_uring 完整支持） |
 | 被测 A | nginx 1.27.4（vendor 源码，`./configure` 默认模块，gcc -O，epoll） |
-| 被测 B | iouring-nginx（rustc 1.101.0，`--release` opt-level 3 + LTO，io_uring） |
+| 被测 B | anginx（rustc 1.101.0，`--release` opt-level 3 + LTO，io_uring） |
 | 压测器 | ab 2.3（单线程，回环 127.0.0.1） |
 | worker | 两侧均 `worker_processes 4`（nginx 显式配置；被测 M8 指令） |
 
 拓扑：origin（nginx 静态源站 :8081）← 两被测服务器 `/p/` 代理至
-origin；被测 nginx :8082、被测 iouring-nginx :8083（同 root 静态资源）。
+origin；被测 nginx :8082、被测 anginx :8083（同 root 静态资源）。
 
 ## 结果（单次运行；全部 0 失败请求）
 

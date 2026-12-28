@@ -1,1 +1,1 @@
-autoindex 演示文件 B。iouring-nginx 目录列表对照 ngx_http_autoindex_module（简化 HTML 格式）。
+autoindex 演示文件 B。anginx 目录列表对照 ngx_http_autoindex_module（简化 HTML 格式）。

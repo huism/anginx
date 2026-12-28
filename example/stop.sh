@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ============================================================
-# 停止演示实例（iouring-nginx master + 后端 API）。Linux 直接执行。
+# 停止演示实例（anginx master + 后端 API）。Linux 直接执行。
 # 幂等：无进程时静默成功。
 # ============================================================
 set -euo pipefail
@@ -8,7 +8,7 @@ set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 cd "$HERE"
 
-# iouring-nginx master（TERM → worker 即时退出；升级链兜底 KILL）
+# anginx master（TERM → worker 即时退出；升级链兜底 KILL）
 if [ -f run/nginx.pid ]; then
     pid=$(cat run/nginx.pid 2>/dev/null || true)
     if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
@@ -18,7 +18,7 @@ if [ -f run/nginx.pid ]; then
             sleep 0.2
         done
         kill -0 "$pid" 2>/dev/null && kill -KILL "$pid" 2>/dev/null || true
-        echo 'iouring-nginx 已停止'
+        echo 'anginx 已停止'
     fi
     rm -f run/nginx.pid
 fi

@@ -1,6 +1,6 @@
-# iouring-nginx 演示站（example）
+# anginx 演示站（example）
 
-一个覆盖 iouring-nginx 现有功能特性的示例网站 + API 服务，附一键部署、
+一个覆盖 anginx 现有功能特性的示例网站 + API 服务，附一键部署、
 功能测试与停止脚本。适合新手快速感知特性，也回归验证端到端行为。
 
 ## 快速开始（一键）

@@ -1,13 +1,14 @@
 [package]
 name = "ngx-main"
-description = "iouring-nginx 主程序：入口、命令行、master/worker 进程模型、信号处理（对照 nginx src/core/nginx.c）"
+description = "anginx 主程序：入口、命令行、master/worker 进程模型、信号处理（对照 nginx src/core/nginx.c）"
 version.workspace = true
 edition.workspace = true
 
-# 产物二进制名保持产品名 iouring-nginx（用户可见标识：版本横幅/
-# Server 头/文档一致）；crate 命名遵循 ngx-* 功能域约定
+# 产物二进制名即统一程序名 anginx（用户可见标识：版本横幅/
+# Server 头/文档一致，2026-12-28 用户定名）；crate 命名遵循
+# ngx-* 功能域约定
 [[bin]]
-name = "iouring-nginx"
+name = "anginx"
 path = "src/main.rs"
 
 [dependencies]

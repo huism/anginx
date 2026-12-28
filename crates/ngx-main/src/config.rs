@@ -205,11 +205,8 @@ mod tests {
     use super::*;
 
     fn tmp_config(name: &str, content: &str) -> PathBuf {
-        let path = std::env::temp_dir().join(format!(
-            "iouring-nginx-test-{}-{}.conf",
-            std::process::id(),
-            name
-        ));
+        let path =
+            std::env::temp_dir().join(format!("anginx-test-{}-{}.conf", std::process::id(), name));
         fs::write(&path, content).unwrap();
         path
     }

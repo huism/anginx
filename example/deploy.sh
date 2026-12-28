@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # ============================================================
-# iouring-nginx 演示站一键部署（Linux 直接执行；io_uring 仅
+# anginx 演示站一键部署（Linux 直接执行；io_uring 仅
 # Linux——环境准备见 docs/development.md）。
 #
 # 步骤：release 构建 → 生成证书/大文件 → 启动后端 API
-#       → 配置检查（-t）→ 启动 iouring-nginx（-d daemon）
+#       → 配置检查（-t）→ 启动 anginx（-d daemon）
 #       → 就绪自检 → 打印访问方式。
 #
 # 幂等：重复执行会先停旧实例再重新部署。
@@ -55,11 +55,11 @@ if [ "$backend_ready" != "1" ]; then
 fi
 cd "$ROOT"
 
-echo "== [5/6] 配置检查 + 启动 iouring-nginx（-d daemon）=="
+echo "== [5/6] 配置检查 + 启动 anginx（-d daemon）=="
 # conf 内相对路径（run/、www/、certs/）按 CWD 解析——在 example/ 内执行
 cd "$HERE"
-"$ROOT/target/release/iouring-nginx" -t -c conf/nginx.conf -p .
-"$ROOT/target/release/iouring-nginx" -d -c conf/nginx.conf -p .
+"$ROOT/target/release/anginx" -t -c conf/nginx.conf -p .
+"$ROOT/target/release/anginx" -d -c conf/nginx.conf -p .
 cd "$ROOT"
 
 echo "== [6/6] 就绪自检 =="

@@ -1,4 +1,4 @@
-# iouring-nginx
+# anginx
 
 使用 **Rust + io_uring** 复刻 nginx 全部功能的异步 Web 服务器。
 

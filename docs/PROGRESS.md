@@ -9,16 +9,18 @@
   匹配、HTTP/1.1 pipelining）。架构性遗留项（流式三件套、h2
   proxy_pass 等）移入长期 backlog——依据见基准报告（缓冲架构无
   功能缺口，吞吐达 nginx 84%–98%）
-- **最后更新**：2026-12-28（会话 11，`docs` 分支：**rustdoc
-  全量英文化**——5 crate 公共 API 文档英文 + 41 可运行
-  doctest；修 $time_local 分隔符真 bug；CI 五步全过。会话 10：
+- **最后更新**：2026-12-28（会话 12，`docs` 分支：**程序统一
+  命名 `anginx`**——二进制/横幅/Server 头/脚本/文档全量同步。
+  会话 11：**rustdoc 全量英文化**——5 crate 公共 API 文档英文 +
+  41 可运行 doctest；修 $time_local 分隔符真 bug。会话 10：
   测试补强 + 压测 + 环境解构——覆盖率 91.64%→92.34%、新测试
   13 项；bench-m9 扩展 E/F 场景并复测（无热路径回归）；
   **脚本/测试/压测改为 Linux 直接运行，本地辅助不入 git**）
 - **crate 命名**：内部 crate 统一 `ngx-*` 功能域命名——
   原 `crates/ioring-nginx` 已更名 `crates/ngx-main`；产物二进制名即
-  产品名 **`iouring-nginx`**（2026-12-27 用户要求全局更名；版本横幅 /
-  Server 头 / 文档一致；仓库目录名不变）
+  统一程序名 **`anginx`**（2026-12-28 用户定名；版本横幅 /
+  Server 头 / 文档一致；仓库目录名不变。沿革：`ioring-nginx` →
+  `iouring-nginx`（12-27）→ `anginx`（12-28））
 - **测试基线**：Linux 内 **480 测试全过**（conf 24+5fuzz、core 22+2
   集成、event 26、http 单元+fuzz+组装集成、main e2e 等）；
   宿主机纯逻辑子集跨平台；clippy --all-targets -D warnings 双侧
@@ -195,6 +197,25 @@
     ngx_http_keepalive_handler）；e2e x2（同段双 GET、POST(CL)+GET
     上游 body 纯净断言）；偏差：chunked 终止块后超出字节仍丢弃
 - 测试增长：Linux 326 → 336（http 230 → 240）；宿主机纯逻辑 179
+
+## 会话 12 记录（2026-12-28，`docs` 分支：程序统一命名 anginx）
+
+- **改名**（用户要求）：cargo build 编译产物统一命名为 **`anginx`**
+  ——沿革 `ioring-nginx` → `iouring-nginx` → `anginx`；仓库目录名
+  与内部 crate 名（`ngx-*`）不变
+- **同步范围**：
+  - `[[bin]] name = "anginx"`（CARGO_BIN_EXE_anginx 同步）；
+    各 crate description 前缀
+  - 用户可见字符串：版本横幅 `anginx version: anginx/x.y.z`、
+    消息前缀 `anginx:`（配置测试/启动 notice）、`-h` usage 行、
+    **Server 头 `anginx/x.y.z`**（response.rs + 内置错误页签名 +
+    测试断言）
+  - 脚本/演示站：deploy/stop/test/bench-m9、example/www 页面
+    文案、example/conf 与 conf 注释、backend/api.py 文档串
+  - 文档：README/CLAUDE.md/user-guide/examples/m9-report 全量
+    更名；PROGRESS 历史记录保留旧名（沿革可考）
+- **验证**：ci.sh 五步全过；demo 站文案断言随更名同步
+  （test.sh expect 项）
 
 ## 会话 11 记录（2026-12-28，`docs` 分支：rustdoc 全量英文化）
 
