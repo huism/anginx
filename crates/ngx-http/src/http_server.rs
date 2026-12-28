@@ -5903,8 +5903,39 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    /// 流式大文件（io_uring 异步读分块发送——M4 同步读偏差修复）：
-    /// 多块 ping-pong（读→写→续读）完整性 + keepalive 续请求。
+    /// 多区间 Range → 206 multipart/byteranges e2e（对照
+    /// ngx_http_range_multipart_header/body）
+    #[test]
+    fn range_multi_multipart_end_to_end() {
+        let root = test_root("e2e206multi");
+        let (jh, handle, addr) = spawn(&root);
+
+        // hello.txt = "hello world"（11 字节）；bytes=0-4,6-10
+        let mut s = connect(addr);
+        s.write_all(
+            b"GET /hello.txt HTTP/1.1\r\nHost: t\r\nRange: bytes=0-4,6-10\r\nConnection: close\r\n\r\n",
+        )
+        .unwrap();
+        let mut r = BufReader::new(s.try_clone().unwrap());
+        let resp = read_message(&mut r);
+        assert_eq!(resp.status, 206);
+        let ct = resp.header("Content-Type").expect("Content-Type");
+        assert!(ct.starts_with("multipart/byteranges; boundary="), "{}", ct);
+        let boundary = ct.rsplit('=').next().unwrap();
+        let expected = format!(
+            "\r\n--{b}\r\nContent-Type: text/plain\r\nContent-Range: bytes 0-4/11\r\n\r\nhello\r\n--{b}\r\nContent-Type: text/plain\r\nContent-Range: bytes 6-10/11\r\n\r\nworld\r\n--{b}--\r\n",
+            b = boundary
+        );
+        assert_eq!(String::from_utf8_lossy(&resp.body), expected);
+        assert_eq!(
+            resp.header("Content-Length"),
+            Some(expected.len().to_string()).as_deref()
+        );
+
+        handle.stop();
+        jh.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
     #[test]
     fn streamed_large_file_integrity() {
         let root = test_root("stream-big");

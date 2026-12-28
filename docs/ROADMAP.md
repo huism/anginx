@@ -72,7 +72,10 @@
 - [x] 请求体读取/discard（CL body 阶段 + consumed 偏移区分 header/body）
 - [x] client_max_body_size（三级继承，缺省 1m，k/m 后缀；超限 413）
 - [x] access log（`access_log` 指令、combined 格式、4k 缓冲写）
-- [x] range 请求（单区间 206/416；multipart 留后续）
+- [x] range 请求（单区间 206/416；多区间 multipart/byteranges
+      **已完成——会话 8**：boundary 分段字节级对照
+      ngx_http_range_multipart_header/body；偏差：body 物化而非
+      in-file 分段、max_ranges 指令未实现）
 - [x] ETag / Last-Modified / 304（条件请求全组：IMS/INM/IM/IUS）
 - [x] gzip（flate2；gzip/gzip_types/min_length/comp_level/gzip_vary
       指令组，三级合并；**gzip_vary 已完成——远期 backlog 批次**；

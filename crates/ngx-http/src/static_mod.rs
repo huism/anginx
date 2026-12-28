@@ -16,8 +16,10 @@
 //!
 //! - **同步文件读**（io_uring 异步读留后续；单线程事件循环下大文件
 //!   阻塞为已知限制）
-//! - Range 仅单区间（多区间 multipart/byteranges 留后续：多区间 →
-//!   忽略 Range 回退完整 200）；`If-Range` 头不处理
+//! - Range 多区间 multipart/byteranges 已实现（boundary 分段 +
+//!   每段 Content-Type/Content-Range）；偏差：body 物化（同步读
+//!   区间）而非 in-file 分段链、max_ranges 指令未实现（不设限）；
+//!   `If-Range` 头不处理
 //! - IMS 语义按 nginx 缺省 `if_modified_since exact`（指令化留后续）
 //! - autoindex 列表为简化 HTML（nginx 的表格/Mtime/Size 列留后续）
 //! - 301 Location 用归一化路径 + "/"（nginx 对原始 uri 转义；args
@@ -319,6 +321,83 @@ pub fn serve_path(
                     });
                     return resp;
                 }
+                RangeResult::Multi(ranges) => {
+                    // 206 multipart/byteranges（对照
+                    // ngx_http_range_multipart_header/body：boundary
+                    // 分段 + 每段 Content-Type/Content-Range + 收尾
+                    // "--boundary--"）。偏差：body 物化（同步读区间
+                    // 拼入 body）而非 nginx 的 in-file 分段链
+                    let boundary = next_boundary();
+                    let ctype = content_type(&file_path);
+                    // 区间数据物化（对照 nginx "whole body in a
+                    // single buffer" 约束的物化镜像）；读失败 →
+                    // 回退完整 200（防御）
+                    let mut parts: Option<Vec<Vec<u8>>> = None;
+                    if let Ok(mut f) = std::fs::File::open(&file_path) {
+                        use std::io::{Read, Seek, SeekFrom};
+                        let mut buf_parts = Vec::with_capacity(ranges.len());
+                        let mut ok = true;
+                        for &(start, end) in &ranges {
+                            let mut part = vec![0u8; (end - start) as usize];
+                            if f.seek(SeekFrom::Start(start)).is_err()
+                                || f.read_exact(&mut part).is_err()
+                            {
+                                ok = false;
+                                break;
+                            }
+                            buf_parts.push(part);
+                        }
+                        if ok {
+                            parts = Some(buf_parts);
+                        }
+                    }
+                    let Some(parts) = parts else {
+                        resp.headers.push(("Accept-Ranges".into(), "bytes".into()));
+                        resp.headers
+                            .push(("Content-Length".into(), size.to_string()));
+                        resp.file = Some(StreamedFile {
+                            path: file_path.clone(),
+                            offset: 0,
+                            len: size,
+                        });
+                        return resp;
+                    };
+                    // 顶层 Content-Type 替换（对照
+                    // headers_out.content_type 覆写 multipart）
+                    for h in resp.headers.iter_mut() {
+                        if h.0.eq_ignore_ascii_case("content-type") {
+                            h.1 = format!("multipart/byteranges; boundary={}", boundary);
+                        }
+                    }
+                    let mut body: Vec<u8> = Vec::new();
+                    for ((start, end), part) in ranges.iter().zip(parts.iter()) {
+                        // 段头（对照 boundary_header + content_range）：
+                        // CRLF "--<b>" CRLF "Content-Type: <t>" CRLF
+                        // "Content-Range: bytes S-E/T" CRLF CRLF
+                        body.extend_from_slice(b"\r\n--");
+                        body.extend_from_slice(boundary.as_bytes());
+                        body.extend_from_slice(b"\r\nContent-Type: ");
+                        body.extend_from_slice(ctype.as_bytes());
+                        body.extend_from_slice(b"\r\nContent-Range: bytes ");
+                        body.extend_from_slice(
+                            format!("{}-{}/{}", start, end - 1, size).as_bytes(),
+                        );
+                        body.extend_from_slice(b"\r\n\r\n");
+                        body.extend_from_slice(part);
+                    }
+                    // 收尾边界（对照 "--<b>--" CRLF）
+                    body.extend_from_slice(b"\r\n--");
+                    body.extend_from_slice(boundary.as_bytes());
+                    body.extend_from_slice(b"--\r\n");
+                    resp.status = 206;
+                    // Content-Length 覆写（对照 multipart 长度预计算）
+                    resp.headers
+                        .retain(|h| !h.0.eq_ignore_ascii_case("content-range"));
+                    resp.headers
+                        .push(("Content-Length".into(), body.len().to_string()));
+                    resp.body = body;
+                    return resp;
+                }
                 RangeResult::NotSatisfiable => {
                     // 416（对照 range_not_satisfiable：Content-Range: bytes */size）
                     let mut r = error_page(req.version, 416, req.keep_alive);
@@ -492,14 +571,24 @@ fn etag_matches(list: &[u8], etag: Option<&str>, weak: bool) -> bool {
 enum RangeResult {
     /// 单区间 [start, end)（end 为开区间）
     Single(u64, u64),
+    /// 多有效区间（对照 ctx->ranges.nelts > 1 → multipart/byteranges）
+    Multi(Vec<(u64, u64)>),
     /// 不可满足 → 416
     NotSatisfiable,
     /// nginx NGX_DECLINED 折算 → 完整 200
     Full,
 }
 
-/// Range 头解析（对照 ngx_http_range_parse 逐条规则；M4 仅单区间：
-/// 第二个有效区间 → Full（multipart 留后续））。
+/// 边界序号（对照 ngx_next_temp_number：进程内单调递增十进制；
+/// 简化：0 起计数，跨 worker 不共享——碰撞概率可忽略）。
+fn next_boundary() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    SEQ.fetch_add(1, Ordering::Relaxed).to_string()
+}
+
+/// Range 头解析（对照 ngx_http_range_parse 逐条规则；多有效区间 →
+/// Multi——对照 clcf->max_ranges 上限指令未实现：不设限）。
 fn parse_range(value: &[u8], size: u64) -> RangeResult {
     // "bytes=" 前缀（对照 p = value + 6）；前缀不符 → DECLINED
     let p = match value.strip_prefix(b"bytes=") {
@@ -508,7 +597,7 @@ fn parse_range(value: &[u8], size: u64) -> RangeResult {
     };
 
     let mut i = 0;
-    let mut ranges_found = 0usize;
+    let mut ranges: Vec<(u64, u64)> = Vec::new();
 
     loop {
         let start: u64;
@@ -584,17 +673,9 @@ fn parse_range(value: &[u8], size: u64) -> RangeResult {
             end += 1;
         }
         if start < end {
-            ranges_found += 1;
-            if ranges_found > 1 {
-                // M4：多区间 → DECLINED（multipart 留后续）
-                return RangeResult::Full;
-            }
-            let (rs, re) = (start, end);
-            if i < p.len() && p[i] == b',' {
-                i += 1;
-                continue;
-            }
-            return RangeResult::Single(rs, re);
+            // 有效区间收集（对照 ranges->elts push；max_ranges 上限
+            // 指令未实现——不设限）
+            ranges.push((start, end));
         } else if start == 0 {
             // 对照：start == 0 且 start >= end → DECLINED
             return RangeResult::Full;
@@ -607,10 +688,11 @@ fn parse_range(value: &[u8], size: u64) -> RangeResult {
         break;
     }
 
-    if ranges_found == 0 {
-        return RangeResult::NotSatisfiable;
+    match ranges.len() {
+        0 => RangeResult::NotSatisfiable,
+        1 => RangeResult::Single(ranges[0].0, ranges[0].1),
+        _ => RangeResult::Multi(ranges),
     }
-    RangeResult::Full
 }
 
 /// 十进制数字解析（对照 cutoff/cutlim 溢出防护的 u64 简化：溢出饱和，
@@ -980,26 +1062,56 @@ mod tests {
     }
 
     #[test]
-    fn range_invalid_or_multi_falls_back() {
+    fn range_invalid_falls_back() {
         let dir = test_dir("rangefull");
-        // 多区间 → M4 简化：完整 200
+        // 非法语法（无数字）→ 416（对照 parse 首字符非数字 → NOT_SAT）
+        let mut req = base_req();
+        req.range = Some(b"bytes=abc");
+        let resp = serve(&dir, &["index.html".into()], b"/big.txt", &req);
+        assert_eq!(resp.status, 416);
+
+        // 无前缀 → 忽略（完整 200）
+        let mut req2 = base_req();
+        req2.range = Some(b"items=0-1");
+        let resp2 = serve(&dir, &["index.html".into()], b"/big.txt", &req2);
+        assert_eq!(resp2.status, 200);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 多区间 → 206 multipart/byteranges（对照
+    /// ngx_http_range_multipart_header/body 的字节级格式）
+    #[test]
+    fn range_multi_multipart_206() {
+        let dir = test_dir("rangemulti");
         let mut req = base_req();
         req.range = Some(b"bytes=0-1,4-5");
         let resp = serve(&dir, &["index.html".into()], b"/big.txt", &req);
-        assert_eq!(resp.status, 200);
-        assert_eq!(resp.body, b"0123456789");
-
-        // 非法语法（无数字）→ 416（对照 parse 首字符非数字 → NOT_SAT）
-        let mut req2 = base_req();
-        req2.range = Some(b"bytes=abc");
-        let resp2 = serve(&dir, &["index.html".into()], b"/big.txt", &req2);
-        assert_eq!(resp2.status, 416);
-
-        // 无前缀 → 忽略（完整 200）
-        let mut req3 = base_req();
-        req3.range = Some(b"items=0-1");
-        let resp3 = serve(&dir, &["index.html".into()], b"/big.txt", &req3);
-        assert_eq!(resp3.status, 200);
+        assert_eq!(resp.status, 206);
+        let ctype = content_type(Path::new("big.txt"));
+        let ct = resp
+            .headers
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case("content-type"))
+            .map(|(_, v)| v.clone())
+            .expect("Content-Type");
+        assert!(ct.starts_with("multipart/byteranges; boundary="), "{}", ct);
+        let boundary = ct.rsplit('=').next().unwrap().to_string();
+        // 字节级结构（对照 boundary_header + content_range + 收尾）
+        let expected = format!(
+            "\r\n--{b}\r\nContent-Type: {t}\r\nContent-Range: bytes 0-1/10\r\n\r\n01\r\n--{b}\r\nContent-Type: {t}\r\nContent-Range: bytes 4-5/10\r\n\r\n45\r\n--{b}--\r\n",
+            b = boundary,
+            t = ctype
+        );
+        assert_eq!(String::from_utf8_lossy(&resp.body), expected);
+        let cl = resp
+            .headers
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case("content-length"))
+            .map(|(_, v)| v.clone())
+            .expect("Content-Length");
+        assert_eq!(cl, expected.len().to_string());
+        // 顶层 Content-Range 不出现（对照 multipart 路径清除）
+        assert!(!resp.headers.iter().any(|(n, _)| n == "Content-Range"));
         let _ = fs::remove_dir_all(&dir);
     }
 
