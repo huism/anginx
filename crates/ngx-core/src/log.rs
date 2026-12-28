@@ -191,7 +191,12 @@ mod tests {
     #[test]
     fn level_names() {
         assert_eq!(level_name(EMERG), "emerg");
+        assert_eq!(level_name(ALERT), "alert");
+        assert_eq!(level_name(CRIT), "crit");
         assert_eq!(level_name(ERROR), "error");
+        assert_eq!(level_name(WARN), "warn");
+        assert_eq!(level_name(NOTICE), "notice");
+        assert_eq!(level_name(INFO), "info");
         assert_eq!(level_name(DEBUG), "debug");
         assert_eq!(level_name(99), "???");
     }

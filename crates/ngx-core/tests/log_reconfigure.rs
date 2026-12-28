@@ -32,5 +32,20 @@ fn reconfigure_switches_path_and_level() {
     ngx_core::log::log(ngx_core::log::NOTICE, format_args!("again"));
     assert!(std::fs::read_to_string(&b).unwrap().contains("again"));
 
+    // 打开失败 → Err 且保留旧 writer（后续日志仍入旧文件）
+    let bad = dir.join("nodir").join("x.log");
+    assert!(ngx_core::log::reconfigure(ngx_core::log::NOTICE, Some(&bad)).is_err());
+    ngx_core::log::log(ngx_core::log::NOTICE, format_args!("kept-old"));
+    assert!(std::fs::read_to_string(&b).unwrap().contains("kept-old"));
+
+    // 切回 stderr（path Some → None：changed）
+    ngx_core::log::reconfigure(ngx_core::log::WARN, None).unwrap();
+    assert_eq!(ngx_core::log::level(), ngx_core::log::WARN);
+    // stderr 下写日志不 panic（输出走 stderr，不断言内容）
+    ngx_core::log::log(ngx_core::log::ERROR, format_args!("to-stderr"));
+
+    // (None, None)：同路径（无文件）重配置 → 早退 Ok（不重开）
+    ngx_core::log::reconfigure(ngx_core::log::WARN, None).unwrap();
+
     std::fs::remove_dir_all(&dir).ok();
 }
