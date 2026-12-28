@@ -868,6 +868,62 @@ impl ServerConfig {
     }
 }
 
+/// 精确/通配名匹配（对照 ngx_hash_find_combined 序 + ngx_hash_find_
+/// wc_head/wc_tail 语义）：精确 > 前导通配 `*.suffix`（**最长后缀
+/// 优先**——对照 wc_head 的最长后缀哈希链：a.b.example.com 时
+/// `*.b.example.com` 先于 `*.example.com`/`*.com`）> 尾通配
+/// `prefix.*`（最长前缀优先——对照 wc_tail 链接）。返回首个命中
+/// 下标；None = 无命中。大小写不敏感（对照 ngx_strlow）。
+pub fn match_wildcard_names(names: &[&[String]], host: &str) -> Option<usize> {
+    let h = host.to_lowercase();
+    // 1. 精确匹配
+    for (i, ns) in names.iter().enumerate() {
+        if ns.iter().any(|n| n.to_lowercase() == h) {
+            return Some(i);
+        }
+    }
+    // 2. 前导通配（最长后缀优先；`*.suffix` 匹配 suffix 本身与子域）
+    let mut best: Option<(usize, usize)> = None; // (idx, suffix 长度)
+    for (i, ns) in names.iter().enumerate() {
+        for n in ns.iter() {
+            let nl = n.to_lowercase();
+            if let Some(suffix) = nl.strip_prefix("*.") {
+                if suffix.is_empty() {
+                    continue;
+                }
+                if (h == suffix || h.len() > suffix.len() && h.ends_with(&format!(".{suffix}")))
+                    && best.map(|(_, bl)| suffix.len() > bl).unwrap_or(true)
+                {
+                    best = Some((i, suffix.len()));
+                }
+            }
+        }
+    }
+    if let Some((i, _)) = best {
+        return Some(i);
+    }
+    // 3. 尾通配（最长前缀优先；要求至少一个尾标签——对照
+    // ngx_hash_find_wc_tail i==len → NULL）
+    let mut best: Option<(usize, usize)> = None;
+    for (i, ns) in names.iter().enumerate() {
+        for n in ns.iter() {
+            let nl = n.to_lowercase();
+            if let Some(prefix) = nl.strip_suffix(".*") {
+                if prefix.is_empty() {
+                    continue;
+                }
+                if h.len() > prefix.len()
+                    && h.starts_with(&format!("{prefix}."))
+                    && best.map(|(_, bl)| prefix.len() > bl).unwrap_or(true)
+                {
+                    best = Some((i, prefix.len()));
+                }
+            }
+        }
+    }
+    best.map(|(i, _)| i)
+}
+
 impl HttpConfig {
     /// Three-level `error_page` resolution (ngx_conf_merge: if the
     /// location sets none → server → http level, inherited whole).
@@ -1054,35 +1110,11 @@ impl HttpConfig {
         if h.is_empty() {
             return &self.servers[default_idx];
         }
-        // 1. 精确匹配（nginx ngx_strlow 大小写不敏感）
-        for s in &self.servers {
-            if s.server_name.iter().any(|n| n.to_lowercase() == h) {
-                return s;
-            }
-        }
-        // 2/3. 通配（nginx ngx_hash_find_combined 序：wc_head 先于
-        // wc_tail）。`*.suffix` 匹配 suffix 本身与任意子域；
-        // `prefix.*` 要求至少一个尾标签（对照 ngx_hash_find_wc_tail
-        // i==len → NULL）
-        for head in [true, false] {
-            for s in &self.servers {
-                for n in &s.server_name {
-                    let nl = n.to_lowercase();
-                    if head {
-                        if let Some(suffix) = nl.strip_prefix("*.") {
-                            if h == suffix
-                                || h.len() > suffix.len() && h.ends_with(&format!(".{suffix}"))
-                            {
-                                return s;
-                            }
-                        }
-                    } else if let Some(prefix) = nl.strip_suffix(".*") {
-                        if h.len() > prefix.len() && h.starts_with(&format!("{prefix}.")) {
-                            return s;
-                        }
-                    }
-                }
-            }
+        // 1-3. 精确/通配（对照 ngx_hash_find_combined 序 + wc_head/
+        // wc_tail 语义——最长后缀/前缀优先，见 match_wildcard_names）
+        let refs: Vec<&[String]> = self.servers.iter().map(|s| &s.server_name[..]).collect();
+        if let Some(i) = match_wildcard_names(&refs, &h) {
+            return &self.servers[i];
         }
         // 4. 正则 server_name（`~pat`；nginx 声明序——本项目按 server
         // 声明序展平近似。大小写：模式含大写 → caseless，对照
@@ -2100,7 +2132,7 @@ pub(crate) fn compile_regex(
 /// PCRE 编译：非法模式配置期 EMERG——validate_server_names；运行期
 /// 命中缓存免重复编译。大小写规则对照 nginx：模式含大写 →
 /// NGX_REGEX_CASELESS）。
-fn server_name_regex(pat: &str) -> Option<CompiledRegex> {
+pub(crate) fn server_name_regex(pat: &str) -> Option<CompiledRegex> {
     static CACHE: OnceLock<Mutex<HashMap<String, CompiledRegex>>> = OnceLock::new();
     let cache = CACHE.get_or_init(Default::default);
     {
@@ -2577,6 +2609,53 @@ mod tests {
         let block = http_block("proxy_next_upstream bogus; server { listen 80; }");
         let e = parse_http(&block).unwrap_err();
         assert!(matches!(e, ConfigError::UpstreamInvalid(_)), "{:?}", e);
+    }
+
+    /// match_wildcard_names（对照 ngx_hash_find_combined 序 +
+    /// wc_head/wc_tail 语义）：精确优先；前导通配最长后缀优先；
+    /// 尾通配最长前缀优先；无命中 None。
+    #[test]
+    fn match_wildcard_names_semantics() {
+        let n = |v: &[&str]| -> Vec<String> { v.iter().map(|s| s.to_string()).collect() };
+        let lists: Vec<Vec<String>> = vec![
+            n(&["exact.local"]),
+            n(&["*.com"]),
+            n(&["*.example.com"]),
+            n(&["*.sub.deep.local"]),
+            n(&["tailwild.*"]),
+            n(&["a.b.*"]),
+        ];
+        let refs: Vec<&[String]> = lists.iter().map(|v| v.as_slice()).collect();
+
+        // 精确优先于通配
+        assert_eq!(match_wildcard_names(&refs, "exact.local"), Some(0));
+        // 最长后缀优先：x.sub.deep.local → *.sub.deep.local(3) 而非
+        // *.example.com 类短后缀（对照 wc_head 链）
+        assert_eq!(match_wildcard_names(&refs, "x.sub.deep.local"), Some(3));
+        assert_eq!(
+            match_wildcard_names(&refs, "x.deep.local"),
+            None,
+            "无通配命中"
+        );
+        assert_eq!(match_wildcard_names(&refs, "a.b.c.example.com"), Some(2));
+        assert_eq!(
+            match_wildcard_names(&refs, "y.com"),
+            Some(1),
+            "*.com 匹配裸后缀 y.com"
+        );
+        // 尾通配：最长前缀优先（a.b.* 胜过 tailwild.*？不同前缀各匹配）
+        assert_eq!(match_wildcard_names(&refs, "tailwild.example"), Some(4));
+        assert_eq!(match_wildcard_names(&refs, "a.b.c"), Some(5));
+        // 大小写不敏感
+        assert_eq!(match_wildcard_names(&refs, "EXACT.LOCAL"), Some(0));
+        assert_eq!(match_wildcard_names(&refs, "X.SUB.DEEP.LOCAL"), Some(3));
+        // 无命中
+        assert_eq!(match_wildcard_names(&refs, "nope.org"), None);
+        // 尾通配要求至少一个尾标签（对照 wc_tail i==len → NULL）
+        let only: Vec<Vec<String>> = vec![n(&["prefix.*"])];
+        let refs2: Vec<&[String]> = only.iter().map(|v| v.as_slice()).collect();
+        assert_eq!(match_wildcard_names(&refs2, "prefix"), None);
+        assert_eq!(match_wildcard_names(&refs2, "prefix.x"), Some(0));
     }
 
     /// log_format 指令（对照 ngx_http_log_module：名称 + escape +

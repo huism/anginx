@@ -346,6 +346,9 @@ struct TlsSession {
     write_off: usize,
     /// 握手期方向（读/写 SQE 共用 user_data——按方向消歧）
     expecting_write: bool,
+    /// ClientHello SNI（对照 ngx_ssl_get_server_name 输入——首读
+    /// 期解析一次；握手完成驱动 SNI server 偏好）
+    sni: Option<String>,
 }
 
 impl TlsSession {
@@ -693,6 +696,10 @@ struct HttpConn {
     /// TLS 会话（Some = listen ssl 连接；对照 ngx_http_ssl_module 的
     /// ssl 字段。握手完成后明文管线复用 Reading/Writing 状态）
     tls: Option<TlsSession>,
+    /// SNI 命中 server 下标（对照 ngx_http_ssl_servername——SNI 命中的
+    /// server 成为该连接默认虚拟主机；Host 未命中请求回退此 server。
+    /// None = 无 SNI/未命中）
+    sni_server: Option<usize>,
     /// HTTP/2 连接状态机（Some = h2 模式：h2c prior-knowledge 或
     /// TLS ALPN h2；对照 ngx_http_v2_connection_t）
     h2: Option<H2Conn>,
@@ -733,6 +740,7 @@ impl HttpConn {
             pipeline_buf: Vec::new(),
             proxy: None,
             tls: None,
+            sni_server: None,
             h2: None,
             h2_checked: false,
             h2_pre: Vec::new(),
@@ -1372,6 +1380,11 @@ impl HttpServer {
     /// 受理 listener 的默认 server 索引（对照 nginx per-addr_conf
     /// 默认——Host 未命中回退）。
     fn default_idx_for(&self, conn: &HttpConn) -> usize {
+        // SNI server 偏好（对照 ngx_http_ssl_servername——SNI 命中
+        // server 优先于 listener 默认）
+        if let Some(i) = conn.sni_server {
+            return i.min(self.config.servers.len() - 1);
+        }
         self.default_server_idx
             .get(conn.listener_idx)
             .copied()
@@ -1866,6 +1879,7 @@ impl HttpServer {
                         out_buf: Vec::new(),
                         write_off: 0,
                         expecting_write: false,
+                        sni: None,
                     });
                     conn.state = ConnState::TlsHandshake;
                 }
@@ -2013,6 +2027,11 @@ impl HttpServer {
             let data: &[u8] =
                 unsafe { std::slice::from_raw_parts(conn.read_buf.get() as *const u8, n) };
             sess.in_buf.extend_from_slice(data);
+            // SNI 解析（对照 ngx_ssl_get_server_name 输入来源——首读
+            // 尝试；ClientHello 分段未齐 → 下次读再试）
+            if sess.sni.is_none() {
+                sess.sni = parse_client_hello_sni(&sess.in_buf);
+            }
         }
         let done = match sess.pump() {
             Ok(d) => d,
@@ -2030,6 +2049,38 @@ impl HttpServer {
             return;
         }
         sess.expecting_write = false;
+        // SNI server 偏好（对照 ngx_http_ssl_servername——SNI 命中
+        // server 成为该连接默认虚拟主机（Host 未命中请求回退此
+        // server）；匹配序同 server_name 路由：精确 > 通配（最长
+        // 后缀/前缀优先）> 正则。sess 移入前读取）
+        if done {
+            if let Some(name) = sess.sni.as_deref().filter(|n| !n.is_empty()) {
+                let ln = name.to_lowercase();
+                let refs: Vec<&[String]> = self
+                    .config
+                    .servers
+                    .iter()
+                    .map(|s| &s.server_name[..])
+                    .collect();
+                let mut idx = config::match_wildcard_names(&refs, &ln);
+                if idx.is_none() {
+                    // 正则 server_name（声明序——对照展平近似）
+                    for (i, s) in self.config.servers.iter().enumerate() {
+                        let hit = s.server_name.iter().any(|n| {
+                            n.strip_prefix('~')
+                                .and_then(crate::config::server_name_regex)
+                                .map(|re| re.is_match(&ln))
+                                .unwrap_or(false)
+                        });
+                        if hit {
+                            idx = Some(i);
+                            break;
+                        }
+                    }
+                }
+                conn.sni_server = idx;
+            }
+        }
         conn.tls = Some(sess);
         if done {
             // 握手完成 → 明文管线（Reading 态带 tls：读解密/写加密）。
@@ -5734,8 +5785,18 @@ fn load_tls_material(
 /// 3. 无 SNI / 未命中 → fallback（首个无 server_name 的 ssl server，
 ///    否则首条目——对照 default_server 语义）
 #[derive(Debug)]
+struct SniEntry {
+    /// 非正则名列表（精确/通配匹配——match_wildcard_names）
+    plain: Vec<String>,
+    /// 正则 server_name（`~pat`；声明序遍历——对照
+    /// ngx_http_core_server_name 正则语义）
+    regexes: Vec<config::CompiledRegex>,
+    ck: Arc<rustls::sign::CertifiedKey>,
+}
+
+#[derive(Debug)]
 struct SniResolver {
-    entries: Vec<(Vec<String>, Arc<rustls::sign::CertifiedKey>)>,
+    entries: Vec<SniEntry>,
     fallback: Arc<rustls::sign::CertifiedKey>,
 }
 
@@ -5746,26 +5807,16 @@ impl rustls::server::ResolvesServerCert for SniResolver {
     ) -> Option<Arc<rustls::sign::CertifiedKey>> {
         // ClientHello::server_name 已归一为 DNS 小写名（IP 形态 → None）
         let sni: Option<String> = client_hello.server_name().map(|n| n.to_lowercase());
-        if let Some(name) = sni.as_deref() {
-            if !name.is_empty() {
-                // 精确匹配
-                if let Some((_, ck)) = self
-                    .entries
-                    .iter()
-                    .find(|(names, _)| names.iter().any(|n| n.eq_ignore_ascii_case(name)))
-                {
-                    return Some(ck.clone());
-                }
-                // 首段通配 *.suffix
-                if let Some(dot) = name.find('.') {
-                    let suffix = &name[dot..];
-                    if let Some((_, ck)) = self.entries.iter().find(|(names, _)| {
-                        names
-                            .iter()
-                            .any(|n| n.len() > 2 && n.starts_with("*.") && &n[1..] == suffix)
-                    }) {
-                        return Some(ck.clone());
-                    }
+        if let Some(name) = sni.as_deref().filter(|n| !n.is_empty()) {
+            // 精确/通配（最长后缀/前缀优先——对照 wc_head/wc_tail 链）
+            let refs: Vec<&[String]> = self.entries.iter().map(|e| e.plain.as_slice()).collect();
+            if let Some(i) = config::match_wildcard_names(&refs, name) {
+                return Some(self.entries[i].ck.clone());
+            }
+            // 正则 server_name（声明序）
+            for e in &self.entries {
+                if e.regexes.iter().any(|re| re.is_match(name)) {
+                    return Some(e.ck.clone());
                 }
             }
         }
@@ -5777,7 +5828,7 @@ impl rustls::server::ResolvesServerCert for SniResolver {
 /// 的证书/密钥 + server_name 列表）。失败（读文件/私钥不匹配）→
 /// Err（调用方宽容降级明文——偏差保持）。
 fn build_sni_tls_config(servers: &[ServerConfig]) -> io::Result<Arc<rustls::ServerConfig>> {
-    let mut entries: Vec<(Vec<String>, Arc<rustls::sign::CertifiedKey>)> = Vec::new();
+    let mut entries: Vec<SniEntry> = Vec::new();
     for s in servers {
         if !s.ssl {
             continue;
@@ -5788,10 +5839,24 @@ fn build_sni_tls_config(servers: &[ServerConfig]) -> io::Result<Arc<rustls::Serv
         };
         let signing = rustls::crypto::ring::sign::any_supported_type(&key)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        entries.push((
-            s.server_name.clone(),
-            Arc::new(rustls::sign::CertifiedKey::new(cert, signing)),
-        ));
+        // 名列表拆分：非正则（精确/通配）与正则（`~pat` 编译——
+        // 大小写规则对照 server_name_regex）
+        let mut plain = Vec::new();
+        let mut regexes = Vec::new();
+        for n in &s.server_name {
+            if let Some(pat) = n.strip_prefix('~') {
+                if let Some(re) = config::server_name_regex(pat) {
+                    regexes.push(re);
+                }
+            } else {
+                plain.push(n.clone());
+            }
+        }
+        entries.push(SniEntry {
+            plain,
+            regexes,
+            ck: Arc::new(rustls::sign::CertifiedKey::new(cert, signing)),
+        });
     }
     if entries.is_empty() {
         return Err(io::Error::new(
@@ -5802,10 +5867,10 @@ fn build_sni_tls_config(servers: &[ServerConfig]) -> io::Result<Arc<rustls::Serv
     // fallback：无 server_name 条目优先（对照 default_server），否则首条目
     let fallback = entries
         .iter()
-        .find(|(names, _)| names.is_empty())
+        .find(|e| e.plain.is_empty())
         .or(entries.first())
         .expect("非空")
-        .1
+        .ck
         .clone();
     #[allow(deprecated)]
     let mut cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
@@ -5817,6 +5882,81 @@ fn build_sni_tls_config(servers: &[ServerConfig]) -> io::Result<Arc<rustls::Serv
     .with_cert_resolver(Arc::new(SniResolver { entries, fallback }));
     cfg.alpn_protocols = vec![b"h2".to_vec()];
     Ok(Arc::new(cfg))
+}
+
+/// ClientHello 提取 server_name（SNI 扩展 type 0——对照
+/// ngx_ssl_get_server_name 的输入来源；最小解析器：TLS record +
+/// handshake 头 + 定长字段跳读 + 扩展遍历。截断/异常 → None
+/// （SNI 偏好缺席——回退 listener 默认，对照无 SNI 路径）。
+fn parse_client_hello_sni(buf: &[u8]) -> Option<String> {
+    // TLS record：ContentType(1)=0x16 handshake + version(2) + length(2)
+    if buf.len() < 5 || buf[0] != 0x16 {
+        return None;
+    }
+    let rec_len = u16::from_be_bytes([buf[3], buf[4]]) as usize;
+    if buf.len() < 5 + rec_len {
+        return None; // 首读未齐（ClientHello 分段）→ 下次再试
+    }
+    // Handshake 头：type(1)=1 ClientHello + length(3)
+    if buf[5] != 1 {
+        return None;
+    }
+    let hs_len = ((buf[6] as usize) << 16) | ((buf[7] as usize) << 8) | buf[8] as usize;
+    if buf.len() < 9 + hs_len {
+        return None;
+    }
+    let mut p = 9;
+    // client_version(2) + random(32)（对照 ClientHello 结构——
+    // ProtocolVersion 为 uint16）
+    p += 2 + 32;
+    // session_id（变长）
+    let sid_len = *buf.get(p)? as usize;
+    p += 1 + sid_len;
+    // cipher_suites（变长）
+    if p + 2 > buf.len() {
+        return None;
+    }
+    let cs_len = u16::from_be_bytes([buf[p], buf[p + 1]]) as usize;
+    p += 2 + cs_len;
+    // compression（变长）
+    let comp_len = *buf.get(p)? as usize;
+    p += 1 + comp_len;
+    // extensions
+    if p + 2 > buf.len() {
+        return None;
+    }
+    let ext_len = u16::from_be_bytes([buf[p], buf[p + 1]]) as usize;
+    p += 2;
+    let ext_end = (p + ext_len).min(buf.len());
+    while p + 4 <= ext_end {
+        let etype = u16::from_be_bytes([buf[p], buf[p + 1]]);
+        let elen = u16::from_be_bytes([buf[p + 2], buf[p + 3]]) as usize;
+        p += 4;
+        if p + elen > ext_end {
+            return None;
+        }
+        if etype == 0 {
+            // server_name list：len(2) + 条目（type 0 host_name,
+            // len 2, name）——q 跳过 list 长度字段
+            let mut q = p + 2;
+            let list_end = p + elen;
+            while q + 3 <= list_end {
+                let ntype = buf[q];
+                let nlen = u16::from_be_bytes([buf[q + 1], buf[q + 2]]) as usize;
+                q += 3;
+                if q + nlen > list_end {
+                    return None;
+                }
+                if ntype == 0 {
+                    return String::from_utf8(buf[q..q + nlen].to_vec()).ok();
+                }
+                q += nlen;
+            }
+            return None;
+        }
+        p += elen;
+    }
+    None
 }
 
 fn peer_addr_of(fd: RawFd) -> io::Result<SocketAddr> {
@@ -10713,12 +10853,68 @@ mod tests {
     /// SNI 多证书选择（对照 ngx_http_ssl_module 的 server_name → 证书）：
     /// 精确 / 首段通配 / 未命中回退（default_server 语义）三路，断言
     /// 对端证书与期望 DER 一致。
+    /// parse_client_hello_sni（最小 ClientHello 构造——record +
+    /// handshake 头 + 定长字段 + SNI 扩展；截断/非 handshake → None）。
+    #[test]
+    fn parse_client_hello_sni_unit() {
+        // server_name 扩展数据：list(len2 + entry(type1 + len2 + name))
+        let mut ext_data = Vec::new();
+        let entry: Vec<u8> = {
+            let mut e = Vec::new();
+            e.push(0u8); // host_name
+            e.extend_from_slice(&9u16.to_be_bytes());
+            e.extend_from_slice(b"test.host");
+            e
+        };
+        ext_data.extend_from_slice(&(entry.len() as u16).to_be_bytes());
+        ext_data.extend_from_slice(&entry);
+
+        let mut ch = Vec::new();
+        ch.extend_from_slice(&[3, 3]); // client_version(2)（uint16）
+        ch.extend_from_slice(&[0u8; 32]); // random
+        ch.push(0); // session_id len
+        ch.extend_from_slice(&[0, 2, 0x00, 0x2f]); // cipher_suites(2)
+        ch.extend_from_slice(&[1, 0]); // compression
+        ch.extend_from_slice(&((ext_data.len() + 4) as u16).to_be_bytes()); // extensions len（含 type/len 头）
+        ch.extend_from_slice(&0u16.to_be_bytes()); // ext type: server_name
+        ch.extend_from_slice(&(ext_data.len() as u16).to_be_bytes()); // ext len
+        ch.extend_from_slice(&ext_data);
+
+        let hs_len = ch.len();
+        let mut buf = Vec::new();
+        buf.push(0x16); // TLS record: handshake
+        buf.extend_from_slice(&[3, 3]);
+        buf.extend_from_slice(&((4 + hs_len) as u16).to_be_bytes()); // record len
+        buf.push(1); // handshake type: ClientHello
+        buf.extend_from_slice(&[(hs_len >> 16) as u8, (hs_len >> 8) as u8, hs_len as u8]);
+        buf.extend_from_slice(&ch);
+
+        assert_eq!(parse_client_hello_sni(&buf).as_deref(), Some("test.host"));
+        // 截断（record 声明长度超出实收）→ None（分段 ClientHello 重试）
+        assert_eq!(parse_client_hello_sni(&buf[..buf.len() - 5]), None);
+        // 非 handshake record → None
+        assert_eq!(
+            parse_client_hello_sni(&[0x17, 3, 3, 0, 5, 0, 0, 0, 0, 0]),
+            None
+        );
+        // 空缓冲 → None
+        assert_eq!(parse_client_hello_sni(&[]), None);
+    }
+
     #[test]
     fn tls_sni_multi_cert_selection() {
         let cert_a = rcgen::generate_simple_self_signed(vec!["alpha.local".to_string()]).unwrap();
         let cert_w = rcgen::generate_simple_self_signed(vec!["wild.local".to_string()]).unwrap();
         let cert_f =
             rcgen::generate_simple_self_signed(vec!["fallback.local".to_string()]).unwrap();
+        // 最长后缀/尾通配/正则用例证书（对照 wc_head/wc_tail 链 +
+        // 正则 server_name）
+        let cert_ds =
+            rcgen::generate_simple_self_signed(vec!["sub.deep.local".to_string()]).unwrap();
+        let cert_d = rcgen::generate_simple_self_signed(vec!["deep.local".to_string()]).unwrap();
+        let cert_t =
+            rcgen::generate_simple_self_signed(vec!["tailwild.example".to_string()]).unwrap();
+        let cert_r = rcgen::generate_simple_self_signed(vec!["regex.sni".to_string()]).unwrap();
         let root = test_root("sni");
         let write_cert = |name: &str, c: &rcgen::Certificate, kp: &rcgen::KeyPair| {
             let cp = root.join(format!("{}.pem", name));
@@ -10730,6 +10926,10 @@ mod tests {
         let (ca, ka) = write_cert("a", &cert_a.cert, &cert_a.key_pair);
         let (cw, kw) = write_cert("w", &cert_w.cert, &cert_w.key_pair);
         let (cf, kf) = write_cert("f", &cert_f.cert, &cert_f.key_pair);
+        let (cds, kds) = write_cert("ds", &cert_ds.cert, &cert_ds.key_pair);
+        let (cd, kd) = write_cert("d", &cert_d.cert, &cert_d.key_pair);
+        let (ct, kt) = write_cert("t", &cert_t.cert, &cert_t.key_pair);
+        let (cr, kr) = write_cert("r", &cert_r.cert, &cert_r.key_pair);
         let server = |names: Vec<&str>, cert: PathBuf, key: PathBuf| ServerConfig {
             sub_filter: Default::default(),
 
@@ -10766,6 +10966,10 @@ mod tests {
                 server(vec!["alpha.local"], ca, ka),
                 server(vec!["*.wild.local"], cw, kw),
                 server(vec![], cf, kf), // fallback（default_server 语义）
+                server(vec!["*.sub.deep.local"], cds, kds), // 最长后缀胜者
+                server(vec!["*.deep.local"], cd, kd), // 短后缀
+                server(vec!["tailwild.*"], ct, kt), // 尾通配
+                server(vec!["~^regex\\.sni$"], cr, kr), // 正则
             ],
             access_log: None,
             log_formats: Vec::new(),
@@ -10824,9 +11028,135 @@ mod tests {
         check_cert("x.wild.local", &cert_w.cert); // 首段通配
         check_cert("no.match.local", &cert_f.cert); // 未命中 → fallback
         check_cert("localhost", &cert_f.cert); // 未注册名 → fallback
+                                               // 最长后缀优先（对照 wc_head 链）：*.sub.deep.local 胜过
+                                               // *.deep.local
+        check_cert("x.sub.deep.local", &cert_ds.cert);
+        check_cert("y.deep.local", &cert_d.cert);
+        // 尾通配 prefix.*（对照 wc_tail）
+        check_cert("tailwild.example", &cert_t.cert);
+        // 正则 server_name（对照 ngx_http_core_server_name 正则）
+        check_cert("regex.sni", &cert_r.cert);
 
         handle.stop();
         jh.join().unwrap();
         let _ = fs::remove_dir_all(root);
+    }
+
+    /// SNI server 偏好（对照 ngx_http_ssl_servername——SNI 命中的
+    /// server 成为该连接默认虚拟主机；SNI 未命中回退 listener 默认
+    /// （首声明 server））。
+    #[test]
+    fn tls_sni_server_preference() {
+        let cert_a = rcgen::generate_simple_self_signed(vec!["sni-a.local".to_string()]).unwrap();
+        let cert_b = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let root_a = test_root("sni-pref-a");
+        let root_b = test_root("sni-pref-b");
+        fs::write(root_a.join("marker.txt"), b"A-body").unwrap();
+        fs::write(root_b.join("marker.txt"), b"B-body").unwrap();
+        let write_cert = |name: &str, c: &rcgen::Certificate, kp: &rcgen::KeyPair| {
+            let cp = Path::new("/tmp").join(format!("anginx-snipay-{}.pem", name));
+            let kpath = Path::new("/tmp").join(format!("anginx-snipay-{}.key", name));
+            fs::write(&cp, c.pem()).unwrap();
+            fs::write(&kpath, kp.serialize_pem()).unwrap();
+            (cp, kpath)
+        };
+        let (ca, ka) = write_cert("a", &cert_a.cert, &cert_a.key_pair);
+        let (cb, kb) = write_cert("b", &cert_b.cert, &cert_b.key_pair);
+        let server = |names: Vec<&str>, root: PathBuf, cert: PathBuf, key: PathBuf| ServerConfig {
+            sub_filter: Default::default(),
+            if_modified_since: None,
+            listen: "127.0.0.1:0".parse().unwrap(),
+            server_name: names.into_iter().map(String::from).collect(),
+            default_server: false,
+            root,
+            index: vec!["index.html".into()],
+            locations: vec![],
+            etag: false,
+            autoindex: false,
+            error_pages: None,
+            client_max_body_size: None,
+            gzip: crate::config::GzipOverride::default(),
+            proxy_pass: None,
+            proxy_timeout: Default::default(),
+            ssl: true,
+            ssl_certificate: Some(cert),
+            ssl_certificate_key: Some(key),
+            keepalive_timeout: None,
+            resolver: None,
+            resolver_timeout: None,
+            max_ranges: None,
+            next_upstream: None,
+            next_upstream_tries: None,
+            next_upstream_timeout: None,
+        };
+        // 声明序：B 首（无名字 → listener 默认）+ A 次（SNI 命中目标）
+        let config = Arc::new(HttpConfig {
+            sub_filter: Default::default(),
+            if_modified_since: Default::default(),
+            servers: vec![
+                server(vec![], root_b.clone(), cb, kb),
+                server(vec!["sni-a.local"], root_a.clone(), ca, ka),
+            ],
+            access_log: None,
+            log_formats: Vec::new(),
+            error_pages: vec![],
+            client_max_body_size: crate::config::DEFAULT_CLIENT_MAX_BODY_SIZE,
+            gzip: crate::gzip::GzipConfig::default(),
+            upstreams: vec![],
+            module_kv: Vec::new(),
+            keepalive_timeout: None,
+            resolver: None,
+            resolver_timeout: None,
+            max_ranges: crate::config::DEFAULT_MAX_RANGES,
+            next_upstream: crate::config::DEFAULT_NEXT_UPSTREAM,
+            next_upstream_tries: 0,
+            next_upstream_timeout: std::time::Duration::ZERO,
+        });
+        let (jh, handle, addr) = spawn_config(config);
+
+        // 自定义 SNI 客户端（对照 tls_client——ServerName 参数化）
+        let tls_client_sni = |sni: &str| -> (std::net::TcpStream, rustls::ClientConnection) {
+            let stream = TcpStream::connect(addr).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            #[allow(deprecated)]
+            let provider = rustls::crypto::ring::default_provider();
+            let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(AcceptAnyVerifier))
+                .with_no_client_auth();
+            let client = rustls::ClientConnection::new(
+                Arc::new(cfg),
+                rustls::pki_types::ServerName::try_from(sni.to_string()).unwrap(),
+            )
+            .unwrap();
+            (stream, client)
+        };
+
+        let req = b"GET /marker.txt HTTP/1.1\r\nHost: unknown.example\r\nConnection: close\r\n\r\n";
+
+        // SNI 命中 → Host 未命中请求走 A（SNI server 偏好）
+        let (mut stream, mut client) = tls_client_sni("sni-a.local");
+        let (status, body) = tls_exchange(&mut stream, &mut client, req);
+        assert_eq!(status, 200);
+        assert_eq!(body, b"A-body", "SNI 命中 server 应为默认");
+
+        // SNI 未命中 → listener 默认（首声明 B）
+        let (mut stream, mut client) = tls_client_sni("other.local");
+        let (status, body) = tls_exchange(&mut stream, &mut client, req);
+        assert_eq!(status, 200);
+        assert_eq!(body, b"B-body", "SNI 未命中 → listener 默认");
+
+        handle.stop();
+        jh.join().unwrap();
+        let _ = fs::remove_dir_all(root_a);
+        let _ = fs::remove_dir_all(root_b);
+        let _ = fs::remove_file("/tmp/anginx-snipay-a.pem");
+        let _ = fs::remove_file("/tmp/anginx-snipay-a.key");
+        let _ = fs::remove_file("/tmp/anginx-snipay-b.pem");
+        let _ = fs::remove_file("/tmp/anginx-snipay-b.key");
     }
 }
