@@ -1,0 +1,45 @@
+# CI：GitHub Actions（M4 里程碑出口要求——核心功能可运行后补充）。
+#
+# 平台说明：
+# - 开发环境为 colima Linux VM（aarch64 Ubuntu，宿主机 macOS）；
+#   GitHub 托管 runner 为 x86_64 Linux（ubuntu-latest，内核 ≥6.8，
+#   io_uring 可用），与开发环境构成双架构验证。
+# - io_uring 相关测试仅 Linux 可运行（workspace 内 ngx-event/
+#   ngx-http http_server 以 cfg(target_os = "linux") 门控）。
+# - 仓库需推送至 GitHub 后本 workflow 生效（main 分支 push/PR 触发）。
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchain
+        run: |
+          rustup toolchain install stable --component rustfmt clippy
+          rustup default stable
+
+      - name: io_uring availability probe
+        run: |
+          # 内核需支持 io_uring（≥5.1；ubuntu-latest ≥6.8）
+          uname -a
+          grep -q io_uring /proc/filesystems 2>/dev/null || true
+
+      - name: Build
+        run: cargo build --workspace
+
+      - name: Test
+        run: cargo test --workspace
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Format
+        run: cargo fmt --all -- --check
