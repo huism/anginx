@@ -1155,23 +1155,17 @@ pub(crate) fn parse_location_with(
     }
     // nginx 对照校验（ngx_http_proxy_module.c 4427-4446）：正则
     // location 禁 proxy_pass URI 部分（配置期 EMERG——无 URI 时
-    // loc_len=0 全 uri 透传，与本实现替换分支一致）；alias 依赖捕获
-    // 变量（nginx 正则 alias 需 $1 等）——不支持，报错（偏差记录）
+    // loc_len=0 全 uri 透传，与本实现替换分支一致）。正则 alias
+    // 已支持捕获变量展开（$1..$9——expand_alias_captures；M9 的
+    // "deferred" 拒绝已由远期 backlog 批次移除）
     if matches!(
         kind,
         LocationKind::Regex | LocationKind::RegexCaseInsensitive
-    ) {
-        if proxy_pass.as_ref().and_then(|pp| pp.uri.as_ref()).is_some() {
-            return Err(ConfigError::LocationInvalid(
-                "\"proxy_pass\" cannot have URI part in location given by regular expression"
-                    .into(),
-            ));
-        }
-        if alias.is_some() {
-            return Err(ConfigError::LocationInvalid(
-                "alias in regex location not supported (capture variables deferred)".into(),
-            ));
-        }
+    ) && proxy_pass.as_ref().and_then(|pp| pp.uri.as_ref()).is_some()
+    {
+        return Err(ConfigError::LocationInvalid(
+            "\"proxy_pass\" cannot have URI part in location given by regular expression".into(),
+        ));
     }
     Ok(LocationConfig {
         kind,
@@ -2385,7 +2379,7 @@ mod tests {
     }
 
     /// 正则 location 配置期校验（对照 nginx EMERG 语义）：
-    /// 非法正则 / proxy_pass URI 部分 / alias（捕获变量不支持）
+    /// 非法正则 / proxy_pass URI 部分拒绝；alias 捕获变量已支持
     #[test]
     fn location_regex_errors() {
         // 非法正则（"*" 非有效 pattern）
@@ -2401,11 +2395,14 @@ mod tests {
         let e = parse_http(&block).unwrap_err();
         assert!(matches!(e, ConfigError::LocationInvalid(_)));
         assert!(e.to_string().contains("cannot have URI part"));
-        // regex + alias（捕获变量留后续）
-        let block = http_block("server { listen 8080; location ~ /x$ { alias /tmp/x; } }");
-        let e = parse_http(&block).unwrap_err();
-        assert!(matches!(e, ConfigError::LocationInvalid(_)));
-        assert!(e.to_string().contains("alias in regex location"));
+        // regex + alias：捕获变量展开已实现（$1..$9）——解析合法
+        let block =
+            http_block("server { listen 8080; location ~ ^/x/(\\d+)$ { alias /tmp/$1.dat; } }");
+        let cfg = parse_http(&block).unwrap();
+        assert_eq!(
+            cfg.servers[0].locations[0].alias.as_deref(),
+            Some(std::path::Path::new("/tmp/$1.dat"))
+        );
         // 单参退化形式：`location = { }` → nginx else 分支语义（空
         // 精确 pattern）——照复刻接受（对照 data[0]=='=' 剥离）
         let block = http_block("server { listen 8080; location = { } }");
