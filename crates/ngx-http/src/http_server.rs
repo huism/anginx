@@ -346,6 +346,10 @@ struct HttpConn {
     /// ngx_http_validate_body_size——M5.x 按原始累积长度近似，
     /// 偏差记录：nginx 按解码后长度）
     body_limit: u64,
+    /// pipelining 尾部字节（对照 ngx_http_keepalive_handler：同段
+    /// 批量多请求时，请求完成后其尾字节留存——响应写完成 + keepalive
+    /// 转换后重喂解析管线。M9）
+    pipeline_buf: Vec<u8>,
     /// proxy 会话（Some = 处于 proxy 相位；对照 ngx_http_request_t 的
     /// upstream 字段）
     proxy: Option<Box<ProxySession>>,
@@ -379,6 +383,7 @@ impl HttpConn {
             body_buf: Vec::new(),
             chunked_body: false,
             body_limit: 0,
+            pipeline_buf: Vec::new(),
             proxy: None,
             tls: None,
             h2: None,
@@ -1234,8 +1239,9 @@ impl HttpServer {
     fn feed_read_data(&mut self, mut conn: HttpConn, data: &[u8]) {
         // body 阶段（对照 ngx_http_discard_request_body：header 完成
         // 后、响应发出前读尽 body；M4 discard 语义：计数不存储）。
-        // 此阶段所有读入字节均属 body（pipelining 不支持：下一请求
-        // 字节留 body 读尽后——M4 简化为丢弃超出 CL 的字节）。
+        // 此阶段所有读入字节均属 body（M9 pipelining：超出 CL 的字节
+        // 留存 pipeline_buf 待重喂——对照 keepalive handler；chunked
+        // 终止块后的超出字节仍丢弃——偏差记录）。
         if conn.in_body_phase() {
             // chunked body（对照 ngx_http_request_body chunked 状态机
             // ——M5.x 全缓冲：累积原始字节，完成解码）
@@ -1263,10 +1269,18 @@ impl HttpServer {
             }
             // M5.1 proxy：body 存储转发（对照 proxy body 转发源）；
             // static 仍为丢弃语义（M4）。
+            let before = conn.body_left;
             if conn.proxy_body_store {
-                conn.body_buf.extend_from_slice(data);
+                let take = (data.len() as u64).min(before) as usize;
+                conn.body_buf.extend_from_slice(&data[..take]);
             }
-            conn.body_left = conn.body_left.saturating_sub(data.len() as u64);
+            conn.body_left = before.saturating_sub(data.len() as u64);
+            if conn.body_left == 0 && before < data.len() as u64 {
+                // pipelining：超出 CL 的字节 = 后续请求（留存待响应后
+                // 重喂——对照 ngx_http_keepalive_handler）
+                conn.pipeline_buf
+                    .extend_from_slice(&data[before as usize..]);
+            }
             if conn.body_left == 0 {
                 if conn.proxy_body_store {
                     let req = conn.pending_request.clone().expect("body 阶段有暂存请求");
@@ -1364,12 +1378,19 @@ impl HttpServer {
                 // 本 chunk 剩余字节（consumed 偏移后）属 body 起始
                 if let Some(cl) = content_length_of(&req) {
                     if cl > 0 {
-                        let rest = data.len().saturating_sub(consumed) as u64;
+                        let start = consumed.min(data.len());
+                        let rest = (data.len() - start) as u64;
+                        // pipelining：超出 CL 的字节 = 后续请求（留存
+                        // 待重喂——对照 ngx_http_keepalive_handler）
+                        if rest > cl {
+                            conn.pipeline_buf
+                                .extend_from_slice(&data[start + cl as usize..]);
+                        }
                         // proxy：存储转发；static：丢弃（M4 语义）
                         conn.proxy_body_store = proxy_ctx.is_some();
                         if conn.proxy_body_store {
-                            let start = consumed.min(data.len());
-                            conn.body_buf.extend_from_slice(&data[start..]);
+                            let take = (rest as usize).min(cl as usize);
+                            conn.body_buf.extend_from_slice(&data[start..start + take]);
                         }
                         conn.body_left = cl.saturating_sub(rest);
                         conn.pending_request = Some(req);
@@ -1419,6 +1440,11 @@ impl HttpServer {
                         ChunkedOutcome::Malformed => self.chunked_body_error(conn, 400),
                     }
                     return;
+                }
+                // pipelining（对照 nginx 同段批量语义）：请求 1 头后
+                // 尾字节 = 请求 2 起始——留存至 keepalive 转换重喂
+                if data.len() > consumed {
+                    conn.pipeline_buf.extend_from_slice(&data[consumed..]);
                 }
                 match proxy_ctx {
                     Some((pp, uri, to)) => {
@@ -1700,6 +1726,14 @@ impl HttpServer {
                     conn.body_left = 0;
                     conn.chunked_body = false;
                     conn.body_limit = 0;
+                    // pipelining 重喂（对照 ngx_http_keepalive_handler：
+                    // finalize 后继续读下一请求）：前一请求同段尾字节
+                    // 已在解析期留存
+                    if !conn.pipeline_buf.is_empty() {
+                        let buf = std::mem::take(&mut conn.pipeline_buf);
+                        self.feed_read_data(conn, &buf);
+                        return;
+                    }
                     let nc = self.slab.insert(Task::Conn(conn));
                     self.register_read(nc);
                 }
@@ -4138,6 +4172,72 @@ mod tests {
         handle.stop();
         jh.join().unwrap();
         let _ = fs::remove_dir_all(&root);
+    }
+
+    // ---- M9 HTTP/1.1 pipelining e2e（对照 ngx_http_keepalive_handler） ----
+
+    /// 同段批量两请求：请求 1 尾字节（请求 2）留存 → 响应写完成 +
+    /// keepalive 转换重喂 → 顺序双响应。
+    #[test]
+    fn pipelined_requests_same_segment() {
+        let root = test_root("pipe");
+        let (jh, handle, addr) = spawn(&root);
+        let mut s = connect(addr);
+        s.write_all(
+            b"GET /hello.txt HTTP/1.1\r\nHost: t\r\n\r\nGET /index.html HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
+        )
+        .unwrap();
+        let mut r = BufReader::new(s);
+        let resp1 = read_message(&mut r);
+        assert_eq!(resp1.status, 200);
+        assert_eq!(resp1.body, b"hello world");
+        let resp2 = read_message(&mut r);
+        assert_eq!(resp2.status, 200);
+        assert_eq!(resp2.body, b"<h1>index</h1>");
+        handle.stop();
+        jh.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// pipelining + CL body：请求 1（POST 带 body）与请求 2 同段批量——
+    /// 转发给上游的 body 恰为 CL 字节（不含请求 2 污染）；请求 2 经
+    /// 重喂正常服务（无 proxy location → static 404）。
+    #[test]
+    fn pipelined_with_cl_body() {
+        let (backend_addr, backend_rx) = spawn_backend(|req| {
+            // 转发的上游请求：body 恰为 "payload"（CL 截断——不含请求 2 字节）
+            assert!(
+                req.ends_with(b"payload"),
+                "上游请求尾异常（body 污染）: {:?}",
+                req
+            );
+            let s = String::from_utf8_lossy(req).into_owned();
+            assert!(!s.contains("/static-x"), "请求 2 字节混入上游: {:?}", req);
+            b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nU".to_vec()
+        });
+        let cfg = proxy_config(
+            None,
+            vec![(
+                "/api/".to_string(),
+                Some(pp("127.0.0.1", backend_addr.port(), None)),
+            )],
+        );
+        let (jh, handle, addr) = spawn_config(cfg);
+        let mut s = connect(addr);
+        s.write_all(
+            b"POST /api/x HTTP/1.1\r\nHost: t\r\nContent-Length: 7\r\n\r\npayloadGET /static-x HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
+        )
+        .unwrap();
+        let mut r = BufReader::new(s);
+        let resp1 = read_message(&mut r);
+        assert_eq!(resp1.status, 200);
+        assert_eq!(resp1.body, b"U");
+        // 请求 2 经重喂解析（static → root 不存在 → 404）
+        let resp2 = read_message(&mut r);
+        assert_eq!(resp2.status, 404);
+        let _ = backend_rx.recv().unwrap();
+        handle.stop();
+        jh.join().unwrap();
     }
 
     // ---- M4 try_files 端到端 ----
