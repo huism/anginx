@@ -21,8 +21,9 @@
 //!   记录于 docs/user-guide.md §8）
 //! - reload 不重初始化 error_log（logger 为进程级 OnceLock——对照
 //!   ngx_init_cycle 的 cycle 级文件重开）
-//! - worker_connections 不强制、accept_mutex 不需要（single-shot 链式
-//!   accept + 多 worker 共享同一 listen fd，内核 io_uring 唤醒自然分发）
+//! - accept_mutex 不需要（single-shot 链式 accept + 多 worker 共享
+//!   同一 listen fd，内核 io_uring 唤醒自然分发）；worker_connections
+//!   已强制（对照 ngx_get_connection 限额告警）
 //! - worker 非零退出/信号崩溃不 respawn（对照 NGX_PROCESS_RESPAWN 的
 //!   无条件重生——避免崩溃循环；仅干净退出且非停止期才重生）
 
@@ -94,6 +95,9 @@ pub struct MasterParams {
     pub pid_path: PathBuf,
     /// worker 数（worker_processes 指令）。
     pub worker_processes: usize,
+    /// 每 worker 连接上限（worker_connections 指令；对照
+    /// ngx_cycle->connection_n）。
+    pub worker_connections: usize,
     /// 配置文件路径（reload 重读）。
     pub conf_path: PathBuf,
     /// -p prefix（reload 重读时用）。
@@ -112,6 +116,8 @@ struct MasterState {
     listener: Option<Listener>,
     /// 当前代配置（reload 后更新）。
     config: Arc<HttpConfig>,
+    /// 每 worker 连接上限（reload 重读更新——对照 ngx_init_cycle 周期级）。
+    worker_connections: usize,
     /// 当前代 worker pids。
     workers: Vec<i32>,
     /// 旧代 worker pids（reload 优雅退出期）。
@@ -143,7 +149,11 @@ pub fn run(params: MasterParams) -> Result<i32, String> {
     }
     let mut workers = Vec::with_capacity(n);
     for _ in 0..n {
-        workers.push(fork_worker(&listener, &params.config)?);
+        workers.push(fork_worker(
+            &listener,
+            &params.config,
+            params.worker_connections,
+        )?);
     }
     ngx_core::ngx_notice!("started {} worker process(es)", n);
 
@@ -154,6 +164,7 @@ pub fn run(params: MasterParams) -> Result<i32, String> {
         listen: listener.addr,
         listener: Some(listener),
         config: params.config,
+        worker_connections: params.worker_connections,
         workers,
         old_workers: Vec::new(),
         terminate: false,
@@ -227,7 +238,7 @@ fn reap_children(state: &mut MasterState) {
             if !state.terminate && !state.quit && clean {
                 ngx_core::ngx_warn!("worker {} exited, respawning", pid);
                 if let Some(l) = state.listener.as_ref() {
-                    match fork_worker(l, &state.config) {
+                    match fork_worker(l, &state.config, state.worker_connections) {
                         Ok(np) => state.workers.push(np),
                         Err(e) => ngx_core::ngx_error!("respawn failed: {}", e),
                     }
@@ -283,6 +294,13 @@ fn reload(state: &mut MasterState) {
             return;
         }
     };
+    let max_conns = match config::parse_worker_connections(&cfg.directives) {
+        Ok(n) => n,
+        Err(e) => {
+            ngx_core::ngx_error!("reconfiguring failed: {}", e);
+            return;
+        }
+    };
     let built = match build_config(&cfg, state.prefix.as_deref()) {
         Ok(b) => b,
         Err(e) => {
@@ -324,7 +342,7 @@ fn reload(state: &mut MasterState) {
     };
     let mut new_workers = Vec::with_capacity(n);
     for _ in 0..n {
-        match fork_worker(listener, &built.config) {
+        match fork_worker(listener, &built.config, max_conns) {
             Ok(p) => new_workers.push(p),
             Err(e) => {
                 ngx_core::ngx_error!("reconfiguring failed: fork: {}", e);
@@ -341,6 +359,7 @@ fn reload(state: &mut MasterState) {
     let old = std::mem::replace(&mut state.workers, new_workers);
     state.old_workers = old;
     state.config = built.config;
+    state.worker_connections = max_conns;
     for &p in &state.old_workers {
         if let Err(e) = signal::kill_pid(p, libc::SIGQUIT) {
             ngx_core::ngx_warn!("kill({}, SIGQUIT) failed: {}", p, e);
@@ -353,7 +372,11 @@ fn reload(state: &mut MasterState) {
 /// ngx_worker_process_init）→ 继承 listen fd 构造 HttpServer（独立
 /// io_uring，fork 后创建）→ 事件循环 → exit。
 /// master fork 时单线程（logger 无后台线程）——fork 安全。
-fn fork_worker(listener: &Listener, config: &Arc<HttpConfig>) -> Result<i32, String> {
+fn fork_worker(
+    listener: &Listener,
+    config: &Arc<HttpConfig>,
+    max_conns: usize,
+) -> Result<i32, String> {
     unsafe {
         let pid = libc::fork();
         if pid < 0 {
@@ -364,13 +387,17 @@ fn fork_worker(listener: &Listener, config: &Arc<HttpConfig>) -> Result<i32, Str
             let _ = signal::mask_only(&WORKER_SIGNAL_SET);
             let l = Listener::from_raw_fd(listener.fd(), listener.addr);
             let code = match HttpServer::with_listener(config.clone(), l) {
-                Ok(mut srv) => match srv.run() {
-                    Ok(()) => 0,
-                    Err(e) => {
-                        ngx_core::ngx_error!("worker run error: {}", e);
-                        1
+                Ok(mut srv) => {
+                    // worker_connections 强制（对照 ngx_get_connection）
+                    srv.set_connection_limit(max_conns);
+                    match srv.run() {
+                        Ok(()) => 0,
+                        Err(e) => {
+                            ngx_core::ngx_error!("worker run error: {}", e);
+                            1
+                        }
                     }
-                },
+                }
                 Err(e) => {
                     ngx_core::ngx_error!("worker init error: {}", e);
                     1
@@ -421,6 +448,7 @@ mod tests {
             listen: built.listen,
             listener: None,
             config: built.config,
+            worker_connections: config::DEFAULT_WORKER_CONNECTIONS,
             workers: Vec::new(),
             old_workers: Vec::new(),
             terminate: false,
@@ -472,6 +500,7 @@ mod tests {
             listen_addr: built.listen,
             pid_path: pid_path.clone(),
             worker_processes: 0,
+            worker_connections: config::DEFAULT_WORKER_CONNECTIONS,
             conf_path: path.clone(),
             prefix: None,
         });
@@ -493,6 +522,7 @@ mod tests {
             listen_addr: built.listen,
             pid_path: PathBuf::from("/proc/iouring-nginx-unit-test/x.pid"),
             worker_processes: 1,
+            worker_connections: config::DEFAULT_WORKER_CONNECTIONS,
             conf_path: path.clone(),
             prefix: None,
         });

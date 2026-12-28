@@ -48,7 +48,7 @@ prefix/conf/nginx.conf——简化记录）。
 worker_processes 4;            # main：worker 数（缺省 1；auto = CPU 数）
 pid logs/nginx.pid;            # main：pid 文件（缺省 logs/nginx.pid，相对 prefix）
 
-events { }                     # main：占位（worker_connections 不强制——§8）
+events { worker_connections 1024; }   # main：每 worker 连接上限
 
 http {
     access_log logs/access.log combined;   # http：访问日志（off 关闭）
@@ -91,7 +91,7 @@ server 级（对照 nginx 合并语义；gzip/client_max_body_size/error_page
 |---|---|---|
 | `worker_processes` | `n\|auto`，缺省 **1** | worker 进程数；auto = CPU 并行度；n ≥ 1（对照 ngx_core_module） |
 | `pid` | `path`，缺省 **logs/nginx.pid** | master pid 文件（写入/删除/`-s` 读取；对照 ngx_create_pidfile） |
-| `events` | `events { ... }` | 占位块。`worker_connections` 解析但不强制（io_uring 决策记录，§8） |
+| `events` | `events { worker_connections N; }` | 每 worker 连接上限（缺省 1024；超限 accept 后关闭 + 告警，对照 ngx_get_connection） |
 
 ### http 上下文
 
@@ -217,7 +217,7 @@ PING 回显、WINDOW_UPDATE 消费回补、RST/GOAWAY 错误路径。
 | daemon 模式 | 未实现 | 前台运行（容器友好） |
 | USR2 / WINCH | 未实现 | 告警忽略 |
 | QUIT 排空 | 已实现 | h2 空闲连接不单独回收（对照 v2 stream 级 idle 判定） |
-| worker_connections | 不强制 | accept_mutex 不需要（共享 listen fd + 内核分发） |
+| worker_connections | 已强制 | 缺省 1024（nginx 512/768/1024 随构建——偏差）；accept_mutex 不需要（共享 listen fd + 内核分发） |
 | pipelining | 已实现 | CL 与 chunked 终止块后的超出字节均留存重喂（对照 keepalive handler） |
 | location 匹配 | 精确/^~/正则已实现（M9） | 命名 location `@name`、正则捕获变量（alias `$1`）未实现 |
 | server_name 路由 | 未实现 | 解析存储但不参与路由 |

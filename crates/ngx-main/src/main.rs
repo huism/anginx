@@ -129,6 +129,7 @@ fn run_http(opts: &Options, cfg: &config::LoadedConfig) -> Result<i32, String> {
         &cfg.directives,
         "worker_processes",
     ))?;
+    let max_conns = config::parse_worker_connections(&cfg.directives)?;
     let pid_path = config::resolve_pid_path(&cfg.directives, opts.prefix.as_deref());
     let built = master::build_config(cfg, opts.prefix.as_deref())?;
     master::run(master::MasterParams {
@@ -136,6 +137,7 @@ fn run_http(opts: &Options, cfg: &config::LoadedConfig) -> Result<i32, String> {
         listen_addr: built.listen,
         pid_path,
         worker_processes: n,
+        worker_connections: max_conns,
         conf_path: cfg.path.clone(),
         prefix: opts.prefix.clone(),
     })

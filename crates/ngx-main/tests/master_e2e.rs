@@ -78,6 +78,7 @@ mod e2e {
         l.local_addr().unwrap().port()
     }
 
+    #[allow(dead_code)]
     fn write_conf(
         conf: &Path,
         root: &Path,
@@ -86,14 +87,35 @@ mod e2e {
         access_log: Option<&Path>,
         pid_path: &Path,
     ) {
+        write_conf_events(
+            conf,
+            root,
+            port,
+            workers,
+            access_log,
+            pid_path,
+            "events { }\n",
+        );
+    }
+
+    fn write_conf_events(
+        conf: &Path,
+        root: &Path,
+        port: u16,
+        workers: &str,
+        access_log: Option<&Path>,
+        pid_path: &Path,
+        events: &str,
+    ) {
         let al = match access_log {
             Some(p) => format!("    access_log {};\n", p.display()),
             None => String::new(),
         };
         let text = format!(
-            "worker_processes {};\npid {};\nevents {{ }}\nhttp {{\n{}    server {{\n        listen 127.0.0.1:{};\n        root {};\n    }}\n}}\n",
+            "worker_processes {};\npid {};\n{}http {{\n{}    server {{\n        listen 127.0.0.1:{};\n        root {};\n    }}\n}}\n",
             workers,
             pid_path.display(),
+            events,
             al,
             port,
             root.display(),
@@ -103,6 +125,11 @@ mod e2e {
 
     /// 建环境并 spawn master（stderr → 文件供失败诊断）。
     fn setup(name: &str, workers: &str, access_log: bool) -> Env {
+        setup_with_events(name, workers, access_log, "events { }\n")
+    }
+
+    /// 同上，events 块可定制（worker_connections 测试用）。
+    fn setup_with_events(name: &str, workers: &str, access_log: bool, events: &str) -> Env {
         let dir =
             std::env::temp_dir().join(format!("ioring-master-e2e-{}-{}", std::process::id(), name));
         let _ = fs::remove_dir_all(&dir);
@@ -116,13 +143,14 @@ mod e2e {
         fs::create_dir_all(log_path.parent().unwrap()).unwrap();
         let port = free_port();
         let conf = dir.join("nginx.conf");
-        write_conf(
+        write_conf_events(
             &conf,
             &www,
             port,
             workers,
             access_log.then_some(log_path.as_path()),
             &pid_path,
+            events,
         );
         let stderr_path = dir.join("stderr.log");
         let err_file = fs::File::create(&stderr_path).unwrap();
@@ -677,6 +705,63 @@ mod e2e {
             );
             std::thread::sleep(Duration::from_millis(100));
         }
+
+        signal_master(&env, "QUIT");
+        env.wait_exit(Duration::from_secs(5));
+        env.cleanup();
+    }
+
+    /// worker_connections 强制（对照 ngx_get_connection "worker_connections
+    /// are not enough"）：超限 accept 的连接被关 + stderr 告警；
+    /// 限额内请求正常。
+    #[test]
+    fn worker_connections_enforced() {
+        use std::io::{Read, Write};
+        let mut env = setup_with_events("wconn", "1", false, "events { worker_connections 1; }\n");
+        wait_ready(&env);
+        // wait_ready 的探测连接需先被回收（EOF → slab 移除），否则
+        // 与限额 1 竞争名额
+        std::thread::sleep(Duration::from_millis(500));
+
+        // 连接 1：正常服务（占用唯一名额——keepalive 空闲保持）
+        let mut a = TcpStream::connect(("127.0.0.1", env.port)).unwrap();
+        a.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        a.write_all(b"GET /hello.txt HTTP/1.1\r\nHost: t\r\n\r\n")
+            .unwrap();
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 256];
+        while !String::from_utf8_lossy(&buf).contains("hello world") {
+            let n = a.read(&mut chunk).unwrap();
+            assert!(n > 0, "连接 1 响应中断");
+            buf.extend_from_slice(&chunk[..n]);
+        }
+
+        // 连接 2：超限 → accept 后立即关闭（无响应；客户端见 EOF/RST）
+        let mut b = TcpStream::connect(("127.0.0.1", env.port)).unwrap();
+        b.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        b.write_all(b"GET /hello.txt HTTP/1.1\r\nHost: t\r\n\r\n")
+            .unwrap();
+        let mut got = [0u8; 64];
+        // 关闭时有未读请求数据 → RST（对照内核语义）；EOF/RST 均视为拒绝
+        let n = match b.read(&mut got) {
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => 0,
+            Err(e) => panic!("超限连接意外错误: {}", e),
+        };
+        assert_eq!(n, 0, "超限连接应被拒绝（无响应数据）");
+
+        // stderr 告警（对照 ngx_log "worker_connections are not enough"）
+        wait_stderr_contains(
+            &env,
+            "worker_connections are not enough",
+            Duration::from_secs(3),
+        );
+
+        // 连接 1 释放后（关闭）名额回收：新连接正常
+        drop(a);
+        std::thread::sleep(Duration::from_millis(300));
+        let c = curl_get(env.port, "/hello.txt");
+        assert!(c.contains("hello world"), "名额回收后应正常服务: {}", c);
 
         signal_master(&env, "QUIT");
         env.wait_exit(Duration::from_secs(5));

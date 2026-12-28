@@ -95,6 +95,33 @@ pub fn parse_worker_processes(value: Option<&str>) -> Result<usize, String> {
     }
 }
 
+/// worker_connections 缺省（偏差记录：nginx 缺省随构建/平台 512/768/
+/// 1024——本项目定 1024）。
+pub const DEFAULT_WORKER_CONNECTIONS: usize = 1024;
+
+/// worker_connections 解析（对照 ngx_events_module 的 events 块：
+/// `events { worker_connections N; }`；缺省 1024；< 1 报错——对照
+/// "worker_connections must be greater than 0"）。
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn parse_worker_connections(directives: &[Directive]) -> Result<usize, String> {
+    let events = directives.iter().find(|d| d.name == "events");
+    let wc = events
+        .and_then(|ev| ev.block.as_deref())
+        .and_then(|b| b.iter().find(|d| d.name == "worker_connections"));
+    match wc.and_then(|d| d.args.first()) {
+        None => Ok(DEFAULT_WORKER_CONNECTIONS),
+        Some(v) => {
+            let n = v
+                .parse::<usize>()
+                .map_err(|_| format!("invalid value \"{}\" in worker_connections", v))?;
+            if n == 0 {
+                return Err("worker_connections must be greater than 0".to_string());
+            }
+            Ok(n)
+        }
+    }
+}
+
 /// pid 文件路径（对照 ngx_core_module 缺省 "logs/nginx.pid"，相对
 /// prefix；绝对路径原样）。
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -189,6 +216,32 @@ mod tests {
         );
         assert_eq!(parse_worker_processes(Some("3")).unwrap(), 3);
         assert!(parse_worker_processes(Some("bogus")).is_err());
+    }
+
+    #[test]
+    fn worker_connections_parsing() {
+        let path = tmp_config(
+            "wconn",
+            "worker_processes 1;\nevents { worker_connections 64; }\n",
+        );
+        let cfg = load(&path).unwrap();
+        assert_eq!(parse_worker_connections(&cfg.directives).unwrap(), 64);
+        fs::remove_file(&path).ok();
+
+        // 缺省：无 events 块 / 无 worker_connections → 1024
+        let path2 = tmp_config("wconn2", "worker_processes 1;\n");
+        let cfg2 = load(&path2).unwrap();
+        assert_eq!(
+            parse_worker_connections(&cfg2.directives).unwrap(),
+            DEFAULT_WORKER_CONNECTIONS
+        );
+        fs::remove_file(&path2).ok();
+
+        // 非法值 / 0
+        let path3 = tmp_config("wconn3", "events { worker_connections 0; }\n");
+        let cfg3 = load(&path3).unwrap();
+        assert!(parse_worker_connections(&cfg3.directives).is_err());
+        fs::remove_file(&path3).ok();
     }
 
     #[test]

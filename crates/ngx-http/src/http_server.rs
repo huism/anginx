@@ -68,6 +68,9 @@ const READ_BUF_CAP: usize = 8192;
 /// 心跳周期（stop 检查 + ring 活性探测）。
 const HEARTBEAT_MS: u64 = 100;
 
+/// 常驻任务数（accept/heartbeat/signal——连接数判定基线）
+const PERSISTENT_TASKS: usize = 3;
+
 /// M3 停止信号集（对照 ngx_signal.c：单进程即 worker 角色子集）。
 /// worker 信号集（对照 ngx_worker_process_init：QUIT 优雅停止、
 /// TERM/INT 立即终止、USR1 重开日志；M8 master/worker 模型）。
@@ -513,6 +516,9 @@ pub struct HttpServer {
     /// QUIT 优雅排空（对照 ngx_exiting：停止接受 + 关闭空闲
     /// keepalive 连接 + 等待在途连接完成后退出的中间态）
     draining: bool,
+    /// 每 worker 连接上限（worker_connections 指令；对照
+    /// ngx_cycle->connection_n。0 = 不限制——测试默认）
+    max_connections: usize,
     accept_cookie: Cookie,
     heartbeat_cookie: Cookie,
     signal_cookie: Cookie,
@@ -672,6 +678,7 @@ impl HttpServer {
             stop: Arc::new(AtomicBool::new(false)),
             running: false,
             draining: false,
+            max_connections: 0,
             accept_cookie,
             heartbeat_cookie,
             signal_cookie,
@@ -691,6 +698,17 @@ impl HttpServer {
     /// 实际监听地址（`:0` 端口场景，集成测试使用）。
     pub fn local_addr(&self) -> SocketAddr {
         self.listener.addr
+    }
+
+    /// 设置每 worker 连接上限（worker_connections 指令；对照
+    /// ngx_get_connection 的 connection_n 判定）。0 = 不限制。
+    pub fn set_connection_limit(&mut self, n: usize) {
+        self.max_connections = n;
+    }
+
+    /// 当前活跃连接数（slab 总量扣除常驻任务）。
+    fn active_connections(&self) -> usize {
+        self.slab.len().saturating_sub(PERSISTENT_TASKS)
     }
 
     /// 取跨线程停止句柄。
@@ -1055,6 +1073,16 @@ impl HttpServer {
         }
         // single-shot 链式：立即注册下一个 accept SQE
         self.register_accept();
+        // worker_connections 强制（对照 ngx_get_connection
+        // "worker_connections are not enough"：accept 完成后超限 →
+        // 关闭 + 告警）
+        if self.max_connections > 0 && self.active_connections() >= self.max_connections {
+            ngx_core::ngx_warn!("worker_connections are not enough");
+            unsafe {
+                libc::close(fd);
+            }
+            return;
+        }
         let peer = match peer_addr_of(fd) {
             Ok(p) => p,
             Err(_) => {
@@ -1126,9 +1154,8 @@ impl HttpServer {
         if self.stop.load(Ordering::Relaxed) {
             self.running = false;
         } else if self.draining {
-            // 在途排空完成（对照 ngx_exiting 退出路径：无活跃连接；
-            // 常驻任务 3 个：accept/heartbeat/signal）
-            if self.slab.len() <= 3 {
+            // 在途排空完成（对照 ngx_exiting 退出路径：无活跃连接）
+            if self.active_connections() == 0 {
                 ngx_core::ngx_notice!("worker exiting (drained)");
                 self.running = false;
             }
