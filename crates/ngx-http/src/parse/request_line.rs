@@ -794,4 +794,52 @@ mod tests {
         let l = parse_line("\r\nGET / HTTP/1.1\r\n").unwrap();
         assert_eq!(l.method, Method::Get);
     }
+
+    #[test]
+    fn err_control_chars_and_bad_version() {
+        // URI 控制字符（< 0x20 / 0x7f）→ InvalidRequest
+        assert!(matches!(
+            parse_line("GET /a\u{0001}b HTTP/1.1\r\n"),
+            Err(ParseError::InvalidRequest)
+        ));
+        assert!(matches!(
+            parse_line("GET /a\u{007f} HTTP/1.1\r\n"),
+            Err(ParseError::InvalidRequest)
+        ));
+        // args 段控制字符 → InvalidRequest
+        assert!(matches!(
+            parse_line("GET /x?a\u{0001} HTTP/1.1\r\n"),
+            Err(ParseError::InvalidRequest)
+        ));
+        // 版本段非数字 → InvalidRequest；major 多位 > 1 → InvalidVersion
+        assert!(matches!(
+            parse_line("GET / HTTP/1.x\r\n"),
+            Err(ParseError::InvalidRequest)
+        ));
+        assert!(matches!(
+            parse_line("GET / HTTP/10.1\r\n"),
+            Err(ParseError::InvalidVersion)
+        ));
+    }
+
+    #[test]
+    fn http_09_with_args() {
+        // 0.9 行带 args：\r → is_09 → done（对照 Args 态 CR 分支）
+        let l = parse_line("GET /x?a=1\r\n").unwrap();
+        assert!(l.version.is_09());
+        assert_eq!(l.args.as_deref(), Some(&b"a=1"[..]));
+        // 0.9 仅 LF 终止同样受理
+        let l2 = parse_line("GET /y?a=2\n").unwrap();
+        assert!(l2.version.is_09());
+    }
+
+    #[test]
+    fn parser_default_impl() {
+        // Default == new（对照 impl Default）
+        let mut p = RequestLineParser::default();
+        assert!(matches!(
+            p.feed(b"GET / HTTP/1.1\r\n"),
+            FeedResult::Complete(_)
+        ));
+    }
 }

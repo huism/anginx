@@ -1111,3 +1111,385 @@ pub fn default_modules() -> Vec<Arc<dyn HttpModule>> {
 pub fn default_registry() -> ModuleRegistry {
     ModuleRegistry::new(default_modules())
 }
+
+// ---------------------------------------------------------------------------
+// 单元测试（过滤器/LOG 处理器的直测——构造 FilterCtx/LogCtx，不经网络）
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{AccessLogConfig, HttpConfig, SubFilterOverride};
+    use crate::parse::{HttpVersion, ParsedHeader, ParsedRequest, RequestLine, UriFlags};
+    use crate::response::StreamedFile;
+    use std::net::SocketAddr;
+    use std::path::PathBuf;
+
+    fn req(
+        method: Method,
+        version: HttpVersion,
+        uri: &str,
+        headers: &[(&str, &[u8])],
+    ) -> ParsedRequest {
+        ParsedRequest {
+            line: RequestLine {
+                method,
+                uri: uri.as_bytes().to_vec(),
+                args: None,
+                version,
+                uri_flags: UriFlags::default(),
+            },
+            headers: headers
+                .iter()
+                .map(|(n, v)| ParsedHeader {
+                    name: n.as_bytes().to_vec(),
+                    value: v.to_vec(),
+                    invalid: false,
+                })
+                .collect(),
+        }
+    }
+
+    fn base_http() -> HttpConfig {
+        HttpConfig {
+            sub_filter: Default::default(),
+            servers: vec![],
+            access_log: None,
+            error_pages: vec![],
+            client_max_body_size: crate::config::DEFAULT_CLIENT_MAX_BODY_SIZE,
+            gzip: crate::gzip::GzipConfig::default(),
+            upstreams: vec![],
+            module_kv: Vec::new(),
+            keepalive_timeout: None,
+        }
+    }
+
+    /// 头查找（HttpResponse 无 header() 便捷法——测试侧局部实现）
+    fn hdr<'a>(resp: &'a crate::response::HttpResponse, name: &str) -> Option<&'a str> {
+        resp.headers
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+
+    fn base_server() -> ServerConfig {
+        ServerConfig {
+            sub_filter: Default::default(),
+            listen: SocketAddr::from(([127, 0, 0, 1], 0)),
+            server_name: vec![],
+            root: PathBuf::from("html"),
+            index: vec!["index.html".into()],
+            locations: vec![],
+            etag: false,
+            autoindex: false,
+            error_pages: None,
+            client_max_body_size: None,
+            gzip: Default::default(),
+            proxy_pass: None,
+            proxy_timeout: Default::default(),
+            ssl: false,
+            ssl_certificate: None,
+            ssl_certificate_key: None,
+            keepalive_timeout: None,
+        }
+    }
+
+    // ---- gzip_filter（缓冲响应直路径——流式回退在 http 层 postprocess）----
+
+    #[test]
+    fn gzip_filter_buffered_compress_and_vary() {
+        let http = base_http();
+        let mut server = base_server();
+        server.gzip = crate::config::GzipOverride {
+            enabled: Some(true),
+            vary: Some(true),
+            ..Default::default()
+        };
+        let r = req(
+            Method::Get,
+            HttpVersion::HTTP_1_1,
+            "/",
+            &[("accept-encoding", b"gzip")],
+        );
+        let ctx = FilterCtx {
+            req: &r,
+            http: &http,
+            server: &server,
+            loc: None,
+        };
+
+        // 可压缩 text/html（>= min_length 20）→ 压缩 + CE + Vary
+        let original: Vec<u8> = std::iter::repeat_n(b'a', 200).collect();
+        let mut resp = crate::response::HttpResponse::new(HttpVersion::HTTP_1_1, 200);
+        resp.headers
+            .push(("Content-Type".into(), "text/html".into()));
+        resp.body = original.clone();
+        gzip_filter(&ctx, &mut resp);
+        assert_eq!(hdr(&resp, "Content-Encoding"), Some("gzip"));
+        assert_eq!(hdr(&resp, "Vary"), Some("Accept-Encoding"));
+        let mut dec = flate2::read::GzDecoder::new(&resp.body[..]);
+        use std::io::Read;
+        let mut out = Vec::new();
+        dec.read_to_end(&mut out).unwrap();
+        assert_eq!(out, original);
+
+        // 无 AE → 不压缩
+        let r2 = req(Method::Get, HttpVersion::HTTP_1_1, "/", &[]);
+        let ctx2 = FilterCtx {
+            req: &r2,
+            http: &http,
+            server: &server,
+            loc: None,
+        };
+        let mut resp2 = crate::response::HttpResponse::new(HttpVersion::HTTP_1_1, 200);
+        resp2
+            .headers
+            .push(("Content-Type".into(), "text/html".into()));
+        resp2.body = original.clone();
+        gzip_filter(&ctx2, &mut resp2);
+        assert_eq!(resp2.body, original);
+        assert_eq!(hdr(&resp2, "Content-Encoding"), None);
+
+        // 非 200 / HEAD / 已有 CE / 流式 file → 跳过
+        for skip in [
+            // (构造 resp 的闭包参数): status, method, 预置 CE, file
+            (304, Method::Get, false, false),
+            (200, Method::Head, false, false),
+            (200, Method::Get, true, false),
+            (200, Method::Get, false, true),
+        ] {
+            let (status, method, has_ce, has_file) = skip;
+            let rr = req(
+                method,
+                HttpVersion::HTTP_1_1,
+                "/",
+                &[("accept-encoding", b"gzip")],
+            );
+            let c = FilterCtx {
+                req: &rr,
+                http: &http,
+                server: &server,
+                loc: None,
+            };
+            let mut rp = crate::response::HttpResponse::new(HttpVersion::HTTP_1_1, status);
+            rp.headers.push(("Content-Type".into(), "text/html".into()));
+            if has_ce {
+                rp.headers
+                    .push(("Content-Encoding".into(), "identity".into()));
+            }
+            if has_file {
+                rp.file = Some(StreamedFile {
+                    path: PathBuf::from("/nonexistent"),
+                    offset: 0,
+                    len: 200,
+                });
+            }
+            rp.body = original.clone();
+            let before = rp.body.len();
+            gzip_filter(&c, &mut rp);
+            assert_eq!(rp.body.len(), before, "skip 场景 ({:?})", skip);
+        }
+    }
+
+    // ---- sub_filter_filter 守卫分支 ----
+
+    #[test]
+    fn sub_filter_guard_branches() {
+        let http = base_http();
+        let server = base_server();
+        let subs = Some(vec![("foo".to_string(), "bar".to_string())]);
+        let r = req(Method::Get, HttpVersion::HTTP_1_1, "/", &[]);
+
+        // loc 级覆盖承载 subs（server 无覆盖）
+        let sf = SubFilterOverride {
+            subs,
+            once: None,
+            types: None,
+        };
+        let loc = crate::config::LocationConfig {
+            concat: Default::default(),
+            sub_filter: sf,
+            ..loc_base()
+        };
+        let ctx_loc = FilterCtx {
+            req: &r,
+            http: &http,
+            server: &server,
+            loc: Some(&loc),
+        };
+        let mut resp = crate::response::HttpResponse::new(HttpVersion::HTTP_1_1, 200);
+        resp.body = b"foo foo".to_vec();
+        sub_filter_filter(&ctx_loc, &mut resp);
+        assert_eq!(resp.body, b"foo foo", "无 CT 不替换");
+
+        // types "*" 全类型匹配（application/json）
+        let mut loc_all = loc.clone();
+        loc_all.sub_filter.types = Some(vec!["*".into()]);
+        let mut resp2 = crate::response::HttpResponse::new(HttpVersion::HTTP_1_1, 200);
+        resp2
+            .headers
+            .push(("Content-Type".into(), "application/json".into()));
+        resp2.body = b"foo".to_vec();
+        sub_filter_filter(
+            &FilterCtx {
+                req: &r,
+                http: &http,
+                server: &server,
+                loc: Some(&loc_all),
+            },
+            &mut resp2,
+        );
+        assert_eq!(resp2.body, b"bar");
+
+        // 空 body → 早退
+        let mut resp3 = crate::response::HttpResponse::new(HttpVersion::HTTP_1_1, 200);
+        resp3
+            .headers
+            .push(("Content-Type".into(), "text/html".into()));
+        sub_filter_filter(
+            &FilterCtx {
+                req: &r,
+                http: &http,
+                server: &server,
+                loc: Some(&loc),
+            },
+            &mut resp3,
+        );
+        assert!(resp3.body.is_empty());
+
+        // from 长于 body → 跳过（不 panic）
+        let mut loc_long = loc.clone();
+        loc_long.sub_filter.subs = Some(vec![("a-very-long-string".to_string(), "x".to_string())]);
+        let mut resp4 = crate::response::HttpResponse::new(HttpVersion::HTTP_1_1, 200);
+        resp4
+            .headers
+            .push(("Content-Type".into(), "text/html".into()));
+        resp4.body = b"foo".to_vec();
+        sub_filter_filter(
+            &FilterCtx {
+                req: &r,
+                http: &http,
+                server: &server,
+                loc: Some(&loc_long),
+            },
+            &mut resp4,
+        );
+        assert_eq!(resp4.body, b"foo");
+
+        // once 未命中 → 不变
+        let mut resp5 = crate::response::HttpResponse::new(HttpVersion::HTTP_1_1, 200);
+        resp5
+            .headers
+            .push(("Content-Type".into(), "text/html".into()));
+        resp5.body = b"baz".to_vec();
+        sub_filter_filter(
+            &FilterCtx {
+                req: &r,
+                http: &http,
+                server: &server,
+                loc: Some(&loc),
+            },
+            &mut resp5,
+        );
+        assert_eq!(resp5.body, b"baz");
+
+        // 流式文件物化失败（路径不存在）→ 恢复 file、body 不动
+        let mut resp6 = crate::response::HttpResponse::new(HttpVersion::HTTP_1_1, 200);
+        resp6
+            .headers
+            .push(("Content-Type".into(), "text/html".into()));
+        resp6.file = Some(StreamedFile {
+            path: PathBuf::from("/nonexistent-sub-filter-target"),
+            offset: 0,
+            len: 10,
+        });
+        sub_filter_filter(
+            &FilterCtx {
+                req: &r,
+                http: &http,
+                server: &server,
+                loc: Some(&loc),
+            },
+            &mut resp6,
+        );
+        assert!(resp6.file.is_some(), "物化失败应恢复流式源");
+        assert!(resp6.body.is_empty());
+    }
+
+    fn loc_base() -> crate::config::LocationConfig {
+        crate::config::LocationConfig {
+            kind: crate::config::LocationKind::Prefix,
+            prefix: "/".into(),
+            regex: None,
+            root: None,
+            index: None,
+            etag: None,
+            autoindex: None,
+            error_pages: None,
+            client_max_body_size: None,
+            alias: None,
+            try_files: None,
+            gzip: Default::default(),
+            sub_filter: Default::default(),
+            concat: Default::default(),
+            proxy_pass: None,
+            proxy_timeout: Default::default(),
+            keepalive_timeout: None,
+        }
+    }
+
+    // ---- access_log log_handler ----
+
+    #[test]
+    fn access_log_handler_formats() {
+        let http = base_http();
+        let mut resp = crate::response::HttpResponse::new(HttpVersion::HTTP_1_1, 200);
+        resp.body = b"hello".to_vec();
+
+        // 未配置 → None
+        let ctx = LogCtx {
+            req: &req(Method::Get, HttpVersion::HTTP_1_1, "/", &[]),
+            resp: &resp,
+            remote_addr: "1.2.3.4",
+            now_secs: 1_704_067_200,
+            http: &http,
+        };
+        assert!(log_handler(&ctx).is_none());
+
+        // 配置后：1.1 全格式 + 0.9 无版本段 + sent_bytes 优先
+        let mut http2 = base_http();
+        http2.access_log = Some(AccessLogConfig {
+            path: PathBuf::from("/dev/null"),
+            format: crate::access_log::AccessLogFormat::Combined,
+        });
+        let r11 = req(
+            Method::Get,
+            HttpVersion::HTTP_1_1,
+            "/x",
+            &[("user-agent", b"ua/1")],
+        );
+        let ctx2 = LogCtx {
+            req: &r11,
+            resp: &resp,
+            remote_addr: "1.2.3.4",
+            now_secs: 1_704_067_200,
+            http: &http2,
+        };
+        let line = log_handler(&ctx2).unwrap();
+        assert!(line.contains("\"GET /x HTTP/1.1\""), "{line}");
+        assert!(line.contains("ua/1"), "{line}");
+        assert!(line.contains(" 200 5 "), "{line}");
+
+        let r09 = req(Method::Get, HttpVersion::HTTP_0_9, "/y", &[]);
+        let ctx3 = LogCtx {
+            req: &r09,
+            resp: &resp,
+            remote_addr: "1.2.3.4",
+            now_secs: 1_704_067_200,
+            http: &http2,
+        };
+        let line9 = log_handler(&ctx3).unwrap();
+        assert!(line9.contains("\"GET /y\""), "{line9}");
+        assert!(!line9.contains("HTTP/"), "{line9}");
+    }
+}

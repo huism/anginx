@@ -537,4 +537,44 @@ mod tests {
             other => panic!("意外: {:?}", other),
         }
     }
+    #[test]
+    fn edge_nul_space_lf_and_feed_after_done() {
+        // SpaceBeforeValue 段 NUL → InvalidHeader（对照 null_byte 判定同臂）
+        let mut p = HeadersParser::new();
+        assert_eq!(
+            p.feed(b"A: \0x\r\n"),
+            HeadersFeed::Error(HeaderError::InvalidHeader)
+        );
+
+        // 值后直接 LF（无 CR）：行尾容忍（对照 sw_lf 语义）
+        let mut p2 = HeadersParser::new();
+        match p2.feed(b"A: v\n\n") {
+            HeadersFeed::Progress { headers, done } => {
+                assert!(done);
+                assert_eq!(headers, vec![h("a", "v")]);
+            }
+            other => panic!("意外: {:?}", other),
+        }
+
+        // done 后继续 feed_progress：空 headers + done + 全消费偏移
+        // （对照 body discard 的偏移语义——header 区外字节归 body）
+        let mut p3 = HeadersParser::new();
+        let (f1, off1) = p3.feed_progress(b"A: v\r\n\r\nbody-part");
+        match f1 {
+            HeadersFeed::Progress { headers, done } => {
+                assert!(done);
+                assert_eq!(headers, vec![h("a", "v")]);
+            }
+            other => panic!("意外: {:?}", other),
+        }
+        let (f2, off2) = p3.feed_progress(b"rest");
+        match f2 {
+            HeadersFeed::Progress { headers, done } => {
+                assert!(done && headers.is_empty());
+            }
+            other => panic!("意外: {:?}", other),
+        }
+        assert_eq!(off2, b"rest".len(), "done 后全量消费");
+        let _ = off1;
+    }
 }

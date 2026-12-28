@@ -786,6 +786,15 @@ mod tests {
         assert_eq!(content_type(Path::new("a.jpeg")), "image/jpeg");
         assert_eq!(content_type(Path::new("a.svg")), "image/svg+xml");
         assert_eq!(content_type(Path::new("a.ico")), "image/x-icon");
+        // 其余 mime.types 子集臂（对照 vendor conf/mime.types）
+        assert_eq!(content_type(Path::new("a.shtml")), "text/html");
+        assert_eq!(content_type(Path::new("a.xhtml")), "application/xhtml+xml");
+        assert_eq!(content_type(Path::new("a.txt")), "text/plain");
+        assert_eq!(content_type(Path::new("a.gif")), "image/gif");
+        assert_eq!(content_type(Path::new("a.svgz")), "image/svg+xml");
+        assert_eq!(content_type(Path::new("a.woff")), "font/woff");
+        assert_eq!(content_type(Path::new("a.woff2")), "font/woff");
+        assert_eq!(content_type(Path::new("a.pdf")), "application/pdf");
         assert_eq!(content_type(Path::new("a.xyz")), "application/octet-stream");
         assert_eq!(content_type(Path::new("noext")), "application/octet-stream");
     }

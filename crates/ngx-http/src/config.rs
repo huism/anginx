@@ -1770,6 +1770,63 @@ mod tests {
     }
 
     #[test]
+    fn location_level_core_directives() {
+        // location 级 root/index/client_max_body_size/keepalive_timeout
+        // （继承语义：None = 继承上级）
+        let block = http_block(
+            r#"
+            server {
+                listen 80;
+                root /srv/base;
+                client_max_body_size 2m;
+                keepalive_timeout 30s;
+                location /alt {
+                    root /srv/alt;
+                    index alt.html other.html;
+                    client_max_body_size 10k;
+                    keepalive_timeout 5s;
+                }
+                location /plain { }
+            }
+        "#,
+        );
+        let cfg = parse_http(&block).unwrap();
+        let s = &cfg.servers[0];
+
+        let alt = cfg.find_location(s, "/alt/x").unwrap();
+        assert_eq!(alt.root, Some(PathBuf::from("/srv/alt")));
+        assert_eq!(s.effective_root(Some(alt)), PathBuf::from("/srv/alt"));
+        assert_eq!(
+            alt.index,
+            Some(vec!["alt.html".to_string(), "other.html".to_string()])
+        );
+        assert_eq!(s.effective_index(Some(alt)), vec!["alt.html", "other.html"]);
+        assert_eq!(alt.client_max_body_size, Some(10 * 1024));
+        assert_eq!(
+            s.effective_client_max_body_size(Some(alt), 1024 * 1024),
+            10 * 1024,
+            "location 覆盖 http/server"
+        );
+        assert_eq!(
+            cfg.effective_keepalive_timeout(s, Some(alt)),
+            Duration::from_secs(5)
+        );
+
+        // 未配置 → 全继承（server root / http 级 1m / server 级 30s）
+        let plain = cfg.find_location(s, "/plain/x").unwrap();
+        assert_eq!(s.effective_root(Some(plain)), PathBuf::from("/srv/base"));
+        assert_eq!(s.effective_index(Some(plain)), vec!["index.html"]);
+        assert_eq!(
+            s.effective_client_max_body_size(Some(plain), 1024),
+            2 * 1024 * 1024
+        );
+        assert_eq!(
+            cfg.effective_keepalive_timeout(s, Some(plain)),
+            Duration::from_secs(30)
+        );
+    }
+
+    #[test]
     fn client_max_body_size_directive() {
         // 缺省 1m（对照 nginx 编译期默认）
         let block = http_block("server { listen 80; }");

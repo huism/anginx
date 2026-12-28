@@ -7091,6 +7091,40 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    /// try_files 边缘：字面相对路径参数参与 stat（对照 handler 循环
+    /// 的非 `$uri` 分支）+ 命名 location 不存在 → 500（对照
+    /// ngx_http_named_location "could not find"）。
+    #[test]
+    fn try_files_literal_and_missing_named() {
+        let root = test_root("tryfiles-edge");
+
+        // 字面路径首位命中（非 $uri 形式参与 stat）
+        let config = try_files_config(&root, vec!["/hello.txt".into(), "=404".into()]);
+        let (jh, handle, addr) = spawn_config(config);
+        let mut s = connect(addr);
+        s.write_all(b"GET /anything HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut r = BufReader::new(s);
+        let resp = read_message(&mut r);
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body, b"hello world");
+        handle.stop();
+        jh.join().unwrap();
+
+        // 命名 location 不存在 → 500
+        let config = try_files_config(&root, vec!["$uri".into(), "@nope".into()]);
+        let (jh, handle, addr) = spawn_config(config);
+        let mut s2 = connect(addr);
+        s2.write_all(b"GET /missing HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut r2 = BufReader::new(s2);
+        assert_eq!(read_message(&mut r2).status, 500);
+        handle.stop();
+        jh.join().unwrap();
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
     /// 命名 location e2e（对照 ngx_http_named_location：保留原 URI
     /// 换 loc_conf）：try_files @fallback 与 error_page 404 @notfound
     /// 均以命名 loc 的 root 服务原请求 URI。
