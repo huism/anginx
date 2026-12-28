@@ -119,7 +119,7 @@ let reg = ModuleRegistry::new(
 | D3 | upstream 独立模块 | `ngx_http_upstream_module`（`upstream {}` 块 + 负载均衡） | 并入 proxy 模块（`upstream` 指令由 ProxyModule 拥有；加权轮询已实现——会话 6 rr_pick；least_conn/hash 等留 backlog） |
 | D4 | 阶段子集 | 11 阶段（POST_READ/SERVER_REWRITE/FIND_CONFIG/REWRITE/PREACCESS/ACCESS/POST_ACCESS/CONTENT/FINAL/LOG） | 实现 PreAccess/Access/Content + 过滤器链 + LOG 链；其余阶段无对应功能需求，指令解析期已完成 location 匹配（FIND_CONFIG 语义前置） |
 | D5 | 决策/执行分层 | proxy 模块 handler 内直接驱动上游状态机 | 模块产出 `ProxyPlan`（决策），http_server io_uring 状态机执行（传输）——对照 `ngx_http_proxy_module` 与 `ngx_http_upstream` 的分层，适配 Rust 所有权 |
-| D6 | keepalive_timeout | 控制连接 keepalive 时长 | 指令已注册并校验值（配置合法性）；连接复用按 HTTP/1.1 keep-alive 语义已实现，但空闲超时关闭未执行（无 idle 定时器）——留 backlog |
+| D6 | keepalive_timeout | 控制连接 keepalive 时长 | 指令三级继承已实现；空闲超时关闭已执行（io_uring Timeout SQE，对照 ngx_add_timer/ngx_close_connection）。偏差：超时值按 accept 时默认 server 取值（per-request loc_conf 留后续）；h2 不适用 |
 
 ## 5. 测试
 

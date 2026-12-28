@@ -197,6 +197,8 @@ pub struct HttpScope<'a> {
     /// 自定义模块扩展槽（键值对；nginx `void*` conf 的过渡替代——
     /// docs/modules.md 偏差记录）
     pub module_kv: &'a mut Vec<(String, String)>,
+    /// keepalive_timeout（http 级累积）
+    pub keepalive_timeout: &'a mut Option<std::time::Duration>,
 }
 
 /// server 级作用域（parse_server 累积器的可变视图）。
@@ -215,6 +217,8 @@ pub struct ServerScope<'a> {
     pub proxy_pass: &'a mut Option<ProxyPassConfig>,
     pub proxy_timeout: &'a mut ProxyTimeoutOverride,
     pub locations: &'a mut Vec<LocationConfig>,
+    /// keepalive_timeout（server 级覆盖）
+    pub keepalive_timeout: &'a mut Option<std::time::Duration>,
 }
 
 /// location 级作用域（结构字段由 location 解析器预置；指令写入
@@ -237,6 +241,8 @@ pub struct LocationScope<'a> {
     pub gzip_over: &'a mut GzipOverride,
     pub proxy_pass: &'a mut Option<ProxyPassConfig>,
     pub proxy_timeout: &'a mut ProxyTimeoutOverride,
+    /// keepalive_timeout（location 级覆盖）
+    pub keepalive_timeout: &'a mut Option<std::time::Duration>,
 }
 
 /// 指令作用域句柄（apply_command 参数：按上下文恰有一级为 Some）。
@@ -601,6 +607,7 @@ mod tests {
             ssl: false,
             ssl_certificate: None,
             ssl_certificate_key: None,
+            keepalive_timeout: None,
         }
     }
 

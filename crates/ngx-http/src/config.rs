@@ -39,6 +39,10 @@ pub const DEFAULT_INDEX: &str = "index.html";
 /// 对照 nginx `client_max_body_size` 缺省 1m。
 pub const DEFAULT_CLIENT_MAX_BODY_SIZE: u64 = 1024 * 1024;
 
+/// keepalive_timeout 缺省（对照 nginx NGX_HTTP_KEEPALIVE_TIMEOUT =
+/// 75s；空闲 keepalive 连接超时关闭）
+pub const DEFAULT_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(75);
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HttpConfig {
     pub servers: Vec<ServerConfig>,
@@ -62,6 +66,9 @@ pub struct HttpConfig {
     /// 的过渡替代——内置模块用类型化字段，自定义模块经此传递配置；
     /// 偏差记录于 docs/modules.md）
     pub module_kv: Vec<(String, String)>,
+    /// http 级 keepalive_timeout（对照 ngx_http_core_module；None =
+    /// 未配置 → 缺省 75s 空闲强制——对照 nginx 缺省值）
+    pub keepalive_timeout: Option<Duration>,
 }
 
 /// gzip 指令的层级部分覆盖（None = 继承上级；对照 ngx_conf_merge
@@ -223,6 +230,8 @@ pub struct ServerConfig {
     pub ssl_certificate: Option<PathBuf>,
     /// ssl_certificate_key 路径（PEM；对照 ssl_certificate_key 指令）
     pub ssl_certificate_key: Option<PathBuf>,
+    /// server 级 keepalive_timeout（None = 继承 http 级）
+    pub keepalive_timeout: Option<Duration>,
 }
 
 /// location 匹配类型（对照 nginx `location [=|~|~*|^~] pattern`
@@ -322,6 +331,8 @@ pub struct LocationConfig {
     pub proxy_pass: Option<ProxyPassConfig>,
     /// location 级 proxy 超时覆盖（对照 NGX_HTTP_LOC_CONF）
     pub proxy_timeout: ProxyTimeoutOverride,
+    /// location 级 keepalive_timeout（None = 继承上级）
+    pub keepalive_timeout: Option<Duration>,
 }
 
 impl ServerConfig {
@@ -407,6 +418,20 @@ impl HttpConfig {
             l.gzip.apply(&mut g);
         }
         g
+    }
+
+    /// keepalive_timeout 三级解析（对照 ngx_conf_merge：location →
+    /// server → http）。None（全级未配置）→ 缺省 **75s**（对照
+    /// nginx NGX_HTTP_KEEPALIVE_TIMEOUT 缺省）。
+    pub fn effective_keepalive_timeout(
+        &self,
+        server: &ServerConfig,
+        loc: Option<&LocationConfig>,
+    ) -> Duration {
+        loc.and_then(|l| l.keepalive_timeout)
+            .or(server.keepalive_timeout)
+            .or(self.keepalive_timeout)
+            .unwrap_or(DEFAULT_KEEPALIVE_TIMEOUT)
     }
 }
 
@@ -620,6 +645,7 @@ pub fn parse_http_with(
     let mut gzip_over = GzipOverride::default();
     let mut upstreams = Vec::new();
     let mut module_kv = Vec::new();
+    let mut keepalive_timeout: Option<Duration> = None;
     // 指令注册表分派（对照 ngx_conf_file 按 ngx_command_t 注册表分派；
     // 未知指令 → 报错，对照 nginx EMERG "unknown directive"）
     for d in block {
@@ -634,6 +660,7 @@ pub fn parse_http_with(
             gzip_over: &mut gzip_over,
             upstreams: &mut upstreams,
             module_kv: &mut module_kv,
+            keepalive_timeout: &mut keepalive_timeout,
         });
         m.apply_command(d, &mut scope, reg)?;
     }
@@ -651,6 +678,7 @@ pub fn parse_http_with(
         gzip,
         upstreams,
         module_kv,
+        keepalive_timeout,
     })
 }
 
@@ -959,6 +987,7 @@ pub(crate) fn parse_server_with(
     let mut gzip_over = GzipOverride::default();
     let mut proxy_pass: Option<ProxyPassConfig> = None;
     let mut proxy_timeout_over = ProxyTimeoutOverride::default();
+    let mut keepalive_timeout: Option<Duration> = None;
 
     for d in block {
         let m = reg
@@ -979,6 +1008,7 @@ pub(crate) fn parse_server_with(
             proxy_pass: &mut proxy_pass,
             proxy_timeout: &mut proxy_timeout_over,
             locations: &mut locations,
+            keepalive_timeout: &mut keepalive_timeout,
         });
         m.apply_command(d, &mut scope, reg)?;
     }
@@ -1000,6 +1030,7 @@ pub(crate) fn parse_server_with(
         gzip: gzip_over,
         proxy_pass,
         proxy_timeout: proxy_timeout_over,
+        keepalive_timeout,
     })
 }
 
@@ -1095,6 +1126,7 @@ pub(crate) fn parse_location_with(
     let mut gzip_over = GzipOverride::default();
     let mut proxy_pass: Option<ProxyPassConfig> = None;
     let mut proxy_timeout_over = ProxyTimeoutOverride::default();
+    let mut keepalive_timeout: Option<Duration> = None;
     if let Some(block) = &d.block {
         // 指令注册表分派（对照 ngx_command_t LOC_CONF 集合）
         for inner in block {
@@ -1116,6 +1148,7 @@ pub(crate) fn parse_location_with(
                 gzip_over: &mut gzip_over,
                 proxy_pass: &mut proxy_pass,
                 proxy_timeout: &mut proxy_timeout_over,
+                keepalive_timeout: &mut keepalive_timeout,
             });
             m.apply_command(inner, &mut scope, reg)?;
         }
@@ -1155,6 +1188,7 @@ pub(crate) fn parse_location_with(
         gzip: gzip_over,
         proxy_pass,
         proxy_timeout: proxy_timeout_over,
+        keepalive_timeout,
     })
 }
 
@@ -1904,9 +1938,52 @@ mod tests {
     #[test]
     fn keepalive_timeout_registered() {
         let block = http_block("keepalive_timeout 65;\nserver { listen 80; }");
-        assert!(parse_http(&block).is_ok());
+        let cfg = parse_http(&block).unwrap();
+        assert_eq!(cfg.keepalive_timeout, Some(Duration::from_secs(65)));
         let bad = http_block("keepalive_timeout abc;\nserver { listen 80; }");
         assert!(parse_http(&bad).is_err());
+    }
+
+    /// keepalive_timeout 三级继承（对照 ngx_conf_merge：location →
+    /// server → http；全未配置 → 缺省 75s）。
+    #[test]
+    fn keepalive_timeout_inheritance() {
+        let block = http_block(
+            r#"
+            keepalive_timeout 60;
+            server {
+                listen 80;
+                keepalive_timeout 30;
+                location /l { keepalive_timeout 10; }
+                location /s { }
+            }
+        "#,
+        );
+        let cfg = parse_http(&block).unwrap();
+        let s = &cfg.servers[0];
+        let loc_l = cfg.find_location(s, "/l/x").unwrap();
+        let loc_s = cfg.find_location(s, "/s/x").unwrap();
+        assert_eq!(
+            cfg.effective_keepalive_timeout(s, Some(loc_l)),
+            Duration::from_secs(10),
+            "location 级优先"
+        );
+        assert_eq!(
+            cfg.effective_keepalive_timeout(s, Some(loc_s)),
+            Duration::from_secs(30),
+            "server 级覆盖 http"
+        );
+        assert_eq!(
+            cfg.effective_keepalive_timeout(s, None),
+            Duration::from_secs(30)
+        );
+        // 全未配置 → 缺省 75s（对照 nginx NGX_HTTP_KEEPALIVE_TIMEOUT）
+        let block2 = http_block("server { listen 80; }");
+        let cfg2 = parse_http(&block2).unwrap();
+        assert_eq!(
+            cfg2.effective_keepalive_timeout(&cfg2.servers[0], None),
+            Duration::from_secs(75)
+        );
     }
 
     #[test]

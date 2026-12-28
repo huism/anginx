@@ -75,6 +75,12 @@ const HEARTBEAT_MS: u64 = 100;
 /// 按 listener 数动态计入，见 active_connections）
 const PERSISTENT_TASKS_BASE: usize = 2;
 
+/// keepalive 空闲超时 SQE 的 user_data 标记位（bit 63）。Cookie =
+/// generation<<32 | index——世代 < 2^31 时 bit 63 空闲（slab 槽位
+/// 复用达 2^31 次才溢出，实践不可达）。对照 ngx_http_keepalive
+/// 的 ngx_add_timer(r->connection, ...) 空闲定时器。
+const KA_TIMEOUT_BIT: u64 = 1 << 63;
+
 /// M3 停止信号集（对照 ngx_signal.c：单进程即 worker 角色子集）。
 /// worker 信号集（对照 ngx_worker_process_init：QUIT 优雅停止、
 /// TERM/INT 立即终止、USR1 重开日志、WINCH noaccept——ngx_noaccept；
@@ -501,6 +507,16 @@ struct HttpConn {
     /// 受理 listener 索引（多 listener——默认 server 判据，对照
     /// nginx per-addr_conf 虚拟 server 默认）。on_accept 置位。
     listener_idx: usize,
+    /// keepalive 空闲等待中（对照 ngx_http_keepalive 的 idle 定时
+    /// 器语义：仅空闲等待期置位——请求活动即清零）
+    ka_idle: bool,
+    /// 空闲超时 timespec（**Box 堆稳定**——SQE 引用纪律；内核提交
+    /// 时复制内容，见 timer.rs 注释）
+    ka_ts: Option<Box<Timespec>>,
+    /// 空闲超时时长（accept 期按 listener 默认 server 取
+    /// effective_keepalive_timeout——偏差：Host 路由的 server/location
+    /// 级覆盖不参与，对照 nginx per-request loc_conf 留后续）
+    ka_timeout: Duration,
     state: ConnState,
     /// 读目标缓冲。no-alias 纪律：Read SQE 在途期间状态机不访问。
     /// Box 堆上：缩小 slab Task 变体体积（clippy large_enum_variant）。
@@ -567,6 +583,9 @@ impl HttpConn {
             fd,
             peer,
             listener_idx: 0,
+            ka_idle: false,
+            ka_ts: None,
+            ka_timeout: crate::config::DEFAULT_KEEPALIVE_TIMEOUT,
             state: ConnState::Reading,
             read_buf: Box::new(UnsafeCell::new([0u8; READ_BUF_CAP])),
             parser: RequestParser::new(),
@@ -1414,6 +1433,13 @@ impl HttpServer {
     // ---- CQE 分发 ----
 
     fn dispatch(&mut self, res: i32, ud: u64) {
+        // keepalive 空闲超时 CQE（bit-63 标记——与 conn/proxy CQE
+        // 隔离；对照 ngx_http_keepalive 的 ngx_del_timer 语义：陈旧
+        // SQE 靠世代失效忽略，无需显式取消）
+        if ud & KA_TIMEOUT_BIT != 0 {
+            self.on_keepalive_timeout(res, ud & !KA_TIMEOUT_BIT);
+            return;
+        }
         // 先查类型（不可变借用），再调用 &mut self 方法（NLL 保证借用结束）
         #[derive(PartialEq, Eq)]
         enum Action {
@@ -1466,6 +1492,35 @@ impl HttpServer {
         }
     }
 
+    /// keepalive 空闲超时 CQE（对照 ngx_http_keepalive 的 idle
+    /// 定时器到期 → ngx_close_connection）：仅当目标 conn 仍在
+    /// slab 且处于空闲等待（ka_idle）时关闭；陈旧 SQE（请求已
+    /// 开始/连接已换代）靠世代失效或 ka_idle 标志忽略。
+    fn on_keepalive_timeout(&mut self, res: i32, conn_cookie: Cookie) {
+        if res != -libc::ETIME {
+            return; // 防御：取消/异常一律忽略
+        }
+        // 空闲 conn 有 in-flight Read SQE（io_uring 持文件引用）——
+        // 仅 close 不触发 FIN（文件引用未归零）。先 shutdown 发 FIN
+        // （对照 ngx_close_connection 前 epoll_del 的等效语义：终止
+        // 连接并唤醒 armed read），再 remove → drop → close。
+        let fd = match self.slab.get(conn_cookie) {
+            Some(t) => match &*t {
+                Task::Conn(c) if c.ka_idle => Some(c.fd),
+                _ => None,
+            },
+            None => None, // 世代失效（连接已换代/关闭）
+        };
+        let Some(fd) = fd else {
+            return;
+        };
+        ngx_core::ngx_debug!("keepalive idle timeout: closing connection");
+        unsafe {
+            libc::shutdown(fd, libc::SHUT_RDWR);
+        }
+        self.slab.remove(conn_cookie); // drop → 关 fd（内核待 armed read 完成释放文件）
+    }
+
     fn on_accept(&mut self, res: i32, ud: Cookie) {
         // listener 索引（Task::Accept(i)——链式注册与 TLS 归组判据）
         let idx = match self.slab.get(ud) {
@@ -1515,8 +1570,13 @@ impl HttpServer {
 
         let mut conn = HttpConn::new(fd, peer);
         conn.listener_idx = idx; // 受理 listener（默认 server 判据）
-                                 // TLS 连接（对照 ngx_ssl_init + 握手启动）：rustls
-                                 // ServerConnection + TlsHandshake 状态
+                                 // 空闲超时时长（listener 默认 server 的 effective 值——
+                                 // 偏差：Host 路由的 server/location 级覆盖不参与）
+        conn.ka_timeout = self
+            .config
+            .effective_keepalive_timeout(&self.config.servers[self.default_idx_for(&conn)], None);
+        // TLS 连接（对照 ngx_ssl_init + 握手启动）：rustls
+        // ServerConnection + TlsHandshake 状态
         if let Some(cfg) = self.tls_listeners[idx].clone() {
             match ServerConnection::new(cfg) {
                 Ok(inner) => {
@@ -1737,6 +1797,9 @@ impl HttpServer {
         };
 
         if res > 0 {
+            // 请求活动 → 空闲等待结束（对照 ngx_http_keepalive：
+            // 陈旧空闲 SQE 靠世代失效/ka_idle 标志忽略）
+            conn.ka_idle = false;
             let n = res as usize;
             // SAFETY: Read 已完成，内核不再写 read_buf；n <= READ_BUF_CAP
             let raw: &[u8] =
@@ -2569,8 +2632,32 @@ impl HttpServer {
                 self.feed_read_data(conn, &buf);
                 return;
             }
+            // 空闲等待 → 定时器启动（对照 ngx_http_keepalive 的
+            // ngx_add_timer：超时关闭空闲连接）。timespec 置 Box 堆
+            // （SQE 引用纪律；内核提交时复制内容）
+            conn.ka_idle = true;
+            match conn.ka_ts.as_mut() {
+                Some(ts) => **ts = timespec(conn.ka_timeout),
+                None => conn.ka_ts = Some(Box::new(timespec(conn.ka_timeout))),
+            }
             let nc = self.slab.insert(Task::Conn(conn));
             self.register_read(nc);
+            // 空闲超时 SQE（bit-63 标记——dispatch 隔离路由）
+            let ts_ptr = match self.slab.get(nc) {
+                Some(t) => match &*t {
+                    Task::Conn(c) => c.ka_ts.as_ref().map(|b| &**b as *const Timespec),
+                    _ => None,
+                },
+                None => None,
+            };
+            if let Some(ts) = ts_ptr {
+                let sqe = one_shot(unsafe { &*ts }, nc | KA_TIMEOUT_BIT);
+                // SAFETY: ka_ts 位于 slab Arc 堆（conn 空闲期存活至
+                // 请求到达/超时——内核提交时已复制 timespec）
+                unsafe {
+                    self.ring.push(sqe);
+                };
+            }
         }
         // else: 关闭（conn drop 关 fd）
     }
@@ -4993,6 +5080,7 @@ mod tests {
                 ssl: false,
                 ssl_certificate: None,
                 ssl_certificate_key: None,
+                keepalive_timeout: None,
             }],
             access_log,
             error_pages: vec![],
@@ -5000,6 +5088,7 @@ mod tests {
             gzip: crate::gzip::GzipConfig::default(),
             upstreams: vec![],
             module_kv: Vec::new(),
+            keepalive_timeout: None,
         })
     }
 
@@ -5252,6 +5341,57 @@ mod tests {
         assert_eq!(resp.status, 200);
         assert_eq!(resp.body, b"<h1>index</h1>");
         assert_eq!(resp.header("Connection"), Some("keep-alive"));
+
+        handle.stop();
+        jh.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// keepalive_timeout 空闲强制（对照 ngx_http_keepalive 的 idle
+    /// 定时器）：响应后空闲超时 → 服务端关闭连接（客户端读到 EOF）。
+    #[test]
+    fn keepalive_idle_timeout_closes() {
+        let root = test_root("ka_timeout");
+        let config = Arc::new(HttpConfig {
+            servers: vec![ServerConfig {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                server_name: vec![],
+                root: root.to_path_buf(),
+                index: vec!["index.html".into()],
+                locations: vec![],
+                etag: false,
+                autoindex: false,
+                error_pages: None,
+                client_max_body_size: None,
+                gzip: crate::config::GzipOverride::default(),
+                proxy_pass: None,
+                proxy_timeout: Default::default(),
+                ssl: false,
+                ssl_certificate: None,
+                ssl_certificate_key: None,
+                keepalive_timeout: Some(Duration::from_secs(1)),
+            }],
+            access_log: None,
+            error_pages: vec![],
+            client_max_body_size: crate::config::DEFAULT_CLIENT_MAX_BODY_SIZE,
+            gzip: crate::gzip::GzipConfig::default(),
+            upstreams: vec![],
+            module_kv: Vec::new(),
+            keepalive_timeout: None,
+        });
+        let (jh, handle, addr) = spawn_config(config);
+
+        // keep-alive 请求 → 响应正常
+        let mut s = connect(addr);
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        s.write_all(b"GET /hello.txt HTTP/1.1\r\nHost: t\r\n\r\n")
+            .unwrap();
+        let mut r = BufReader::new(s.try_clone().unwrap());
+        assert_eq!(read_message(&mut r).status, 200);
+
+        // 空闲 > 1s → 服务端关闭（EOF——对照 ngx_close_connection）
+        let mut extra = [0u8; 1];
+        assert_eq!(s.read(&mut extra).unwrap(), 0, "空闲超时后服务端应关闭连接");
 
         handle.stop();
         jh.join().unwrap();
@@ -5714,6 +5854,7 @@ mod tests {
                 ssl: false,
                 ssl_certificate: None,
                 ssl_certificate_key: None,
+                keepalive_timeout: None,
             }],
             access_log: None,
             error_pages: http_level,
@@ -5721,6 +5862,7 @@ mod tests {
             gzip: crate::gzip::GzipConfig::default(),
             upstreams: vec![],
             module_kv: Vec::new(),
+            keepalive_timeout: None,
         })
     }
 
@@ -5889,6 +6031,7 @@ mod tests {
                 ssl: false,
                 ssl_certificate: None,
                 ssl_certificate_key: None,
+                keepalive_timeout: None,
             }],
             access_log: None,
             error_pages: vec![],
@@ -5896,6 +6039,7 @@ mod tests {
             gzip: crate::gzip::GzipConfig::default(),
             upstreams: vec![],
             module_kv: Vec::new(),
+            keepalive_timeout: None,
         })
     }
 
@@ -6014,6 +6158,7 @@ mod tests {
                     gzip: crate::config::GzipOverride::default(),
                     proxy_pass: None,
                     proxy_timeout: Default::default(),
+                    keepalive_timeout: None,
                 }],
                 etag: false,
                 autoindex: false,
@@ -6025,6 +6170,7 @@ mod tests {
                 ssl: false,
                 ssl_certificate: None,
                 ssl_certificate_key: None,
+                keepalive_timeout: None,
             }],
             access_log: None,
             error_pages: vec![],
@@ -6032,6 +6178,7 @@ mod tests {
             gzip: crate::gzip::GzipConfig::default(),
             upstreams: vec![],
             module_kv: Vec::new(),
+            keepalive_timeout: None,
         });
         let (jh, handle, addr) = spawn_config(config);
 
@@ -6099,6 +6246,7 @@ mod tests {
                     gzip: crate::config::GzipOverride::default(),
                     proxy_pass: None,
                     proxy_timeout: Default::default(),
+                    keepalive_timeout: None,
                 }],
                 etag: false,
                 autoindex: false,
@@ -6110,6 +6258,7 @@ mod tests {
                 ssl: false,
                 ssl_certificate: None,
                 ssl_certificate_key: None,
+                keepalive_timeout: None,
             }],
             access_log: None,
             error_pages: vec![],
@@ -6117,6 +6266,7 @@ mod tests {
             gzip: crate::gzip::GzipConfig::default(),
             upstreams: vec![],
             module_kv: Vec::new(),
+            keepalive_timeout: None,
         });
         let (jh, handle, addr) = spawn_config(config);
 
@@ -6175,6 +6325,7 @@ mod tests {
                 gzip: crate::config::GzipOverride::default(),
                 proxy_pass: None,
                 proxy_timeout: Default::default(),
+                keepalive_timeout: None,
             }
         };
         let config = Arc::new(HttpConfig {
@@ -6203,6 +6354,7 @@ mod tests {
                 ssl: false,
                 ssl_certificate: None,
                 ssl_certificate_key: None,
+                keepalive_timeout: None,
             }],
             access_log: None,
             error_pages: vec![],
@@ -6210,6 +6362,7 @@ mod tests {
             gzip: crate::gzip::GzipConfig::default(),
             upstreams: vec![],
             module_kv: Vec::new(),
+            keepalive_timeout: None,
         });
         let (jh, handle, addr) = spawn_config(config);
 
@@ -6282,6 +6435,7 @@ mod tests {
                         gzip: crate::config::GzipOverride::default(),
                         proxy_pass: None,
                         proxy_timeout: Default::default(),
+                        keepalive_timeout: None,
                     },
                     LocationConfig {
                         kind: LocationKind::PreferPrefix,
@@ -6298,6 +6452,7 @@ mod tests {
                         gzip: crate::config::GzipOverride::default(),
                         proxy_pass: None,
                         proxy_timeout: Default::default(),
+                        keepalive_timeout: None,
                     },
                 ],
                 etag: false,
@@ -6310,6 +6465,7 @@ mod tests {
                 ssl: false,
                 ssl_certificate: None,
                 ssl_certificate_key: None,
+                keepalive_timeout: None,
             }],
             access_log: None,
             error_pages: vec![],
@@ -6317,6 +6473,7 @@ mod tests {
             gzip: crate::gzip::GzipConfig::default(),
             upstreams: vec![],
             module_kv: Vec::new(),
+            keepalive_timeout: None,
         });
         let (jh, handle, addr) = spawn_config(config);
 
@@ -6463,6 +6620,7 @@ mod tests {
                     gzip: crate::config::GzipOverride::default(),
                     proxy_pass: None,
                     proxy_timeout: Default::default(),
+                    keepalive_timeout: None,
                 }],
                 etag: false,
                 autoindex: false,
@@ -6474,6 +6632,7 @@ mod tests {
                 ssl: false,
                 ssl_certificate: None,
                 ssl_certificate_key: None,
+                keepalive_timeout: None,
             }],
             access_log: None,
             error_pages: vec![],
@@ -6481,6 +6640,7 @@ mod tests {
             gzip: crate::gzip::GzipConfig::default(),
             upstreams: vec![],
             module_kv: Vec::new(),
+            keepalive_timeout: None,
         })
     }
 
@@ -6584,6 +6744,7 @@ mod tests {
             gzip: crate::config::GzipOverride::default(),
             proxy_pass: None,
             proxy_timeout: Default::default(),
+            keepalive_timeout: None,
         };
         let config = Arc::new(HttpConfig {
             servers: vec![ServerConfig {
@@ -6615,6 +6776,7 @@ mod tests {
                 ssl: false,
                 ssl_certificate: None,
                 ssl_certificate_key: None,
+                keepalive_timeout: None,
             }],
             access_log: None,
             error_pages: vec![],
@@ -6622,6 +6784,7 @@ mod tests {
             gzip: crate::gzip::GzipConfig::default(),
             upstreams: vec![],
             module_kv: Vec::new(),
+            keepalive_timeout: None,
         });
         let (jh, handle, addr) = spawn_config(config);
 
@@ -6679,6 +6842,7 @@ mod tests {
                 ssl: false,
                 ssl_certificate: None,
                 ssl_certificate_key: None,
+                keepalive_timeout: None,
             }],
             access_log: None,
             error_pages: vec![],
@@ -6686,6 +6850,7 @@ mod tests {
             gzip: crate::gzip::GzipConfig::default(),
             upstreams: vec![],
             module_kv: Vec::new(),
+            keepalive_timeout: None,
         });
         let (jh, handle, addr) = spawn_config(config);
 
@@ -6767,6 +6932,7 @@ mod tests {
                 ssl: false,
                 ssl_certificate: None,
                 ssl_certificate_key: None,
+                keepalive_timeout: None,
             }],
             access_log: None,
             error_pages: vec![],
@@ -6774,6 +6940,7 @@ mod tests {
             gzip: crate::gzip::GzipConfig::default(),
             upstreams: vec![],
             module_kv: Vec::new(),
+            keepalive_timeout: None,
         });
         let (jh, handle, addr) = spawn_config(config);
 
@@ -6960,6 +7127,7 @@ mod tests {
                         gzip: crate::config::GzipOverride::default(),
                         proxy_pass: pp,
                         proxy_timeout: Default::default(),
+                        keepalive_timeout: None,
                     })
                     .collect(),
                 etag: false,
@@ -6972,6 +7140,7 @@ mod tests {
                 ssl: false,
                 ssl_certificate: None,
                 ssl_certificate_key: None,
+                keepalive_timeout: None,
             }],
             access_log: None,
             error_pages: vec![],
@@ -6979,6 +7148,7 @@ mod tests {
             gzip: crate::gzip::GzipConfig::default(),
             upstreams,
             module_kv: Vec::new(),
+            keepalive_timeout: None,
         })
     }
 
@@ -7454,6 +7624,7 @@ mod tests {
             ssl: false,
             ssl_certificate: None,
             ssl_certificate_key: None,
+            keepalive_timeout: None,
         };
         // 默认 server = 第一个（无 server_name）
         let config = Arc::new(HttpConfig {
@@ -7468,6 +7639,7 @@ mod tests {
             gzip: crate::gzip::GzipConfig::default(),
             upstreams: vec![],
             module_kv: Vec::new(),
+            keepalive_timeout: None,
         });
         let (jh, handle, addr) = spawn_config(config);
 
@@ -7517,6 +7689,7 @@ mod tests {
             ssl: false,
             ssl_certificate: None,
             ssl_certificate_key: None,
+            keepalive_timeout: None,
         };
         let config = Arc::new(HttpConfig {
             servers: vec![srv(&root_a), srv(&root_b)],
@@ -7526,6 +7699,7 @@ mod tests {
             gzip: crate::gzip::GzipConfig::default(),
             upstreams: vec![],
             module_kv: Vec::new(),
+            keepalive_timeout: None,
         });
         let mut server = HttpServer::bind(config).unwrap();
         let addrs = server.local_addrs();
@@ -7637,6 +7811,7 @@ mod tests {
                 ssl: false,
                 ssl_certificate: None,
                 ssl_certificate_key: None,
+                keepalive_timeout: None,
             }],
             access_log: None,
             error_pages: vec![],
@@ -7644,6 +7819,7 @@ mod tests {
             gzip: crate::gzip::GzipConfig::default(),
             upstreams: vec![],
             module_kv: Vec::new(),
+            keepalive_timeout: None,
         });
         let (jh, handle, addr) = spawn_config(config);
         let mut s = connect(addr);
@@ -7687,6 +7863,7 @@ mod tests {
                 ssl: false,
                 ssl_certificate: None,
                 ssl_certificate_key: None,
+                keepalive_timeout: None,
             }],
             access_log: None,
             error_pages: vec![],
@@ -7694,6 +7871,7 @@ mod tests {
             gzip: crate::gzip::GzipConfig::default(),
             upstreams: vec![],
             module_kv: Vec::new(),
+            keepalive_timeout: None,
         });
         let (jh, handle, addr) = spawn_config(config);
         let mut s = connect(addr);
@@ -7825,6 +8003,7 @@ mod tests {
                 ssl: true,
                 ssl_certificate: Some(cert_path),
                 ssl_certificate_key: Some(key_path),
+                keepalive_timeout: None,
             }],
             access_log: None,
             error_pages: vec![],
@@ -7832,6 +8011,7 @@ mod tests {
             gzip: crate::gzip::GzipConfig::default(),
             upstreams: vec![],
             module_kv: Vec::new(),
+            keepalive_timeout: None,
         });
         spawn_config(config)
     }
@@ -8202,6 +8382,7 @@ mod tests {
             ssl: true,
             ssl_certificate: Some(cert),
             ssl_certificate_key: Some(key),
+            keepalive_timeout: None,
         };
         let config = Arc::new(HttpConfig {
             servers: vec![
@@ -8215,6 +8396,7 @@ mod tests {
             gzip: crate::gzip::GzipConfig::default(),
             upstreams: vec![],
             module_kv: Vec::new(),
+            keepalive_timeout: None,
         });
         let (jh, handle, addr) = spawn_config(config);
 

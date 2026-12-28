@@ -107,6 +107,7 @@ server 级（对照 nginx 合并语义；gzip/client_max_body_size/error_page
 | `gzip_comp_level` | `1..9`，缺省 **1** | flate2 压缩级别 |
 | `gzip_vary` | `on\|off`，缺省 **off** | 压缩响应附加 `Vary: Accept-Encoding`（对照 ngx_http_header_filter 的 gzip_vary；未压缩响应不附加） |
 | `upstream` | `upstream name { server addr[:port] [weight=N]; keepalive N; }` | 上游组；加权轮询调度（对照 ngx_http_upstream_get_round_robin_peer）；keepalive 空闲连接池 |
+| `keepalive_timeout` | `time`，缺省 **75s** | 空闲 keepalive 连接超时关闭（对照 ngx_http_keepalive idle 定时器；三级继承 location→server→http——§8 偏差行） |
 
 ### server 上下文
 
@@ -234,7 +235,7 @@ PING 回显、WINDOW_UPDATE 消费回补、RST/GOAWAY 错误路径；
 | 错误日志 reload | 不重开 | logger 进程级 OnceLock（access_log 可重开） |
 | TLS 证书加载失败 | 宽容回退明文 | nginx 为配置期报错 |
 | PQ 加密套件 | 无 | ring 后端（aws-lc 需 cmake，未引入） |
-| keepalive_timeout | 仅校验 | 指令解析校验值；连接复用按 HTTP/1.1 keep-alive 语义已实现，但空闲超时关闭未执行（无 idle 定时器——留 backlog） |
+| keepalive_timeout | 已实现 | 空闲超时关闭已执行（对照 ngx_http_keepalive 的 idle 定时器；io_uring Timeout SQE + shutdown 发 FIN）。三级继承（location→server→http，缺省 75s 对照 nginx）。偏差：超时值按 accept 时 listener 默认 server 取值（Host 路由的 server/location 级覆盖不参与）；h2 连接不适用（多路复用空闲语义不同）；`0` 值（nginx 禁 keepalive）不强制 |
 | 模块自定义 conf | `module_kv` 扩展槽 | nginx `void*` conf 槽的过渡替代（`docs/modules.md` D2） |
 
 ## 9. 测试与基准

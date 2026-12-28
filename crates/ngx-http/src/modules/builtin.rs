@@ -204,11 +204,19 @@ impl HttpModule for CoreModule {
                 }
                 Ok(())
             }
-            // keepalive_timeout：语法校验（时间值），值不存储——
-            // 超时强制留后续（见 CORE_COMMANDS 注释）
+            // keepalive_timeout：时间值解析 + 三级累积（对照
+            // ngx_http_core_module 的 merge 语义；空闲强制见
+            // effective_keepalive_timeout）
             "keepalive_timeout" => {
                 let v = config::first_arg(d, "keepalive_timeout")?;
-                config::parse_time_value(&v, "keepalive_timeout")?;
+                let dur = config::parse_time_value(&v, "keepalive_timeout")?;
+                if let Some(h) = scope.http.as_mut() {
+                    *h.keepalive_timeout = Some(dur);
+                } else if let Some(s) = scope.server.as_mut() {
+                    *s.keepalive_timeout = Some(dur);
+                } else if let Some(l) = scope.location.as_mut() {
+                    *l.keepalive_timeout = Some(dur);
+                }
                 Ok(())
             }
             other => Err(ConfigError::LocationInvalid(format!(
