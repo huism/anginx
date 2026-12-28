@@ -201,7 +201,7 @@ PING 回显、WINDOW_UPDATE 消费回补、RST/GOAWAY 错误路径。
 | 流式架构 | 未实现 | 静态同步读、代理缓冲转发、响应恒 CL——缓冲架构无功能缺口；性能差距见 `docs/benchmarks/m9-report.md`（大文件 84%） |
 | h2 × proxy | 501 | 多路复用与按连接上游状态机冲突，留后续设计 |
 | SNI 多证书 | 未实现 | 单证书模型 |
-| close_notify | 未实现 | TLS 连接直接关闭 |
+| close_notify 送达 | best-effort | 连接销毁前发 alert；非阻塞 fd EAGAIN/短写容忍（对照 nginx 亦不保证送达） |
 | daemon 模式 | 未实现 | 前台运行（容器友好） |
 | USR2 / WINCH | 未实现 | 告警忽略 |
 | QUIT 排空 | 未实现 | 在途连接随 worker 退出关闭 |

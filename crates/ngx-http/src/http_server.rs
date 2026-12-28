@@ -395,6 +395,25 @@ impl HttpConn {
 
 impl Drop for HttpConn {
     fn drop(&mut self) {
+        // TLS close_notify（对照 ngx_ssl_shutdown / SSL_shutdown 优雅
+        // 关闭）：alert 记录入队 → write_tls 产出 → best-effort 写 fd
+        // （非阻塞 fd：EAGAIN/短写容忍——nginx 亦不保证送达）
+        if let Some(tls) = &mut self.tls {
+            tls.inner.send_close_notify();
+            let mut rec = Vec::new();
+            if tls.inner.write_tls(&mut rec).is_ok() && !rec.is_empty() {
+                let mut off = 0;
+                while off < rec.len() {
+                    let n = unsafe {
+                        libc::write(self.fd, rec[off..].as_ptr() as *const _, rec.len() - off)
+                    };
+                    if n <= 0 {
+                        break;
+                    }
+                    off += n as usize;
+                }
+            }
+        }
         // 对照 ngx_close_connection：fd 随对象销毁关闭
         unsafe {
             libc::close(self.fd);
@@ -4981,6 +5000,46 @@ mod tests {
         handle.stop();
         jh.join().unwrap();
         let _ = fs::remove_dir_all(std::env::temp_dir().join("ioring-http-test-tlska"));
+    }
+
+    /// TLS 优雅关闭：连接销毁前发 close_notify（对照 ngx_ssl_shutdown）。
+    /// rustls 侧观测：`IoState::peer_has_closed`（has_received_close_notify
+    /// 粘性标志——alert 可能在 exchange 期间已消费，仍可达）。
+    #[test]
+    fn tls_close_notify() {
+        let (jh, handle, addr) = tls_test_server("tlscn");
+        let (mut stream, mut client) = tls_client(addr);
+        let (status, body) = tls_exchange(
+            &mut stream,
+            &mut client,
+            b"GET /hello.txt HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        );
+        assert_eq!(status, 200);
+        assert_eq!(body, b"hello world");
+
+        // 服务端关连接：close_notify 记录应先于 FIN 到达
+        let mut tmp = [0u8; 4096];
+        let mut closed = false;
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !closed && std::time::Instant::now() < deadline {
+            // 粘性状态先行检查（exchange 期间可能已处理 alert）
+            closed = client.process_new_packets().unwrap().peer_has_closed();
+            if closed {
+                break;
+            }
+            match stream.read(&mut tmp) {
+                Ok(0) => break, // EOF 且无 close_notify
+                Ok(n) => {
+                    client.read_tls(&mut &tmp[..n]).unwrap();
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break, // 读超时
+                Err(e) => panic!("tls read: {}", e),
+            }
+        }
+        assert!(closed, "未收到 close_notify");
+        handle.stop();
+        jh.join().unwrap();
+        let _ = fs::remove_dir_all(std::env::temp_dir().join("ioring-http-test-tlscn"));
     }
 
     // ---- M7 HTTP/2 e2e（curl --http2 驱动；VM 内 curl 8.5 + nghttp2） ----
