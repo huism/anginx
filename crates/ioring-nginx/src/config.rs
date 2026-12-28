@@ -58,6 +58,52 @@ pub fn load(path: &Path) -> Result<LoadedConfig, ConfigError> {
     })
 }
 
+/// 主上下文指令首个参数（对照 ngx_core_module 的 worker_processes/pid
+/// 条目——M8 进程模型指令）。
+pub fn main_directive<'d>(directives: &'d [Directive], name: &str) -> Option<&'d str> {
+    directives
+        .iter()
+        .find(|d| d.name == name)
+        .and_then(|d| d.args.first())
+        .map(|s| s.as_str())
+}
+
+/// worker_processes 解析（对照 ngx_core_module：缺省 1；"auto" →
+/// CPU 并行度；< 1 报错——对照 "worker_processes must be greater
+/// than 0"）。
+pub fn parse_worker_processes(value: Option<&str>) -> Result<usize, String> {
+    match value {
+        None => Ok(1),
+        Some("auto") => Ok(std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)),
+        Some(v) => {
+            let n = v
+                .parse::<usize>()
+                .map_err(|_| format!("invalid value \"{}\" in worker_processes", v))?;
+            if n == 0 {
+                return Err("worker_processes must be greater than 0".to_string());
+            }
+            Ok(n)
+        }
+    }
+}
+
+/// pid 文件路径（对照 ngx_core_module 缺省 "logs/nginx.pid"，相对
+/// prefix；绝对路径原样）。
+pub fn resolve_pid_path(directives: &[Directive], prefix: Option<&str>) -> PathBuf {
+    let rel = main_directive(directives, "pid").unwrap_or("logs/nginx.pid");
+    let p = Path::new(rel);
+    if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        match prefix {
+            Some(pre) => Path::new(pre).join(p),
+            None => p.to_path_buf(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -104,5 +150,64 @@ mod tests {
         let err = load(&path).unwrap_err();
         assert!(matches!(err, ConfigError::Lex(_)));
         fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn main_directive_lookup() {
+        let path = tmp_config(
+            "maindir",
+            "worker_processes 4;\npid run/nginx.pid;\nevents { }\n",
+        );
+        let cfg = load(&path).unwrap();
+        assert_eq!(
+            main_directive(&cfg.directives, "worker_processes"),
+            Some("4")
+        );
+        assert_eq!(
+            main_directive(&cfg.directives, "pid"),
+            Some("run/nginx.pid")
+        );
+        assert_eq!(main_directive(&cfg.directives, "missing"), None);
+        fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn worker_processes_parsing() {
+        assert_eq!(parse_worker_processes(None).unwrap(), 1);
+        assert_eq!(
+            parse_worker_processes(Some("auto")).unwrap(),
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+        );
+        assert_eq!(parse_worker_processes(Some("3")).unwrap(), 3);
+        assert!(parse_worker_processes(Some("bogus")).is_err());
+    }
+
+    #[test]
+    fn pid_path_resolution() {
+        let path = tmp_config("pidpath", "pid /var/run/nginx.pid;\n");
+        let cfg = load(&path).unwrap();
+        assert_eq!(
+            resolve_pid_path(&cfg.directives, Some("/etc/nginx")),
+            PathBuf::from("/var/run/nginx.pid")
+        );
+        fs::remove_file(&path).ok();
+
+        let path2 = tmp_config("pidpath2", "pid run/nginx.pid;\n");
+        let cfg2 = load(&path2).unwrap();
+        assert_eq!(
+            resolve_pid_path(&cfg2.directives, Some("/opt/pfx")),
+            PathBuf::from("/opt/pfx/run/nginx.pid")
+        );
+        // 缺省：logs/nginx.pid（对照 ngx_core_module）
+        let path3 = tmp_config("pidpath3", "events { }\n");
+        let cfg3 = load(&path3).unwrap();
+        assert_eq!(
+            resolve_pid_path(&cfg3.directives, None),
+            PathBuf::from("logs/nginx.pid")
+        );
+        fs::remove_file(&path2).ok();
+        fs::remove_file(&path3).ok();
     }
 }

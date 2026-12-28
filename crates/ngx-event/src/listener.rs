@@ -77,6 +77,13 @@ impl Listener {
         Ok(Listener { fd, addr: actual })
     }
 
+    /// 从既有 fd 构造（接管所有权——Drop 关闭）。
+    /// fork 继承场景：master 绑定后 worker 子进程用同一 listen fd
+    /// （对照 nginx master 绑定、worker 继承 listening fd 模型）。
+    pub fn from_raw_fd(fd: RawFd, addr: SocketAddr) -> Self {
+        Listener { fd, addr }
+    }
+
     pub fn fd(&self) -> RawFd {
         self.fd
     }

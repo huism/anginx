@@ -17,3 +17,5 @@ ngx-conf = { path = "../ngx-conf" }
 [target.'cfg(target_os = "linux")'.dependencies]
 ngx-event = { path = "../ngx-event" }
 ngx-http = { path = "../ngx-http" }
+# master/worker 进程模型（fork/waitpid/kill/signalfd——M8）
+libc = "0.2"

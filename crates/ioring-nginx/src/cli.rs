@@ -1,7 +1,8 @@
 //! 命令行解析。
 //!
 //! 对照 nginx `src/core/nginx.c` 的 getopt 处理（选项串 "hv?Vtqe:c:p:s:"）：
-//! M1 支持 -c/-p/-e/-t/-q/-v/-V/-h；-s（发信号给 master）留待 M8。
+//! M8 起支持 -s（发信号给 master：stop/quit/reopen/reload，对照
+//! ngx_os_signal_process 的 signals 表名）。
 //! 决策：暂不支持 getopt 合并短选项（如 `-tc`），需要时再实现。
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -22,6 +23,8 @@ pub struct Options {
     pub version_full: bool,
     /// -h / -?：帮助
     pub help: bool,
+    /// -s：向 master 进程发的信号名（stop/quit/reopen/reload）
+    pub signal: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,8 +35,8 @@ pub enum CliError {
     MissingArgument(String),
     /// 位置参数（nginx 不接受）
     UnexpectedArgument(String),
-    /// 暂不支持的选项（如 -s，M8 实现）
-    Unsupported(String),
+    /// -s 信号名无效（对照 ngx_os_signal_process 无匹配 → 报错）
+    InvalidSignal(String),
 }
 
 impl std::fmt::Display for CliError {
@@ -42,7 +45,7 @@ impl std::fmt::Display for CliError {
             CliError::UnknownOption(o) => write!(f, "unknown option '{}'", o),
             CliError::MissingArgument(o) => write!(f, "option '{}' requires an argument", o),
             CliError::UnexpectedArgument(a) => write!(f, "unexpected argument '{}'", a),
-            CliError::Unsupported(o) => write!(f, "option '{}' is not supported yet", o),
+            CliError::InvalidSignal(s) => write!(f, "invalid signal '{}'", s),
         }
     }
 }
@@ -76,7 +79,14 @@ pub fn parse(args: &[String]) -> Result<Options, CliError> {
             "-v" => opts.version = true,
             "-V" => opts.version_full = true,
             "-h" | "-?" => opts.help = true,
-            "-s" => return Err(CliError::Unsupported("-s".into())),
+            "-s" => {
+                let sig = next_arg!("-s");
+                // 对照 ngx_os_signal_process signals 表的 -s 可用名
+                if !matches!(sig.as_str(), "stop" | "quit" | "reopen" | "reload") {
+                    return Err(CliError::InvalidSignal(sig));
+                }
+                opts.signal = Some(sig);
+            }
             other if other.starts_with('-') && other.len() > 1 => {
                 return Err(CliError::UnknownOption(other.to_string()))
             }
@@ -91,7 +101,7 @@ pub fn parse(args: &[String]) -> Result<Options, CliError> {
 /// 帮助文本（对照 nginx -h 输出风格）。
 pub fn help_text() -> String {
     concat!(
-        "nginx: usage: ioring-nginx [-?hvVtq] [-e file] [-c file] [-p prefix]\n",
+        "nginx: usage: ioring-nginx [-?hvVtq] [-s signal] [-e file] [-c file] [-p prefix]\n",
         "\n",
         "Options:\n",
         "  -s signal: send signal to a master process: stop, quit, reopen, reload\n",
@@ -167,9 +177,17 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_signal_option() {
-        let e = parse(&args(&["-s", "quit"])).unwrap_err();
-        assert_eq!(e, CliError::Unsupported("-s".into()));
+    fn signal_option() {
+        for s in ["stop", "quit", "reopen", "reload"] {
+            let o = parse(&args(&["-s", s])).unwrap();
+            assert_eq!(o.signal.as_deref(), Some(s));
+        }
+    }
+
+    #[test]
+    fn invalid_signal_option() {
+        let e = parse(&args(&["-s", "bogus"])).unwrap_err();
+        assert_eq!(e, CliError::InvalidSignal("bogus".into()));
     }
 
     #[test]

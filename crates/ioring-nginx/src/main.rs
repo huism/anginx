@@ -8,6 +8,10 @@
 
 mod cli;
 mod config;
+#[cfg(target_os = "linux")]
+mod master;
+#[cfg(target_os = "linux")]
+mod pid;
 
 use std::path::Path;
 
@@ -54,6 +58,11 @@ fn run(args: &[String]) -> Result<i32, String> {
 
     match config::load(Path::new(&config_path)) {
         Ok(cfg) => {
+            // -s 模式（对照 ngx_signal_process：init_cycle 之后向 master
+            // 发信号即退出——pid 路径取自配置）
+            if let Some(sig) = opts.signal.as_deref() {
+                return signal_process(&cfg, sig, opts.prefix.as_deref());
+            }
             if opts.test {
                 // 对照 nginx -t 输出格式
                 if !opts.quiet {
@@ -112,49 +121,59 @@ fn run_server(opts: &Options, cfg: &config::LoadedConfig) -> Result<i32, String>
     }
 }
 
-/// HTTP 服务器启动（对照 nginx `ngx_master_process_cycle` 的单进程简化：
-/// M3 无 master/worker 分叉，进程内直接跑 worker 事件循环；进程模型 M8）。
+/// HTTP 服务器启动（对照 ngx_master_process_cycle：M8 master/worker
+/// fork 模型——master 绑定/pid/fork/信号编排，worker 独立事件循环）。
 #[cfg(target_os = "linux")]
 fn run_http(opts: &Options, cfg: &config::LoadedConfig) -> Result<i32, String> {
-    use ngx_conf::Directive;
+    let n = config::parse_worker_processes(config::main_directive(
+        &cfg.directives,
+        "worker_processes",
+    ))?;
+    let pid_path = config::resolve_pid_path(&cfg.directives, opts.prefix.as_deref());
+    let built = master::build_config(cfg, opts.prefix.as_deref())?;
+    master::run(master::MasterParams {
+        config: built.config,
+        listen_addr: built.listen,
+        pid_path,
+        worker_processes: n,
+        conf_path: cfg.path.clone(),
+        prefix: opts.prefix.clone(),
+    })
+}
 
-    // 找 http 块（对照 ngx_core_module 的 http 指令入口）
-    let http_block: &[Directive] = cfg
-        .directives
-        .iter()
-        .find(|d| d.name == "http")
-        .and_then(|d| d.block.as_ref())
-        .ok_or("no 'http' block in configuration")?;
-
-    let mut http_config = ngx_http::config::parse_http(http_block)
-        .map_err(|e| format!("http config error: {}", e))?;
-
-    // -p prefix：相对 root 以 prefix 为基（对照 nginx prefix/html 语义）
-    if let Some(prefix) = opts.prefix.as_deref() {
-        let prefix = std::path::Path::new(prefix);
-        for server in &mut http_config.servers {
-            if server.root.is_relative() {
-                server.root = prefix.join(&server.root);
-            }
-            for loc in &mut server.locations {
-                if let Some(r) = &mut loc.root {
-                    if r.is_relative() {
-                        *r = prefix.join(&r);
-                    }
-                }
-            }
-        }
-    }
-
-    let config = std::sync::Arc::new(http_config);
-    let mut server = ngx_http::http_server::HttpServer::bind(config)
-        .map_err(|e| format!("listen error: {}", e))?;
-
-    ngx_core::ngx_notice!("listening on {}", server.local_addr());
-    server
-        .run()
-        .map_err(|e| format!("server run error: {}", e))?;
+/// -s 模式：向 master 进程发信号（对照 ngx_signal_process →
+/// ngx_os_signal_process：配置取 pid 路径 → 读 pid 文件 → kill）。
+#[cfg(target_os = "linux")]
+fn signal_process(
+    cfg: &config::LoadedConfig,
+    sig_name: &str,
+    prefix: Option<&str>,
+) -> Result<i32, String> {
+    let sig = ngx_event::signal::signal_from_name(sig_name)
+        .ok_or_else(|| format!("invalid signal '{}'", sig_name))?;
+    let pid_path = config::resolve_pid_path(&cfg.directives, prefix);
+    let pid = pid::read(&pid_path).map_err(|e| e.to_string())?;
+    ngx_event::signal::kill_pid(pid, sig).map_err(|e| {
+        format!(
+            "kill({}, {}) failed: {}",
+            pid,
+            ngx_event::signal::signal_name(sig),
+            e
+        )
+    })?;
     Ok(0)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn signal_process(
+    _cfg: &config::LoadedConfig,
+    sig_name: &str,
+    _prefix: Option<&str>,
+) -> Result<i32, String> {
+    Err(format!(
+        "signal '{}' requires Linux (io_uring master/worker)",
+        sig_name
+    ))
 }
 
 #[cfg(test)]

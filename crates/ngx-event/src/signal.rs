@@ -17,17 +17,58 @@ use std::mem;
 use std::os::unix::io::RawFd;
 
 use libc::{
-    sigaddset, sigemptyset, signalfd, signalfd_siginfo, sigprocmask, SIGCHLD, SIGHUP, SIGQUIT,
-    SIGTERM, SIGUSR1, SIGUSR2, SIGWINCH, SIG_BLOCK,
+    sigaddset, sigemptyset, signalfd, signalfd_siginfo, sigprocmask, SIGCHLD, SIGHUP, SIGINT,
+    SIGQUIT, SIGTERM, SIGUSR1, SIGUSR2, SIGWINCH, SIG_BLOCK,
 };
 
-/// master 进程信号集（对照 ngx_signal.c 中 master 使用的信号）。
-pub const MASTER_SIGNALS: [libc::c_int; 7] = [
-    SIGHUP, SIGQUIT, SIGTERM, SIGUSR1, SIGUSR2, SIGWINCH, SIGCHLD,
+/// master 进程信号集（对照 ngx_master_process_cycle 的 sigprocmask 块集：
+/// CHLD/INT/HUP(reconfigure)/USR1(reopen)/WINCH(noaccept)/TERM(terminate)/
+/// QUIT(shutdown)/USR2(changebin)；SIGALRM/SIGIO 为 nginx 定时器/异步 IO
+/// 专用，本项目不需要）。
+pub const MASTER_SIGNALS: [libc::c_int; 8] = [
+    SIGHUP, SIGQUIT, SIGTERM, SIGINT, SIGUSR1, SIGUSR2, SIGWINCH, SIGCHLD,
 ];
 
 /// worker 进程信号集（对照 ngx_worker_process_init：worker 不处理 SIGHUP/SIGUSR2）。
 pub const WORKER_SIGNALS: [libc::c_int; 4] = [SIGQUIT, SIGTERM, SIGUSR1, SIGWINCH];
+
+/// `-s` 信号名 → 信号号（对照 ngx_os_signal_process 的 signals 表：
+/// reload→SIGHUP、reopen→SIGUSR1、stop→SIGTERM、quit→SIGQUIT）。
+pub fn signal_from_name(name: &str) -> Option<libc::c_int> {
+    match name {
+        "reload" => Some(SIGHUP),
+        "reopen" => Some(SIGUSR1),
+        "stop" => Some(SIGTERM),
+        "quit" => Some(SIGQUIT),
+        _ => None,
+    }
+}
+
+/// 仅设置信号掩码为指定集合（SIG_SETMASK；对照 ngx_worker_process_init
+/// 重置继承掩码——fork 自 master 的 worker 携带 master 的块集，须先
+/// 重置再建 signalfd，否则未处理信号永挂起）。
+pub fn mask_only(signals: &[libc::c_int]) -> io::Result<()> {
+    unsafe {
+        let mut mask: libc::sigset_t = mem::zeroed();
+        sigemptyset(&mut mask);
+        for &sig in signals {
+            sigaddset(&mut mask, sig);
+        }
+        if sigprocmask(libc::SIG_SETMASK, &mask, std::ptr::null_mut()) != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+}
+
+/// 向进程发信号（对照 ngx_os_signal_process 的 kill(pid, signo)）。
+pub fn kill_pid(pid: libc::pid_t, sig: libc::c_int) -> io::Result<()> {
+    let r = unsafe { libc::kill(pid, sig) };
+    if r != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
 
 /// signalfd 封装：持有信号 fd，供事件循环注册读取。
 pub struct SignalWatcher {
@@ -102,6 +143,7 @@ pub fn signal_name(sig: libc::c_int) -> &'static str {
         SIGHUP => "SIGHUP",
         SIGQUIT => "SIGQUIT",
         SIGTERM => "SIGTERM",
+        SIGINT => "SIGINT",
         SIGUSR1 => "SIGUSR1",
         SIGUSR2 => "SIGUSR2",
         SIGWINCH => "SIGWINCH",
@@ -151,5 +193,23 @@ mod tests {
         assert_eq!(signal_name(SIGHUP), "SIGHUP");
         assert_eq!(signal_name(SIGWINCH), "SIGWINCH");
         assert_eq!(signal_name(999), "SIG?");
+    }
+
+    /// `-s` 名映射（对照 ngx_os_signal_process signals 表）
+    #[test]
+    fn signal_name_mapping() {
+        assert_eq!(signal_from_name("reload"), Some(SIGHUP));
+        assert_eq!(signal_from_name("reopen"), Some(SIGUSR1));
+        assert_eq!(signal_from_name("stop"), Some(SIGTERM));
+        assert_eq!(signal_from_name("quit"), Some(SIGQUIT));
+        assert_eq!(signal_from_name("bogus"), None);
+    }
+
+    /// kill 不存在的 pid → ESRCH
+    #[test]
+    fn kill_missing_pid() {
+        // pid 1 之外的大数 pid 不存在（不发真实信号）
+        let r = kill_pid(4_000_000, SIGTERM);
+        assert!(r.is_err());
     }
 }

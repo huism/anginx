@@ -64,7 +64,11 @@ const READ_BUF_CAP: usize = 8192;
 const HEARTBEAT_MS: u64 = 100;
 
 /// M3 停止信号集（对照 ngx_signal.c：单进程即 worker 角色子集）。
-const STOP_SIGNALS: [libc::c_int; 3] = [libc::SIGINT, libc::SIGTERM, libc::SIGQUIT];
+/// worker 信号集（对照 ngx_worker_process_init：QUIT 优雅停止、
+/// TERM/INT 立即终止、USR1 重开日志；M8 master/worker 模型）。
+/// master.rs fork 子进程前以此重置继承掩码（ngx-event mask_only）。
+pub const WORKER_SIGNAL_SET: [libc::c_int; 4] =
+    [libc::SIGINT, libc::SIGTERM, libc::SIGQUIT, libc::SIGUSR1];
 
 // ---- slab 任务 ----
 
@@ -469,13 +473,29 @@ impl HttpServer {
 
     pub fn bind_with(config: Arc<HttpConfig>, server: &ServerConfig) -> io::Result<Self> {
         let listener = Listener::bind(server.listen)?;
+        Self::with_listener_for(config, listener, server)
+    }
+
+    /// 以预绑定 listener 构造（M8 master/worker fork 继承：master 绑定
+    /// 后 worker 子进程持同一 listen fd 构造；server 信息取
+    /// config.servers[0]——M3 单 listener 决策）。
+    pub fn with_listener(config: Arc<HttpConfig>, listener: Listener) -> io::Result<Self> {
+        let server = config.servers[0].clone();
+        Self::with_listener_for(config, listener, &server)
+    }
+
+    fn with_listener_for(
+        config: Arc<HttpConfig>,
+        listener: Listener,
+        server: &ServerConfig,
+    ) -> io::Result<Self> {
         let ring = EventLoop::new()?;
         let mut slab = Slab::new();
         let accept_cookie = slab.insert(Task::Accept);
         let heartbeat_cookie = slab.insert(Task::Heartbeat);
 
         // 信号任务：signalfd + 读缓冲（对照 ngx_signal_process 读循环）
-        let watcher = SignalWatcher::new(&STOP_SIGNALS)?;
+        let watcher = SignalWatcher::new(&WORKER_SIGNAL_SET)?;
         let signal_cookie = slab.insert(Task::Signal(SignalTask {
             watcher,
             info: UnsafeCell::new(unsafe { mem::zeroed() }),
@@ -615,6 +635,32 @@ impl HttpServer {
             }
         }
         self.log_buf.clear();
+    }
+
+    /// 重开日志（USR1；对照 ngx_reopen_files + worker NGX_REOPEN 处理：
+    /// access log 按路径 close+open——轮转场景旧内容留改名文件；
+    /// error log 经 ngx_core::log::reopen 按 init 时保存路径重开）。
+    fn reopen_logs(&mut self) {
+        self.flush_log();
+        if let Some(cfg) = &self.config.access_log {
+            match std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&cfg.path)
+            {
+                Ok(f) => {
+                    self.log_file = Some(f);
+                }
+                Err(e) => {
+                    ngx_core::ngx_warn!("access_log reopen failed: {} (disabled)", e);
+                    self.log_file = None;
+                }
+            }
+        }
+        if let Err(e) = ngx_core::log::reopen() {
+            ngx_core::ngx_warn!("error_log reopen failed: {}", e);
+        }
+        ngx_core::ngx_notice!("logs reopened");
     }
 
     // ---- SQE 注册 ----
@@ -962,9 +1008,17 @@ impl HttpServer {
             let si = unsafe { &*sig_task.info.get() };
             let signo = si.ssi_signo as libc::c_int;
             ngx_core::ngx_notice!("signal received: {}", ngx_event::signal::signal_name(signo));
-            // 对照 ngx_signal_process：QUIT/TERM/INT → 退出
-            if signo == libc::SIGQUIT || signo == libc::SIGTERM || signo == libc::SIGINT {
-                self.stop.store(true, Ordering::Relaxed);
+            // 对照 ngx_worker_process_cycle：QUIT → 优雅停止（停止接受 +
+            // 退出循环）；TERM/INT → 立即终止（ngx_terminate）；USR1 →
+            // 重开日志（ngx_reopen，M8）
+            match signo {
+                libc::SIGQUIT => self.stop.store(true, Ordering::Relaxed),
+                libc::SIGTERM | libc::SIGINT => {
+                    self.flush_log();
+                    std::process::exit(0);
+                }
+                libc::SIGUSR1 => self.reopen_logs(),
+                _ => {}
             }
             // 读循环：重插入并注册下一个 Read（旧 cookie 世代+1 失效）
             let nc = self.slab.insert(Task::Signal(sig_task));

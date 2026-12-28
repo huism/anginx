@@ -1,0 +1,382 @@
+//! master/worker 进程模型（对照 nginx `src/os/unix/ngx_process_cycle.c`
+//! 的 ngx_master_process_cycle / ngx_worker_process_cycle /
+//! ngx_start_worker_processes，及 `src/core/ngx_cycle.c` 的
+//! ngx_create_pidfile / ngx_signal_process / ngx_init_cycle reload 部分）。
+//!
+//! 分工：
+//! - **master**：配置加载、listen 绑定（fd fork 后由 worker 继承）、
+//!   pid 文件写入、worker fork、信号主循环（阻塞 signalfd 读——对照
+//!   sigsuspend 语义，master 无事件循环）、子进程收割、
+//!   reload/reopen/stop/quit 编排
+//! - **worker**：重置信号掩码 → 继承 listen fd 构造 HttpServer
+//!   （独立 io_uring——fork 后创建）→ 事件循环 → 退出
+//!
+//! M8 偏差记录：
+//! - 前台运行（无 daemonize/setsid——对照 ngx_daemon；-d/-g 选项留后续）
+//! - USR2 二进制升级、WINCH noaccept：留后续（仅告警）
+//! - terminate 无 SIGALRM 50ms escalation/KILL（本实现 worker 对 TERM
+//!   即时响应，无需重发）
+//! - QUIT 优雅 = 停止接受并退出；在途连接不排空（对照
+//!   ngx_http_close_connection 排空语义——留 M9 流式阶段）
+//! - reload 不重初始化 error_log（logger 为进程级 OnceLock——对照
+//!   ngx_init_cycle 的 cycle 级文件重开）
+//! - worker_connections 不强制、accept_mutex 不需要（single-shot 链式
+//!   accept + 多 worker 共享同一 listen fd，内核 io_uring 唤醒自然分发）
+//! - worker 非零退出/信号崩溃不 respawn（对照 NGX_PROCESS_RESPAWN 的
+//!   无条件重生——避免崩溃循环；仅干净退出且非停止期才重生）
+
+use std::io;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use ngx_conf::Directive;
+use ngx_event::listener::Listener;
+use ngx_event::signal::{self, SignalWatcher, MASTER_SIGNALS};
+use ngx_http::config::{parse_http, HttpConfig};
+use ngx_http::http_server::{HttpServer, WORKER_SIGNAL_SET};
+
+use crate::config::{self, LoadedConfig};
+use crate::pid;
+
+/// 配置构建产物（http 块解释 + 首 listen 地址——M3 单 listener 决策）。
+pub struct Built {
+    pub config: Arc<HttpConfig>,
+    pub listen: SocketAddr,
+}
+
+/// 配置构建（对照 ngx_init_cycle 的 http 块解释部分：找 http 块 →
+/// parse_http → -p prefix 相对 root 校正）。初次启动与 reload 共用。
+pub fn build_config(cfg: &LoadedConfig, prefix: Option<&str>) -> Result<Built, String> {
+    let http_block: &[Directive] = cfg
+        .directives
+        .iter()
+        .find(|d| d.name == "http")
+        .and_then(|d| d.block.as_ref())
+        .ok_or("no 'http' block in configuration")?;
+
+    let mut http_config =
+        parse_http(http_block).map_err(|e| format!("http config error: {}", e))?;
+
+    // -p prefix：相对 root 以 prefix 为基（对照 nginx prefix/html 语义）
+    if let Some(prefix) = prefix {
+        let prefix = std::path::Path::new(prefix);
+        for server in &mut http_config.servers {
+            if server.root.is_relative() {
+                server.root = prefix.join(&server.root);
+            }
+            for loc in &mut server.locations {
+                if let Some(r) = &mut loc.root {
+                    if r.is_relative() {
+                        *r = prefix.join(&*r);
+                    }
+                }
+            }
+        }
+    }
+
+    let listen = http_config.servers[0].listen;
+    Ok(Built {
+        config: Arc::new(http_config),
+        listen,
+    })
+}
+
+/// master 启动参数。
+pub struct MasterParams {
+    /// 首代配置。
+    pub config: Arc<HttpConfig>,
+    /// 首代 listen 地址。
+    pub listen_addr: SocketAddr,
+    /// pid 文件路径。
+    pub pid_path: PathBuf,
+    /// worker 数（worker_processes 指令）。
+    pub worker_processes: usize,
+    /// 配置文件路径（reload 重读）。
+    pub conf_path: PathBuf,
+    /// -p prefix（reload 重读时用）。
+    pub prefix: Option<String>,
+}
+
+/// master 循环状态（对照 ngx_master_process_cycle 的局部变量：
+/// ccf/ccycle/live/ngx_terminate/ngx_quit/ngx_reconfigure/ngx_reopen）。
+struct MasterState {
+    conf_path: PathBuf,
+    prefix: Option<String>,
+    pid_path: PathBuf,
+    listen: SocketAddr,
+    /// master 持有的 listener（quit 后关闭——对照
+    /// ngx_close_listening_sockets；worker 继承 fd 不受影响）。
+    listener: Option<Listener>,
+    /// 当前代配置（reload 后更新）。
+    config: Arc<HttpConfig>,
+    /// 当前代 worker pids。
+    workers: Vec<i32>,
+    /// 旧代 worker pids（reload 优雅退出期）。
+    old_workers: Vec<i32>,
+    terminate: bool,
+    quit: bool,
+}
+
+/// master 主进程（对照 ngx_master_process_cycle）。返回退出码。
+pub fn run(params: MasterParams) -> Result<i32, String> {
+    // 1. 绑定 listen（master 持 fd，fork 后 worker 继承——对照
+    //    ngx_open_listening_sockets 在 fork 前完成）
+    let listener =
+        Listener::bind(params.listen_addr).map_err(|e| format!("listen error: {}", e))?;
+    ngx_core::ngx_notice!("listening on {}", listener.addr);
+
+    // 2. pid 文件（对照 ngx_create_pidfile）
+    pid::write(&params.pid_path, std::process::id())
+        .map_err(|e| format!("open() \"{}\" failed: {}", params.pid_path.display(), e))?;
+
+    // 3. 信号掩码 + signalfd（对照 ngx_master_process_cycle 的
+    //    sigprocmask 块集；master 阻塞读 signalfd——对照 sigsuspend）
+    let watcher = SignalWatcher::new(&MASTER_SIGNALS).map_err(|e| format!("signalfd: {}", e))?;
+
+    // 4. fork workers（对照 ngx_start_worker_processes）
+    let n = params.worker_processes;
+    if n == 0 {
+        return Err("worker_processes must be greater than 0".to_string());
+    }
+    let mut workers = Vec::with_capacity(n);
+    for _ in 0..n {
+        workers.push(fork_worker(&listener, &params.config)?);
+    }
+    ngx_core::ngx_notice!("started {} worker process(es)", n);
+
+    let mut state = MasterState {
+        conf_path: params.conf_path,
+        prefix: params.prefix,
+        pid_path: params.pid_path,
+        listen: listener.addr,
+        listener: Some(listener),
+        config: params.config,
+        workers,
+        old_workers: Vec::new(),
+        terminate: false,
+        quit: false,
+    };
+
+    // 5. 主循环（对照 ngx_master_process_cycle 的 for(;;)：
+    //    子进程全收且 terminate/quit → 退出）
+    while !(state.workers.is_empty()
+        && state.old_workers.is_empty()
+        && (state.terminate || state.quit))
+    {
+        let info = match watcher.read_signal() {
+            Ok(i) => i,
+            Err(e) => return Err(format!("signalfd read error: {}", e)),
+        };
+        let signo = info.ssi_signo as libc::c_int;
+        match signo {
+            libc::SIGCHLD => reap_children(&mut state),
+            libc::SIGTERM | libc::SIGINT => {
+                // 对照 ngx_terminate 分支（escalation 省略——偏差记录）
+                state.terminate = true;
+                broadcast(&state, libc::SIGTERM);
+            }
+            libc::SIGQUIT => {
+                // 对照 ngx_quit 分支：worker 收 QUIT + master 关监听 fd
+                // （worker 继承 fd 不受影响——open file description 引用计数）
+                state.quit = true;
+                broadcast(&state, libc::SIGQUIT);
+                state.listener = None;
+            }
+            libc::SIGHUP => reload(&mut state),
+            libc::SIGUSR1 => {
+                // 对照 ngx_reopen 分支（master 自身 error log 不重开——偏差记录）
+                ngx_core::ngx_notice!("reopening logs");
+                broadcast(&state, libc::SIGUSR1);
+            }
+            libc::SIGUSR2 => {
+                ngx_core::ngx_warn!("SIGUSR2 (changing binary): deferred (M8 deviation)");
+            }
+            libc::SIGWINCH => {
+                ngx_core::ngx_warn!("SIGWINCH (noaccept): deferred (M8 deviation)");
+            }
+            other => {
+                ngx_core::ngx_debug!("master signal: {}", signal::signal_name(other));
+            }
+        }
+    }
+
+    // 6. 清理：删 pid 文件（对照 ngx_master_process_exit → ngx_delete_pidfile）
+    pid::remove(&state.pid_path);
+    Ok(0)
+}
+
+/// 收割子进程（对照 ngx_reap_children）：waitpid 循环。当前代 worker
+/// 意外退出且干净（exit 0）→ respawn（对照 NGX_PROCESS_RESPAWN）；
+/// 旧代退出 → 移除。
+fn reap_children(state: &mut MasterState) {
+    loop {
+        let mut status: libc::c_int = 0;
+        let pid = unsafe { libc::waitpid(-1, &mut status, libc::WNOHANG) };
+        if pid <= 0 {
+            break;
+        }
+        if let Some(pos) = state.old_workers.iter().position(|&p| p == pid) {
+            state.old_workers.remove(pos);
+            ngx_core::ngx_debug!("old worker {} exited", pid);
+        } else if let Some(pos) = state.workers.iter().position(|&p| p == pid) {
+            state.workers.remove(pos);
+            let clean = libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0;
+            if !state.terminate && !state.quit && clean {
+                ngx_core::ngx_warn!("worker {} exited, respawning", pid);
+                if let Some(l) = state.listener.as_ref() {
+                    match fork_worker(l, &state.config) {
+                        Ok(np) => state.workers.push(np),
+                        Err(e) => ngx_core::ngx_error!("respawn failed: {}", e),
+                    }
+                }
+            } else if !clean {
+                ngx_core::ngx_error!(
+                    "worker {} failed (status {:#x}), not respawning",
+                    pid,
+                    status
+                );
+            }
+        }
+    }
+}
+
+/// 向全部 worker（当前代 + 旧代）发信号（对照
+/// ngx_signal_worker_processes）。
+fn broadcast(state: &MasterState, sig: libc::c_int) {
+    for &p in state.workers.iter().chain(state.old_workers.iter()) {
+        if let Err(e) = signal::kill_pid(p, sig) {
+            ngx_core::ngx_warn!("kill({}, {}) failed: {}", p, sig, e);
+        }
+    }
+}
+
+/// reload（对照 ngx_reconfigure 分支）：重读配置；失败 → 保留旧
+/// worker 继续；成功 → fork 新一代 + 等待 100ms（对照
+/// ngx_msleep(100)）+ 旧代优雅退出（QUIT）。
+fn reload(state: &mut MasterState) {
+    // quit/terminate 优先（对照 master 循环：terminate/quit 分支先于
+    // reconfigure 且 continue）
+    if state.quit || state.terminate {
+        return;
+    }
+    ngx_core::ngx_notice!("reconfiguring");
+
+    // 重读 + 解释（对照 ngx_init_cycle；error_log/logger 不重初始化——
+    // 偏差记录）
+    let cfg = match config::load(&state.conf_path) {
+        Ok(c) => c,
+        Err(e) => {
+            ngx_core::ngx_error!("reconfiguring failed: {} (keeping old workers)", e);
+            return;
+        }
+    };
+    let n = match config::parse_worker_processes(config::main_directive(
+        &cfg.directives,
+        "worker_processes",
+    )) {
+        Ok(n) => n,
+        Err(e) => {
+            ngx_core::ngx_error!("reconfiguring failed: {}", e);
+            return;
+        }
+    };
+    let built = match build_config(&cfg, state.prefix.as_deref()) {
+        Ok(b) => b,
+        Err(e) => {
+            ngx_core::ngx_error!("reconfiguring failed: {}", e);
+            return;
+        }
+    };
+
+    // pid 路径变化（对照 ngx_init_cycle：创新删旧）
+    let new_pid_path = config::resolve_pid_path(&cfg.directives, state.prefix.as_deref());
+    if new_pid_path != state.pid_path {
+        if let Err(e) = pid::write(&new_pid_path, std::process::id()) {
+            ngx_core::ngx_error!("reconfiguring failed: pid file: {}", e);
+            return;
+        }
+        pid::remove(&state.pid_path);
+        state.pid_path = new_pid_path;
+    }
+
+    // listen 地址：不变则复用 fd（对照 ngx_init_cycle 的 listening
+    // 复用）；变化 → master 重绑（旧 worker 继承 fd 不受影响）
+    if built.listen != state.listen {
+        match Listener::bind(built.listen) {
+            Ok(l) => {
+                state.listener = Some(l);
+                state.listen = built.listen;
+            }
+            Err(e) => {
+                ngx_core::ngx_error!("reconfiguring failed: listen error: {}", e);
+                return;
+            }
+        }
+    }
+
+    // fork 新一代（对照 ngx_start_worker_processes(JUST_RESPAWN)）
+    let listener = match state.listener.as_ref() {
+        Some(l) => l,
+        None => return,
+    };
+    let mut new_workers = Vec::with_capacity(n);
+    for _ in 0..n {
+        match fork_worker(listener, &built.config) {
+            Ok(p) => new_workers.push(p),
+            Err(e) => {
+                ngx_core::ngx_error!("reconfiguring failed: fork: {}", e);
+                break;
+            }
+        }
+    }
+
+    // 允许新进程启动（对照 ngx_msleep(100)）
+    std::thread::sleep(Duration::from_millis(100));
+
+    // 旧代优雅退出（对照 ngx_signal_worker_processes(SHUTDOWN)——
+    // 仅旧代收 QUIT，新一代不受影响）
+    let old = std::mem::replace(&mut state.workers, new_workers);
+    state.old_workers = old;
+    state.config = built.config;
+    for &p in &state.old_workers {
+        if let Err(e) = signal::kill_pid(p, libc::SIGQUIT) {
+            ngx_core::ngx_warn!("kill({}, SIGQUIT) failed: {}", p, e);
+        }
+    }
+}
+
+/// fork 一个 worker（对照 ngx_spawn_process / ngx_worker_process_cycle）。
+/// 子进程：重置信号掩码（继承 master 块集 → worker 集——对照
+/// ngx_worker_process_init）→ 继承 listen fd 构造 HttpServer（独立
+/// io_uring，fork 后创建）→ 事件循环 → exit。
+/// master fork 时单线程（logger 无后台线程）——fork 安全。
+fn fork_worker(listener: &Listener, config: &Arc<HttpConfig>) -> Result<i32, String> {
+    unsafe {
+        let pid = libc::fork();
+        if pid < 0 {
+            return Err(format!("fork() failed: {}", io::Error::last_os_error()));
+        }
+        if pid == 0 {
+            // ---- 子进程 ----
+            let _ = signal::mask_only(&WORKER_SIGNAL_SET);
+            let l = Listener::from_raw_fd(listener.fd(), listener.addr);
+            let code = match HttpServer::with_listener(config.clone(), l) {
+                Ok(mut srv) => match srv.run() {
+                    Ok(()) => 0,
+                    Err(e) => {
+                        ngx_core::ngx_error!("worker run error: {}", e);
+                        1
+                    }
+                },
+                Err(e) => {
+                    ngx_core::ngx_error!("worker init error: {}", e);
+                    1
+                }
+            };
+            std::process::exit(code);
+        }
+        Ok(pid)
+    }
+}

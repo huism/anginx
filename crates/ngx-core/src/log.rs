@@ -86,6 +86,8 @@ struct LogCore {
     /// 输出阈值：level <= 阈值 才输出（数值越小越严重）。
     level: u8,
     writer: Box<dyn Write + Send>,
+    /// 日志文件路径（对照 ngx_log_t->file.name——USR1 reopen 按路径重开）。
+    path: Option<std::path::PathBuf>,
 }
 
 static LOGGER: OnceLock<Mutex<LogCore>> = OnceLock::new();
@@ -95,6 +97,7 @@ fn logger() -> &'static Mutex<LogCore> {
         Mutex::new(LogCore {
             level: ERROR, // 对照 nginx 默认 error_log 级别
             writer: Box::new(io::stderr()),
+            path: None,
         })
     })
 }
@@ -107,13 +110,32 @@ pub fn init(level: u8, file: Option<&Path>) -> io::Result<()> {
         None => Box::new(io::stderr()),
         Some(p) => Box::new(OpenOptions::new().create(true).append(true).open(p)?),
     };
-    let core = LogCore { level, writer };
+    let core = LogCore {
+        level,
+        writer,
+        path: file.map(|p| p.to_path_buf()),
+    };
     match LOGGER.set(Mutex::new(core)) {
         Ok(()) => Ok(()),
         Err(_) => Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
             "logger already initialized",
         )),
+    }
+}
+
+/// 重开日志文件（对照 `ngx_reopen_files`/worker 的 NGX_REOPEN 处理：
+/// USR1 后按原路径 close+open——日志轮转场景旧内容留在改名后的文件）。
+/// stderr 输出无需重开（恒为 Ok）。
+pub fn reopen() -> io::Result<()> {
+    let mut core = logger().lock().unwrap_or_else(|e| e.into_inner());
+    match core.path.clone() {
+        None => Ok(()),
+        Some(p) => {
+            let f = OpenOptions::new().create(true).append(true).open(&p)?;
+            core.writer = Box::new(f);
+            Ok(())
+        }
     }
 }
 

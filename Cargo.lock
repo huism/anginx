@@ -116,6 +116,7 @@ dependencies = [
 name = "ioring-nginx"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "ngx-conf",
  "ngx-core",
  "ngx-event",
