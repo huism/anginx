@@ -141,7 +141,8 @@ fn local_addr(fd: RawFd) -> io::Result<SocketAddr> {
 }
 
 /// SocketAddr → (domain, sockaddr_storage, len)。
-fn to_sockaddr(addr: SocketAddr) -> io::Result<(libc::c_int, sockaddr_storage, socklen_t)> {
+/// pub 供 ngx-http http_server 跨 crate 复用（proxy 上游连接）。
+pub fn to_sockaddr(addr: SocketAddr) -> io::Result<(libc::c_int, sockaddr_storage, socklen_t)> {
     let mut storage: sockaddr_storage = unsafe { mem::zeroed() };
     match addr {
         SocketAddr::V4(v4) => {

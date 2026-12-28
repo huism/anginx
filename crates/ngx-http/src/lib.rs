@@ -19,6 +19,7 @@ pub mod config;
 pub mod gzip;
 pub mod http_date;
 pub mod parse;
+pub mod proxy;
 pub mod response;
 pub mod static_mod;
 pub mod uri;

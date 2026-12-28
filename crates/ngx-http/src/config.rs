@@ -99,6 +99,22 @@ pub struct AccessLogConfig {
     pub format: crate::access_log::AccessLogFormat,
 }
 
+/// proxy_pass 配置（对照 `ngx_http_proxy_module.c` 的 URL 解析子集；
+/// M5.1：仅 `http://` scheme——`https://` 需 TLS，留 M6）。
+///
+/// 对照要点：
+/// - host[:port]（IPv6 `[..]` 支持，对照 ngx_inet_getport/ngx_parse_url
+///   子集）；缺省端口 80
+/// - URI 部分（首个 `/` 起）：location 前缀替换语义（对照
+///   ngx_http_proxy_create_request 中 plcf->location.len 替换 +
+///   uri 尾部拼接）；None = 透传原始 uri
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProxyPassConfig {
+    pub host: String,
+    pub port: u16,
+    pub uri: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerConfig {
     pub listen: SocketAddr,
@@ -116,6 +132,8 @@ pub struct ServerConfig {
     pub client_max_body_size: Option<u64>,
     /// server 级 gzip 覆盖（对照 ngx_http_gzip_module 指令组）
     pub gzip: GzipOverride,
+    /// server 级 proxy_pass（对照 ngx_http_proxy_module NGX_HTTP_SRV_CONF）
+    pub proxy_pass: Option<ProxyPassConfig>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -145,6 +163,8 @@ pub struct LocationConfig {
     pub try_files: Option<Vec<String>>,
     /// location 级 gzip 覆盖
     pub gzip: GzipOverride,
+    /// location 级 proxy_pass（对照 NGX_HTTP_LOC_CONF：覆盖 server 级）
+    pub proxy_pass: Option<ProxyPassConfig>,
 }
 
 impl ServerConfig {
@@ -167,6 +187,16 @@ impl ServerConfig {
     /// autoindex 指令继承。
     pub fn effective_autoindex(&self, loc: Option<&LocationConfig>) -> bool {
         loc.and_then(|l| l.autoindex).unwrap_or(self.autoindex)
+    }
+
+    /// proxy_pass 继承（对照 NGX_HTTP_LOC_CONF merge：location 覆盖
+    /// server）。
+    pub fn effective_proxy_pass<'a>(
+        &'a self,
+        loc: Option<&'a LocationConfig>,
+    ) -> Option<&'a ProxyPassConfig> {
+        loc.and_then(|l| l.proxy_pass.as_ref())
+            .or(self.proxy_pass.as_ref())
     }
 
     /// client_max_body_size 继承。
@@ -257,6 +287,7 @@ pub enum ConfigError {
     ErrorPageInvalid(String),
     SizeInvalid(String),
     TryFilesInvalid(String),
+    ProxyPassInvalid(String),
 }
 
 impl fmt::Display for ConfigError {
@@ -274,6 +305,7 @@ impl fmt::Display for ConfigError {
             ConfigError::ErrorPageInvalid(s) => write!(f, "invalid error_page: {}", s),
             ConfigError::SizeInvalid(s) => write!(f, "invalid size '{}'", s),
             ConfigError::TryFilesInvalid(s) => write!(f, "invalid try_files: {}", s),
+            ConfigError::ProxyPassInvalid(s) => write!(f, "invalid proxy_pass: {}", s),
         }
     }
 }
@@ -447,6 +479,64 @@ fn parse_access_log(d: &Directive) -> Result<Option<AccessLogConfig>, ConfigErro
     }
 }
 
+/// proxy_pass 解析（对照 ngx_http_proxy_module 的 URL 子集）：
+/// `http://host[:port][/uri]`；IPv6 支持 `http://[::1]:8080/x`。
+fn parse_proxy_pass(d: &Directive) -> Result<ProxyPassConfig, ConfigError> {
+    let s = first_arg(d, "proxy_pass")?;
+    let rest = if let Some(r) = s.strip_prefix("http://") {
+        r
+    } else if s.starts_with("https://") {
+        return Err(ConfigError::ProxyPassInvalid(
+            "https scheme requires TLS (planned M6)".into(),
+        ));
+    } else {
+        return Err(ConfigError::ProxyPassInvalid(format!(
+            "unsupported scheme in '{}'",
+            s
+        )));
+    };
+    // URI 部分：首个 '/' 起（对照 nginx URL 切分）；其余为 host[:port]
+    let (hostport, uri) = match rest.find('/') {
+        Some(p) => (&rest[..p], Some(rest[p..].to_string())),
+        None => (rest, None),
+    };
+    if hostport.is_empty() {
+        return Err(ConfigError::ProxyPassInvalid(format!("no host in '{}'", s)));
+    }
+    // host[:port]（IPv6 [..]）
+    let (host, port) = if hostport.starts_with('[') {
+        let end = hostport
+            .find(']')
+            .ok_or_else(|| ConfigError::ProxyPassInvalid(format!("unterminated '[' in '{}'", s)))?;
+        let h = &hostport[1..end];
+        let after = &hostport[end + 1..];
+        let port = match after.strip_prefix(':') {
+            Some(p) => p.parse::<u16>().map_err(|_| {
+                ConfigError::ProxyPassInvalid(format!("invalid port '{}' in '{}'", p, s))
+            })?,
+            None => 80,
+        };
+        (h.to_string(), port)
+    } else {
+        match hostport.rsplit_once(':') {
+            Some((h, p)) => (
+                h.to_string(),
+                p.parse::<u16>().map_err(|_| {
+                    ConfigError::ProxyPassInvalid(format!("invalid port '{}' in '{}'", p, s))
+                })?,
+            ),
+            None => (hostport.to_string(), 80),
+        }
+    };
+    if host.is_empty() {
+        return Err(ConfigError::ProxyPassInvalid(format!(
+            "empty host in '{}'",
+            s
+        )));
+    }
+    Ok(ProxyPassConfig { host, port, uri })
+}
+
 fn parse_server(block: &[Directive]) -> Result<ServerConfig, ConfigError> {
     let mut listen: Option<SocketAddr> = None;
     let mut server_name = Vec::new();
@@ -458,6 +548,7 @@ fn parse_server(block: &[Directive]) -> Result<ServerConfig, ConfigError> {
     let mut error_pages: Option<Vec<ErrorPageConfig>> = None;
     let mut client_max_body_size: Option<u64> = None;
     let mut gzip_over = GzipOverride::default();
+    let mut proxy_pass: Option<ProxyPassConfig> = None;
 
     for d in block {
         match d.name.as_str() {
@@ -496,6 +587,10 @@ fn parse_server(block: &[Directive]) -> Result<ServerConfig, ConfigError> {
             "gzip" | "gzip_types" | "gzip_min_length" | "gzip_comp_level" => {
                 apply_gzip_directive(d, &mut gzip_over)?;
             }
+            // 对照 ngx_http_proxy_module 的 proxy_pass（server 级）
+            "proxy_pass" => {
+                proxy_pass = Some(parse_proxy_pass(d)?);
+            }
             "location" => {
                 locations.push(parse_location(d)?);
             }
@@ -517,6 +612,7 @@ fn parse_server(block: &[Directive]) -> Result<ServerConfig, ConfigError> {
         error_pages,
         client_max_body_size,
         gzip: gzip_over,
+        proxy_pass,
     })
 }
 
@@ -553,6 +649,7 @@ fn parse_location(d: &Directive) -> Result<LocationConfig, ConfigError> {
     let mut alias: Option<PathBuf> = None;
     let mut try_files: Option<Vec<String>> = None;
     let mut gzip_over = GzipOverride::default();
+    let mut proxy_pass: Option<ProxyPassConfig> = None;
     if let Some(block) = &d.block {
         for inner in block {
             match inner.name.as_str() {
@@ -583,6 +680,11 @@ fn parse_location(d: &Directive) -> Result<LocationConfig, ConfigError> {
                 "gzip" | "gzip_types" | "gzip_min_length" | "gzip_comp_level" => {
                     apply_gzip_directive(inner, &mut gzip_over)?;
                 }
+                // 对照 ngx_http_proxy_module 的 proxy_pass（location 级，
+                // 覆盖 server 级）
+                "proxy_pass" => {
+                    proxy_pass = Some(parse_proxy_pass(inner)?);
+                }
                 _ => {
                     ngx_core::ngx_warn!("location: ignoring unknown directive '{}'", inner.name);
                 }
@@ -600,6 +702,7 @@ fn parse_location(d: &Directive) -> Result<LocationConfig, ConfigError> {
         alias,
         try_files,
         gzip: gzip_over,
+        proxy_pass,
     })
 }
 
@@ -1121,5 +1224,126 @@ mod tests {
         );
         let cfg = parse_http(&block).unwrap();
         assert_eq!(cfg.servers.len(), 1);
+    }
+
+    #[test]
+    fn proxy_pass_basic_forms() {
+        let block = http_block(
+            r#"
+            server {
+                listen 8080;
+                location /api { proxy_pass http://backend:9000; }
+                location /v2 { proxy_pass http://127.0.0.1:9001/v2/; }
+                location /bare { proxy_pass http://upstream.local; }
+            }
+        "#,
+        );
+        let cfg = parse_http(&block).unwrap();
+        let s = &cfg.servers[0];
+        let loc = |p: &str| s.locations.iter().find(|l| l.prefix == p).unwrap();
+        assert_eq!(
+            loc("/api").proxy_pass,
+            Some(ProxyPassConfig {
+                host: "backend".into(),
+                port: 9000,
+                uri: None,
+            })
+        );
+        assert_eq!(
+            loc("/v2").proxy_pass,
+            Some(ProxyPassConfig {
+                host: "127.0.0.1".into(),
+                port: 9001,
+                uri: Some("/v2/".into()),
+            })
+        );
+        // 无端口 → 缺省 80（对照 ngx_parse_url）
+        assert_eq!(
+            loc("/bare").proxy_pass,
+            Some(ProxyPassConfig {
+                host: "upstream.local".into(),
+                port: 80,
+                uri: None,
+            })
+        );
+    }
+
+    #[test]
+    fn proxy_pass_ipv6_and_server_level() {
+        let block = http_block(
+            r#"
+            server {
+                listen 8080;
+                proxy_pass http://[::1]:8081;
+            }
+        "#,
+        );
+        let cfg = parse_http(&block).unwrap();
+        assert_eq!(
+            cfg.servers[0].proxy_pass,
+            Some(ProxyPassConfig {
+                host: "::1".into(),
+                port: 8081,
+                uri: None,
+            })
+        );
+        assert!(cfg.servers[0].effective_proxy_pass(None).is_some());
+    }
+
+    #[test]
+    fn proxy_pass_inheritance() {
+        let block = http_block(
+            r#"
+            server {
+                listen 8080;
+                proxy_pass http://server-level:8000;
+                location /a { proxy_pass http://loc-level:8001; }
+                location /b { }
+            }
+        "#,
+        );
+        let cfg = parse_http(&block).unwrap();
+        let s = &cfg.servers[0];
+        let loc_a = s.locations.iter().find(|l| l.prefix == "/a").unwrap();
+        let loc_b = s.locations.iter().find(|l| l.prefix == "/b").unwrap();
+        // location 覆盖 server
+        assert_eq!(
+            s.effective_proxy_pass(Some(loc_a)).unwrap().host,
+            "loc-level"
+        );
+        // location 未配置 → 继承 server（对照 merge 语义）
+        assert_eq!(
+            s.effective_proxy_pass(Some(loc_b)).unwrap().host,
+            "server-level"
+        );
+        assert_eq!(s.effective_proxy_pass(None).unwrap().host, "server-level");
+    }
+
+    #[test]
+    fn proxy_pass_invalid_forms() {
+        // https 留 M6（需 TLS）
+        let block = http_block("server { listen 80; location /a { proxy_pass https://b/; } }");
+        assert!(matches!(
+            parse_http(&block),
+            Err(ConfigError::ProxyPassInvalid(_))
+        ));
+        // 未知 scheme
+        let block = http_block("server { listen 80; location /a { proxy_pass ftp://b/; } }");
+        assert!(matches!(
+            parse_http(&block),
+            Err(ConfigError::ProxyPassInvalid(_))
+        ));
+        // 非法端口
+        let block = http_block("server { listen 80; location /a { proxy_pass http://b:xxx/; } }");
+        assert!(matches!(
+            parse_http(&block),
+            Err(ConfigError::ProxyPassInvalid(_))
+        ));
+        // 空 host
+        let block = http_block("server { listen 80; location /a { proxy_pass http:///x; } }");
+        assert!(matches!(
+            parse_http(&block),
+            Err(ConfigError::ProxyPassInvalid(_))
+        ));
     }
 }
