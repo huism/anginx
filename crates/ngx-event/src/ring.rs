@@ -1,64 +1,90 @@
-//! io_uring 事件循环封装。
+//! # io_uring event loop wrapper
 //!
-//! 对照 nginx `src/event/ngx_event.c` + `src/os/unix/ngx_epoll_module.c`：
-//! nginx 模型 = `epoll_wait` 收割事件 → 逐事件触发回调；
-//! 本项目模型 = `io_uring_enter` 提交 SQE → 收割 CQE → 按 user_data 分发。
+//! Mirrors nginx `src/event/ngx_event.c` + `src/os/unix/ngx_epoll_module.c`:
 //!
-//! M1 范围：ring 生命周期、SQE 推入、提交/等待、CQE 分发。
-//! 任务注册表（cookie → handler slab）与连接集成在 M2 引入。
+//! - nginx model: `epoll_wait` harvests events → fire callbacks one by one
+//! - this model: `io_uring_enter` submits SQEs → harvest CQEs → dispatch
+//!   by `user_data`
+//!
+//! Scope: ring lifecycle, SQE pushing, submit/wait, CQE dispatch. The
+//! task registry (cookie → handler slab) and connection integration
+//! came in M2 (see [`crate::listener`] and the http layer).
+//!
+//! ```no_run
+//! use ngx_event::ring::EventLoop;
+//! use io_uring::opcode;
+//!
+//! let mut l = EventLoop::new().unwrap();
+//! // SAFETY: Nop SQE references no external memory
+//! assert!(unsafe { l.push(opcode::Nop::new().build().user_data(7)) });
+//! l.flush().unwrap();
+//! l.wait(1, |_res, user_data| {
+//!     assert_eq!(user_data, 7);
+//! })
+//! .unwrap();
+//! ```
 
 use std::io;
 use std::os::unix::io::AsRawFd;
 
 use io_uring::{squeue, IoUring};
 
-/// 默认 SQ/CQ 深度（对照 nginx epoll 无队列深度概念；
-/// 此值为 io_uring 常用起点，后续按负载调优）。
+/// Default SQ/CQ depth (nginx epoll has no queue-depth concept; this
+/// value is a common io_uring starting point, tunable per workload).
 pub const DEFAULT_ENTRIES: u32 = 256;
 
+/// The event loop: owns one io_uring ring instance.
 pub struct EventLoop {
     ring: IoUring,
 }
 
 impl EventLoop {
-    /// 创建事件循环（io_uring_setup）。
+    /// Create the event loop (`io_uring_setup` with
+    /// [`DEFAULT_ENTRIES`]).
     pub fn new() -> io::Result<Self> {
         Self::with_entries(DEFAULT_ENTRIES)
     }
 
-    /// 指定 SQ/CQ 深度创建。
+    /// Create with an explicit SQ/CQ depth.
     pub fn with_entries(entries: u32) -> io::Result<Self> {
         let ring = IoUring::new(entries)?;
         Ok(EventLoop { ring })
     }
 
-    /// 推入一个 SQE 到提交队列。SQ 满时返回 `false`（对照 nginx 无此概念，
-    /// io_uring 特有背压；调用方应重试或扩容）。
+    /// Push one SQE into the submission queue. Returns `false` when
+    /// the SQ is full (io_uring-specific backpressure — nginx has no
+    /// equivalent; the caller should retry or grow the ring).
     ///
     /// # Safety
     ///
-    /// SQE 引用的所有内存（读写缓冲、sockaddr 等）必须在操作**完成之前**
-    /// 保持有效且不被其他代码变更（io_uring crate 的 push 安全契约，
-    /// 对照 man io_uring_enter）。本项目约定：M2 起由任务对象（slab 中
-    /// Arc 持有）承载 SQE 引用的缓冲，任务存活期即操作存活期。
+    /// All memory referenced by the SQE (read/write buffers,
+    /// sockaddrs, ...) must stay valid and unmodified by other code
+    /// until the operation **completes** (the io_uring crate's push
+    /// safety contract, cf. man io_uring_enter). Project convention
+    /// since M2: task objects (held as `Arc` in the slab) own the
+    /// buffers referenced by SQEs, so task lifetime == operation
+    /// lifetime.
     pub unsafe fn push(&mut self, entry: squeue::Entry) -> bool {
         self.ring.submission().push(&entry).is_ok()
     }
 
-    /// 提交当前 SQ 中所有 SQE（io_uring_enter 系统调用）。
+    /// Submit every SQE currently queued (the `io_uring_enter`
+    /// syscall).
     pub fn flush(&mut self) -> io::Result<()> {
         self.ring.submit()?;
         Ok(())
     }
 
-    /// 提交并阻塞等待至少 `want` 个完成事件，然后逐 CQE 调用回调
-    /// `f(result, user_data)`。
+    /// Submit and block until at least `want` completions arrive,
+    /// then invoke `f(result, user_data)` for each CQE.
     ///
-    /// `result` 为 io_uring 完成值：>= 0 通常是字节数/描述符，
-    /// < 0 为 `-errno`（对照 read/write 返回值语义）。
+    /// `result` is the io_uring completion value: `>= 0` is usually a
+    /// byte count or descriptor, `< 0` is `-errno` (read/write return
+    /// semantics).
     ///
-    /// 实现说明：先收集 CQE 再分发，避免回调内推入新 SQE 时的借用冲突
-    /// （回调可安全地调用 [`push`](EventLoop::push)）。
+    /// Implementation note: CQEs are collected before dispatch, so a
+    /// callback may safely push new SQEs (no borrow conflict with
+    /// [`push`](Self::push)).
     pub fn wait<F>(&mut self, want: usize, mut f: F) -> io::Result<()>
     where
         F: FnMut(i32, u64),
@@ -70,12 +96,14 @@ impl EventLoop {
         Ok(())
     }
 
-    /// 两阶段 API 第一阶段：提交并阻塞等待，返回收集到的 CQE 列表
-    /// `(result, user_data)`。
+    /// First stage of the two-phase API: submit and block, returning
+    /// the collected CQE list `(result, user_data)`.
     ///
-    /// 与 [`wait`] 的区别：分发由调用方在**取回列表后**进行，
-    /// 从而可完全可变地访问宿主结构（事件循环服务器模式：
-    /// `poll` → `dispatch`，避免闭包捕获与 ring 可变借用冲突）。
+    /// Unlike [`wait`](Self::wait), dispatch happens **after** the
+    /// list is returned, so the host structures can be accessed
+    /// fully mutably (event-loop server pattern: `poll` →
+    /// `dispatch`, avoiding closure-capture vs. ring mutable-borrow
+    /// conflicts).
     pub fn poll(&mut self, want: usize) -> io::Result<Vec<(i32, u64)>> {
         self.ring.submit_and_wait(want)?;
         let mut events: Vec<(i32, u64)> = Vec::new();
@@ -85,12 +113,14 @@ impl EventLoop {
         Ok(events)
     }
 
-    /// ring fd（供 signalfd/额外 fd 注册或诊断）。
+    /// The ring fd (for registering signalfd/extra fds or
+    /// diagnostics).
     pub fn ring_fd(&self) -> libc::c_int {
         self.ring.as_raw_fd()
     }
 
-    /// 内核是否支持某 opcode（对照能力探测；降级路径用）。
+    /// Whether the kernel supports a given opcode (capability
+    /// probing; used for degraded paths).
     pub fn probe(&self) -> io_uring::Probe {
         let _ = &self.ring;
         io_uring::Probe::new()

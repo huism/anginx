@@ -1,12 +1,27 @@
-//! 定时器。
+//! # Timers
 //!
-//! 对照 nginx `src/event/ngx_event_timer.c` / `ngx_add_timer` 语义：
-//! nginx 用红黑树 + 堆组织定时器，epoll_wait 超时参数取最近到期时间。
+//! Mirrors nginx `src/event/ngx_event_timer.c` / `ngx_add_timer`
+//! semantics: nginx organizes timers with a red-black tree + heap and
+//! feeds the nearest expiry into `epoll_wait`'s timeout argument.
 //!
-//! M1 决策（见 docs/architecture.md 未决问题）：
-//! 采用 **per-task `IORING_OP_TIMEOUT` SQE** 方案——每个定时任务一个
-//! 可取消的 Timeout 操作（`TimeoutRemove` 取消，对照 ngx_del_timer），
-//! 由内核维护到期，无需用户态时间轮。性能对比留待 M9 基准测试。
+//! M1 decision (open question in docs/architecture.md): use
+//! **per-task `IORING_OP_TIMEOUT` SQEs** — every timed task gets one
+//! cancellable timeout operation (`TimeoutRemove` cancels it,
+//! mirroring `ngx_del_timer`), with expiry maintained by the kernel
+//! and no userspace time wheel. Performance comparison deferred to
+//! the M9 benchmarks.
+//!
+//! ```no_run
+//! use std::time::Duration;
+//! use ngx_event::{ring::EventLoop, timer};
+//!
+//! let mut l = EventLoop::new().unwrap();
+//! let ts = timer::timespec(Duration::from_millis(100));
+//! // SAFETY: `ts` outlives the submit/processing window
+//! assert!(unsafe { l.push(timer::one_shot(&ts, 42)) });
+//! l.flush().unwrap();
+//! l.wait(1, |_res, ud| assert_eq!(ud, 42)).unwrap();
+//! ```
 
 use std::time::Duration;
 
@@ -14,34 +29,67 @@ use io_uring::opcode;
 use io_uring::squeue;
 use io_uring::types::{TimeoutFlags, Timespec};
 
-/// Duration → io_uring Timespec。
+/// Convert a [`Duration`] into an io_uring [`Timespec`].
+///
+/// ```
+/// use std::time::Duration;
+/// use ngx_event::timer::{one_shot, timespec};
+///
+/// let ts = timespec(Duration::from_millis(1500));
+/// // The conversion feeds io_uring timeout SQEs (see one_shot):
+/// let entry = one_shot(&ts, 0);
+/// assert_eq!(entry.get_user_data(), 0);
+/// ```
 pub fn timespec(d: Duration) -> Timespec {
     d.into()
 }
 
-/// 构造一次性 Timeout SQE。
+/// Build a one-shot timeout SQE.
 ///
-/// CQE 语义（内核默认）：**到期 res = -ETIME**；被 [`remove`] 取消
-/// res = -ECANCELED。如需到期返回 0，构造时加
-/// `types::TimeoutFlags::ETIME_SUCCESS`。
-/// M2 连接超时处理据此区分"超时"与"取消"。
+/// CQE semantics (kernel default): **expiry yields `res = -ETIME`**;
+/// cancellation via [`remove`] yields `res = -ECANCELED`. Add
+/// `types::TimeoutFlags::ETIME_SUCCESS` at construction if expiry
+/// should complete with 0 instead. M2 connection-timeout handling
+/// distinguishes "timed out" from "cancelled" on this basis.
 ///
-/// # 生命周期纪律（重要）
+/// # Lifetime discipline (important)
 ///
-/// SQE 持有 `*const Timespec`，内核在 **SQE 处理时**（提交之后）才读取
-/// timespec 内容。调用方必须保证 `ts` 存活至提交与处理完成：
-/// 推荐将 Timespec 存于长生命周期对象（堆/结构体字段，注意对象
-/// move 后栈字段地址会变，堆地址稳定）；切勿传临时局部变量的引用。
+/// The SQE holds a `*const Timespec`; the kernel reads its contents
+/// when the SQE is **processed** (after submission). The caller must
+/// keep `ts` alive until submission and processing complete: store
+/// the `Timespec` in a long-lived object (heap/struct field — note
+/// moving the object changes the address of stack fields while heap
+/// addresses stay stable); never pass a reference to a temporary
+/// local.
 ///
-/// 对照 `ngx_add_timer(ev, timer)`：注册一个到期回调。
+/// Mirrors `ngx_add_timer(ev, timer)`: register one expiry callback.
+///
+/// ```
+/// use std::time::Duration;
+/// use ngx_event::timer::{one_shot, timespec};
+///
+/// let ts = timespec(Duration::from_millis(10));
+/// let entry = one_shot(&ts, 1);
+/// assert_eq!(entry.get_user_data(), 1);
+/// ```
 pub fn one_shot(ts: &Timespec, user_data: u64) -> squeue::Entry {
     opcode::Timeout::new(ts).build().user_data(user_data)
 }
 
-/// 构造周期性 Timeout SQE（每 `ts` 周期到期一次，count 为重复次数，
-/// 0 = 无限重复，直到 TimeoutRemove）。生命周期纪律同 [`one_shot`]。
+/// Build a periodic timeout SQE (fires every `ts`; `count` is the
+/// repeat count, 0 = repeat indefinitely until TimeoutRemove). Same
+/// lifetime discipline as [`one_shot`].
 ///
-/// 对照 nginx 周期任务（如 ngx_event_timer 的周期检查）语义。
+/// Mirrors nginx periodic tasks (e.g. ngx_event_timer's periodic
+/// checks).
+///
+/// ```
+/// use std::time::Duration;
+/// use ngx_event::timer::{periodic, timespec};
+///
+/// let ts = timespec(Duration::from_millis(10));
+/// assert_eq!(periodic(&ts, 3, 2).get_user_data(), 2);
+/// ```
 pub fn periodic(ts: &Timespec, count: u32, user_data: u64) -> squeue::Entry {
     opcode::Timeout::new(ts)
         .count(count)
@@ -50,12 +98,20 @@ pub fn periodic(ts: &Timespec, count: u32, user_data: u64) -> squeue::Entry {
         .user_data(user_data)
 }
 
-/// 构造取消 Timeout 的 SQE（对照 `ngx_del_timer`）。
+/// Build an SQE that cancels a timeout (mirrors `ngx_del_timer`).
 ///
-/// `target_user_data`：原 Timeout/Periodic SQE 的 user_data（内核据此定位请求）。
-/// `self_user_data`：本取消操作自身 CQE 的 user_data（确认用）。
+/// - `target_user_data`: the user_data of the original
+///   Timeout/Periodic SQE (the kernel uses it to locate the request)
+/// - `self_user_data`: the user_data of this cancellation's own CQE
+///   (acknowledgement)
 ///
-/// 被取消的 Timeout 其 CQE 返回 `-ECANCELED`。
+/// The cancelled timeout's CQE completes with `-ECANCELED`.
+///
+/// ```
+/// use ngx_event::timer::remove;
+///
+/// assert_eq!(remove(11, 22).get_user_data(), 22);
+/// ```
 pub fn remove(target_user_data: u64, self_user_data: u64) -> squeue::Entry {
     opcode::TimeoutRemove::new(target_user_data)
         .build()

@@ -1,17 +1,33 @@
-//! ngx-event：事件层。
+//! # ngx-event — the event layer
 //!
-//! 对照 nginx `src/event/` 与 `src/os/unix/`：
-//! - [`ring`]：io_uring 事件循环（替代 nginx 的 epoll 循环，
-//!   对照 `ngx_epoll`/`ngx_process_events` 的"收割-分发"模型）
-//! - [`timer`]：定时器（对照 `ngx_add_timer`/`ngx_event_timer` 语义）
-//! - [`signal`]：信号处理（对照 `src/os/unix/ngx_signal.c`）
-//! - 连接抽象（对照 `ngx_connection_t`）→ M2
+//! Mirrors nginx `src/event/` and `src/os/unix/`:
 //!
-//! **仅支持 Linux**（io_uring 为 Linux 专属内核特性）。
+//! - [`ring`] — the io_uring event loop (replaces nginx's epoll loop;
+//!   mirrors the harvest-and-dispatch model of `ngx_epoll` /
+//!   `ngx_process_events`)
+//! - [`listener`] — listening sockets (`ngx_create_listen` /
+//!   `ngx_open_listen`)
+//! - [`timer`] — timers (`ngx_add_timer` / `ngx_event_timer`
+//!   semantics, implemented as per-task cancellable timeout SQEs)
+//! - [`signal`] — signal handling via signalfd (`ngx_signal.c`)
+//! - [`echo`] — a TCP echo server validating the whole framework
+//!   (the connection abstraction counterpart of `ngx_connection_t`)
+//!
+//! **Linux only** (io_uring is a Linux-specific kernel feature).
+//!
+//! ## Minimal server skeleton
+//!
+//! ```no_run
+//! use std::net::SocketAddr;
+//! use ngx_event::EchoServer;
+//!
+//! let mut server = EchoServer::bind("0.0.0.0:8080".parse::<SocketAddr>().unwrap()).unwrap();
+//! server.run().unwrap();
+//! ```
 
 #[cfg(not(target_os = "linux"))]
 compile_error!(
-    "ngx-event 依赖 io_uring，仅支持 Linux。请在 Linux 上构建/测试（见 docs/development.md）"
+    "ngx-event depends on io_uring and supports Linux only. Build/test on Linux (see docs/development.md)"
 );
 
 pub mod echo;

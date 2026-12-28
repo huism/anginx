@@ -1,10 +1,22 @@
-//! 监听 socket 管理。
+//! # Listening socket management
 //!
-//! 对照 nginx `src/core/ngx_connection.c` 的 `ngx_create_listen` /
-//! `ngx_open_listen`：
-//! - `socket` + `SO_REUSEADDR`（nginx 总设；`SO_REUSEPORT`/reuseport 指令留后续）
-//! - `bind` + `listen(backlog)`，backlog 对照 `NGX_LISTEN_BACKLOG = 511`
-//! - 非阻塞模式（对照 `ngx_nonblocking`；io_uring 下非严格必需，保持语义一致）
+//! Mirrors nginx `src/core/ngx_connection.c`'s `ngx_create_listen` /
+//! `ngx_open_listen`:
+//!
+//! - `socket` + `SO_REUSEADDR` (always set by nginx; the
+//!   `SO_REUSEPORT`/`reuseport` directive is left for later)
+//! - `bind` + `listen(backlog)` with backlog mirroring
+//!   `NGX_LISTEN_BACKLOG = 511`
+//! - non-blocking mode (mirrors `ngx_nonblocking`; not strictly
+//!   required under io_uring, kept for semantic parity)
+//!
+//! ```no_run
+//! use std::net::SocketAddr;
+//! use ngx_event::listener::Listener;
+//!
+//! let l = Listener::bind("127.0.0.1:0".parse::<SocketAddr>().unwrap()).unwrap();
+//! println!("listening on {}", l.addr);
+//! ```
 
 use std::io;
 use std::mem;
@@ -13,23 +25,28 @@ use std::os::unix::io::RawFd;
 
 use libc::{sockaddr, sockaddr_storage, socklen_t};
 
-/// 对照 nginx `NGX_LISTEN_BACKLOG`（src/core/ngx_connection.h）。
+/// Mirrors nginx `NGX_LISTEN_BACKLOG` (src/core/ngx_connection.h).
 pub const NGX_LISTEN_BACKLOG: i32 = 511;
 
-/// 监听 socket，对照 nginx 中 `ngx_listening_t` 的核心子集。
+/// A listening socket — the core subset of nginx `ngx_listening_t`.
+///
+/// Owns the fd; dropping closes it.
 pub struct Listener {
     fd: RawFd,
-    /// 实际绑定地址（`port: 0` 时内核分配后回读）。
+    /// Actual bound address (read back after the kernel assigns a
+    /// port for `port: 0`).
     pub addr: SocketAddr,
 }
 
 impl Listener {
-    /// 以默认 backlog（对照 NGX_LISTEN_BACKLOG）创建监听。
+    /// Bind with the default backlog (mirrors `NGX_LISTEN_BACKLOG`).
     pub fn bind(addr: SocketAddr) -> io::Result<Self> {
         Self::bind_with_backlog(addr, NGX_LISTEN_BACKLOG)
     }
 
-    /// 创建监听 socket：socket → SO_REUSEADDR → bind → listen → 非阻塞。
+    /// Create the listening socket: socket → SO_REUSEADDR → bind →
+    /// listen → non-blocking. On any failure the fd is closed before
+    /// returning the error.
     pub fn bind_with_backlog(addr: SocketAddr, backlog: i32) -> io::Result<Self> {
         let (domain, sa, sa_len) = to_sockaddr(addr)?;
 
@@ -77,13 +94,15 @@ impl Listener {
         Ok(Listener { fd, addr: actual })
     }
 
-    /// 从既有 fd 构造（接管所有权——Drop 关闭）。
-    /// fork 继承场景：master 绑定后 worker 子进程用同一 listen fd
-    /// （对照 nginx master 绑定、worker 继承 listening fd 模型）。
+    /// Construct from an existing fd (ownership taken — `Drop`
+    /// closes it). Fork-inheritance scenario: the master binds and
+    /// worker children share the same listen fd (mirrors nginx's
+    /// master-binds / worker-inherits model).
     pub fn from_raw_fd(fd: RawFd, addr: SocketAddr) -> Self {
         Listener { fd, addr }
     }
 
+    /// The underlying fd.
     pub fn fd(&self) -> RawFd {
         self.fd
     }
@@ -147,8 +166,18 @@ fn local_addr(fd: RawFd) -> io::Result<SocketAddr> {
     from_sockaddr(&storage, len)
 }
 
-/// SocketAddr → (domain, sockaddr_storage, len)。
-/// pub 供 ngx-http http_server 跨 crate 复用（proxy 上游连接）。
+/// Convert a [`SocketAddr`] to `(domain, sockaddr_storage, len)`.
+///
+/// Public for reuse by ngx-http's http_server (proxy upstream
+/// connections).
+///
+/// ```
+/// use std::net::SocketAddr;
+/// use ngx_event::listener::to_sockaddr;
+///
+/// let (domain, _sa, _len) = to_sockaddr("127.0.0.1:80".parse::<SocketAddr>().unwrap()).unwrap();
+/// assert_eq!(domain, libc::AF_INET as i32);
+/// ```
 pub fn to_sockaddr(addr: SocketAddr) -> io::Result<(libc::c_int, sockaddr_storage, socklen_t)> {
     let mut storage: sockaddr_storage = unsafe { mem::zeroed() };
     match addr {
@@ -179,8 +208,18 @@ pub fn to_sockaddr(addr: SocketAddr) -> io::Result<(libc::c_int, sockaddr_storag
     }
 }
 
-/// sockaddr_storage → SocketAddr（local_addr / getpeername 用；
-/// pub 供 ngx-http http_server 跨 crate 复用）。
+/// Convert a `sockaddr_storage` back to a [`SocketAddr`] (for
+/// `local_addr`/`getpeername`). Public for reuse by ngx-http's
+/// http_server.
+///
+/// ```
+/// use std::net::SocketAddr;
+/// use ngx_event::listener::{from_sockaddr, to_sockaddr};
+///
+/// let a: SocketAddr = "127.0.0.1:8080".parse().unwrap();
+/// let (_d, sa, len) = to_sockaddr(a).unwrap();
+/// assert_eq!(from_sockaddr(&sa, len).unwrap(), a);
+/// ```
 pub fn from_sockaddr(storage: &sockaddr_storage, _len: socklen_t) -> io::Result<SocketAddr> {
     // sockaddr_storage 的 ss_family 判断族
     let family = unsafe { *(storage as *const sockaddr_storage as *const libc::sa_family_t) };

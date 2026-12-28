@@ -1,7 +1,9 @@
-//! M2：TCP echo server —— io_uring 事件循环框架验证对象。
+//! # M2: TCP echo server — validation target for the io_uring event
+//! # loop framework
 //!
-//! 对照 nginx worker 事件循环最小闭包（`ngx_process_events_and_timers`
-//! + `ngx_event_accept` + `ngx_connection_t` 读写路径）：
+//! Mirrors the minimal closure of the nginx worker event loop
+//! (`ngx_process_events_and_timers` + `ngx_event_accept` + the
+//! `ngx_connection_t` read/write path):
 //!
 //! ```text
 //! listen fd ──multi-shot Accept SQE──► CQE(res=新fd)
@@ -10,20 +12,39 @@
 //!     → Write CQE(完成) → Connection(Reading) → Read SQE（keepalive 循环）
 //! ```
 //!
-//! # 关键设计决策
+//! # Key design decisions
 //!
-//! 1. **multi-shot accept + getpeername**：multi-shot 的 addr 缓冲区被所有
-//!    完成共享（CQ 积压时地址会被覆盖），故 peer 地址改用 `getpeername(fd)`
-//!    逐连接获取，规避竞争；addr 缓冲仅作 SQE 引用占位。
-//! 2. **cookie 语义**：user_data 直接存 slab cookie；操作类型由
-//!    `Connection.state` 推导（Reading→本 CQE 是 read 完成，Writing→write）。
-//!    状态机保证每连接同一时刻至多一个在途操作。
-//! 3. **take-out-modify-reinsert**：CQE 处理时从 slab 取出任务（旧 cookie
-//!    因世代+1 自动失效，防止迟到 CQE 误命中），修改后重新插入得到新 cookie。
-//! 4. **no-alias 纪律**：read_buf 用 `UnsafeCell` 暴露原始指针给 SQE；
-//!    在途期间无任何代码访问该缓冲（状态机保证），单线程事件循环无并发。
-//! 5. **心跳定时器**：periodic multishot Timeout（100ms）驱动
-//!    `ServerHandle::stop()` 的优雅退出检查，兼作 ring 活性探测。
+//! 1. **multi-shot accept + getpeername**: the multi-shot addr buffer
+//!    is shared by all completions (addresses get overwritten when
+//!    the CQ backs up), so the peer address is fetched per connection
+//!    with `getpeername(fd)` to avoid the race; the addr buffer only
+//!    serves as the SQE reference placeholder.
+//! 2. **cookie semantics**: user_data holds the slab cookie directly;
+//!    the operation kind is derived from `Connection.state`
+//!    (Reading → this CQE completes a read, Writing → a write). The
+//!    state machine guarantees at most one in-flight operation per
+//!    connection at any time.
+//! 3. **take-out-modify-reinsert**: on CQE handling the task is taken
+//!    out of the slab (the old cookie dies via generation bump,
+//!    preventing late CQEs from hitting the wrong object), modified,
+//!    and re-inserted to obtain a fresh cookie.
+//! 4. **no-alias discipline**: read_buf exposes a raw pointer to the
+//!    SQE via `UnsafeCell`; no code touches the buffer while an
+//!    operation is in flight (state-machine guarantee), and the
+//!    single-threaded event loop has no concurrency.
+//! 5. **heartbeat timer**: a periodic multishot Timeout (100 ms)
+//!    drives the graceful-exit check for [`ServerHandle::stop`] and
+//!    doubles as ring liveness probing.
+//!
+//! ```no_run
+//! use std::net::SocketAddr;
+//! use ngx_event::echo::EchoServer;
+//!
+//! let mut server = EchoServer::bind("127.0.0.1:0".parse::<SocketAddr>().unwrap()).unwrap();
+//! let handle = server.handle();
+//! // ... share `handle` with another thread, call handle.stop() ...
+//! server.run().unwrap(); // returns after stop()
+//! ```
 
 use std::cell::UnsafeCell;
 use std::io;
@@ -106,18 +127,20 @@ impl Drop for Connection {
 unsafe impl Send for Connection {}
 unsafe impl Sync for Connection {}
 
-/// 跨线程停止句柄。
+/// Cross-thread stop handle.
 pub struct ServerHandle {
     stop: Arc<AtomicBool>,
 }
 
 impl ServerHandle {
-    /// 请求服务器退出（下次心跳生效，≤ HEARTBEAT_MS 延迟）。
+    /// Request server exit (effective at the next heartbeat, delay
+    /// ≤ HEARTBEAT_MS).
     pub fn stop(&self) {
         self.stop.store(true, Ordering::Relaxed);
     }
 }
 
+/// The echo server: listener + event loop + connection slab.
 pub struct EchoServer {
     ring: EventLoop,
     slab: Slab<Task>,
@@ -134,7 +157,8 @@ pub struct EchoServer {
 }
 
 impl EchoServer {
-    /// 绑定地址并注册 multi-shot accept 与心跳定时器。
+    /// Bind the address and register the multi-shot accept plus the
+    /// heartbeat timer.
     pub fn bind(addr: SocketAddr) -> io::Result<Self> {
         let listener = Listener::bind(addr)?;
         let ring = EventLoop::new()?;
@@ -162,20 +186,20 @@ impl EchoServer {
         Ok(server)
     }
 
-    /// 实际监听地址（`:0` 端口场景）。
+    /// The actual listening address (for `:0` port scenarios).
     pub fn local_addr(&self) -> SocketAddr {
         self.listener.addr
     }
 
-    /// 取跨线程停止句柄。
+    /// Take the cross-thread stop handle.
     pub fn handle(&self) -> ServerHandle {
         ServerHandle {
             stop: self.stop.clone(),
         }
     }
 
-    /// 运行事件循环直到 [`ServerHandle::stop`]（对照
-    /// `ngx_process_events_and_timers` 的 worker 主循环）。
+    /// Run the event loop until [`ServerHandle::stop`] (mirrors the
+    /// worker main loop of `ngx_process_events_and_timers`).
     pub fn run(&mut self) -> io::Result<()> {
         self.running = true;
         while self.running {

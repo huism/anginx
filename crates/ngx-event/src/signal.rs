@@ -1,16 +1,31 @@
-//! 信号处理。
+//! # Signal handling
 //!
-//! 对照 nginx `src/os/unix/ngx_signal.c` + `src/core/nginx.c` 信号集：
-//! - master 关注：SIGHUP(reload)、SIGQUIT(quit)、SIGTERM(stop)、
-//!   SIGUSR1(reopen logs)、SIGUSR2(binary upgrade)、SIGWINCH、SIGCHLD
-//! - worker 关注：SIGQUIT、SIGTERM、SIGUSR1、SIGWINCH（SIGHUP 由 master 处理）
+//! Mirrors nginx `src/os/unix/ngx_signal.c` + `src/core/nginx.c`
+//! signal sets:
 //!
-//! 实现方式：nginx 用"信号管道"（ngx_signal_process 写 pipe，事件循环读）；
-//! 本项目用 **signalfd**（内核将信号排队为 fd 可读事件），
-//! 直接注册进 io_uring，减少一次用户态转发。
+//! - master watches: SIGHUP (reload), SIGQUIT (quit), SIGTERM
+//!   (stop), SIGUSR1 (reopen logs), SIGUSR2 (binary upgrade),
+//!   SIGWINCH, SIGCHLD
+//! - worker watches: SIGQUIT, SIGTERM, SIGUSR1, SIGWINCH (SIGHUP is
+//!   handled by the master)
 //!
-//! 注意：signalfd 生效前提是相应信号被阻塞（SIG_BLOCK），
-//! 否则信号走默认处置（如终止进程）。本模块创建时自动阻塞信号集。
+//! Implementation: nginx uses a self-pipe (`ngx_signal_process`
+//! writes to a pipe, the event loop reads it); this project uses
+//! **signalfd** (the kernel queues signals as fd-readable events),
+//! registered directly into io_uring — one less userspace hop.
+//!
+//! Note: signalfd only works when the corresponding signals are
+//! blocked (`SIG_BLOCK`); otherwise they take default dispositions
+//! (e.g. terminate the process). [`SignalWatcher::new`] blocks the
+//! set automatically.
+//!
+//! ```
+//! use ngx_event::signal::{signal_from_name, signal_name, WORKER_SIGNALS};
+//!
+//! assert_eq!(signal_from_name("reload"), Some(libc::SIGHUP));
+//! assert_eq!(signal_name(libc::SIGUSR1), "SIGUSR1");
+//! assert_eq!(WORKER_SIGNALS.len(), 4);
+//! ```
 
 use std::io;
 use std::mem;
@@ -21,20 +36,30 @@ use libc::{
     SIGINT, SIGQUIT, SIGTERM, SIGUSR1, SIGUSR2, SIGWINCH, SIG_BLOCK,
 };
 
-/// master 进程信号集（对照 ngx_master_process_cycle 的 sigprocmask 块集：
-/// CHLD/INT/HUP(reconfigure)/USR1(reopen)/WINCH(noaccept)/TERM(terminate)/
-/// QUIT(shutdown)/USR2(changebin)；SIGALRM 为 terminate escalation 的
-/// 退避定时器（对照 nginx 的 setitimer(ITIMER_REAL) → ngx_sigalrm）；
-/// SIGIO 为 nginx 异步 IO 专用，本项目不需要）。
+/// Master process signal set (mirrors the `sigprocmask` block set of
+/// `ngx_master_process_cycle`: CHLD/INT/HUP (reconfigure)/USR1
+/// (reopen)/WINCH (noaccept)/TERM (terminate)/QUIT (shutdown)/USR2
+/// (changebin). SIGALRM backs the terminate-escalation backoff timer
+/// (mirrors nginx's `setitimer(ITIMER_REAL)` → `ngx_sigalrm`). SIGIO
+/// is nginx async-IO specific and not needed here.
 pub const MASTER_SIGNALS: [libc::c_int; 9] = [
     SIGHUP, SIGQUIT, SIGTERM, SIGINT, SIGUSR1, SIGUSR2, SIGWINCH, SIGCHLD, SIGALRM,
 ];
 
-/// worker 进程信号集（对照 ngx_worker_process_init：worker 不处理 SIGHUP/SIGUSR2）。
+/// Worker process signal set (mirrors `ngx_worker_process_init`:
+/// workers do not handle SIGHUP/SIGUSR2).
 pub const WORKER_SIGNALS: [libc::c_int; 4] = [SIGQUIT, SIGTERM, SIGUSR1, SIGWINCH];
 
-/// `-s` 信号名 → 信号号（对照 ngx_os_signal_process 的 signals 表：
-/// reload→SIGHUP、reopen→SIGUSR1、stop→SIGTERM、quit→SIGQUIT）。
+/// Map a `-s` signal name to its number (mirrors the signals table
+/// of `ngx_os_signal_process`: reload→SIGHUP, reopen→SIGUSR1,
+/// stop→SIGTERM, quit→SIGQUIT).
+///
+/// ```
+/// use ngx_event::signal::signal_from_name;
+///
+/// assert_eq!(signal_from_name("stop"), Some(libc::SIGTERM));
+/// assert_eq!(signal_from_name("bogus"), None);
+/// ```
 pub fn signal_from_name(name: &str) -> Option<libc::c_int> {
     match name {
         "reload" => Some(SIGHUP),
@@ -45,9 +70,12 @@ pub fn signal_from_name(name: &str) -> Option<libc::c_int> {
     }
 }
 
-/// 仅设置信号掩码为指定集合（SIG_SETMASK；对照 ngx_worker_process_init
-/// 重置继承掩码——fork 自 master 的 worker 携带 master 的块集，须先
-/// 重置再建 signalfd，否则未处理信号永挂起）。
+/// Set the signal mask to exactly the given set (`SIG_SETMASK`).
+///
+/// Mirrors `ngx_worker_process_init` resetting the inherited mask: a
+/// worker forked from the master carries the master's blocked set and
+/// must reset before creating its signalfd, otherwise unhandled
+/// signals stay pending forever.
 pub fn mask_only(signals: &[libc::c_int]) -> io::Result<()> {
     unsafe {
         let mut mask: libc::sigset_t = mem::zeroed();
@@ -62,7 +90,8 @@ pub fn mask_only(signals: &[libc::c_int]) -> io::Result<()> {
     }
 }
 
-/// 向进程发信号（对照 ngx_os_signal_process 的 kill(pid, signo)）。
+/// Send a signal to a process (mirrors `ngx_os_signal_process`'s
+/// `kill(pid, signo)`).
 pub fn kill_pid(pid: libc::pid_t, sig: libc::c_int) -> io::Result<()> {
     let r = unsafe { libc::kill(pid, sig) };
     if r != 0 {
@@ -71,15 +100,22 @@ pub fn kill_pid(pid: libc::pid_t, sig: libc::c_int) -> io::Result<()> {
     Ok(())
 }
 
-/// signalfd 封装：持有信号 fd，供事件循环注册读取。
+/// signalfd wrapper: owns the signal fd for event-loop registration.
 pub struct SignalWatcher {
     fd: RawFd,
 }
 
 impl SignalWatcher {
-    /// 创建 signalfd 并阻塞指定信号集。
+    /// Create the signalfd and block the given signal set.
     ///
-    /// `signals` 通常传 [`MASTER_SIGNALS`] 或 [`WORKER_SIGNALS`]。
+    /// `signals` is usually [`MASTER_SIGNALS`] or [`WORKER_SIGNALS`].
+    ///
+    /// ```
+    /// use ngx_event::signal::{SignalWatcher, WORKER_SIGNALS};
+    ///
+    /// let w = SignalWatcher::new(&WORKER_SIGNALS).unwrap();
+    /// assert!(w.fd() >= 0);
+    /// ```
     pub fn new(signals: &[libc::c_int]) -> io::Result<Self> {
         unsafe {
             let mut mask: libc::sigset_t = mem::zeroed();
@@ -100,14 +136,16 @@ impl SignalWatcher {
         }
     }
 
-    /// 信号 fd（注册进 io_uring：Read SQE 或 PollAdd）。
+    /// The signal fd (register into io_uring: Read SQE or PollAdd).
     pub fn fd(&self) -> RawFd {
         self.fd
     }
 
-    /// 读取一个 signal 事件（对照 ngx_signal_process 的读循环）。
+    /// Read one signal event (mirrors `ngx_signal_process`'s read
+    /// loop).
     ///
-    /// 非阻塞语义由调用方通过事件循环保证（CQE 可读时才调用）。
+    /// Non-blocking behavior is the caller's responsibility via the
+    /// event loop (call only when the CQE reports readability).
     pub fn read_signal(&self) -> io::Result<signalfd_siginfo> {
         let mut info: signalfd_siginfo = unsafe { mem::zeroed() };
         let n = unsafe {
@@ -138,7 +176,15 @@ impl Drop for SignalWatcher {
     }
 }
 
-/// 信号名（对照 nginx 错误/notice 消息中的信号名，如 "siganal %V"）。
+/// Signal name (as used in nginx error/notice messages, e.g.
+/// "siganal %V"). Unknown numbers render as `SIG?`.
+///
+/// ```
+/// use ngx_event::signal::signal_name;
+///
+/// assert_eq!(signal_name(libc::SIGHUP), "SIGHUP");
+/// assert_eq!(signal_name(999), "SIG?");
+/// ```
 pub fn signal_name(sig: libc::c_int) -> &'static str {
     match sig {
         SIGHUP => "SIGHUP",
