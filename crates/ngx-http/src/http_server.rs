@@ -897,6 +897,36 @@ impl HttpServer {
             }
         }
 
+        // gzip（对照 ngx_http_gzip_module：仅 200 + GET + 类型命中 +
+        // Accept-Encoding gzip + 长度阈值；HEAD 不压缩——无 body 语义）
+        if resp.status == 200
+            && req.line.method == Method::Get
+            && !resp
+                .headers
+                .iter()
+                .any(|(n, _)| n.eq_ignore_ascii_case("Content-Encoding"))
+        {
+            let gz = self.config.effective_gzip(server, loc);
+            let ct = resp
+                .headers
+                .iter()
+                .find(|(n, _)| n.eq_ignore_ascii_case("Content-Type"))
+                .map(|(_, v)| v.as_str());
+            if crate::gzip::should_compress(&gz, ct, resp.body.len(), req.header("accept-encoding"))
+            {
+                match crate::gzip::compress(&resp.body, gz.comp_level) {
+                    Ok(compressed) => {
+                        resp.body = compressed;
+                        resp.headers
+                            .push(("Content-Encoding".into(), "gzip".into()));
+                        // Content-Length 由 serialize 按压缩后 body 长度
+                        // 自动补（对照 gzip 链替换 content_length）
+                    }
+                    Err(e) => ngx_core::ngx_warn!("gzip failed: {}", e),
+                }
+            }
+        }
+
         // HEAD：空 body + Content-Length = 原始大小（对照 header_only
         // 语义：长度头保留，body 不发；304 例外——无 CL/无 body）
         if req.line.method == Method::Head && resp.status != 304 {
@@ -1244,10 +1274,12 @@ mod tests {
                 autoindex,
                 error_pages: None,
                 client_max_body_size: None,
+                gzip: crate::config::GzipOverride::default(),
             }],
             access_log,
             error_pages: vec![],
             client_max_body_size: crate::config::DEFAULT_CLIENT_MAX_BODY_SIZE,
+            gzip: crate::gzip::GzipConfig::default(),
         })
     }
 
@@ -1857,10 +1889,12 @@ mod tests {
                 autoindex: false,
                 error_pages: server_level,
                 client_max_body_size: None,
+                gzip: crate::config::GzipOverride::default(),
             }],
             access_log: None,
             error_pages: http_level,
             client_max_body_size: crate::config::DEFAULT_CLIENT_MAX_BODY_SIZE,
+            gzip: crate::gzip::GzipConfig::default(),
         })
     }
 
@@ -2023,10 +2057,12 @@ mod tests {
                 autoindex: false,
                 error_pages: None,
                 client_max_body_size: max_body,
+                gzip: crate::config::GzipOverride::default(),
             }],
             access_log: None,
             error_pages: vec![],
             client_max_body_size: max_body.unwrap_or(crate::config::DEFAULT_CLIENT_MAX_BODY_SIZE),
+            gzip: crate::gzip::GzipConfig::default(),
         })
     }
 
@@ -2140,15 +2176,18 @@ mod tests {
                     client_max_body_size: None,
                     alias: Some(alias_dir.clone()),
                     try_files: None,
+                    gzip: crate::config::GzipOverride::default(),
                 }],
                 etag: false,
                 autoindex: false,
                 error_pages: None,
                 client_max_body_size: None,
+                gzip: crate::config::GzipOverride::default(),
             }],
             access_log: None,
             error_pages: vec![],
             client_max_body_size: crate::config::DEFAULT_CLIENT_MAX_BODY_SIZE,
+            gzip: crate::gzip::GzipConfig::default(),
         });
         let (jh, handle, addr) = spawn_config(config);
 
@@ -2203,15 +2242,18 @@ mod tests {
                     client_max_body_size: None,
                     alias: None,
                     try_files: Some(tf),
+                    gzip: crate::config::GzipOverride::default(),
                 }],
                 etag: false,
                 autoindex: false,
                 error_pages: None,
                 client_max_body_size: None,
+                gzip: crate::config::GzipOverride::default(),
             }],
             access_log: None,
             error_pages: vec![],
             client_max_body_size: crate::config::DEFAULT_CLIENT_MAX_BODY_SIZE,
+            gzip: crate::gzip::GzipConfig::default(),
         })
     }
 
@@ -2278,6 +2320,86 @@ mod tests {
             .unwrap();
         let mut r2 = BufReader::new(s2);
         assert_eq!(read_message(&mut r2).status, 404);
+
+        handle.stop();
+        jh.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // ---- M4 gzip 端到端 ----
+
+    #[test]
+    fn gzip_end_to_end() {
+        let root = test_root("gzip");
+        // 200 字节可压缩内容（>= 缺省 min_length 20；text/html 命中
+        // 缺省 gzip_types）
+        let original: Vec<u8> = std::iter::repeat_n(b'a', 200).collect();
+        fs::write(root.join("page.html"), &original).unwrap();
+
+        let config = Arc::new(HttpConfig {
+            servers: vec![ServerConfig {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                server_name: vec![],
+                root: root.to_path_buf(),
+                index: vec!["index.html".into()],
+                locations: vec![],
+                etag: false,
+                autoindex: false,
+                error_pages: None,
+                client_max_body_size: None,
+                gzip: crate::config::GzipOverride {
+                    enabled: Some(true),
+                    ..Default::default()
+                },
+            }],
+            access_log: None,
+            error_pages: vec![],
+            client_max_body_size: crate::config::DEFAULT_CLIENT_MAX_BODY_SIZE,
+            gzip: crate::gzip::GzipConfig::default(),
+        });
+        let (jh, handle, addr) = spawn_config(config);
+
+        // Accept-Encoding: gzip → Content-Encoding: gzip + 压缩 body
+        let mut s = connect(addr);
+        s.write_all(b"GET /page.html HTTP/1.1\r\nHost: t\r\nAccept-Encoding: gzip\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut r = BufReader::new(s);
+        let resp = read_message(&mut r);
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.header("Content-Encoding"), Some("gzip"));
+        assert!(resp.body.len() < original.len(), "重复内容应显著压缩");
+        // 解压验证
+        let mut dec = flate2::read::GzDecoder::new(&resp.body[..]);
+        let mut out = Vec::new();
+        std::io::Read::read_to_end(&mut dec, &mut out).unwrap();
+        assert_eq!(out, original);
+        // Content-Length = 压缩后长度
+        let cl = resp.body.len().to_string();
+        assert_eq!(resp.header("Content-Length"), Some(cl.as_str()));
+
+        // 无 Accept-Encoding → 不压缩
+        let mut s2 = connect(addr);
+        s2.write_all(b"GET /page.html HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut r2 = BufReader::new(s2);
+        let resp2 = read_message(&mut r2);
+        assert_eq!(resp2.status, 200);
+        assert_eq!(resp2.header("Content-Encoding"), None);
+        assert_eq!(resp2.body, original);
+
+        // HEAD + AE gzip → 不压缩（无 body 语义），CL = 原始长度
+        let mut s3 = connect(addr);
+        s3.write_all(b"HEAD /page.html HTTP/1.1\r\nHost: t\r\nAccept-Encoding: gzip\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut r3 = BufReader::new(s3);
+        let (status, headers) = read_head(&mut r3);
+        assert_eq!(status, 200);
+        assert!(!headers
+            .iter()
+            .any(|(n, _)| n.eq_ignore_ascii_case("content-encoding")));
+        assert!(headers
+            .iter()
+            .any(|(n, v)| n.eq_ignore_ascii_case("content-length") && v == "200"));
 
         handle.stop();
         jh.join().unwrap();

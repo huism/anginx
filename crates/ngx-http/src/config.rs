@@ -38,6 +38,41 @@ pub struct HttpConfig {
     /// http 级 client_max_body_size（对照 ngx_http_core_module，
     /// 缺省 1m；server/location 未配置时继承至此值）
     pub client_max_body_size: u64,
+    /// http 级 gzip 配置（对照 ngx_http_gzip_module 缺省值；
+    /// server/location 级以 GzipOverride 部分覆盖）
+    pub gzip: crate::gzip::GzipConfig,
+}
+
+/// gzip 指令的层级部分覆盖（None = 继承上级；对照 ngx_conf_merge
+/// 的逐指令合并语义）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GzipOverride {
+    /// `gzip on/off`
+    pub enabled: Option<bool>,
+    /// `gzip_types ...`
+    pub types: Option<Vec<String>>,
+    /// `gzip_min_length N`
+    pub min_length: Option<usize>,
+    /// `gzip_comp_level N`
+    pub comp_level: Option<u32>,
+}
+
+impl GzipOverride {
+    /// 应用到基础配置（逐级叠加）。
+    pub fn apply(&self, base: &mut crate::gzip::GzipConfig) {
+        if let Some(v) = self.enabled {
+            base.enabled = v;
+        }
+        if let Some(v) = &self.types {
+            base.types = v.clone();
+        }
+        if let Some(v) = self.min_length {
+            base.min_length = v;
+        }
+        if let Some(v) = self.comp_level {
+            base.comp_level = v;
+        }
+    }
 }
 
 /// error_page 指令条目（对照 ngx_http_err_page_t）。
@@ -79,6 +114,8 @@ pub struct ServerConfig {
     pub error_pages: Option<Vec<ErrorPageConfig>>,
     /// server 级 client_max_body_size（None = 继承）
     pub client_max_body_size: Option<u64>,
+    /// server 级 gzip 覆盖（对照 ngx_http_gzip_module 指令组）
+    pub gzip: GzipOverride,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -106,6 +143,8 @@ pub struct LocationConfig {
     /// location 级）。M4 支持形式：`$uri`、`$uri/`、`=CODE`、
     /// `/uri`（末位内部重定向 fallback）；其余变量留后续。
     pub try_files: Option<Vec<String>>,
+    /// location 级 gzip 覆盖
+    pub gzip: GzipOverride,
 }
 
 impl ServerConfig {
@@ -153,6 +192,21 @@ impl HttpConfig {
         loc.and_then(|l| l.error_pages.as_deref())
             .or(server.error_pages.as_deref())
             .unwrap_or(self.error_pages.as_slice())
+    }
+
+    /// gzip 三级解析（对照 ngx_conf_merge 逐指令合并：http 基值 →
+    /// server 覆盖 → location 覆盖）。
+    pub fn effective_gzip(
+        &self,
+        server: &ServerConfig,
+        loc: Option<&LocationConfig>,
+    ) -> crate::gzip::GzipConfig {
+        let mut g = self.gzip.clone();
+        server.gzip.apply(&mut g);
+        if let Some(l) = loc {
+            l.gzip.apply(&mut g);
+        }
+        g
     }
 }
 
@@ -232,6 +286,7 @@ pub fn parse_http(block: &[Directive]) -> Result<HttpConfig, ConfigError> {
     let mut access_log = None;
     let mut error_pages = Vec::new();
     let mut client_max_body_size = DEFAULT_CLIENT_MAX_BODY_SIZE;
+    let mut gzip_over = GzipOverride::default();
     for d in block {
         match d.name.as_str() {
             "server" => {
@@ -250,6 +305,10 @@ pub fn parse_http(block: &[Directive]) -> Result<HttpConfig, ConfigError> {
             "client_max_body_size" => {
                 client_max_body_size = parse_size(d, "client_max_body_size")?;
             }
+            // 对照 ngx_http_gzip_module 指令组
+            "gzip" | "gzip_types" | "gzip_min_length" | "gzip_comp_level" => {
+                apply_gzip_directive(d, &mut gzip_over)?;
+            }
             _ => {
                 // M3：warn 并忽略（对照 nginx 未知指令报错）
                 ngx_core::ngx_warn!("http: ignoring unknown directive '{}'", d.name);
@@ -259,12 +318,44 @@ pub fn parse_http(block: &[Directive]) -> Result<HttpConfig, ConfigError> {
     if servers.is_empty() {
         return Err(ConfigError::NoServer);
     }
+    // http 级 gzip：缺省基值 + 本级覆盖
+    let mut gzip = crate::gzip::GzipConfig::default();
+    gzip_over.apply(&mut gzip);
     Ok(HttpConfig {
         servers,
         access_log,
         error_pages,
         client_max_body_size,
+        gzip,
     })
+}
+
+/// gzip 指令组解析（对照 ngx_http_gzip_module 的指令集）。
+fn apply_gzip_directive(d: &Directive, over: &mut GzipOverride) -> Result<(), ConfigError> {
+    match d.name.as_str() {
+        "gzip" => over.enabled = Some(parse_bool_flag(d, "gzip")?),
+        "gzip_types" => {
+            if d.args.is_empty() {
+                return Err(ConfigError::LocationNoBlockArg("gzip_types".into()));
+            }
+            over.types = Some(d.args.clone());
+        }
+        "gzip_min_length" => {
+            let s = first_arg(d, "gzip_min_length")?;
+            over.min_length = Some(s.parse().map_err(|_| ConfigError::SizeInvalid(s.clone()))?);
+        }
+        "gzip_comp_level" => {
+            let s = first_arg(d, "gzip_comp_level")?;
+            let n: u32 = s.parse().map_err(|_| ConfigError::SizeInvalid(s.clone()))?;
+            // 对照 nginx comp_level 范围 1-9
+            if n > 9 {
+                return Err(ConfigError::SizeInvalid(s));
+            }
+            over.comp_level = Some(n);
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 /// size 指令解析（对照 ngx_parse_size 子集）：十进制字节数 +
@@ -366,6 +457,7 @@ fn parse_server(block: &[Directive]) -> Result<ServerConfig, ConfigError> {
     let mut autoindex = false;
     let mut error_pages: Option<Vec<ErrorPageConfig>> = None;
     let mut client_max_body_size: Option<u64> = None;
+    let mut gzip_over = GzipOverride::default();
 
     for d in block {
         match d.name.as_str() {
@@ -400,6 +492,10 @@ fn parse_server(block: &[Directive]) -> Result<ServerConfig, ConfigError> {
             "client_max_body_size" => {
                 client_max_body_size = Some(parse_size(d, "client_max_body_size")?);
             }
+            // 对照 ngx_http_gzip_module 指令组
+            "gzip" | "gzip_types" | "gzip_min_length" | "gzip_comp_level" => {
+                apply_gzip_directive(d, &mut gzip_over)?;
+            }
             "location" => {
                 locations.push(parse_location(d)?);
             }
@@ -420,6 +516,7 @@ fn parse_server(block: &[Directive]) -> Result<ServerConfig, ConfigError> {
         autoindex,
         error_pages,
         client_max_body_size,
+        gzip: gzip_over,
     })
 }
 
@@ -455,6 +552,7 @@ fn parse_location(d: &Directive) -> Result<LocationConfig, ConfigError> {
     let mut client_max_body_size: Option<u64> = None;
     let mut alias: Option<PathBuf> = None;
     let mut try_files: Option<Vec<String>> = None;
+    let mut gzip_over = GzipOverride::default();
     if let Some(block) = &d.block {
         for inner in block {
             match inner.name.as_str() {
@@ -481,6 +579,10 @@ fn parse_location(d: &Directive) -> Result<LocationConfig, ConfigError> {
                 "try_files" => {
                     try_files = Some(parse_try_files(inner)?);
                 }
+                // 对照 ngx_http_gzip_module 指令组
+                "gzip" | "gzip_types" | "gzip_min_length" | "gzip_comp_level" => {
+                    apply_gzip_directive(inner, &mut gzip_over)?;
+                }
                 _ => {
                     ngx_core::ngx_warn!("location: ignoring unknown directive '{}'", inner.name);
                 }
@@ -497,6 +599,7 @@ fn parse_location(d: &Directive) -> Result<LocationConfig, ConfigError> {
         client_max_body_size,
         alias,
         try_files,
+        gzip: gzip_over,
     })
 }
 
@@ -779,6 +882,60 @@ mod tests {
             "client_max_body_size abc; server { listen 80; }"
         ))
         .is_err());
+    }
+
+    #[test]
+    fn gzip_directives() {
+        // 缺省：off + types 缺省 text/html + min_length 20 + level 1
+        let block = http_block("server { listen 80; }");
+        let cfg = parse_http(&block).unwrap();
+        assert!(!cfg.gzip.enabled);
+        assert_eq!(cfg.gzip.types, vec!["text/html"]);
+        assert_eq!(cfg.gzip.min_length, 20);
+        assert_eq!(cfg.gzip.comp_level, 1);
+
+        // http 级全指令
+        let block = http_block(
+            r#"
+            gzip on;
+            gzip_types text/plain text/css;
+            gzip_min_length 100;
+            gzip_comp_level 5;
+            server { listen 80; }
+        "#,
+        );
+        let cfg = parse_http(&block).unwrap();
+        assert!(cfg.gzip.enabled);
+        assert_eq!(cfg.gzip.types, vec!["text/plain", "text/css"]);
+        assert_eq!(cfg.gzip.min_length, 100);
+        assert_eq!(cfg.gzip.comp_level, 5);
+
+        // 三级合并：http 基值 → server 覆盖 → location 覆盖
+        let block = http_block(
+            r#"
+            gzip on;
+            server {
+                listen 80;
+                gzip_min_length 50;
+                location /t {
+                    gzip_types text/html;
+                }
+            }
+        "#,
+        );
+        let cfg = parse_http(&block).unwrap();
+        let s = &cfg.servers[0];
+        let g = cfg.effective_gzip(s, None);
+        assert!(g.enabled, "http 级 on");
+        assert_eq!(g.min_length, 50, "server 级覆盖");
+        assert_eq!(g.types, vec!["text/html"], "http 级缺省 types");
+        let loc = cfg.find_location(s, "/t/x").unwrap();
+        let g2 = cfg.effective_gzip(s, Some(loc));
+        assert_eq!(g2.types, vec!["text/html"], "location 级覆盖");
+        assert_eq!(g2.min_length, 50, "min_length 继承 server");
+
+        // 非法 comp_level（>9）
+        assert!(parse_http(&http_block("gzip_comp_level 10; server { listen 80; }")).is_err());
     }
 
     #[test]
