@@ -16,3 +16,16 @@ flate2 = "1"
 ngx-event = { path = "../ngx-event" }
 io-uring = "0.7"
 libc = "0.2"
+# TLS（对照 ngx_http_ssl_module；M6 rustls + ring 后端——aws-lc 需
+# cmake，选 ring 保持构建简单）
+rustls = { version = "0.23", default-features = false, features = [
+    "ring",
+    "std",
+    "tls12",
+    "logging",
+] }
+rustls-pemfile = "2"
+
+[dev-dependencies]
+# 测试自签证书生成（e2e TLS）
+rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }

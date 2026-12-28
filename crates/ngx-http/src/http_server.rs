@@ -34,6 +34,9 @@ use io_uring::opcode;
 use io_uring::types::{Fd, Timespec};
 use libc::{signalfd_siginfo, sockaddr, sockaddr_storage, socklen_t};
 
+#[cfg(target_os = "linux")]
+use rustls::ServerConnection;
+
 use ngx_core::slab::{Cookie, Slab};
 use ngx_event::listener::{from_sockaddr, to_sockaddr, Listener};
 use ngx_event::ring::EventLoop;
@@ -99,6 +102,9 @@ unsafe impl Sync for SignalTask {}
 enum ConnState {
     Reading,
     Writing,
+    /// TLS 握手期（对照 ngx_http_ssl_module 的握手状态机；密文读写
+    /// 经专用 handler，握手完成转 Reading/Writing 明文管线）
+    TlsHandshake,
     /// proxy：上游 Connect SQE 在途（对照 ngx_http_upstream 连接建立期）
     ProxyConnecting,
     /// proxy：上游请求发送中
@@ -114,6 +120,83 @@ enum ProxyPhase {
     Connecting,
     Sending,
     Receiving,
+}
+
+/// TLS 会话（对照 ngx_http_ssl_module 的 ssl connection 子集，M6）。
+///
+/// 模型：rustls 同步内存状态机 + io_uring 非阻塞 fd 驱动。
+/// - `in_buf`：内核→rustls 未消费字节（CQE 数据 append；read_tls 消费）
+/// - `out_buf`/`write_off`：rustls→内核待发（握手期专用 write SQE；
+///   建立后响应密文经 conn.write_buf 机制发送）
+struct TlsSession {
+    inner: ServerConnection,
+    in_buf: Vec<u8>,
+    out_buf: Vec<u8>,
+    write_off: usize,
+    /// 握手期方向（读/写 SQE 共用 user_data——按方向消歧）
+    expecting_write: bool,
+}
+
+impl TlsSession {
+    /// 推进 rustls：消费 in_buf（read_tls）→ process_new_packets →
+    /// wants_write 时产出 out_buf。返回握手是否完成。
+    fn pump(&mut self) -> io::Result<bool> {
+        loop {
+            // 无待喂数据即退出（等下一个网络 CQE；wants_read 为真时
+            // 空转会造成死循环——对照 read_tls 只在有数据时推进）
+            if self.in_buf.is_empty() {
+                break;
+            }
+            let mut cursor = std::io::Cursor::new(std::mem::take(&mut self.in_buf));
+            let r = self.inner.read_tls(&mut cursor);
+            match r {
+                Ok(_) => {}
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::UnexpectedEof
+                    ) =>
+                {
+                    self.in_buf = cursor.into_inner();
+                    if self.in_buf.is_empty() {
+                        break;
+                    }
+                    continue;
+                }
+                Err(e) => {
+                    self.in_buf = cursor.into_inner();
+                    return Err(e);
+                }
+            }
+            let pos = cursor.position() as usize;
+            self.in_buf = cursor.into_inner();
+            self.in_buf.drain(..pos);
+            self.inner
+                .process_new_packets()
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            if !self.inner.wants_read() {
+                break;
+            }
+        }
+        if self.inner.wants_write() {
+            self.inner
+                .write_tls(&mut self.out_buf)
+                .map_err(|e| io::Error::new(io::ErrorKind::BrokenPipe, e))?;
+        }
+        Ok(!self.inner.is_handshaking())
+    }
+
+    /// 提取已解密应用数据（握手完成后；rustls Reader 非阻塞——
+    /// WouldBlock = 暂无明文，视为空）。
+    fn read_plain(&mut self, out: &mut Vec<u8>) -> io::Result<()> {
+        let mut reader = self.inner.reader();
+        match std::io::Read::read_to_end(&mut reader, out) {
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+            Err(e) => return Err(e),
+        }
+        Ok(())
+    }
 }
 
 /// 代理会话（对照 `ngx_http_upstream_t` 的最小子集，M5.1 缓冲转发）。
@@ -261,6 +344,9 @@ struct HttpConn {
     /// proxy 会话（Some = 处于 proxy 相位；对照 ngx_http_request_t 的
     /// upstream 字段）
     proxy: Option<Box<ProxySession>>,
+    /// TLS 会话（Some = listen ssl 连接；对照 ngx_http_ssl_module 的
+    /// ssl 字段。握手完成后明文管线复用 Reading/Writing 状态）
+    tls: Option<TlsSession>,
 }
 
 impl HttpConn {
@@ -282,6 +368,7 @@ impl HttpConn {
             chunked_body: false,
             body_limit: 0,
             proxy: None,
+            tls: None,
         }
     }
 
@@ -338,6 +425,9 @@ pub struct HttpServer {
     /// 死连接复用不重试——写/读错误 → 502，对照 nginx 的
     /// next_upstream 重连）
     upstream_pool: HashMap<(String, u16), Vec<RawFd>>,
+    /// TLS server 配置（listen ssl 时加载；对照 ngx_http_ssl_module
+    /// 的 ssl 配置。M6 偏差记录：单证书，无 SNI 多证书选择）
+    tls: Option<Arc<rustls::ServerConfig>>,
 }
 
 impl Drop for HttpServer {
@@ -408,6 +498,32 @@ impl HttpServer {
             .map(|_| AtomicUsize::new(0))
             .collect();
 
+        // TLS server 配置（对照 ngx_http_ssl_module 的证书/密钥加载；
+        // M6 偏差：单证书无 SNI 多证书选择。加载失败宽容：warn 并
+        // 明文运行——对照 nginx 配置期报错，M6 简化）
+        let tls_config = if server.ssl {
+            match (&server.ssl_certificate, &server.ssl_certificate_key) {
+                (Some(cert), Some(key)) => match load_tls_config(cert, key) {
+                    Ok(c) => Some(c),
+                    Err(e) => {
+                        ngx_core::ngx_warn!(
+                            "ssl: cannot load cert/key: {} (plaintext fallback)",
+                            e
+                        );
+                        None
+                    }
+                },
+                _ => {
+                    ngx_core::ngx_warn!(
+                        "ssl: listen ssl without ssl_certificate[_key] (plaintext fallback)"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
         let mut srv = HttpServer {
             ring,
             slab,
@@ -427,6 +543,7 @@ impl HttpServer {
             log_buf: Vec::new(),
             rr_counters,
             upstream_pool: HashMap::new(),
+            tls: tls_config,
         };
 
         srv.register_accept();
@@ -723,6 +840,7 @@ impl HttpServer {
             Signal,
             Read,
             Write,
+            Tls,
             ProxyConnect,
             ProxyWrite,
             ProxyRead,
@@ -735,6 +853,7 @@ impl HttpServer {
                 Task::Conn(c) => match c.state {
                     ConnState::Reading => Action::Read,
                     ConnState::Writing => Action::Write,
+                    ConnState::TlsHandshake => Action::Tls,
                     ConnState::ProxyConnecting => Action::ProxyConnect,
                     ConnState::ProxySending => Action::ProxyWrite,
                     ConnState::ProxyReceiving => Action::ProxyRead,
@@ -749,6 +868,7 @@ impl HttpServer {
             Action::Signal => self.on_signal(res, ud),
             Action::Read => self.on_read(res, ud),
             Action::Write => self.on_write(res, ud),
+            Action::Tls => self.on_tls_handshake(res, ud),
             Action::ProxyConnect => self.on_proxy_connect(res, ud),
             Action::ProxyWrite => self.on_proxy_write(res, ud),
             Action::ProxyRead => self.on_proxy_read(res, ud),
@@ -776,8 +896,31 @@ impl HttpServer {
         };
         set_nodelay(fd); // 对照 nginx tcp_nodelay 默认 on
 
-        ngx_core::ngx_debug!("http connection from {}", peer);
-        let cookie = self.slab.insert(Task::Conn(HttpConn::new(fd, peer)));
+        let mut conn = HttpConn::new(fd, peer);
+        // TLS 连接（对照 ngx_ssl_init + 握手启动）：rustls
+        // ServerConnection + TlsHandshake 状态
+        if let Some(cfg) = self.tls.clone() {
+            match ServerConnection::new(cfg) {
+                Ok(inner) => {
+                    conn.tls = Some(TlsSession {
+                        inner,
+                        in_buf: Vec::new(),
+                        out_buf: Vec::new(),
+                        write_off: 0,
+                        expecting_write: false,
+                    });
+                    conn.state = ConnState::TlsHandshake;
+                }
+                Err(e) => {
+                    ngx_core::ngx_warn!("tls init failed: {}", e);
+                    unsafe {
+                        libc::close(fd);
+                    }
+                    return;
+                }
+            }
+        }
+        let cookie = self.slab.insert(Task::Conn(conn));
         self.register_read(cookie);
     }
 
@@ -822,6 +965,77 @@ impl HttpServer {
         // 其余 res（部分读，signalfd 语义下不可达）：任务丢弃
     }
 
+    /// TLS 握手 CQE（对照 ngx_ssl_handshake 状态机；读/写 SQE 共用
+    /// user_data——按 expecting_write 消歧）。
+    fn on_tls_handshake(&mut self, res: i32, cookie: Cookie) {
+        let task = match self.slab.remove(cookie) {
+            Some(t) => t,
+            None => return,
+        };
+        let mut conn = match Arc::try_unwrap(task) {
+            Ok(Task::Conn(c)) => c,
+            Ok(_) | Err(_) => return,
+        };
+        let mut sess = conn.tls.take().expect("tls 会话");
+        if res < 0 {
+            ngx_core::ngx_warn!("tls handshake io error: {}", res);
+            return; // sess/conn drop → 关 fd
+        }
+        if res == 0 {
+            // 对端关闭（握手中）：对照 ngx_closed_connection
+            return;
+        }
+        if sess.expecting_write {
+            // 写 CQE：消费已发送部分
+            sess.write_off += res as usize;
+            if sess.write_off >= sess.out_buf.len() {
+                sess.out_buf.clear();
+                sess.write_off = 0;
+            }
+        } else {
+            // 读 CQE：客户端密文入 rustls
+            let n = res as usize;
+            // SAFETY: Read 已完成，内核不再写 read_buf
+            let data: &[u8] =
+                unsafe { std::slice::from_raw_parts(conn.read_buf.get() as *const u8, n) };
+            sess.in_buf.extend_from_slice(data);
+        }
+        let done = match sess.pump() {
+            Ok(d) => d,
+            Err(e) => {
+                ngx_core::ngx_warn!("tls handshake error: {}", e);
+                return; // drop → 关 fd
+            }
+        };
+        if !sess.out_buf.is_empty() {
+            // 未发出完的握手输出（ServerHello/Cert/Finished/ticket）
+            sess.expecting_write = true;
+            conn.tls = Some(sess);
+            let nc = self.slab.insert(Task::Conn(conn));
+            self.register_tls_write(nc);
+            return;
+        }
+        sess.expecting_write = false;
+        conn.tls = Some(sess);
+        if done {
+            // 握手完成 → 明文管线（Reading 态带 tls：读解密/写加密）。
+            // 对照客户端 Finished 与首请求同包到达：rustls 已解密缓存
+            // 明文——立即排空进管线（否则请求滞留至下一次读，客户端
+            // 空闲即死锁）
+            conn.state = ConnState::Reading;
+            let mut plain = Vec::new();
+            if let Some(tls) = conn.tls.as_mut() {
+                let _ = tls.read_plain(&mut plain);
+            }
+            if !plain.is_empty() {
+                self.feed_read_data(conn, &plain);
+                return;
+            }
+        }
+        let nc = self.slab.insert(Task::Conn(conn));
+        self.register_read(nc);
+    }
+
     fn on_read(&mut self, res: i32, cookie: Cookie) {
         // take-out-modify-reinsert：旧 cookie 世代+1 失效
         let task = match self.slab.remove(cookie) {
@@ -836,47 +1050,55 @@ impl HttpServer {
         if res > 0 {
             let n = res as usize;
             // SAFETY: Read 已完成，内核不再写 read_buf；n <= READ_BUF_CAP
-            let data: &[u8] =
+            let raw: &[u8] =
                 unsafe { std::slice::from_raw_parts(conn.read_buf.get() as *const u8, n) };
-
-            // body 阶段（对照 ngx_http_discard_request_body：header 完成
-            // 后、响应发出前读尽 body；M4 discard 语义：计数不存储）。
-            // 此阶段所有读入字节均属 body（pipelining 不支持：下一请求
-            // 字节留 body 读尽后——M4 简化为丢弃超出 CL 的字节）。
-            if conn.in_body_phase() {
-                // chunked body（对照 ngx_http_request_body chunked 状态机
-                // ——M5.x 全缓冲：累积原始字节，完成解码）
-                if conn.chunked_body {
-                    conn.body_buf.extend_from_slice(data);
-                    match self.advance_chunked(&mut conn) {
-                        ChunkedOutcome::Continue => {
-                            let nc = self.slab.insert(Task::Conn(conn));
-                            self.register_read(nc);
-                        }
-                        ChunkedOutcome::Complete => {
-                            let req = conn.pending_request.clone().expect("body 阶段有暂存请求");
-                            match self.proxy_context(&req) {
-                                Some((pp, uri, to)) => self.start_proxy(conn, pp, uri, to),
-                                None => {
-                                    let req =
-                                        conn.pending_request.take().expect("body 阶段有暂存请求");
-                                    self.finish_request(conn, &req);
-                                }
-                            }
-                        }
-                        ChunkedOutcome::TooLarge => self.chunked_body_error(conn, 413),
-                        ChunkedOutcome::Malformed => self.chunked_body_error(conn, 400),
-                    }
+            // TLS：密文解密为明文（对照 ngx_ssl_read 读路径；握手已
+            // 完成的连接此处分发明文进解析管线）
+            let mut plain: Vec<u8>;
+            let data: &[u8] = if let Some(tls) = conn.tls.as_mut() {
+                tls.in_buf.extend_from_slice(raw);
+                if let Err(e) = tls.pump() {
+                    ngx_core::ngx_warn!("tls read error: {}", e);
+                    return; // drop conn → 关 fd
+                }
+                plain = Vec::new();
+                if let Err(e) = tls.read_plain(&mut plain) {
+                    ngx_core::ngx_warn!("tls plaintext extract failed: {}", e);
                     return;
                 }
-                // M5.1 proxy：body 存储转发（对照 proxy body 转发源）；
-                // static 仍为丢弃语义（M4）。
-                if conn.proxy_body_store {
-                    conn.body_buf.extend_from_slice(data);
-                }
-                conn.body_left = conn.body_left.saturating_sub(n as u64);
-                if conn.body_left == 0 {
-                    if conn.proxy_body_store {
+                &plain
+            } else {
+                raw
+            };
+
+            self.feed_read_data(conn, data);
+        } else if res == 0 {
+            // 对端关闭（FIN）：对照 ngx_event_closed；conn drop 关 fd
+        } else {
+            ngx_core::ngx_warn!("connection read error: {}", res);
+        }
+        // conn 在错误/drop 路径销毁；正常路径已移入 slab
+    }
+
+    /// 明文/密文解出后的读数据分发（body 阶段 / 解析管线 / proxy 路由
+    /// ——对照 ngx_http_request_handler 的读事件处理）。TLS 与明文
+    /// 共用（对照 ngx_ssl_read 解密后走同一管线）。
+    fn feed_read_data(&mut self, mut conn: HttpConn, data: &[u8]) {
+        // body 阶段（对照 ngx_http_discard_request_body：header 完成
+        // 后、响应发出前读尽 body；M4 discard 语义：计数不存储）。
+        // 此阶段所有读入字节均属 body（pipelining 不支持：下一请求
+        // 字节留 body 读尽后——M4 简化为丢弃超出 CL 的字节）。
+        if conn.in_body_phase() {
+            // chunked body（对照 ngx_http_request_body chunked 状态机
+            // ——M5.x 全缓冲：累积原始字节，完成解码）
+            if conn.chunked_body {
+                conn.body_buf.extend_from_slice(data);
+                match self.advance_chunked(&mut conn) {
+                    ChunkedOutcome::Continue => {
+                        let nc = self.slab.insert(Task::Conn(conn));
+                        self.register_read(nc);
+                    }
+                    ChunkedOutcome::Complete => {
                         let req = conn.pending_request.clone().expect("body 阶段有暂存请求");
                         match self.proxy_context(&req) {
                             Some((pp, uri, to)) => self.start_proxy(conn, pp, uri, to),
@@ -885,184 +1107,197 @@ impl HttpServer {
                                 self.finish_request(conn, &req);
                             }
                         }
-                    } else {
-                        let req = conn.pending_request.take().expect("body 阶段有暂存请求");
-                        self.finish_request(conn, &req);
                     }
-                } else {
-                    let nc = self.slab.insert(Task::Conn(conn));
-                    self.register_read(nc);
+                    ChunkedOutcome::TooLarge => self.chunked_body_error(conn, 413),
+                    ChunkedOutcome::Malformed => self.chunked_body_error(conn, 400),
                 }
                 return;
             }
-
-            let (feed, consumed) = conn.parser.feed_progress(data);
-            match feed {
-                RequestFeed::NeedMore => {
-                    let nc = self.slab.insert(Task::Conn(conn));
-                    self.register_read(nc);
+            // M5.1 proxy：body 存储转发（对照 proxy body 转发源）；
+            // static 仍为丢弃语义（M4）。
+            if conn.proxy_body_store {
+                conn.body_buf.extend_from_slice(data);
+            }
+            conn.body_left = conn.body_left.saturating_sub(data.len() as u64);
+            if conn.body_left == 0 {
+                if conn.proxy_body_store {
+                    let req = conn.pending_request.clone().expect("body 阶段有暂存请求");
+                    match self.proxy_context(&req) {
+                        Some((pp, uri, to)) => self.start_proxy(conn, pp, uri, to),
+                        None => {
+                            let req = conn.pending_request.take().expect("body 阶段有暂存请求");
+                            self.finish_request(conn, &req);
+                        }
+                    }
+                } else {
+                    let req = conn.pending_request.take().expect("body 阶段有暂存请求");
+                    self.finish_request(conn, &req);
                 }
-                RequestFeed::Done(req) => {
-                    // URI 归一化（对照 process_request_uri：请求行阶段）
-                    let normalized = match normalize(&req.line.uri, req.line.uri_flags) {
-                        Ok(n) => n,
-                        Err(_) => {
-                            // %00 / .. 越界 → 400（http 级 error_page，
-                            // location 未知）
-                            let mut resp = error_page(req.line.version, 400, false);
-                            if !self.config.error_pages.is_empty() {
-                                let server = &self.config.servers[0];
-                                resp = self.apply_error_page(
-                                    &self.config.error_pages,
-                                    resp,
-                                    req.line.version,
-                                    server,
-                                );
-                            }
-                            self.apply_response(conn, &resp, false, None);
-                            return;
-                        }
-                    };
-                    let path_str = String::from_utf8_lossy(&normalized).into_owned();
-                    let host = req
-                        .header("host")
-                        .map(|v| String::from_utf8_lossy(v).into_owned());
-                    let server = self.config.find_server(host.as_deref());
-                    let loc = self.config.find_location(server, &path_str);
+            } else {
+                let nc = self.slab.insert(Task::Conn(conn));
+                self.register_read(nc);
+            }
+            return;
+        }
 
-                    // 语义校验（header 处理期 + handler 方法）
-                    if let Err(mut resp) = self.validate_request(&req, server, loc) {
-                        let err_pages = self.config.effective_error_pages(server, loc);
-                        if !err_pages.is_empty() {
-                            resp = self.apply_error_page(err_pages, resp, req.line.version, server);
+        let (feed, consumed) = conn.parser.feed_progress(data);
+        match feed {
+            RequestFeed::NeedMore => {
+                let nc = self.slab.insert(Task::Conn(conn));
+                self.register_read(nc);
+            }
+            RequestFeed::Done(req) => {
+                // URI 归一化（对照 process_request_uri：请求行阶段）
+                let normalized = match normalize(&req.line.uri, req.line.uri_flags) {
+                    Ok(n) => n,
+                    Err(_) => {
+                        // %00 / .. 越界 → 400（http 级 error_page，
+                        // location 未知）
+                        let mut resp = error_page(req.line.version, 400, false);
+                        if !self.config.error_pages.is_empty() {
+                            let server = &self.config.servers[0];
+                            resp = self.apply_error_page(
+                                &self.config.error_pages,
+                                resp,
+                                req.line.version,
+                                server,
+                            );
                         }
-                        // access log（对照 finalize：校验失败也记录）
-                        let log_line = if self.config.access_log.is_some() {
-                            Some(self.format_log_line(&conn, &req, &resp))
-                        } else {
-                            None
-                        };
-                        self.apply_response(conn, &resp, false, log_line);
+                        self.apply_response(conn, &resp, false, None);
                         return;
                     }
+                };
+                let path_str = String::from_utf8_lossy(&normalized).into_owned();
+                let host = req
+                    .header("host")
+                    .map(|v| String::from_utf8_lossy(v).into_owned());
+                let server = self.config.find_server(host.as_deref());
+                let loc = self.config.find_location(server, &path_str);
 
-                    // M5.1 proxy 分支（对照 ngx_http_proxy_handler 在
-                    // content phase 的分派时机）：proxy_pass 命中 →
-                    // 上游转发管线。上游 uri：location 前缀替换
-                    // （对照 plcf->location.len 替换 + 尾部拼接）。
-                    let proxy_ctx: Option<(ProxyPassConfig, Vec<u8>, ProxyTimeouts)> =
-                        server.effective_proxy_pass(loc).map(|pp| {
-                            let pp = pp.clone();
-                            let timeouts = server.effective_proxy_timeouts(loc);
-                            let upstream_uri = match (pp.uri.as_ref(), loc) {
-                                (Some(u), Some(l)) => {
-                                    let mut v = u.as_bytes().to_vec();
-                                    v.extend_from_slice(
-                                        normalized.get(l.prefix.len()..).unwrap_or(b""),
-                                    );
-                                    v
-                                }
-                                (Some(u), None) => u.as_bytes().to_vec(),
-                                (None, _) => normalized.to_vec(),
-                            };
-                            (pp, upstream_uri, timeouts)
-                        });
-
-                    // body 阶段入口（对照 CL 校验通过后 discard 时机）：
-                    // 本 chunk 剩余字节（consumed 偏移后）属 body 起始
-                    if let Some(cl) = content_length_of(&req) {
-                        if cl > 0 {
-                            let rest = data.len().saturating_sub(consumed) as u64;
-                            // proxy：存储转发；static：丢弃（M4 语义）
-                            conn.proxy_body_store = proxy_ctx.is_some();
-                            if conn.proxy_body_store {
-                                let start = consumed.min(data.len());
-                                conn.body_buf.extend_from_slice(&data[start..]);
-                            }
-                            conn.body_left = cl.saturating_sub(rest);
-                            conn.pending_request = Some(req);
-                            if conn.body_left == 0 {
-                                match proxy_ctx {
-                                    Some((pp, uri, to)) => self.start_proxy(conn, pp, uri, to),
-                                    None => {
-                                        let req = conn
-                                            .pending_request
-                                            .take()
-                                            .expect("body 阶段有暂存请求");
-                                        self.finish_request(conn, &req);
-                                    }
-                                }
-                            } else {
-                                let nc = self.slab.insert(Task::Conn(conn));
-                                self.register_read(nc);
-                            }
-                            return;
-                        }
+                // 语义校验（header 处理期 + handler 方法）
+                if let Err(mut resp) = self.validate_request(&req, server, loc) {
+                    let err_pages = self.config.effective_error_pages(server, loc);
+                    if !err_pages.is_empty() {
+                        resp = self.apply_error_page(err_pages, resp, req.line.version, server);
                     }
-                    // chunked body 阶段（对照 ngx_http_read_client_request_body
-                    // 的 chunked 分支；M5.x 全缓冲：原始字节累积、完成解码）
-                    let chunked_body = req
-                        .header("transfer-encoding")
-                        .map(|v| String::from_utf8_lossy(v).to_lowercase().trim() == "chunked")
-                        .unwrap_or(false);
-                    if chunked_body {
-                        conn.chunked_body = true;
-                        conn.proxy_body_store = proxy_ctx.is_some();
-                        conn.body_limit = server
-                            .effective_client_max_body_size(loc, self.config.client_max_body_size);
-                        let start = consumed.min(data.len());
-                        conn.body_buf.extend_from_slice(&data[start..]);
-                        conn.pending_request = Some(req);
-                        match self.advance_chunked(&mut conn) {
-                            ChunkedOutcome::Continue => {
-                                let nc = self.slab.insert(Task::Conn(conn));
-                                self.register_read(nc);
+                    // access log（对照 finalize：校验失败也记录）
+                    let log_line = if self.config.access_log.is_some() {
+                        Some(self.format_log_line(&conn, &req, &resp))
+                    } else {
+                        None
+                    };
+                    self.apply_response(conn, &resp, false, log_line);
+                    return;
+                }
+
+                // M5.1 proxy 分支（对照 ngx_http_proxy_handler 在
+                // content phase 的分派时机）：proxy_pass 命中 →
+                // 上游转发管线。上游 uri：location 前缀替换
+                // （对照 plcf->location.len 替换 + 尾部拼接）。
+                let proxy_ctx: Option<(ProxyPassConfig, Vec<u8>, ProxyTimeouts)> =
+                    server.effective_proxy_pass(loc).map(|pp| {
+                        let pp = pp.clone();
+                        let timeouts = server.effective_proxy_timeouts(loc);
+                        let upstream_uri = match (pp.uri.as_ref(), loc) {
+                            (Some(u), Some(l)) => {
+                                let mut v = u.as_bytes().to_vec();
+                                v.extend_from_slice(
+                                    normalized.get(l.prefix.len()..).unwrap_or(b""),
+                                );
+                                v
                             }
-                            ChunkedOutcome::Complete => match proxy_ctx {
+                            (Some(u), None) => u.as_bytes().to_vec(),
+                            (None, _) => normalized.to_vec(),
+                        };
+                        (pp, upstream_uri, timeouts)
+                    });
+
+                // body 阶段入口（对照 CL 校验通过后 discard 时机）：
+                // 本 chunk 剩余字节（consumed 偏移后）属 body 起始
+                if let Some(cl) = content_length_of(&req) {
+                    if cl > 0 {
+                        let rest = data.len().saturating_sub(consumed) as u64;
+                        // proxy：存储转发；static：丢弃（M4 语义）
+                        conn.proxy_body_store = proxy_ctx.is_some();
+                        if conn.proxy_body_store {
+                            let start = consumed.min(data.len());
+                            conn.body_buf.extend_from_slice(&data[start..]);
+                        }
+                        conn.body_left = cl.saturating_sub(rest);
+                        conn.pending_request = Some(req);
+                        if conn.body_left == 0 {
+                            match proxy_ctx {
                                 Some((pp, uri, to)) => self.start_proxy(conn, pp, uri, to),
                                 None => {
                                     let req =
                                         conn.pending_request.take().expect("body 阶段有暂存请求");
                                     self.finish_request(conn, &req);
                                 }
-                            },
-                            ChunkedOutcome::TooLarge => self.chunked_body_error(conn, 413),
-                            ChunkedOutcome::Malformed => self.chunked_body_error(conn, 400),
+                            }
+                        } else {
+                            let nc = self.slab.insert(Task::Conn(conn));
+                            self.register_read(nc);
                         }
                         return;
                     }
-                    match proxy_ctx {
-                        Some((pp, uri, to)) => {
-                            conn.pending_request = Some(req);
-                            self.start_proxy(conn, pp, uri, to);
-                        }
-                        None => self.finish_request(conn, &req),
-                    }
                 }
-                RequestFeed::Err(e) => {
-                    ngx_core::ngx_warn!("request parse error: {:?}", e);
-                    let mut resp = self.parse_error_response(&e);
-                    // error_page：解析失败时 location 未知 → 仅 http 级
-                    // 配置生效，server 取默认（M4 简化，对照 nginx
-                    // 解析错误走默认 server 主 location 的近似）
-                    if !self.config.error_pages.is_empty() {
-                        let server = &self.config.servers[0];
-                        resp = self.apply_error_page(
-                            &self.config.error_pages,
-                            resp,
-                            HttpVersion::HTTP_1_1,
-                            server,
-                        );
+                // chunked body 阶段（对照 ngx_http_read_client_request_body
+                // 的 chunked 分支；M5.x 全缓冲：原始字节累积、完成解码）
+                let chunked_body = req
+                    .header("transfer-encoding")
+                    .map(|v| String::from_utf8_lossy(v).to_lowercase().trim() == "chunked")
+                    .unwrap_or(false);
+                if chunked_body {
+                    conn.chunked_body = true;
+                    conn.proxy_body_store = proxy_ctx.is_some();
+                    conn.body_limit = server
+                        .effective_client_max_body_size(loc, self.config.client_max_body_size);
+                    let start = consumed.min(data.len());
+                    conn.body_buf.extend_from_slice(&data[start..]);
+                    conn.pending_request = Some(req);
+                    match self.advance_chunked(&mut conn) {
+                        ChunkedOutcome::Continue => {
+                            let nc = self.slab.insert(Task::Conn(conn));
+                            self.register_read(nc);
+                        }
+                        ChunkedOutcome::Complete => match proxy_ctx {
+                            Some((pp, uri, to)) => self.start_proxy(conn, pp, uri, to),
+                            None => {
+                                let req = conn.pending_request.take().expect("body 阶段有暂存请求");
+                                self.finish_request(conn, &req);
+                            }
+                        },
+                        ChunkedOutcome::TooLarge => self.chunked_body_error(conn, 413),
+                        ChunkedOutcome::Malformed => self.chunked_body_error(conn, 400),
                     }
-                    self.apply_response(conn, &resp, false, None);
+                    return;
+                }
+                match proxy_ctx {
+                    Some((pp, uri, to)) => {
+                        conn.pending_request = Some(req);
+                        self.start_proxy(conn, pp, uri, to);
+                    }
+                    None => self.finish_request(conn, &req),
                 }
             }
-        } else if res == 0 {
-            // 对端关闭（FIN）：对照 ngx_event_closed；conn drop 关 fd
-        } else {
-            ngx_core::ngx_warn!("connection read error: {}", res);
+            RequestFeed::Err(e) => {
+                ngx_core::ngx_warn!("request parse error: {:?}", e);
+                let mut resp = self.parse_error_response(&e);
+                // error_page：解析失败时 location 未知 → 仅 http 级
+                // 配置生效，server 取默认（M4 简化，对照 nginx
+                // 解析错误走默认 server 主 location 的近似）
+                if !self.config.error_pages.is_empty() {
+                    let server = &self.config.servers[0];
+                    resp = self.apply_error_page(
+                        &self.config.error_pages,
+                        resp,
+                        HttpVersion::HTTP_1_1,
+                        server,
+                    );
+                }
+                self.apply_response(conn, &resp, false, None);
+            }
         }
-        // conn 在错误/drop 路径销毁；正常路径已移入 slab
     }
 
     fn on_write(&mut self, res: i32, cookie: Cookie) {
@@ -1087,6 +1322,21 @@ impl HttpServer {
                 if conn.keep_alive {
                     conn.write_buf.clear();
                     conn.write_off = 0;
+                    // TLS：待发消息（rare 多 record 场景）先排空再转读
+                    if let Some(tls) = conn.tls.as_mut() {
+                        if tls.inner.wants_write() {
+                            tls.out_buf.clear();
+                            tls.write_off = 0;
+                            if tls.inner.write_tls(&mut tls.out_buf).is_ok()
+                                && !tls.out_buf.is_empty()
+                            {
+                                conn.write_buf = std::mem::take(&mut tls.out_buf);
+                                let nc = self.slab.insert(Task::Conn(conn));
+                                self.register_write(nc);
+                                return;
+                            }
+                        }
+                    }
                     conn.state = ConnState::Reading;
                     // keepalive 下一请求：重置解析管线
                     // （对照 ngx_http_set_keepalive：请求周期重建）
@@ -1112,6 +1362,33 @@ impl HttpServer {
         } else {
             ngx_core::ngx_warn!("connection write error: {}", res);
         }
+    }
+
+    /// TLS 握手期输出发送 SQE（out_buf[write_off..]；对照握手写层）。
+    fn register_tls_write(&mut self, cookie: Cookie) {
+        let task = match self.slab.get(cookie) {
+            Some(t) => t,
+            None => return,
+        };
+        let (fd, ptr, len) = match &*task {
+            Task::Conn(c) => match c.tls.as_ref() {
+                Some(t) => {
+                    let buf = &t.out_buf[t.write_off..];
+                    (c.fd, buf.as_ptr(), buf.len())
+                }
+                None => return,
+            },
+            _ => return,
+        };
+        drop(task);
+        let sqe = opcode::Write::new(Fd(fd), ptr, len as u32)
+            .build()
+            .user_data(cookie);
+        // SAFETY: out_buf 堆地址稳定；TlsHandshake 在途期间无修改
+        // （状态机保证）。
+        unsafe {
+            self.ring.push(sqe);
+        };
     }
 
     /// 池取出空闲上游连接（对照 keepalive 模块的取池）。
@@ -1688,6 +1965,26 @@ impl HttpServer {
             resp.serialize(now)
         };
         conn.write_off = 0;
+        // TLS：响应加密（对照 ngx_ssl 写层）——明文先入 rustls 发送
+        // 队列（writer），write_tls 加密产出记录；密文经 write_buf
+        // 机制发送（Writing 态分发键不变）
+        if let Some(tls) = conn.tls.as_mut() {
+            {
+                let mut w = tls.inner.writer();
+                let _ = std::io::Write::write_all(&mut w, &conn.write_buf);
+            }
+            tls.out_buf.clear();
+            tls.write_off = 0;
+            match tls.inner.write_tls(&mut tls.out_buf) {
+                Ok(_) => {
+                    conn.write_buf = std::mem::take(&mut tls.out_buf);
+                }
+                Err(e) => {
+                    ngx_core::ngx_warn!("tls write error: {}", e);
+                    conn.write_buf.clear();
+                }
+            }
+        }
         // 0.9 无 keepalive 概念（对照 nginx：0.9 响应后关闭）
         conn.keep_alive = resp.keep_alive && !body_only;
         conn.state = ConnState::Writing;
@@ -2196,6 +2493,37 @@ fn decide_keep_alive(req: &ParsedRequest) -> bool {
 
 // ---- helpers ----
 
+/// TLS server 配置加载（对照 ngx_http_ssl_module 证书/密钥；PEM）。
+fn load_tls_config(cert_path: &Path, key_path: &Path) -> io::Result<Arc<rustls::ServerConfig>> {
+    let cert_pem = std::fs::read(cert_path)?;
+    let key_pem = std::fs::read(key_path)?;
+    let mut cert_input = cert_pem.as_slice();
+    let certs: Vec<_> = rustls_pemfile::certs(&mut cert_input)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    if certs.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "no certificates in PEM",
+        ));
+    }
+    let mut key_input = key_pem.as_slice();
+    let key = rustls_pemfile::private_key(&mut key_input)?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "no private key in PEM"))?;
+    // ring provider 无 post-quantum 支持（rustls 0.23.48+ 弃用标注）；
+    // PQ 套件需 aws-lc-rs（cmake 依赖）——M6 偏差记录，留后续切换
+    #[allow(deprecated)]
+    let cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
+    .with_no_client_auth()
+    .with_single_cert(certs, key)
+    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    Ok(Arc::new(cfg))
+}
+
 fn peer_addr_of(fd: RawFd) -> io::Result<SocketAddr> {
     let mut storage: sockaddr_storage = unsafe { mem::zeroed() };
     let mut len = mem::size_of::<sockaddr_storage>() as socklen_t;
@@ -2272,6 +2600,9 @@ mod tests {
                 gzip: crate::config::GzipOverride::default(),
                 proxy_pass: None,
                 proxy_timeout: Default::default(),
+                ssl: false,
+                ssl_certificate: None,
+                ssl_certificate_key: None,
             }],
             access_log,
             error_pages: vec![],
@@ -2899,6 +3230,9 @@ mod tests {
                 gzip: crate::config::GzipOverride::default(),
                 proxy_pass: None,
                 proxy_timeout: Default::default(),
+                ssl: false,
+                ssl_certificate: None,
+                ssl_certificate_key: None,
             }],
             access_log: None,
             error_pages: http_level,
@@ -3070,6 +3404,9 @@ mod tests {
                 gzip: crate::config::GzipOverride::default(),
                 proxy_pass: None,
                 proxy_timeout: Default::default(),
+                ssl: false,
+                ssl_certificate: None,
+                ssl_certificate_key: None,
             }],
             access_log: None,
             error_pages: vec![],
@@ -3200,6 +3537,9 @@ mod tests {
                 gzip: crate::config::GzipOverride::default(),
                 proxy_pass: None,
                 proxy_timeout: Default::default(),
+                ssl: false,
+                ssl_certificate: None,
+                ssl_certificate_key: None,
             }],
             access_log: None,
             error_pages: vec![],
@@ -3271,6 +3611,9 @@ mod tests {
                 gzip: crate::config::GzipOverride::default(),
                 proxy_pass: None,
                 proxy_timeout: Default::default(),
+                ssl: false,
+                ssl_certificate: None,
+                ssl_certificate_key: None,
             }],
             access_log: None,
             error_pages: vec![],
@@ -3376,6 +3719,9 @@ mod tests {
                 },
                 proxy_pass: None,
                 proxy_timeout: Default::default(),
+                ssl: false,
+                ssl_certificate: None,
+                ssl_certificate_key: None,
             }],
             access_log: None,
             error_pages: vec![],
@@ -3580,6 +3926,9 @@ mod tests {
                 gzip: crate::config::GzipOverride::default(),
                 proxy_pass: server_pp,
                 proxy_timeout: Default::default(),
+                ssl: false,
+                ssl_certificate: None,
+                ssl_certificate_key: None,
             }],
             access_log: None,
             error_pages: vec![],
@@ -3957,6 +4306,9 @@ mod tests {
                 gzip: crate::config::GzipOverride::default(),
                 proxy_pass: None,
                 proxy_timeout: Default::default(),
+                ssl: false,
+                ssl_certificate: None,
+                ssl_certificate_key: None,
             }],
             access_log: None,
             error_pages: vec![],
@@ -4003,6 +4355,9 @@ mod tests {
                     read: Some(Duration::from_millis(200)),
                     ..Default::default()
                 },
+                ssl: false,
+                ssl_certificate: None,
+                ssl_certificate_key: None,
             }],
             access_log: None,
             error_pages: vec![],
@@ -4068,5 +4423,230 @@ mod tests {
 
         handle.stop();
         jh.join().unwrap();
+    }
+
+    // ---- M6 TLS e2e ----
+
+    /// 测试用证书验证器：接受任何证书（自签 e2e 专用——对照
+    /// nginx ssl_verify_client off 语义的客户端侧镜像）。
+    #[derive(Debug)]
+    struct AcceptAnyVerifier;
+
+    impl rustls::client::danger::ServerCertVerifier for AcceptAnyVerifier {
+        fn verify_server_cert(
+            &self,
+            _end_entity: &rustls::pki_types::CertificateDer<'_>,
+            _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+            _server_name: &rustls::pki_types::ServerName<'_>,
+            _ocsp: &[u8],
+            _now: rustls::pki_types::UnixTime,
+        ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+            Ok(rustls::client::danger::ServerCertVerified::assertion())
+        }
+        fn verify_tls12_signature(
+            &self,
+            _message: &[u8],
+            _cert: &rustls::pki_types::CertificateDer<'_>,
+            _dss: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        }
+        fn verify_tls13_signature(
+            &self,
+            _message: &[u8],
+            _cert: &rustls::pki_types::CertificateDer<'_>,
+            _dss: &rustls::DigitallySignedStruct,
+        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+            Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+        }
+        fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+            vec![
+                rustls::SignatureScheme::ECDSA_NISTP256_SHA256,
+                rustls::SignatureScheme::ECDSA_NISTP384_SHA384,
+                rustls::SignatureScheme::ED25519,
+                rustls::SignatureScheme::RSA_PSS_SHA256,
+                rustls::SignatureScheme::RSA_PKCS1_SHA256,
+            ]
+        }
+    }
+
+    /// TLS 测试环境：自签证书（rcgen）+ listen ssl server。
+    fn tls_test_server(name: &str) -> (std::thread::JoinHandle<()>, ServerHandle, SocketAddr) {
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let root = test_root(name);
+        let cert_path = root.join("server.pem");
+        let key_path = root.join("server.key");
+        fs::write(&cert_path, cert.cert.pem()).unwrap();
+        fs::write(&key_path, cert.key_pair.serialize_pem()).unwrap();
+        let config = Arc::new(HttpConfig {
+            servers: vec![ServerConfig {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                server_name: vec![],
+                root: root.clone(),
+                index: vec!["index.html".into()],
+                locations: vec![],
+                etag: false,
+                autoindex: false,
+                error_pages: None,
+                client_max_body_size: None,
+                gzip: crate::config::GzipOverride::default(),
+                proxy_pass: None,
+                proxy_timeout: Default::default(),
+                ssl: true,
+                ssl_certificate: Some(cert_path),
+                ssl_certificate_key: Some(key_path),
+            }],
+            access_log: None,
+            error_pages: vec![],
+            client_max_body_size: crate::config::DEFAULT_CLIENT_MAX_BODY_SIZE,
+            gzip: crate::gzip::GzipConfig::default(),
+            upstreams: vec![],
+        });
+        spawn_config(config)
+    }
+
+    fn tls_client(addr: SocketAddr) -> (std::net::TcpStream, rustls::ClientConnection) {
+        let stream = TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        #[allow(deprecated)]
+        let provider = rustls::crypto::ring::default_provider();
+        let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(AcceptAnyVerifier))
+            .with_no_client_auth();
+        let client = rustls::ClientConnection::new(
+            Arc::new(cfg),
+            rustls::pki_types::ServerName::try_from("localhost").unwrap(),
+        )
+        .unwrap();
+        (stream, client)
+    }
+
+    /// TLS 客户端完整交换：驱动握手 → 握手完成后发请求 → 读响应
+    /// （状态行 + 头 + CL body；EOF 收尾）。对照客户端手册模式：
+    /// process 产出必须回写 write_tls（否则 Finished 滞留）。
+    fn tls_exchange(
+        stream: &mut TcpStream,
+        client: &mut rustls::ClientConnection,
+        request: &[u8],
+    ) -> (u16, Vec<u8>) {
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let mut sent_request = false;
+        // ClientHello flush（new 后已入队——不刷则双向死锁）
+        client.write_tls(&mut *stream).unwrap();
+        loop {
+            // 提取已解密明文（rustls Reader 非阻塞——WouldBlock = 暂无）
+            let mut r = client.reader();
+            match std::io::Read::read_to_end(&mut r, &mut buf) {
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(e) => panic!("tls plaintext: {}", e),
+            }
+            if !sent_request && !client.is_handshaking() {
+                // 握手完成 → 发请求（先于阻塞读——第二请求场景下
+                // 若先读则双向等待死锁）
+                let mut w = client.writer();
+                std::io::Write::write_all(&mut w, request).unwrap();
+                sent_request = true;
+                client.write_tls(&mut *stream).unwrap();
+                continue;
+            }
+            if sent_request {
+                // 完整性判定：头块 + CL body
+                let complete = buf
+                    .windows(4)
+                    .position(|w| w == b"\r\n\r\n")
+                    .map(|hs| {
+                        let head = String::from_utf8_lossy(&buf[..hs]).into_owned();
+                        let cl: usize = head
+                            .lines()
+                            .skip(1)
+                            .filter_map(|l| l.split_once(':'))
+                            .filter(|(n, _)| n.eq_ignore_ascii_case("content-length"))
+                            .map(|(_, v)| v.trim().parse().unwrap_or(0))
+                            .next()
+                            .unwrap_or(0);
+                        buf.len() >= hs + 4 + cl
+                    })
+                    .unwrap_or(false);
+                if complete {
+                    break;
+                }
+            }
+            let n = stream.read(&mut tmp).unwrap();
+            if n == 0 {
+                // EOF：收尾处理（无 close_notify 场景）
+                let _ = client.process_new_packets();
+                let mut r = client.reader();
+                let _ = std::io::Read::read_to_end(&mut r, &mut buf);
+                break;
+            }
+            client.read_tls(&mut &tmp[..n]).unwrap();
+            client.process_new_packets().unwrap();
+            // process 产出的握手消息回写（对照 wants_write 语义）
+            client.write_tls(&mut *stream).unwrap();
+        }
+        let text = String::from_utf8_lossy(&buf).into_owned();
+        let mut lines = text.split("\r\n");
+        let status_line = lines.next().unwrap().to_string();
+        let status: u16 = status_line
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        let hs = buf
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .map(|p| p + 4)
+            .unwrap();
+        (status, buf[hs..].to_vec())
+    }
+
+    #[test]
+    fn tls_get_200() {
+        let (jh, handle, addr) = tls_test_server("tls200");
+        let (mut stream, mut client) = tls_client(addr);
+        let (status, body) = tls_exchange(
+            &mut stream,
+            &mut client,
+            b"GET /hello.txt HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        );
+        assert_eq!(status, 200);
+        assert_eq!(body, b"hello world");
+        handle.stop();
+        jh.join().unwrap();
+        let _ = fs::remove_dir_all(std::env::temp_dir().join("ioring-http-test-tls200"));
+    }
+
+    #[test]
+    fn tls_keepalive_two_requests() {
+        // 同一 TLS 连接两请求（keep-alive：握手后明文管线复用）
+        let (jh, handle, addr) = tls_test_server("tlska");
+        let (mut stream, mut client) = tls_client(addr);
+        let (status1, body1) = tls_exchange(
+            &mut stream,
+            &mut client,
+            b"GET /hello.txt HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        assert_eq!(status1, 200);
+        assert_eq!(body1, b"hello world");
+        // 第二请求：同一 TLS 连接复用（tls_exchange 幂等——握手已
+        // 完成时首循环即发请求）
+        let (status2, body2) = tls_exchange(
+            &mut stream,
+            &mut client,
+            b"GET /index.html HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        );
+        assert_eq!(status2, 200);
+        assert_eq!(body2, b"<h1>index</h1>");
+        handle.stop();
+        jh.join().unwrap();
+        let _ = fs::remove_dir_all(std::env::temp_dir().join("ioring-http-test-tlska"));
     }
 }

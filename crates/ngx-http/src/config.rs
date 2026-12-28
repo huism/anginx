@@ -194,6 +194,12 @@ pub struct ServerConfig {
     pub proxy_pass: Option<ProxyPassConfig>,
     /// server 级 proxy 超时覆盖（对照 proxy_*_timeout NGX_HTTP_SRV_CONF）
     pub proxy_timeout: ProxyTimeoutOverride,
+    /// `listen ... ssl`（对照 ngx_http_ssl_module NGX_HTTP_SRV_CONF）
+    pub ssl: bool,
+    /// ssl_certificate 路径（PEM；对照 ssl_certificate 指令）
+    pub ssl_certificate: Option<PathBuf>,
+    /// ssl_certificate_key 路径（PEM；对照 ssl_certificate_key 指令）
+    pub ssl_certificate_key: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -730,7 +736,9 @@ fn apply_proxy_timeout(d: &Directive, over: &mut ProxyTimeoutOverride) -> Result
 }
 
 fn parse_server(block: &[Directive]) -> Result<ServerConfig, ConfigError> {
-    let mut listen: Option<SocketAddr> = None;
+    let mut listen: Option<(SocketAddr, bool)> = None;
+    let mut ssl_certificate: Option<PathBuf> = None;
+    let mut ssl_certificate_key: Option<PathBuf> = None;
     let mut server_name = Vec::new();
     let mut root: Option<PathBuf> = None;
     let mut index: Option<Vec<String>> = None;
@@ -747,6 +755,13 @@ fn parse_server(block: &[Directive]) -> Result<ServerConfig, ConfigError> {
         match d.name.as_str() {
             "listen" => {
                 listen = Some(parse_listen(d)?);
+            }
+            // 对照 ngx_http_ssl_module 证书指令
+            "ssl_certificate" => {
+                ssl_certificate = Some(PathBuf::from(first_arg(d, "ssl_certificate")?));
+            }
+            "ssl_certificate_key" => {
+                ssl_certificate_key = Some(PathBuf::from(first_arg(d, "ssl_certificate_key")?));
             }
             "server_name" => {
                 server_name = d.args.clone();
@@ -797,9 +812,12 @@ fn parse_server(block: &[Directive]) -> Result<ServerConfig, ConfigError> {
         }
     }
 
-    let listen = listen.ok_or(ConfigError::ListenMissing)?;
+    let (listen, ssl) = listen.ok_or(ConfigError::ListenMissing)?;
     Ok(ServerConfig {
         listen,
+        ssl,
+        ssl_certificate,
+        ssl_certificate_key,
         server_name,
         root: root.unwrap_or_else(|| PathBuf::from(DEFAULT_ROOT)),
         index: index.unwrap_or_else(|| vec![DEFAULT_INDEX.to_string()]),
@@ -826,14 +844,19 @@ fn parse_bool_flag(d: &Directive, what: &str) -> Result<bool, ConfigError> {
 /// listen 解析（对照 ngx_listen 语义子集）：
 /// - `8080` → 0.0.0.0:8080（对照 nginx 缺省地址行为）
 /// - `127.0.0.1:8080` / `[::1]:8080` → 显式地址
-fn parse_listen(d: &Directive) -> Result<SocketAddr, ConfigError> {
+/// - `... ssl` 参数 → TLS 标志（对照 listen ssl 参数）
+fn parse_listen(d: &Directive) -> Result<(SocketAddr, bool), ConfigError> {
     let s = first_arg(d, "listen")?;
+    let ssl = d.args[1..].iter().any(|a| a == "ssl");
     // 纯端口
     if let Ok(port) = s.parse::<u16>() {
-        return Ok(SocketAddr::from(([0, 0, 0, 0], port)));
+        return Ok((SocketAddr::from(([0, 0, 0, 0], port)), ssl));
     }
-    s.parse::<SocketAddr>()
-        .map_err(|_| ConfigError::ListenInvalid(s))
+    Ok((
+        s.parse::<SocketAddr>()
+            .map_err(|_| ConfigError::ListenInvalid(s))?,
+        ssl,
+    ))
 }
 
 fn parse_location(d: &Directive) -> Result<LocationConfig, ConfigError> {
@@ -1638,6 +1661,32 @@ mod tests {
         assert_eq!(td.connect, Duration::from_secs(5));
         assert_eq!(td.read, Duration::from_secs(30));
         assert_eq!(td.send, DEFAULT_PROXY_TIMEOUT);
+    }
+
+    #[test]
+    fn listen_ssl_and_cert_directives() {
+        let block = http_block(
+            r#"
+            server {
+                listen 443 ssl;
+                ssl_certificate certs/server.pem;
+                ssl_certificate_key certs/server.key;
+            }
+        "#,
+        );
+        let cfg = parse_http(&block).unwrap();
+        let s = &cfg.servers[0];
+        assert!(s.ssl);
+        assert_eq!(s.ssl_certificate, Some(PathBuf::from("certs/server.pem")));
+        assert_eq!(
+            s.ssl_certificate_key,
+            Some(PathBuf::from("certs/server.key"))
+        );
+        assert_eq!(s.listen.port(), 443);
+        // 无 ssl 参数 → false
+        let block = http_block("server { listen 8080; }");
+        let cfg = parse_http(&block).unwrap();
+        assert!(!cfg.servers[0].ssl);
     }
 
     #[test]
