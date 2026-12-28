@@ -134,6 +134,9 @@ pub struct UpstreamServer {
 pub struct UpstreamConfig {
     pub name: String,
     pub servers: Vec<UpstreamServer>,
+    /// `keepalive connections;`（对照 ngx_http_upstream_keepalive_module
+    /// 指令；缺省 0 = 关闭——对照 nginx 须显式配置）
+    pub keepalive: usize,
 }
 
 /// proxy 超时缺省值（对照 ngx_http_proxy_module 的 proxy_*_timeout
@@ -646,6 +649,7 @@ fn parse_proxy_pass(d: &Directive) -> Result<ProxyPassConfig, ConfigError> {
 /// （加权轮询留后续）。
 fn parse_upstream(name: &str, block: &[Directive]) -> Result<UpstreamConfig, ConfigError> {
     let mut servers = Vec::new();
+    let mut ka = 0usize;
     for d in block {
         match d.name.as_str() {
             "server" => {
@@ -665,6 +669,13 @@ fn parse_upstream(name: &str, block: &[Directive]) -> Result<UpstreamConfig, Con
                 }
                 servers.push(UpstreamServer { host, port, weight });
             }
+            // 对照 ngx_http_upstream_keepalive_module 的 keepalive 指令
+            "keepalive" => {
+                let n: usize = first_arg(d, "keepalive")?
+                    .parse()
+                    .map_err(|_| ConfigError::UpstreamInvalid("invalid keepalive count".into()))?;
+                ka = n;
+            }
             _ => {
                 ngx_core::ngx_warn!("upstream {}: ignoring unknown directive '{}'", name, d.name);
             }
@@ -679,6 +690,7 @@ fn parse_upstream(name: &str, block: &[Directive]) -> Result<UpstreamConfig, Con
     Ok(UpstreamConfig {
         name: name.to_string(),
         servers,
+        keepalive: ka,
     })
 }
 
@@ -1565,6 +1577,8 @@ mod tests {
         assert_eq!(u.servers[1].weight, 3);
         assert_eq!(u.servers[2].host, "::1");
         assert_eq!(u.servers[2].port, 80);
+        // keepalive 缺省 0（对照 nginx 须显式配置）
+        assert_eq!(u.keepalive, 0);
         // 组名查找
         assert_eq!(cfg.find_upstream("backend"), Some(0));
         assert_eq!(cfg.find_upstream("other"), None);

@@ -20,6 +20,7 @@
 //!   ngx_signal_process 语义）；master/worker 进程模型留 M8
 
 use std::cell::UnsafeCell;
+use std::collections::HashMap;
 use std::io;
 use std::mem;
 use std::net::{SocketAddr, ToSocketAddrs};
@@ -145,6 +146,9 @@ struct ProxySession {
     body_expect: Option<BodyFraming>,
     /// 客户端请求方法（HEAD → 上游无 body；对照 header_only）
     method: Method,
+    /// upstream keepalive 池键（Some = 组配置 keepalive：(host, port,
+    /// 容量)；对照 ngx_http_upstream_keepalive_module 的池归属）
+    pool_key: Option<(String, u16, usize)>,
     /// 超时三元组（对照 proxy_connect/read/send_timeout；每次操作
     /// 注册时按相位重臂——对照相邻两次操作间的上限语义）
     timeouts: ProxyTimeouts,
@@ -329,6 +333,24 @@ pub struct HttpServer {
     /// upstream 轮询计数（索引 = config.upstreams 下标；对照
     /// ngx_http_upstream_round_robin_t 的调度状态）
     rr_counters: Vec<AtomicUsize>,
+    /// upstream 空闲连接池（键 (host, port)；对照
+    /// ngx_http_upstream_keepalive_module 的队列。M5.5 偏差记录：
+    /// 死连接复用不重试——写/读错误 → 502，对照 nginx 的
+    /// next_upstream 重连）
+    upstream_pool: HashMap<(String, u16), Vec<RawFd>>,
+}
+
+impl Drop for HttpServer {
+    fn drop(&mut self) {
+        // 空闲上游连接随服务器销毁关闭（对照连接清理路径）
+        for fds in self.upstream_pool.values() {
+            for &fd in fds {
+                unsafe {
+                    libc::close(fd);
+                }
+            }
+        }
+    }
 }
 
 /// access log 缓冲阈值（对照 ngx_http_log_module 缺省 buffer 4k/64k
@@ -404,6 +426,7 @@ impl HttpServer {
             log_file,
             log_buf: Vec::new(),
             rr_counters,
+            upstream_pool: HashMap::new(),
         };
 
         srv.register_accept();
@@ -1091,6 +1114,21 @@ impl HttpServer {
         }
     }
 
+    /// 池取出空闲上游连接（对照 keepalive 模块的取池）。
+    fn pop_idle_conn(&mut self, host: &str, port: u16) -> Option<RawFd> {
+        self.upstream_pool
+            .get_mut(&(host.to_string(), port))
+            .and_then(|v| v.pop())
+    }
+
+    /// 池容量判定（对照 keepalive 队列上限）。
+    fn pool_has_room(&self, cap: usize, host: &str, port: u16) -> bool {
+        self.upstream_pool
+            .get(&(host.to_string(), port))
+            .map(|v| v.len() < cap)
+            .unwrap_or(true)
+    }
+
     // ---- chunked 请求体（对照 ngx_http_request_body chunked 分支） ----
 
     /// chunked body 推进：累积超限判定 + 全缓冲解码（完成时
@@ -1147,6 +1185,39 @@ impl HttpServer {
         } else {
             Vec::new()
         };
+        // 目标解析：命名 upstream → 轮询选择组内服务器（对照
+        // ngx_http_upstream_get_round_robin_peer；M5.2 简化取模轮询）；
+        // 字面 host → DNS resolve（M5.1 偏差：阻塞、取首地址，
+        // 异步 c-ares 留后续）。
+        let (target_host, target_port): (String, u16) = match self.config.find_upstream(&pp.host) {
+            Some(idx) => {
+                let u = &self.config.upstreams[idx];
+                let c = self.rr_counters[idx].fetch_add(1, Ordering::Relaxed);
+                let srv = &u.servers[c % u.servers.len()];
+                (srv.host.clone(), srv.port)
+            }
+            None => (pp.host.clone(), pp.port),
+        };
+        // upstream keepalive：组配置 keepalive → 池键 + 容量
+        // （对照 ngx_http_upstream_keepalive_module；字面 host 无池）
+        let pool_key: Option<(String, u16, usize)> = match self.config.find_upstream(&pp.host) {
+            Some(idx) => {
+                let u = &self.config.upstreams[idx];
+                if u.keepalive > 0 {
+                    Some((target_host.to_string(), target_port, u.keepalive))
+                } else {
+                    None
+                }
+            }
+            None => None,
+        };
+        let keepalive = pool_key.is_some();
+        // 空闲连接复用（对照 keepalive 模块取池路径）。M5.5 偏差：
+        // 死空闲连接不重试（对照 upstream next 重连）
+        let idle = match &pool_key {
+            Some((h, p, _)) => self.pop_idle_conn(h, *p),
+            None => None,
+        };
         // $proxy_host（对照 ngx_http_proxy_set_vars：URL host 原样——
         // 命名 upstream 时即组名，对照 ngx_http_proxy_eval 1141 行
         // set_vars(&url)）+ 请求构造
@@ -1164,21 +1235,36 @@ impl HttpServer {
             &req.headers,
             &host,
             &body,
+            keepalive,
         );
-        // 目标解析：命名 upstream → 轮询选择组内服务器（对照
-        // ngx_http_upstream_get_round_robin_peer；M5.2 简化取模轮询）；
-        // 字面 host → DNS resolve（M5.1 偏差：阻塞、取首地址，
-        // 异步 c-ares 留后续）。
-        let (target_host, target_port) = match self.config.find_upstream(&pp.host) {
-            Some(idx) => {
-                let u = &self.config.upstreams[idx];
-                let c = self.rr_counters[idx].fetch_add(1, Ordering::Relaxed);
-                let srv = &u.servers[c % u.servers.len()];
-                (srv.host.as_str(), srv.port)
-            }
-            None => (pp.host.as_str(), pp.port),
-        };
-        let target = match (target_host, target_port).to_socket_addrs() {
+        // 复用路径：跳过 connect（对照 upstream init 的复用分支）
+        if let Some(fd) = idle {
+            conn.proxy = Some(Box::new(ProxySession {
+                sockaddr: unsafe { mem::zeroed() },
+                sa_len: 0,
+                fd,
+                phase: ProxyPhase::Sending,
+                req_buf,
+                req_off: 0,
+                resp_buf: Vec::new(),
+                hdr_parser: HeadersParser::default(),
+                status: None,
+                status_consumed: 0,
+                headers: Vec::new(),
+                hdr_done: false,
+                hdr_end: 0,
+                body_expect: None,
+                method: req.line.method,
+                pool_key,
+                timeouts,
+                timeout_ts: UnsafeCell::new(unsafe { mem::zeroed() }),
+            }));
+            conn.state = ConnState::ProxySending;
+            let nc = self.slab.insert(Task::Conn(conn));
+            self.register_proxy_write(nc);
+            return;
+        }
+        let target = match (target_host.as_str(), target_port).to_socket_addrs() {
             Ok(mut addrs) => match addrs.next() {
                 Some(t) => t,
                 None => {
@@ -1248,6 +1334,7 @@ impl HttpServer {
             hdr_end: 0,
             body_expect: None,
             method: req.line.method,
+            pool_key,
             timeouts,
             timeout_ts: UnsafeCell::new(unsafe { mem::zeroed() }),
         }));
@@ -1396,7 +1483,26 @@ impl HttpServer {
                 self.register_proxy_read(nc);
             }
             ProxyParseOutcome::Complete(pc) => {
-                drop(sess); // 关上游 fd
+                // upstream keepalive 入池（对照 keepalive 模块：可池
+                // 条件 = 帧完整（非 UntilClose）+ 上游未 close +
+                // 队列未满）；fd 移交池后 sess.fd = -1（Drop 不关）
+                if let Some((host, port, cap)) = sess.pool_key.clone() {
+                    let framing_ok = sess.body_expect != Some(BodyFraming::UntilClose);
+                    let upstream_close = sess.headers.iter().any(|h| {
+                        h.name == b"connection"
+                            && String::from_utf8_lossy(&h.value)
+                                .to_lowercase()
+                                .contains("close")
+                    });
+                    if framing_ok && !upstream_close && self.pool_has_room(cap, &host, port) {
+                        self.upstream_pool
+                            .entry((host, port))
+                            .or_default()
+                            .push(sess.fd);
+                        sess.fd = -1;
+                    }
+                }
+                drop(sess);
                 self.finish_proxy(conn, pc);
             }
             ProxyParseOutcome::BadGateway => {
@@ -3331,56 +3437,102 @@ mod tests {
     /// 一次性上游后端：accept 一个连接 → 读请求（含 CL body）→
     /// 原始请求字节入 channel → 写 `resp` 产物 → 半关闭写端
     /// （对照上游 `Connection: close` 语义）。
+    /// 读一个完整上游请求（头块 + CL body 余量），返回原始字节；
+    /// EOF → None。
+    fn read_upstream_request_opt(stream: &mut std::net::TcpStream) -> Option<Vec<u8>> {
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        loop {
+            let head_end = buf.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4);
+            if let Some(hs) = head_end {
+                let head = String::from_utf8_lossy(&buf[..hs]).into_owned();
+                let cl: usize = head
+                    .lines()
+                    .skip(1)
+                    .filter_map(|l| l.split_once(':'))
+                    .filter(|(n, _)| n.eq_ignore_ascii_case("content-length"))
+                    .map(|(_, v)| v.trim().parse().unwrap_or(0))
+                    .next()
+                    .unwrap_or(0);
+                let mut have = buf.len() - hs;
+                while have < cl {
+                    let n = stream.read(&mut tmp).ok()?;
+                    if n == 0 {
+                        return None;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    have += n;
+                }
+                return Some(buf);
+            }
+            let n = stream.read(&mut tmp).ok()?;
+            if n == 0 {
+                return None;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        }
+    }
+
+    fn read_upstream_request(stream: &mut std::net::TcpStream) -> Vec<u8> {
+        read_upstream_request_opt(stream).expect("backend: unexpected EOF reading request")
+    }
+
+    /// 后端连接收尾：写响应（宽容——超时路径对端可能已关）→ 半关闭
+    /// 写端 → 排空余量。
+    fn backend_finish(stream: &mut std::net::TcpStream, resp: &[u8]) {
+        let _ = stream.write_all(resp);
+        let _ = stream.flush();
+        // 半关闭写端 → 对端读到 EOF（UntilClose 帧判定）
+        let _ = stream.shutdown(std::net::Shutdown::Write);
+        // 排空对端余量（不阻塞：短超时）
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+        let mut sink = [0u8; 64];
+        while let Ok(n) = stream.read(&mut sink) {
+            if n == 0 {
+                break;
+            }
+        }
+    }
+
+    /// 后端监听 + 请求收集 channel。
+    fn bind_backend() -> (
+        std::net::TcpListener,
+        std::sync::mpsc::Sender<Vec<u8>>,
+        std::sync::mpsc::Receiver<Vec<u8>>,
+    ) {
+        use std::sync::mpsc;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let (tx, rx) = mpsc::channel();
+        (listener, tx, rx)
+    }
+
     fn spawn_backend<F: Fn(&[u8]) -> Vec<u8> + Send + 'static>(
         resp: F,
     ) -> (SocketAddr, std::sync::mpsc::Receiver<Vec<u8>>) {
-        use std::sync::mpsc;
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let (listener, tx, rx) = bind_backend();
         let addr = listener.local_addr().unwrap();
-        let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
-            let mut buf = Vec::new();
-            let mut tmp = [0u8; 4096];
-            // 读至头块结束（含 CL body 余量）
-            loop {
-                let head_end = buf.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4);
-                if let Some(hs) = head_end {
-                    let head = String::from_utf8_lossy(&buf[..hs]).into_owned();
-                    let cl: usize = head
-                        .lines()
-                        .skip(1)
-                        .filter_map(|l| l.split_once(':'))
-                        .filter(|(n, _)| n.eq_ignore_ascii_case("content-length"))
-                        .map(|(_, v)| v.trim().parse().unwrap_or(0))
-                        .next()
-                        .unwrap_or(0);
-                    let mut have = buf.len() - hs;
-                    while have < cl {
-                        let n = stream.read(&mut tmp).unwrap();
-                        assert!(n > 0, "backend: EOF mid body");
-                        buf.extend_from_slice(&tmp[..n]);
-                        have += n;
-                    }
-                    tx.send(buf.clone()).unwrap();
-                    break;
-                }
-                let n = stream.read(&mut tmp).unwrap();
-                assert!(n > 0, "backend: unexpected EOF reading request");
-                buf.extend_from_slice(&tmp[..n]);
-            }
-            // 宽容写：超时路径下对端可能已关闭（504 测试场景）
-            let _ = stream.write_all(&resp(&buf));
-            let _ = stream.flush();
-            // 半关闭写端 → 对端读到 EOF（UntilClose 帧判定）
-            let _ = stream.shutdown(std::net::Shutdown::Write);
-            // 排空对端余量（不阻塞：短超时）
-            let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
-            let mut sink = [0u8; 64];
-            while let Ok(n) = stream.read(&mut sink) {
-                if n == 0 {
-                    break;
-                }
+            let buf = read_upstream_request(&mut stream);
+            let _ = tx.send(buf.clone());
+            let resp = resp(&buf);
+            backend_finish(&mut stream, &resp);
+        });
+        (addr, rx)
+    }
+
+    /// keepalive 后端：accept 一个连接后在**同一连接**上循环收请求
+    /// （对照真实 upstream keepalive 语义——响应后不半关闭）。线程
+    /// 在对端关闭（服务器停止）时结束。
+    fn spawn_backend_keepalive(resp: Vec<u8>) -> (SocketAddr, std::sync::mpsc::Receiver<Vec<u8>>) {
+        let (listener, tx, rx) = bind_backend();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            while let Some(buf) = read_upstream_request_opt(&mut stream) {
+                let _ = tx.send(buf);
+                let _ = stream.write_all(&resp);
+                let _ = stream.flush();
             }
         });
         (addr, rx)
@@ -3693,6 +3845,7 @@ mod tests {
                         weight: 1,
                     },
                 ],
+                keepalive: 0,
             }],
             Some(pp("grp", 80, None)),
             vec![],
@@ -3864,6 +4017,55 @@ mod tests {
         let mut r = BufReader::new(s);
         let resp = read_message(&mut r);
         assert_eq!(resp.status, 504);
+        handle.stop();
+        jh.join().unwrap();
+    }
+
+    #[test]
+    fn proxy_upstream_keepalive_reuse() {
+        // upstream keepalive：两客户端请求（同连接）复用同一上游连接
+        // （count=1 后端：若未复用则第二请求拿不到响应）
+        let (backend_addr, backend_rx) =
+            spawn_backend_keepalive(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec());
+        let cfg = proxy_config_up(
+            vec![crate::config::UpstreamConfig {
+                name: "ka".into(),
+                servers: vec![crate::config::UpstreamServer {
+                    host: "127.0.0.1".into(),
+                    port: backend_addr.port(),
+                    weight: 1,
+                }],
+                keepalive: 4,
+            }],
+            Some(pp("ka", 80, None)),
+            vec![],
+        );
+        let (jh, handle, addr) = spawn_config(cfg);
+        let mut s = connect(addr);
+        let mut r = BufReader::new(s.try_clone().unwrap());
+
+        // 请求 1（新上游连接）
+        s.write_all(b"GET /a HTTP/1.1\r\nHost: t\r\n\r\n").unwrap();
+        let resp1 = read_message(&mut r);
+        assert_eq!(resp1.status, 200);
+        assert_eq!(resp1.body, b"ok");
+        // 请求 2（复用池中的上游连接）
+        s.write_all(b"GET /b HTTP/1.1\r\nHost: t\r\n\r\n").unwrap();
+        let resp2 = read_message(&mut r);
+        assert_eq!(resp2.status, 200);
+        assert_eq!(resp2.body, b"ok");
+
+        // 同一上游连接收到两个请求
+        let m1 = String::from_utf8_lossy(&backend_rx.recv().unwrap()).into_owned();
+        let m2 = String::from_utf8_lossy(&backend_rx.recv().unwrap()).into_owned();
+        assert!(m1.starts_with("GET /a HTTP/1.1\r\n"), "{}", m1);
+        assert!(m2.starts_with("GET /b HTTP/1.1\r\n"), "{}", m2);
+        // keepalive 请求头（对照 keepalive 配置形态）
+        assert!(m1.contains("Connection: keep-alive\r\n"), "{}", m1);
+        assert!(m2.contains("Connection: keep-alive\r\n"), "{}", m2);
+        // Host = 组名
+        assert!(m1.contains("Host: ka\r\n"), "{}", m1);
+
         handle.stop();
         jh.join().unwrap();
     }

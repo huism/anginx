@@ -82,6 +82,7 @@ pub fn build_proxy_request(
     client_headers: &[ParsedHeader],
     proxy_host: &str,
     body: &[u8],
+    keepalive: bool,
 ) -> Vec<u8> {
     let mut out = Vec::with_capacity(256 + body.len());
 
@@ -115,8 +116,14 @@ pub fn build_proxy_request(
         out.extend_from_slice(b"\r\n");
     }
 
-    // Connection: close（对照默认列表次项）
-    out.extend_from_slice(b"Connection: close\r\n");
+    // Connection（对照默认列表次项；upstream keepalive 启用时发
+    // keep-alive——对照 proxy_http_version 1.1 + 清空 Connection 头的
+    // keepalive 配置形态）
+    if keepalive {
+        out.extend_from_slice(b"Connection: keep-alive\r\n");
+    } else {
+        out.extend_from_slice(b"Connection: close\r\n");
+    }
 
     // Content-Length：仅 body 非空（对照 $proxy_internal_body_length
     // 空值跳过）
@@ -234,6 +241,7 @@ mod tests {
             &headers,
             "backend.internal",
             b"",
+            false,
         );
         let s = String::from_utf8_lossy(&req).into_owned();
         // 请求行：HTTP/1.1 + args
@@ -267,6 +275,7 @@ mod tests {
             &[],
             "127.0.0.1:9000",
             b"payload",
+            false,
         );
         let s = String::from_utf8_lossy(&req).into_owned();
         assert!(s.starts_with("POST /upload HTTP/1.1\r\n"));
@@ -276,8 +285,16 @@ mod tests {
     }
 
     #[test]
+    fn build_request_keepalive() {
+        let req = build_proxy_request(Method::Get, b"/x", None, &[], "h", b"", true);
+        let s = String::from_utf8_lossy(&req).into_owned();
+        assert!(s.contains("Connection: keep-alive\r\n"), "{}", s);
+        assert!(!s.contains("Connection: close"), "{}", s);
+    }
+
+    #[test]
     fn build_request_no_args() {
-        let req = build_proxy_request(Method::Head, b"/x", Some(b""), &[], "h", b"");
+        let req = build_proxy_request(Method::Head, b"/x", Some(b""), &[], "h", b"", false);
         let s = String::from_utf8_lossy(&req).into_owned();
         assert!(s.starts_with("HEAD /x HTTP/1.1\r\n"), "{}", s);
         assert!(!s.contains('?'));
