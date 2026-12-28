@@ -224,7 +224,7 @@ PING 回显、WINDOW_UPDATE 消费回补、RST/GOAWAY 错误路径。
 | location 匹配 | 精确/^~/正则已实现（M9） | 命名 location `@name`、正则捕获变量（alias `$1`）未实现 |
 | server_name 路由 | 未实现 | 解析存储但不参与路由 |
 | upstream weight | 未调度 | 解析存储，轮询等权 |
-| DNS | 阻塞解析首地址 | 异步 resolve 留后续 |
+| DNS | 异步解析（后台线程） | 对照 ngx_resolver 简化：getaddrinfo 线程池 + 心跳轮询收集（通知延迟 ≤100ms——偏差）；首地址语义；无 resolver TTL/多地址轮询 |
 | h2 发送侧流控 / PRIORITY | 不约束 / 忽略 | 记录偏差 |
 | 错误日志 reload | 不重开 | logger 进程级 OnceLock（access_log 可重开） |
 | TLS 证书加载失败 | 宽容回退明文 | nginx 为配置期报错 |

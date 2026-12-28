@@ -27,6 +27,7 @@ use std::net::{SocketAddr, ToSocketAddrs};
 use std::os::unix::io::RawFd;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -447,6 +448,28 @@ impl Drop for HttpConn {
     }
 }
 
+/// DNS 解析作业（对照 ngx_resolver 的请求单元——本项目后台线程池
+/// 承载 getaddrinfo；通知经心跳轮询收集，偏差记录于 docs）。
+struct DnsJob {
+    id: u64,
+    host: String,
+    port: u16,
+}
+
+/// DNS 解析结果（首地址语义保持 M5.1——对照 ngx_resolver 多地址
+/// 轮询留后续）。
+struct DnsResult {
+    id: u64,
+    result: io::Result<SocketAddr>,
+}
+
+/// 等待解析的连接上下文（req_buf 等已构建产物随连接挂起）。
+struct DnsWait {
+    req_buf: Vec<u8>,
+    pool_key: Option<(String, u16, usize)>,
+    timeouts: ProxyTimeouts,
+}
+
 /// upstream 加权轮询调度状态（对照 ngx_http_upstream_round_robin_t：
 /// `peers[].{weight, effective_weight, current_weight}` + `last` 游标；
 /// 单 worker 线程 → 非原子可变状态，与 nginx 的每周期 RR 结构一致）。
@@ -528,6 +551,15 @@ pub struct HttpServer {
     /// 每 worker 连接上限（worker_connections 指令；对照
     /// ngx_cycle->connection_n。0 = 不限制——测试默认）
     max_connections: usize,
+    /// DNS 异步解析（对照 ngx_resolver：后台线程承载阻塞
+    /// getaddrinfo；结果经心跳轮询收集——偏差记录：非事件驱动
+    /// 唤醒，延迟 ≤ 心跳周期 100ms）
+    dns_tx: mpsc::Sender<DnsJob>,
+    dns_rx: mpsc::Receiver<DnsResult>,
+    dns_seq: u64,
+    /// 挂起等待解析的连接（对照 ngx_resolver 的 waiting 队列；
+    /// 不入 slab——无 fd 无 SQE）
+    dns_waiters: HashMap<u64, (HttpConn, DnsWait)>,
     accept_cookie: Cookie,
     heartbeat_cookie: Cookie,
     signal_cookie: Cookie,
@@ -606,6 +638,29 @@ impl HttpServer {
         server: &ServerConfig,
         registry: ModuleRegistry,
     ) -> io::Result<Self> {
+        // DNS 解析线程（对照 ngx_resolver 线程池的简化单线程：
+        // 阻塞 getaddrinfo 承载于后台；worker 进程存活期常驻）
+        let (dns_tx, dns_rx) = mpsc::channel::<DnsJob>();
+        let (res_tx, dns_rx_srv) = mpsc::channel::<DnsResult>();
+        std::thread::Builder::new()
+            .name("dns-resolver".to_string())
+            .spawn(move || {
+                for job in dns_rx {
+                    let result =
+                        (job.host.as_str(), job.port)
+                            .to_socket_addrs()
+                            .and_then(|mut addrs| {
+                                addrs.next().ok_or_else(|| {
+                                    io::Error::new(io::ErrorKind::NotFound, "no address")
+                                })
+                            });
+                    if res_tx.send(DnsResult { id: job.id, result }).is_err() {
+                        break; // server 已 drop
+                    }
+                }
+            })
+            .map_err(|e| io::Error::other(format!("dns thread: {}", e)))?;
+
         let ring = EventLoop::new()?;
         let mut slab = Slab::new();
         let accept_cookie = slab.insert(Task::Accept);
@@ -679,6 +734,10 @@ impl HttpServer {
             draining: false,
             noaccept: false,
             max_connections: 0,
+            dns_tx,
+            dns_rx: dns_rx_srv,
+            dns_seq: 0,
+            dns_waiters: HashMap::new(),
             accept_cookie,
             heartbeat_cookie,
             signal_cookie,
@@ -706,9 +765,10 @@ impl HttpServer {
         self.max_connections = n;
     }
 
-    /// 当前活跃连接数（slab 总量扣除常驻任务）。
+    /// 当前活跃连接数（slab 总量扣除常驻任务；含 DNS 挂起连接——
+    /// 对照 ngx_get_connection 计数语义）。
     fn active_connections(&self) -> usize {
-        self.slab.len().saturating_sub(PERSISTENT_TASKS)
+        self.slab.len().saturating_sub(PERSISTENT_TASKS) + self.dns_waiters.len()
     }
 
     /// 取跨线程停止句柄。
@@ -1128,6 +1188,8 @@ impl HttpServer {
     /// （偏差记录：nginx 的 v2 idle 判定按 stream，h2 空闲连接排空
     /// 期等待客户端断开）。
     fn close_idle_connections(&mut self) {
+        // DNS 挂起连接直接丢弃（排空期不再续接上游）
+        self.dns_waiters.clear();
         let n = self.slab.remove_if(|t| match t {
             Task::Conn(c) => {
                 c.state == ConnState::Reading
@@ -1151,6 +1213,8 @@ impl HttpServer {
         }
         // 日志缓冲兜底 flush（对照 ngx_http_log_module 的周期 flush 语义）
         self.flush_log();
+        // DNS 结果收集（对照 ngx_resolver 完成通知——心跳轮询简化）
+        self.drain_dns();
         if self.stop.load(Ordering::Relaxed) {
             self.running = false;
         } else if self.draining {
@@ -2079,30 +2143,89 @@ impl HttpServer {
             self.register_proxy_write(nc);
             return;
         }
-        let target = match (target_host.as_str(), target_port).to_socket_addrs() {
-            Ok(mut addrs) => match addrs.next() {
-                Some(t) => t,
-                None => {
-                    ngx_core::ngx_warn!(
-                        "proxy target '{}:{}' resolved to no address",
-                        target_host,
-                        target_port
-                    );
+        // 目标解析分派：IP 字面量直连；主机名 → 异步解析挂起
+        // （对照 ngx_resolver：解析不阻塞事件循环——M5.1 阻塞偏差
+        // 修复；首地址语义保持）
+        match target_host.parse::<std::net::IpAddr>() {
+            Ok(ip) => {
+                let sa = match ip {
+                    std::net::IpAddr::V4(v) => SocketAddr::new(v.into(), target_port),
+                    std::net::IpAddr::V6(v) => SocketAddr::new(v.into(), target_port),
+                };
+                self.proxy_connect(conn, req_buf, pool_key, timeouts, sa);
+            }
+            Err(_) => {
+                let id = self.dns_seq;
+                self.dns_seq = self.dns_seq.wrapping_add(1);
+                if self
+                    .dns_tx
+                    .send(DnsJob {
+                        id,
+                        host: target_host.clone(),
+                        port: target_port,
+                    })
+                    .is_err()
+                {
+                    ngx_core::ngx_warn!("dns resolver thread unavailable");
                     self.proxy_upstream_failed(conn, 502);
                     return;
                 }
-            },
-            Err(e) => {
-                ngx_core::ngx_warn!(
-                    "proxy resolve '{}:{}' failed: {}",
-                    target_host,
-                    target_port,
-                    e
+                // 挂起等待（对照 ngx_resolver 的 waiting 队列）
+                self.dns_waiters.insert(
+                    id,
+                    (
+                        conn,
+                        DnsWait {
+                            req_buf,
+                            pool_key,
+                            timeouts,
+                        },
+                    ),
                 );
-                self.proxy_upstream_failed(conn, 502);
-                return;
             }
-        };
+        }
+    }
+
+    /// DNS 结果收集（心跳轮询——对照 ngx_resolver 事件通知的简化，
+    /// 偏差记录：延迟 ≤ 心跳周期）。完成/失败分别续接 connect /
+    /// 502（对照 ngx_resolve_name_done 回调路径）。
+    fn drain_dns(&mut self) {
+        let mut done: Vec<DnsResult> = Vec::new();
+        while let Ok(r) = self.dns_rx.try_recv() {
+            done.push(r);
+        }
+        for res in done {
+            let (conn, wait) = match self.dns_waiters.remove(&res.id) {
+                Some(v) => v,
+                None => continue, // 连接已不存在（防御：QUIT 清空等）
+            };
+            match res.result {
+                Ok(target) => {
+                    self.proxy_connect(conn, wait.req_buf, wait.pool_key, wait.timeouts, target);
+                }
+                Err(e) => {
+                    ngx_core::ngx_warn!("proxy resolve failed: {}", e);
+                    self.proxy_upstream_failed(conn, 502);
+                }
+            }
+        }
+    }
+
+    /// connect 续接（对照 upstream init 的 connect 段）：socket →
+    /// 非阻塞 → Connect SQE。IP 直连与 DNS 完成两路共用。
+    fn proxy_connect(
+        &mut self,
+        mut conn: HttpConn,
+        req_buf: Vec<u8>,
+        pool_key: Option<(String, u16, usize)>,
+        timeouts: ProxyTimeouts,
+        target: SocketAddr,
+    ) {
+        let method = conn
+            .pending_request
+            .as_ref()
+            .map(|r| r.line.method)
+            .unwrap_or(Method::Get);
         let domain = match target {
             SocketAddr::V4(_) => libc::AF_INET,
             SocketAddr::V6(_) => libc::AF_INET6,
@@ -2148,7 +2271,7 @@ impl HttpServer {
             hdr_done: false,
             hdr_end: 0,
             body_expect: None,
-            method: req.line.method,
+            method,
             pool_key,
             timeouts,
             timeout_ts: UnsafeCell::new(unsafe { mem::zeroed() }),
@@ -4917,6 +5040,32 @@ mod tests {
         let resp = read_message(&mut r);
         assert_eq!(resp.status, 200);
         assert_eq!(resp.body, b"S");
+        handle.stop();
+        jh.join().unwrap();
+    }
+
+    /// 主机名异步解析（对照 ngx_resolver：getaddrinfo 承载于后台
+    /// 线程，事件循环不阻塞；M5.1 阻塞偏差修复）：localhost →
+    /// 127.0.0.1 代投成功。
+    #[test]
+    fn proxy_hostname_async_resolve() {
+        let (backend_addr, _rx) =
+            spawn_backend(|_| b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nH".to_vec());
+        let cfg = proxy_config(
+            None,
+            vec![(
+                "/".to_string(),
+                Some(pp("localhost", backend_addr.port(), None)),
+            )],
+        );
+        let (jh, handle, addr) = spawn_config(cfg);
+        let mut s = connect(addr);
+        s.write_all(b"GET /x HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut r = BufReader::new(s);
+        let resp = read_message(&mut r);
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body, b"H");
         handle.stop();
         jh.join().unwrap();
     }
