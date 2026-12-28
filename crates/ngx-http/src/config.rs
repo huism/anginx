@@ -627,6 +627,9 @@ pub struct ServerConfig {
     /// `listen ... ssl` (mirrors ngx_http_ssl_module
     /// NGX_HTTP_SRV_CONF)
     pub ssl: bool,
+    /// `listen ... reuseport` (mirrors ngx_listening_t.reuseport —
+    /// SO_REUSEPORT on the listening socket)
+    pub reuseport: bool,
     /// ssl_certificate path (PEM; mirrors the ssl_certificate
     /// directive)
     pub ssl_certificate: Option<PathBuf>,
@@ -1818,6 +1821,7 @@ pub(crate) fn parse_server_with(
     reg: &ModuleRegistry,
 ) -> Result<ServerConfig, ConfigError> {
     let mut listen: Option<(SocketAddr, bool)> = None;
+    let mut reuseport = false;
     let mut ssl_certificate: Option<PathBuf> = None;
     let mut ssl_certificate_key: Option<PathBuf> = None;
     let mut server_name = Vec::new();
@@ -1848,6 +1852,7 @@ pub(crate) fn parse_server_with(
             .ok_or_else(|| unknown_directive(d))?;
         let mut scope = ScopeMut::server(ServerScope {
             listen: &mut listen,
+            reuseport: &mut reuseport,
             ssl_certificate: &mut ssl_certificate,
             ssl_certificate_key: &mut ssl_certificate_key,
             server_name: &mut server_name,
@@ -1879,6 +1884,7 @@ pub(crate) fn parse_server_with(
     Ok(ServerConfig {
         listen,
         ssl,
+        reuseport,
         ssl_certificate,
         ssl_certificate_key,
         server_name,
@@ -1918,17 +1924,21 @@ pub(crate) fn parse_bool_flag(d: &Directive, what: &str) -> Result<bool, ConfigE
 /// - `8080` → 0.0.0.0:8080（对照 nginx 缺省地址行为）
 /// - `127.0.0.1:8080` / `[::1]:8080` → 显式地址
 /// - `... ssl` 参数 → TLS 标志（对照 listen ssl 参数）
-pub(crate) fn parse_listen(d: &Directive) -> Result<(SocketAddr, bool), ConfigError> {
+pub(crate) fn parse_listen(d: &Directive) -> Result<(SocketAddr, bool, bool), ConfigError> {
     let s = first_arg(d, "listen")?;
     let ssl = d.args[1..].iter().any(|a| a == "ssl");
+    // reuseport 参数（对照 ngx_listening_t.reuseport——listen 指令
+    // 参数集子集：ssl/reuseport）
+    let reuseport = d.args[1..].iter().any(|a| a == "reuseport");
     // 纯端口
     if let Ok(port) = s.parse::<u16>() {
-        return Ok((SocketAddr::from(([0, 0, 0, 0], port)), ssl));
+        return Ok((SocketAddr::from(([0, 0, 0, 0], port)), ssl, reuseport));
     }
     Ok((
         s.parse::<SocketAddr>()
             .map_err(|_| ConfigError::ListenInvalid(s))?,
         ssl,
+        reuseport,
     ))
 }
 
@@ -2609,6 +2619,29 @@ mod tests {
         let block = http_block("proxy_next_upstream bogus; server { listen 80; }");
         let e = parse_http(&block).unwrap_err();
         assert!(matches!(e, ConfigError::UpstreamInvalid(_)), "{:?}", e);
+    }
+
+    /// listen 指令参数集（对照 ngx_listening_t：ssl/reuseport 标志
+    /// 提取；地址形态与既有测试一致）。
+    #[test]
+    fn listen_reuseport_flag() {
+        let block = http_block("server { listen 8080 reuseport; }");
+        let cfg = parse_http(&block).unwrap();
+        let s = &cfg.servers[0];
+        assert_eq!(s.listen.port(), 8080);
+        assert!(!s.ssl);
+        assert!(s.reuseport, "reuseport 参数应置位");
+
+        // 与 ssl 共存
+        let block = http_block("server { listen 8443 ssl reuseport; }");
+        let cfg = parse_http(&block).unwrap();
+        let s = &cfg.servers[0];
+        assert!(s.ssl && s.reuseport);
+
+        // 无参数 → 缺省
+        let block = http_block("server { listen 80; }");
+        let cfg = parse_http(&block).unwrap();
+        assert!(!cfg.servers[0].reuseport);
     }
 
     /// match_wildcard_names（对照 ngx_hash_find_combined 序 +

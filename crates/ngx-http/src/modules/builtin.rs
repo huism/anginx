@@ -152,7 +152,9 @@ impl HttpModule for CoreModule {
             }
             "listen" => {
                 let s = scope.server.as_mut().expect("listen 仅 server 上下文");
-                *s.listen = Some(parse_listen(d)?);
+                let (addr, ssl, reuseport) = parse_listen(d)?;
+                *s.listen = Some((addr, ssl));
+                *s.reuseport = reuseport;
                 Ok(())
             }
             "server_name" => {
@@ -1432,6 +1434,7 @@ mod tests {
             proxy_pass: None,
             proxy_timeout: Default::default(),
             ssl: false,
+            reuseport: false,
             ssl_certificate: None,
             ssl_certificate_key: None,
             keepalive_timeout: None,

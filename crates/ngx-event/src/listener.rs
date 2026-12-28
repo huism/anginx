@@ -44,10 +44,22 @@ impl Listener {
         Self::bind_with_backlog(addr, NGX_LISTEN_BACKLOG)
     }
 
+    /// Bind with SO_REUSEPORT set (mirrors the `listen ... reuseport`
+    /// parameter — ngx_listening_t.reuseport; the kernel may
+    /// distribute connections across independently bound sockets
+    /// carrying the flag).
+    pub fn bind_reuseport(addr: SocketAddr) -> io::Result<Self> {
+        Self::bind_with_flags(addr, NGX_LISTEN_BACKLOG, true)
+    }
+
     /// Create the listening socket: socket → SO_REUSEADDR → bind →
     /// listen → non-blocking. On any failure the fd is closed before
     /// returning the error.
     pub fn bind_with_backlog(addr: SocketAddr, backlog: i32) -> io::Result<Self> {
+        Self::bind_with_flags(addr, backlog, false)
+    }
+
+    fn bind_with_flags(addr: SocketAddr, backlog: i32, reuseport: bool) -> io::Result<Self> {
         let (domain, sa, sa_len) = to_sockaddr(addr)?;
 
         let fd = unsafe { libc::socket(domain, libc::SOCK_STREAM, 0) };
@@ -59,6 +71,11 @@ impl Listener {
             // SO_REUSEADDR（对照 nginx ngx_open_listen 前的 setsockopt）
             let one: libc::c_int = 1;
             setsockopt_checked(fd, libc::SOL_SOCKET, libc::SO_REUSEADDR, &one)?;
+            // SO_REUSEPORT（对照 listen reuseport 参数——ngx_open_listen
+            // 的 ls->reuseport 分支）
+            if reuseport {
+                setsockopt_checked(fd, libc::SOL_SOCKET, libc::SO_REUSEPORT, &one)?;
+            }
 
             // bind
             let r = unsafe {
@@ -277,6 +294,39 @@ mod tests {
             0,
             "应为非阻塞（对照 ngx_nonblocking）"
         );
+    }
+
+    /// SO_REUSEPORT 置位（对照 listen reuseport 参数——ngx_listening_t
+    /// .reuseport；getsockopt 验证标志）。
+    #[test]
+    fn bind_reuseport_flag() {
+        let l = Listener::bind_reuseport("127.0.0.1:0".parse().unwrap()).unwrap();
+        let mut val: libc::c_int = 0;
+        let mut olen = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        let r = unsafe {
+            libc::getsockopt(
+                l.fd(),
+                libc::SOL_SOCKET,
+                libc::SO_REUSEPORT,
+                &mut val as *mut _ as *mut libc::c_void,
+                &mut olen,
+            )
+        };
+        assert_eq!(r, 0);
+        assert_eq!(val, 1, "SO_REUSEPORT 应置位");
+        // 对照：普通 bind 不置位
+        let l2 = Listener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let mut val2: libc::c_int = 1;
+        unsafe {
+            libc::getsockopt(
+                l2.fd(),
+                libc::SOL_SOCKET,
+                libc::SO_REUSEPORT,
+                &mut val2 as *mut _ as *mut libc::c_void,
+                &mut olen,
+            );
+        }
+        assert_eq!(val2, 0, "普通 bind 不置 SO_REUSEPORT");
     }
 
     #[test]

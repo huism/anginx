@@ -74,6 +74,9 @@ use crate::pid;
 pub struct Built {
     pub config: Arc<HttpConfig>,
     pub listen_addrs: Vec<SocketAddr>,
+    /// Per-address SO_REUSEPORT flag (mirrors ngx_listening_t.reuseport
+    /// — first server declaring the address with `listen ... reuseport`)
+    pub listen_reuseport: Vec<bool>,
 }
 
 /// Build the configuration (mirrors the http-block interpretation of
@@ -111,14 +114,19 @@ pub fn build_config(cfg: &LoadedConfig, prefix: Option<&str>) -> Result<Built, S
     // listen 地址去重（server 声明序——同地址多 server 共享 socket；
     // :0 ephemeral 每次声明独立 socket——测试场景）
     let mut listen_addrs: Vec<SocketAddr> = Vec::new();
+    let mut listen_reuseport: Vec<bool> = Vec::new();
     for s in &http_config.servers {
         if s.listen.port() == 0 || !listen_addrs.contains(&s.listen) {
             listen_addrs.push(s.listen);
+            // reuseport 标志随首声明 server（对照 ngx_listening_t
+            // 的 per-listening 标志）
+            listen_reuseport.push(s.reuseport);
         }
     }
     Ok(Built {
         config: Arc::new(http_config),
         listen_addrs,
+        listen_reuseport,
     })
 }
 
@@ -129,6 +137,8 @@ pub struct MasterParams {
     /// First-generation listen address list (deduplicated, in server
     /// declaration order).
     pub listen_addrs: Vec<SocketAddr>,
+    /// Per-address SO_REUSEPORT flag (parallel to listen_addrs).
+    pub listen_reuseport: Vec<bool>,
     /// Pid file path.
     pub pid_path: PathBuf,
     /// Worker count (the `worker_processes` directive).
@@ -157,6 +167,9 @@ struct MasterState {
     conf_param: Option<String>,
     pid_path: PathBuf,
     listen_addrs: Vec<SocketAddr>,
+    /// Per-address SO_REUSEPORT flag (parallel to listen_addrs —
+    /// reload rebind uses it)
+    listen_reuseport: Vec<bool>,
     /// master 持有的 listeners（quit 后关闭——对照
     /// ngx_close_listening_sockets；worker 继承 fd 不受影响）。
     listeners: Vec<Listener>,
@@ -212,8 +225,13 @@ pub fn run(params: MasterParams) -> Result<i32, String> {
         }
         Err(_) => {
             let mut v = Vec::with_capacity(params.listen_addrs.len());
-            for a in &params.listen_addrs {
-                v.push(Listener::bind(*a).map_err(|e| format!("listen error: {}", e))?);
+            for (i, a) in params.listen_addrs.iter().enumerate() {
+                let l = if params.listen_reuseport.get(i).copied().unwrap_or(false) {
+                    Listener::bind_reuseport(*a)
+                } else {
+                    Listener::bind(*a)
+                };
+                v.push(l.map_err(|e| format!("listen error: {}", e))?);
             }
             v
         }
@@ -252,6 +270,7 @@ pub fn run(params: MasterParams) -> Result<i32, String> {
         conf_param: params.conf_param,
         pid_path: params.pid_path,
         listen_addrs,
+        listen_reuseport: params.listen_reuseport,
         listeners,
         config: params.config,
         worker_connections: params.worker_connections,
@@ -587,10 +606,16 @@ fn reload(state: &mut MasterState) {
     // listen 地址集：不变则复用 fd（对照 ngx_init_cycle 的 listening
     // 复用）；变化 → master 全量重绑（旧 worker 继承 fd 不受影响；
     // 偏差：逐 socket 增量对照留后续——集合变化即全绑）
-    if built.listen_addrs != state.listen_addrs {
+    if built.listen_addrs != state.listen_addrs || built.listen_reuseport != state.listen_reuseport
+    {
         let mut new_listeners = Vec::with_capacity(built.listen_addrs.len());
-        for a in &built.listen_addrs {
-            match Listener::bind(*a) {
+        for (i, a) in built.listen_addrs.iter().enumerate() {
+            let r = if built.listen_reuseport.get(i).copied().unwrap_or(false) {
+                Listener::bind_reuseport(*a)
+            } else {
+                Listener::bind(*a)
+            };
+            match r {
                 Ok(l) => new_listeners.push(l),
                 Err(e) => {
                     ngx_core::ngx_error!("reconfiguring failed: listen error: {}", e);
@@ -600,6 +625,7 @@ fn reload(state: &mut MasterState) {
         }
         state.listeners = new_listeners;
         state.listen_addrs = built.listen_addrs;
+        state.listen_reuseport = built.listen_reuseport;
     }
 
     // fork 新一代（对照 ngx_start_worker_processes(JUST_RESPAWN)）
@@ -716,6 +742,7 @@ mod tests {
             conf_param: None,
             pid_path: PathBuf::from("/tmp/anginx-unit-test.pid"),
             listen_addrs: built.listen_addrs,
+            listen_reuseport: vec![false; built.listen_reuseport.len()],
             listeners: Vec::new(),
             config: built.config,
             worker_connections: config::DEFAULT_WORKER_CONNECTIONS,
@@ -770,6 +797,7 @@ mod tests {
         let r = run(MasterParams {
             config: built.config,
             listen_addrs: built.listen_addrs,
+            listen_reuseport: built.listen_reuseport,
             pid_path: pid_path.clone(),
             worker_processes: 0,
             worker_connections: config::DEFAULT_WORKER_CONNECTIONS,
@@ -794,6 +822,7 @@ mod tests {
         let r = run(MasterParams {
             config: built.config,
             listen_addrs: built.listen_addrs,
+            listen_reuseport: built.listen_reuseport,
             pid_path: PathBuf::from("/proc/anginx-unit-test/x.pid"),
             worker_processes: 1,
             worker_connections: config::DEFAULT_WORKER_CONNECTIONS,

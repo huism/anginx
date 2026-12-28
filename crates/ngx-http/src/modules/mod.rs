@@ -248,6 +248,8 @@ pub struct HttpScope<'a> {
 /// `parse_server` accumulator.
 pub struct ServerScope<'a> {
     pub listen: &'a mut Option<(std::net::SocketAddr, bool)>,
+    /// `listen ... reuseport` flag (server level)
+    pub reuseport: &'a mut bool,
     pub ssl_certificate: &'a mut Option<PathBuf>,
     pub ssl_certificate_key: &'a mut Option<PathBuf>,
     pub server_name: &'a mut Vec<String>,
@@ -743,6 +745,7 @@ mod tests {
             proxy_pass,
             proxy_timeout: ProxyTimeoutOverride::default(),
             ssl: false,
+            reuseport: false,
             ssl_certificate: None,
             ssl_certificate_key: None,
             keepalive_timeout: None,

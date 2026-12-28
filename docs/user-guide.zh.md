@@ -123,7 +123,7 @@ server 级（对照 nginx 合并语义；gzip/client_max_body_size/error_page
 
 | 指令 | 语法 / 缺省 | 说明 |
 |---|---|---|
-| `listen` | `addr[:port] [ssl]` | 监听地址；ssl 标志启用 TLS（须配证书指令）。多 listener 已实现（对照 ngx_open_listening_sockets 数组：地址去重、同地址多 server 共享 socket 由 Host/SNI 路由；ssl 按该地址首 server 归组——偏差：同地址 ssl 混配取首 server） |
+| `listen` | `addr[:port] [ssl] [reuseport]` | 监听地址；ssl 标志启用 TLS（须配证书指令）；`reuseport` 置位监听 socket 的 SO_REUSEPORT（对照 ngx_listening_t.reuseport——偏差：本项目 worker 共享 master 监听 fd、io_uring 唤醒天然分发，无需 per-worker socket 克隆；标志置位为正确性）。多 listener 已实现（对照 ngx_open_listening_sockets 数组：地址去重、同地址多 server 共享 socket 由 Host/SNI 路由；ssl 按该地址首 server 归组——偏差：同地址 ssl 混配取首 server） |
 | `ssl_certificate` | `path` | PEM 证书链（rustls + ring；bind 期加载，失败宽容回退明文——§8） |
 | `ssl_certificate_key` | `path` | PEM 私钥 |
 | `server_name` | `name... [default_server]` | Host 路由参与（对照 ngx_http_find_virtual_server：精确 > 前导通配 `*.suffix` > 尾通配 `prefix.*`（候选间最长后缀/前缀优先——对照 wc_head/wc_tail 链）> 正则 `~pat` > 默认 server；大小写不敏感；配置期校验 EMERG）。`default_server` 标志使本 server 成为该 address:port 的默认（对照 ngx_http.c:1305-1317；重复 → EMERG；无标志时首个声明 server 为默认）。TLS SNI 证书选择参与（精确/首段通配，§8）；偏差：TLS 连接 server 选择按 Host（nginx 以 SNI 优先） |
