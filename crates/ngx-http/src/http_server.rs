@@ -5381,7 +5381,9 @@ mod tests {
         autoindex: bool,
     ) -> Arc<HttpConfig> {
         Arc::new(HttpConfig {
+            sub_filter: Default::default(),
             servers: vec![ServerConfig {
+                sub_filter: Default::default(),
                 listen: "127.0.0.1:0".parse().unwrap(),
                 server_name: vec![],
                 root: root.to_path_buf(),
@@ -5670,7 +5672,9 @@ mod tests {
     fn keepalive_idle_timeout_closes() {
         let root = test_root("ka_timeout");
         let config = Arc::new(HttpConfig {
+            sub_filter: Default::default(),
             servers: vec![ServerConfig {
+                sub_filter: Default::default(),
                 listen: "127.0.0.1:0".parse().unwrap(),
                 server_name: vec![],
                 root: root.to_path_buf(),
@@ -6186,7 +6190,9 @@ mod tests {
         http_level: Vec<ErrorPageConfig>,
     ) -> Arc<HttpConfig> {
         Arc::new(HttpConfig {
+            sub_filter: Default::default(),
             servers: vec![ServerConfig {
+                sub_filter: Default::default(),
                 listen: "127.0.0.1:0".parse().unwrap(),
                 server_name: vec![],
                 root: root.to_path_buf(),
@@ -6363,7 +6369,9 @@ mod tests {
 
     fn body_config(root: &Path, max_body: Option<u64>) -> Arc<HttpConfig> {
         Arc::new(HttpConfig {
+            sub_filter: Default::default(),
             servers: vec![ServerConfig {
+                sub_filter: Default::default(),
                 listen: "127.0.0.1:0".parse().unwrap(),
                 server_name: vec![],
                 root: root.to_path_buf(),
@@ -6486,12 +6494,15 @@ mod tests {
         fs::write(alias_dir.join("index.html"), b"alias index").unwrap();
 
         let config = Arc::new(HttpConfig {
+            sub_filter: Default::default(),
             servers: vec![ServerConfig {
+                sub_filter: Default::default(),
                 listen: "127.0.0.1:0".parse().unwrap(),
                 server_name: vec![],
                 root: root.to_path_buf(),
                 index: vec!["index.html".into()],
                 locations: vec![LocationConfig {
+                    sub_filter: Default::default(),
                     kind: LocationKind::Prefix,
                     regex: None,
                     prefix: "/images/".into(),
@@ -6573,12 +6584,15 @@ mod tests {
         fs::write(picdir.join("sub").join("a.txt"), b"CAPTURED").unwrap();
 
         let config = Arc::new(HttpConfig {
+            sub_filter: Default::default(),
             servers: vec![ServerConfig {
+                sub_filter: Default::default(),
                 listen: "127.0.0.1:0".parse().unwrap(),
                 server_name: vec![],
                 root: root.to_path_buf(),
                 index: vec!["index.html".into()],
                 locations: vec![LocationConfig {
+                    sub_filter: Default::default(),
                     kind: LocationKind::Regex,
                     regex: Some(crate::config::compile_regex(r"^/img/(.+)$", false).unwrap()),
                     prefix: r"^/img/(.+)$".into(),
@@ -6659,6 +6673,7 @@ mod tests {
                       rx: Option<crate::config::CompiledRegex>,
                       rt: Option<PathBuf>| {
             LocationConfig {
+                sub_filter: Default::default(),
                 kind,
                 regex: rx,
                 prefix: prefix.into(),
@@ -6677,7 +6692,9 @@ mod tests {
             }
         };
         let config = Arc::new(HttpConfig {
+            sub_filter: Default::default(),
             servers: vec![ServerConfig {
+                sub_filter: Default::default(),
                 listen: "127.0.0.1:0".parse().unwrap(),
                 server_name: vec![],
                 root: root.to_path_buf(),
@@ -6762,13 +6779,16 @@ mod tests {
         fs::write(pt.join("priv").join("a.txt"), b"prefer body").unwrap();
 
         let config = Arc::new(HttpConfig {
+            sub_filter: Default::default(),
             servers: vec![ServerConfig {
+                sub_filter: Default::default(),
                 listen: "127.0.0.1:0".parse().unwrap(),
                 server_name: vec![],
                 root: root.to_path_buf(),
                 index: vec!["index.html".into()],
                 locations: vec![
                     LocationConfig {
+                        sub_filter: Default::default(),
                         kind: LocationKind::Regex,
                         regex: Some(crate::config::compile_regex(r"\.txt$", false).unwrap()),
                         prefix: r"\.txt$".into(),
@@ -6786,6 +6806,7 @@ mod tests {
                         keepalive_timeout: None,
                     },
                     LocationConfig {
+                        sub_filter: Default::default(),
                         kind: LocationKind::PreferPrefix,
                         regex: None,
                         prefix: "/priv/".into(),
@@ -6948,12 +6969,15 @@ mod tests {
 
     fn try_files_config(root: &Path, tf: Vec<String>) -> Arc<HttpConfig> {
         Arc::new(HttpConfig {
+            sub_filter: Default::default(),
             servers: vec![ServerConfig {
+                sub_filter: Default::default(),
                 listen: "127.0.0.1:0".parse().unwrap(),
                 server_name: vec![],
                 root: root.to_path_buf(),
                 index: vec!["index.html".into()],
                 locations: vec![LocationConfig {
+                    sub_filter: Default::default(),
                     kind: LocationKind::Prefix,
                     regex: None,
                     prefix: "/".into(),
@@ -7078,6 +7102,7 @@ mod tests {
                    prefix: &str,
                    root: Option<&Path>,
                    try_files: Option<Vec<String>>| LocationConfig {
+            sub_filter: Default::default(),
             kind,
             regex: None,
             prefix: prefix.into(),
@@ -7095,7 +7120,9 @@ mod tests {
             keepalive_timeout: None,
         };
         let config = Arc::new(HttpConfig {
+            sub_filter: Default::default(),
             servers: vec![ServerConfig {
+                sub_filter: Default::default(),
                 listen: "127.0.0.1:0".parse().unwrap(),
                 server_name: vec![],
                 root: root.to_path_buf(),
@@ -7171,7 +7198,9 @@ mod tests {
         fs::write(root.join("page.html"), &original).unwrap();
 
         let config = Arc::new(HttpConfig {
+            sub_filter: Default::default(),
             servers: vec![ServerConfig {
+                sub_filter: Default::default(),
                 listen: "127.0.0.1:0".parse().unwrap(),
                 server_name: vec![],
                 root: root.to_path_buf(),
@@ -7260,7 +7289,9 @@ mod tests {
         fs::write(root.join("page.html"), &original).unwrap();
 
         let config = Arc::new(HttpConfig {
+            sub_filter: Default::default(),
             servers: vec![ServerConfig {
+                sub_filter: Default::default(),
                 listen: "127.0.0.1:0".parse().unwrap(),
                 server_name: vec![],
                 root: root.to_path_buf(),
@@ -7312,6 +7343,131 @@ mod tests {
 
         handle.stop();
         jh.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// sub_filter e2e（对照 ngx_http_sub_filter_module）：流式静态文件
+    /// 物化替换 + CL 重算、once on/off 语义、types 过滤（缺省
+    /// text/html——text/plain 不替换）、`sub_filter_types` 显式覆盖、
+    /// HEAD 不替换（header_only——CL 保留原长）。
+    #[test]
+    fn sub_filter_end_to_end() {
+        let root = test_root("subfilter");
+        fs::write(root.join("page.html"), b"foo foo foo").unwrap();
+        fs::write(root.join("plain.txt"), b"foo foo").unwrap();
+
+        fn sf_server(root: &Path, sub_filter: crate::config::SubFilterOverride) -> ServerConfig {
+            ServerConfig {
+                sub_filter,
+                listen: "127.0.0.1:0".parse().unwrap(),
+                server_name: vec![],
+                root: root.to_path_buf(),
+                index: vec!["index.html".into()],
+                locations: vec![],
+                etag: false,
+                autoindex: false,
+                error_pages: None,
+                client_max_body_size: None,
+                gzip: crate::config::GzipOverride::default(),
+                proxy_pass: None,
+                proxy_timeout: Default::default(),
+                ssl: false,
+                ssl_certificate: None,
+                ssl_certificate_key: None,
+                keepalive_timeout: None,
+            }
+        }
+        let one = || Some(vec![("foo".to_string(), "foobar".to_string())]);
+
+        // 单 server 实例化 + 启动（4 场景各自独立端口）
+        let serve = |ov: crate::config::SubFilterOverride| {
+            let config = Arc::new(HttpConfig {
+                sub_filter: Default::default(),
+                servers: vec![sf_server(&root, ov)],
+                access_log: None,
+                error_pages: vec![],
+                client_max_body_size: crate::config::DEFAULT_CLIENT_MAX_BODY_SIZE,
+                gzip: crate::gzip::GzipConfig::default(),
+                upstreams: vec![],
+                module_kv: Vec::new(),
+                keepalive_timeout: None,
+            });
+            spawn_config(config)
+        };
+        let fetch = |addr: SocketAddr, req: &[u8]| -> Resp {
+            let mut s = connect(addr);
+            s.write_all(req).unwrap();
+            let mut r = BufReader::new(s);
+            read_message(&mut r)
+        };
+
+        // A：once 缺省 on——仅首处替换（流式文件物化 + CL 重算）
+        let (jh, handle, addr) = serve(crate::config::SubFilterOverride {
+            subs: one(),
+            ..Default::default()
+        });
+        let resp = fetch(
+            addr,
+            b"GET /page.html HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
+        );
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body, b"foobar foo foo");
+        assert_eq!(resp.header("Content-Length"), Some("14"));
+        // HEAD：不替换——CL 保留原始文件长度
+        let mut s = connect(addr);
+        s.write_all(b"HEAD /page.html HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut r = BufReader::new(s);
+        let (status, headers) = read_head(&mut r);
+        assert_eq!(status, 200);
+        assert!(headers
+            .iter()
+            .any(|(n, v)| n.eq_ignore_ascii_case("content-length") && v == "11"));
+        handle.stop();
+        jh.join().unwrap();
+
+        // B：once off——全部替换
+        let (jh, handle, addr) = serve(crate::config::SubFilterOverride {
+            subs: one(),
+            once: Some(false),
+            ..Default::default()
+        });
+        let resp = fetch(
+            addr,
+            b"GET /page.html HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
+        );
+        assert_eq!(resp.body, b"foobar foobar foobar");
+        assert_eq!(resp.header("Content-Length"), Some("20"));
+        handle.stop();
+        jh.join().unwrap();
+
+        // C：缺省 types（text/html）——text/plain 不替换
+        let (jh, handle, addr) = serve(crate::config::SubFilterOverride {
+            subs: one(),
+            ..Default::default()
+        });
+        let resp = fetch(
+            addr,
+            b"GET /plain.txt HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
+        );
+        assert_eq!(resp.body, b"foo foo");
+        handle.stop();
+        jh.join().unwrap();
+
+        // D：sub_filter_types 显式 text/plain——替换生效（once 缺省 on）
+        let (jh, handle, addr) = serve(crate::config::SubFilterOverride {
+            subs: one(),
+            types: Some(vec!["text/plain".into()]),
+            ..Default::default()
+        });
+        let resp = fetch(
+            addr,
+            b"GET /plain.txt HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
+        );
+        assert_eq!(resp.body, b"foobar foo");
+        handle.stop();
+        jh.join().unwrap();
+
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -7453,7 +7609,9 @@ mod tests {
         locs: Vec<(String, Option<crate::config::ProxyPassConfig>)>,
     ) -> Arc<HttpConfig> {
         Arc::new(HttpConfig {
+            sub_filter: Default::default(),
             servers: vec![ServerConfig {
+                sub_filter: Default::default(),
                 listen: "127.0.0.1:0".parse().unwrap(),
                 server_name: vec![],
                 root: PathBuf::from("/nonexistent-proxy-test"),
@@ -7461,6 +7619,7 @@ mod tests {
                 locations: locs
                     .into_iter()
                     .map(|(prefix, pp)| LocationConfig {
+                        sub_filter: Default::default(),
                         kind: LocationKind::Prefix,
                         regex: None,
                         prefix,
@@ -8061,6 +8220,7 @@ mod tests {
         fs::write(root_w.join("who.txt"), b"WILD").unwrap();
         fs::write(root_d.join("who.txt"), b"DEFAULT").unwrap();
         let srv = |names: &[&str], root: &Path| ServerConfig {
+            sub_filter: Default::default(),
             listen: "127.0.0.1:0".parse().unwrap(),
             server_name: names.iter().map(|s| s.to_string()).collect(),
             root: root.to_path_buf(),
@@ -8080,6 +8240,7 @@ mod tests {
         };
         // 默认 server = 第一个（无 server_name）
         let config = Arc::new(HttpConfig {
+            sub_filter: Default::default(),
             servers: vec![
                 srv(&[], &root_d),
                 srv(&["exact.test"], &root_a),
@@ -8126,6 +8287,7 @@ mod tests {
         fs::write(root_a.join("who.txt"), b"A").unwrap();
         fs::write(root_b.join("who.txt"), b"B").unwrap();
         let srv = |root: &Path| ServerConfig {
+            sub_filter: Default::default(),
             listen: "127.0.0.1:0".parse().unwrap(),
             server_name: vec![],
             root: root.to_path_buf(),
@@ -8144,6 +8306,7 @@ mod tests {
             keepalive_timeout: None,
         };
         let config = Arc::new(HttpConfig {
+            sub_filter: Default::default(),
             servers: vec![srv(&root_a), srv(&root_b)],
             access_log: None,
             error_pages: vec![],
@@ -8247,7 +8410,9 @@ mod tests {
     fn chunked_request_too_large_413() {
         // client_max_body_size 超限（M5.x：按原始累积长度近似）
         let config = Arc::new(HttpConfig {
+            sub_filter: Default::default(),
             servers: vec![ServerConfig {
+                sub_filter: Default::default(),
                 listen: "127.0.0.1:0".parse().unwrap(),
                 server_name: vec![],
                 root: PathBuf::from("/nonexistent"),
@@ -8296,7 +8461,9 @@ mod tests {
             b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nL".to_vec()
         });
         let config = Arc::new(HttpConfig {
+            sub_filter: Default::default(),
             servers: vec![ServerConfig {
+                sub_filter: Default::default(),
                 listen: "127.0.0.1:0".parse().unwrap(),
                 server_name: vec![],
                 root: PathBuf::from("/nonexistent"),
@@ -8555,7 +8722,9 @@ mod tests {
         fs::write(&cert_path, cert.cert.pem()).unwrap();
         fs::write(&key_path, cert.key_pair.serialize_pem()).unwrap();
         let config = Arc::new(HttpConfig {
+            sub_filter: Default::default(),
             servers: vec![ServerConfig {
+                sub_filter: Default::default(),
                 listen: "127.0.0.1:0".parse().unwrap(),
                 server_name: vec![],
                 root: root.clone(),
@@ -9013,6 +9182,7 @@ mod tests {
         let (cw, kw) = write_cert("w", &cert_w.cert, &cert_w.key_pair);
         let (cf, kf) = write_cert("f", &cert_f.cert, &cert_f.key_pair);
         let server = |names: Vec<&str>, cert: PathBuf, key: PathBuf| ServerConfig {
+            sub_filter: Default::default(),
             listen: "127.0.0.1:0".parse().unwrap(),
             server_name: names.into_iter().map(String::from).collect(),
             root: root.clone(),
@@ -9031,6 +9201,7 @@ mod tests {
             keepalive_timeout: None,
         };
         let config = Arc::new(HttpConfig {
+            sub_filter: Default::default(),
             servers: vec![
                 server(vec!["alpha.local"], ca, ka),
                 server(vec!["*.wild.local"], cw, kw),

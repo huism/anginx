@@ -69,6 +69,34 @@ pub struct HttpConfig {
     /// http 级 keepalive_timeout（对照 ngx_http_core_module；None =
     /// 未配置 → 缺省 75s 空闲强制——对照 nginx 缺省值）
     pub keepalive_timeout: Option<Duration>,
+    /// http 级 sub_filter 覆盖（对照 ngx_http_sub_filter_module）
+    pub sub_filter: SubFilterOverride,
+}
+
+/// sub_filter 指令组的层级部分覆盖（None = 继承上级；对照
+/// ngx_http_sub_filter_module 的 subs/types/once 三要素与
+/// ngx_conf_merge 合并语义）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SubFilterOverride {
+    /// `sub_filter string replacement;`（声明序追加——对照 subs
+    /// 数组；覆盖语义：本级有声明则整体替换继承值）
+    pub subs: Option<Vec<(String, String)>>,
+    /// `sub_filter_types mime-type...`（None = 缺省 text/html——
+    /// 对照 sub_filter_types 指令；`*` = 全类型）
+    pub types: Option<Vec<String>>,
+    /// `sub_filter_once on|off`（None = 缺省 on——仅首处替换）
+    pub once: Option<bool>,
+}
+
+/// sub_filter 生效配置（effective_sub_filter 三级合并产物）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct SubFilterEffective {
+    /// 替换对（声明序）
+    pub subs: Vec<(String, String)>,
+    /// 类型列表（缺省 ["text/html"]）
+    pub types: Vec<String>,
+    /// 仅首处替换（对照 sub_filter_once 缺省 on）
+    pub once: bool,
 }
 
 /// gzip 指令的层级部分覆盖（None = 继承上级；对照 ngx_conf_merge
@@ -232,6 +260,8 @@ pub struct ServerConfig {
     pub ssl_certificate_key: Option<PathBuf>,
     /// server 级 keepalive_timeout（None = 继承 http 级）
     pub keepalive_timeout: Option<Duration>,
+    /// server 级 sub_filter 覆盖（对照 ngx_http_sub_filter_module）
+    pub sub_filter: SubFilterOverride,
 }
 
 /// location 匹配类型（对照 nginx `location [=|~|~*|^~] pattern`
@@ -333,6 +363,8 @@ pub struct LocationConfig {
     pub proxy_timeout: ProxyTimeoutOverride,
     /// location 级 keepalive_timeout（None = 继承上级）
     pub keepalive_timeout: Option<Duration>,
+    /// location 级 sub_filter 覆盖（对照 ngx_http_sub_filter_module）
+    pub sub_filter: SubFilterOverride,
 }
 
 impl ServerConfig {
@@ -418,6 +450,41 @@ impl HttpConfig {
             l.gzip.apply(&mut g);
         }
         g
+    }
+
+    /// sub_filter 三级解析（对照 ngx_conf_merge：http 基值 →
+    /// server 覆盖 → location 覆盖；缺省 types = ["text/html"]、
+    /// once = true——对照 ngx_http_sub_filter_module 缺省）。
+    pub fn effective_sub_filter(
+        &self,
+        server: &ServerConfig,
+        loc: Option<&LocationConfig>,
+    ) -> SubFilterEffective {
+        let mut subs: Vec<(String, String)> = Vec::new();
+        let mut types: Vec<String> = Vec::new();
+        let mut once: Option<bool> = None;
+        for ov in [&self.sub_filter, &server.sub_filter]
+            .into_iter()
+            .chain(loc.map(|l| &l.sub_filter))
+        {
+            if let Some(v) = &ov.subs {
+                subs = v.clone();
+            }
+            if let Some(v) = &ov.types {
+                types = v.clone();
+            }
+            if ov.once.is_some() {
+                once = ov.once;
+            }
+        }
+        if types.is_empty() {
+            types.push("text/html".into());
+        }
+        SubFilterEffective {
+            subs,
+            types,
+            once: once.unwrap_or(true),
+        }
     }
 
     /// keepalive_timeout 三级解析（对照 ngx_conf_merge：location →
@@ -643,6 +710,7 @@ pub fn parse_http_with(
     let mut error_pages = Vec::new();
     let mut client_max_body_size = DEFAULT_CLIENT_MAX_BODY_SIZE;
     let mut gzip_over = GzipOverride::default();
+    let mut sub_filter_over = SubFilterOverride::default();
     let mut upstreams = Vec::new();
     let mut module_kv = Vec::new();
     let mut keepalive_timeout: Option<Duration> = None;
@@ -658,6 +726,7 @@ pub fn parse_http_with(
             error_pages: &mut error_pages,
             client_max_body_size: &mut client_max_body_size,
             gzip_over: &mut gzip_over,
+            sub_filter_over: &mut sub_filter_over,
             upstreams: &mut upstreams,
             module_kv: &mut module_kv,
             keepalive_timeout: &mut keepalive_timeout,
@@ -679,6 +748,7 @@ pub fn parse_http_with(
         upstreams,
         module_kv,
         keepalive_timeout,
+        sub_filter: sub_filter_over,
     })
 }
 
@@ -715,6 +785,38 @@ pub(crate) fn apply_gzip_directive(
             over.comp_level = Some(n);
         }
         "gzip_vary" => over.vary = Some(parse_bool_flag(d, "gzip_vary")?),
+        _ => {}
+    }
+    Ok(())
+}
+
+/// sub_filter 指令解析（对照 ngx_http_sub_filter_module 的指令组：
+/// `sub_filter string replacement;`（TAKE2）/ `sub_filter_types
+/// mime...` / `sub_filter_once on|off`）。
+pub(crate) fn apply_sub_filter_directive(
+    d: &Directive,
+    over: &mut SubFilterOverride,
+) -> Result<(), ConfigError> {
+    match d.name.as_str() {
+        "sub_filter" => {
+            if d.args.len() != 2 {
+                return Err(ConfigError::LocationNoBlockArg(
+                    "sub_filter requires string and replacement".into(),
+                ));
+            }
+            let mut subs = over.subs.clone().unwrap_or_default();
+            subs.push((d.args[0].clone(), d.args[1].clone()));
+            over.subs = Some(subs);
+        }
+        "sub_filter_types" => {
+            if d.args.is_empty() {
+                return Err(ConfigError::LocationNoBlockArg("sub_filter_types".into()));
+            }
+            over.types = Some(d.args.clone());
+        }
+        "sub_filter_once" => {
+            over.once = Some(parse_bool_flag(d, "sub_filter_once")?);
+        }
         _ => {}
     }
     Ok(())
@@ -985,6 +1087,7 @@ pub(crate) fn parse_server_with(
     let mut error_pages: Option<Vec<ErrorPageConfig>> = None;
     let mut client_max_body_size: Option<u64> = None;
     let mut gzip_over = GzipOverride::default();
+    let mut sub_filter_over = SubFilterOverride::default();
     let mut proxy_pass: Option<ProxyPassConfig> = None;
     let mut proxy_timeout_over = ProxyTimeoutOverride::default();
     let mut keepalive_timeout: Option<Duration> = None;
@@ -1005,6 +1108,7 @@ pub(crate) fn parse_server_with(
             error_pages: &mut error_pages,
             client_max_body_size: &mut client_max_body_size,
             gzip_over: &mut gzip_over,
+            sub_filter_over: &mut sub_filter_over,
             proxy_pass: &mut proxy_pass,
             proxy_timeout: &mut proxy_timeout_over,
             locations: &mut locations,
@@ -1028,6 +1132,7 @@ pub(crate) fn parse_server_with(
         error_pages,
         client_max_body_size,
         gzip: gzip_over,
+        sub_filter: sub_filter_over,
         proxy_pass,
         proxy_timeout: proxy_timeout_over,
         keepalive_timeout,
@@ -1124,6 +1229,7 @@ pub(crate) fn parse_location_with(
     let mut alias: Option<PathBuf> = None;
     let mut try_files: Option<Vec<String>> = None;
     let mut gzip_over = GzipOverride::default();
+    let mut sub_filter_over = SubFilterOverride::default();
     let mut proxy_pass: Option<ProxyPassConfig> = None;
     let mut proxy_timeout_over = ProxyTimeoutOverride::default();
     let mut keepalive_timeout: Option<Duration> = None;
@@ -1146,6 +1252,7 @@ pub(crate) fn parse_location_with(
                 alias: &mut alias,
                 try_files: &mut try_files,
                 gzip_over: &mut gzip_over,
+                sub_filter_over: &mut sub_filter_over,
                 proxy_pass: &mut proxy_pass,
                 proxy_timeout: &mut proxy_timeout_over,
                 keepalive_timeout: &mut keepalive_timeout,
@@ -1180,6 +1287,7 @@ pub(crate) fn parse_location_with(
         alias,
         try_files,
         gzip: gzip_over,
+        sub_filter: sub_filter_over,
         proxy_pass,
         proxy_timeout: proxy_timeout_over,
         keepalive_timeout,
@@ -1695,6 +1803,69 @@ mod tests {
 
         // 非法 comp_level（>9）
         assert!(parse_http(&http_block("gzip_comp_level 10; server { listen 80; }")).is_err());
+    }
+
+    #[test]
+    fn sub_filter_directives() {
+        // 缺省：无 subs + types 缺省 text/html + once 缺省 on
+        let block = http_block("server { listen 80; }");
+        let cfg = parse_http(&block).unwrap();
+        let s = &cfg.servers[0];
+        let sf = cfg.effective_sub_filter(s, None);
+        assert!(sf.subs.is_empty());
+        assert_eq!(sf.types, vec!["text/html"]);
+        assert!(sf.once);
+
+        // http 级全指令（subs 声明序追加）
+        let block = http_block(
+            r#"
+            sub_filter foo bar;
+            sub_filter baz qux;
+            sub_filter_types text/plain text/css;
+            sub_filter_once off;
+            server { listen 80; }
+        "#,
+        );
+        let cfg = parse_http(&block).unwrap();
+        let s = &cfg.servers[0];
+        let sf = cfg.effective_sub_filter(s, None);
+        assert_eq!(
+            sf.subs,
+            vec![
+                ("foo".to_string(), "bar".to_string()),
+                ("baz".to_string(), "qux".to_string()),
+            ]
+        );
+        assert_eq!(sf.types, vec!["text/plain", "text/css"]);
+        assert!(!sf.once);
+
+        // 三级合并：server 级 subs 整体覆盖 http 级；once 继承 http 级
+        let block = http_block(
+            r#"
+            sub_filter foo bar;
+            sub_filter_once off;
+            server {
+                listen 80;
+                sub_filter hello world;
+                location /t {
+                    sub_filter_once on;
+                }
+            }
+        "#,
+        );
+        let cfg = parse_http(&block).unwrap();
+        let s = &cfg.servers[0];
+        let sf = cfg.effective_sub_filter(s, None);
+        assert_eq!(sf.subs, vec![("hello".to_string(), "world".to_string())]);
+        assert!(!sf.once, "once 继承 http 级");
+        let loc = cfg.find_location(s, "/t/x").unwrap();
+        let sf2 = cfg.effective_sub_filter(s, Some(loc));
+        assert!(sf2.once, "location 级覆盖 once");
+
+        // 非法形式：参数 != 2 / types 无参数 / once 非布尔
+        assert!(parse_http(&http_block("sub_filter foo; server { listen 80; }")).is_err());
+        assert!(parse_http(&http_block("sub_filter_types; server { listen 80; }")).is_err());
+        assert!(parse_http(&http_block("sub_filter_once yes2; server { listen 80; }")).is_err());
     }
 
     #[test]

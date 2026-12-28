@@ -472,6 +472,135 @@ fn gzip_filter(ctx: &FilterCtx<'_>, resp: &mut HttpResponse) {
 }
 
 // ---------------------------------------------------------------------------
+// sub_filter（对照 ngx_http_sub_filter_module.c）
+// ---------------------------------------------------------------------------
+
+pub struct SubFilterModule;
+
+const SUB_FILTER_COMMANDS: &[CommandDef] = &[
+    CommandDef {
+        name: "sub_filter",
+        contexts: &[CmdContext::Http, CmdContext::Server, CmdContext::Location],
+    },
+    CommandDef {
+        name: "sub_filter_types",
+        contexts: &[CmdContext::Http, CmdContext::Server, CmdContext::Location],
+    },
+    CommandDef {
+        name: "sub_filter_once",
+        contexts: &[CmdContext::Http, CmdContext::Server, CmdContext::Location],
+    },
+];
+
+impl HttpModule for SubFilterModule {
+    fn name(&self) -> &'static str {
+        "sub_filter"
+    }
+    fn commands(&self) -> &'static [CommandDef] {
+        SUB_FILTER_COMMANDS
+    }
+    fn phase_handlers(&self) -> &'static PhaseHandlers {
+        static HANDLERS: PhaseHandlers = PhaseHandlers {
+            request: &[],
+            filter: &[sub_filter_filter],
+            log: &[],
+        };
+        &HANDLERS
+    }
+    fn apply_command(
+        &self,
+        d: &Directive,
+        scope: &mut ScopeMut<'_>,
+        _reg: &ModuleRegistry,
+    ) -> Result<(), ConfigError> {
+        if let Some(h) = scope.http.as_mut() {
+            config::apply_sub_filter_directive(d, h.sub_filter_over)?;
+        } else if let Some(s) = scope.server.as_mut() {
+            config::apply_sub_filter_directive(d, s.sub_filter_over)?;
+        } else if let Some(l) = scope.location.as_mut() {
+            config::apply_sub_filter_directive(d, l.sub_filter_over)?;
+        }
+        Ok(())
+    }
+}
+
+/// sub_filter 响应过滤器（对照 ngx_http_sub_filter_module 的 handler：
+/// 响应体文本替换——types 缺省 text/html、`*` 全类型；once 仅首处；
+/// 声明序逐对应用。流式文件响应物化全量再替换——对照 nginx sub_filter
+/// 需全缓冲（偏差：同步读）。注册序先于 gzip：替换作用于未压缩体）。
+fn sub_filter_filter(ctx: &FilterCtx<'_>, resp: &mut HttpResponse) {
+    // HEAD：不做替换（对照 header_only——body 不参与过滤，CL 保留原长）
+    if ctx.req.line.method != Method::Get {
+        return;
+    }
+    let sf = ctx.http.effective_sub_filter(ctx.server, ctx.loc);
+    if sf.subs.is_empty() {
+        return;
+    }
+    // types 判定（对照 sub_filter_types——缺省 text/html；Content-Type
+    // 的媒体类型段参与匹配——参数段（charset 等）剔除）
+    let ct = resp
+        .headers
+        .iter()
+        .find(|(n, _)| n.eq_ignore_ascii_case("content-type"))
+        .map(|(_, v)| v.as_str());
+    let ct_main = ct.map(|v| v.split(';').next().unwrap_or("").trim().to_lowercase());
+    let matched = match ct_main {
+        Some(t) => sf
+            .types
+            .iter()
+            .any(|ty| ty == "*" || ty.eq_ignore_ascii_case(&t)),
+        None => false,
+    };
+    if !matched {
+        return;
+    }
+    // 流式文件响应：物化全量 body（对照 nginx 全缓冲要求——偏差：
+    // 同步读；显式 CL 去除后 serialize 按新体长自动补——对照 gzip 链）
+    if let Some(f) = resp.file.take() {
+        match crate::static_mod::read_range(&f.path, f.offset, f.len) {
+            Ok(data) => {
+                resp.body = data;
+                resp.headers
+                    .retain(|(n, _)| !n.eq_ignore_ascii_case("content-length"));
+            }
+            Err(e) => {
+                ngx_core::ngx_warn!("sub_filter materialize failed: {}", e);
+                resp.file = Some(f);
+                return;
+            }
+        }
+    }
+    if resp.body.is_empty() {
+        return;
+    }
+    // 逐对替换（声明序——对照 subs 数组顺序应用）
+    for (from, to) in &sf.subs {
+        if from.is_empty() || from.len() > resp.body.len() {
+            continue;
+        }
+        let fb = from.as_bytes();
+        if sf.once {
+            if let Some(pos) = resp.body.windows(fb.len()).position(|w| w == fb) {
+                // Vec::replace_range 是 String 方法——Vec<u8> 用 splice
+                resp.body
+                    .splice(pos..pos + fb.len(), to.as_bytes().iter().copied());
+            }
+        } else {
+            let mut out: Vec<u8> = Vec::with_capacity(resp.body.len());
+            let mut rest: &[u8] = &resp.body;
+            while let Some(pos) = rest.windows(fb.len()).position(|w| w == fb) {
+                out.extend_from_slice(&rest[..pos]);
+                out.extend_from_slice(to.as_bytes());
+                rest = &rest[pos + fb.len()..];
+            }
+            out.extend_from_slice(rest);
+            resp.body = out;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // try_files（对照 ngx_http_try_files_module.c）
 // ---------------------------------------------------------------------------
 
@@ -844,6 +973,7 @@ pub fn default_modules() -> Vec<Arc<dyn HttpModule>> {
         Arc::new(CoreModule),
         Arc::new(SslModule),
         Arc::new(AccessLogModule),
+        Arc::new(SubFilterModule), // filter 序先于 gzip（替换作用于未压缩体）
         Arc::new(GzipModule),
         Arc::new(TryFilesModule),
         Arc::new(ProxyModule), // CONTENT 先于 static（兜底顺序契约）

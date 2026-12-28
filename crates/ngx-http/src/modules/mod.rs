@@ -30,7 +30,7 @@ use ngx_conf::Directive;
 use crate::config::{
     AccessLogConfig, CompiledRegex, ConfigError, ErrorPageConfig, GzipOverride, HttpConfig,
     LocationConfig, LocationKind, ProxyPassConfig, ProxyTimeoutOverride, ProxyTimeouts,
-    ServerConfig, UpstreamConfig,
+    ServerConfig, SubFilterOverride, UpstreamConfig,
 };
 use crate::parse::ParsedRequest;
 use crate::response::HttpResponse;
@@ -199,6 +199,8 @@ pub struct HttpScope<'a> {
     pub module_kv: &'a mut Vec<(String, String)>,
     /// keepalive_timeout（http 级累积）
     pub keepalive_timeout: &'a mut Option<std::time::Duration>,
+    /// sub_filter 覆盖（http 级累积——对照 ngx_http_sub_filter_module）
+    pub sub_filter_over: &'a mut SubFilterOverride,
 }
 
 /// server 级作用域（parse_server 累积器的可变视图）。
@@ -219,6 +221,8 @@ pub struct ServerScope<'a> {
     pub locations: &'a mut Vec<LocationConfig>,
     /// keepalive_timeout（server 级覆盖）
     pub keepalive_timeout: &'a mut Option<std::time::Duration>,
+    /// sub_filter 覆盖（server 级）
+    pub sub_filter_over: &'a mut SubFilterOverride,
 }
 
 /// location 级作用域（结构字段由 location 解析器预置；指令写入
@@ -243,6 +247,8 @@ pub struct LocationScope<'a> {
     pub proxy_timeout: &'a mut ProxyTimeoutOverride,
     /// keepalive_timeout（location 级覆盖）
     pub keepalive_timeout: &'a mut Option<std::time::Duration>,
+    /// sub_filter 覆盖（location 级）
+    pub sub_filter_over: &'a mut SubFilterOverride,
 }
 
 /// 指令作用域句柄（apply_command 参数：按上下文恰有一级为 Some）。
@@ -547,6 +553,12 @@ mod tests {
         for ctx in [CmdContext::Http, CmdContext::Server, CmdContext::Location] {
             assert!(reg.find_command("gzip_types", ctx).is_some(), "{:?}", ctx);
         }
+        // sub_filter 指令组：三级
+        for cmd in ["sub_filter", "sub_filter_types", "sub_filter_once"] {
+            for ctx in [CmdContext::Http, CmdContext::Server, CmdContext::Location] {
+                assert!(reg.find_command(cmd, ctx).is_some(), "{:?} {:?}", cmd, ctx);
+            }
+        }
         // 未知指令
         assert!(reg
             .find_command("no_such_directive", CmdContext::Http)
@@ -564,8 +576,16 @@ mod tests {
         let content = reg.request_handlers(Phase::Content);
         let cnames: Vec<&str> = content.iter().map(|m| m.name()).collect();
         assert_eq!(cnames, vec!["proxy", "static"]);
-        // 过滤器：gzip
-        assert_eq!(reg.filter_chain().len(), 1);
+        // 过滤器：sub_filter → gzip（注册序：替换作用于未压缩体）
+        assert_eq!(reg.filter_chain().len(), 2);
+        assert_eq!(
+            reg.modules
+                .iter()
+                .filter(|m| !m.phase_handlers().filter.is_empty())
+                .map(|m| m.name())
+                .collect::<Vec<_>>(),
+            vec!["sub_filter", "gzip"]
+        );
         // LOG：access_log
         assert_eq!(reg.log_handlers().len(), 1);
     }
@@ -592,6 +612,7 @@ mod tests {
 
     fn test_server(proxy_pass: Option<ProxyPassConfig>) -> ServerConfig {
         ServerConfig {
+            sub_filter: Default::default(),
             listen: std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
             server_name: Vec::new(),
             root: PathBuf::from("html"),
