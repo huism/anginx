@@ -148,15 +148,19 @@ impl H2Shared {
         }
     }
 
-    /// 下一活跃流选取（优先级调度——对照 ngx_http_v2 优先级树的
-    /// scoped 简化；串行队列语境）：
+    /// 下一活跃流选取（优先级树调度——对照 ngx_http_v2 的
+    /// rank/rel_weight 序（ngx_http_v2_waiting_queue 比较键）的
+    /// scoped 实现；串行队列语境）：
     /// → 依赖未满足（dependency 仍在队列中——对照父流未完成前
     ///   子流不调度）→ 跳过
-    /// → 可跑者中权重大者优先；同权 → 到达序（VecDeque 稳定）
+    /// → 可跑者中 rank 浅者优先（对照 rank 升序）；同 rank
+    ///   rel_weight 大者优先（对照 rel_weight 降序）；全同 →
+    ///   到达序（VecDeque 稳定）
     /// → 全部阻塞（循环依赖）→ FIFO 队首（防死锁——对照 nginx
     ///   优先级树环检测的简化）
     /// 偏差：exclusive 不单独生效（依赖检查已覆盖串行语义）；
-    /// 无权重轮询带宽分配（串行队列 = 严格择优）
+    /// 无并发带宽分配（串行队列 = 严格择优——nginx 的 rel_weight
+    /// 分数带宽模型不适用单活跃流语境）
     fn take_next_queued(&mut self) -> Option<H2Queued> {
         if self.queue.is_empty() {
             return None;
@@ -171,7 +175,12 @@ impl H2Shared {
             }
             let better = match best {
                 None => true,
-                Some(b) => q.priority.weight > self.queue[b].priority.weight,
+                Some(b) => {
+                    let cur = &q.priority;
+                    let bestp = &self.queue[b].priority;
+                    cur.rank < bestp.rank
+                        || (cur.rank == bestp.rank && cur.rel_weight > bestp.rel_weight)
+                }
             };
             if better {
                 best = Some(i);
@@ -8692,8 +8701,9 @@ mod tests {
         jh.join().unwrap();
     }
 
-    /// 优先级队列选取（对照 ngx_http_v2 优先级树的 scoped 简化）：
-    /// 依赖未满足跳过、权重大者优先、同权到达序、环依赖 FIFO 兜底。
+    /// 优先级队列选取（对照 ngx_http_v2 的 rank/rel_weight 序）：
+    /// 依赖未满足跳过、rank 浅者优先、同 rank rel_weight 大者先、
+    /// 全同到达序、环依赖 FIFO 兜底。
     #[test]
     fn h2_queue_priority_ordering() {
         fn queued(id: u32, dep: u32, weight: u32) -> H2Queued {
@@ -8721,8 +8731,18 @@ mod tests {
                     dependency: dep,
                     weight,
                     exclusive: false,
+                    // 测试语境：统一 rank 1（rel = weight/256 模拟
+                    // 根之子公式）；rank 序另案验证
+                    rank: 1,
+                    rel_weight: weight as f64 / 256.0,
                 },
             }
+        }
+        fn queued_rank(id: u32, dep: u32, rank: u32, rel: f64) -> H2Queued {
+            let mut q = queued(id, dep, 1);
+            q.priority.rank = rank;
+            q.priority.rel_weight = rel;
+            q
         }
         let mut sh = H2Shared::new();
         // A(3, 无依赖, w1)、B(5, 依赖 3, w1)、C(7, 无依赖, w16)
@@ -8743,6 +8763,20 @@ mod tests {
         sh2.queue.push_back(queued(2, 1, 1));
         assert_eq!(sh2.take_next_queued().unwrap().stream_id, 1);
         assert_eq!(sh2.take_next_queued().unwrap().stream_id, 2);
+
+        // rank 序：浅层胜（对照 rank 升序——深层高 rel 亦不让）
+        let mut sh3 = H2Shared::new();
+        sh3.queue.push_back(queued_rank(11, 0, 2, 1.0)); // 深层 rel 高
+        sh3.queue.push_back(queued_rank(13, 0, 1, 1.0 / 256.0)); // 浅层
+        assert_eq!(sh3.take_next_queued().unwrap().stream_id, 13);
+        assert_eq!(sh3.take_next_queued().unwrap().stream_id, 11);
+
+        // 同 rank：rel_weight 大者先（对照 rel_weight 降序）
+        let mut sh4 = H2Shared::new();
+        sh4.queue.push_back(queued_rank(21, 0, 1, 0.5));
+        sh4.queue.push_back(queued_rank(23, 0, 1, 2.0));
+        assert_eq!(sh4.take_next_queued().unwrap().stream_id, 23);
+        assert_eq!(sh4.take_next_queued().unwrap().stream_id, 21);
     }
 
     #[test]

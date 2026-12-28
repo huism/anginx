@@ -19,10 +19,11 @@
 //!   生效（新流初值 + 开放流增量调整——对照
 //!   ngx_http_v2_update_stream_window_size）
 //! - PRIORITY：帧解析受理（dependency/weight/exclusive——对照
-//!   ngx_http_v2_state_priority 字节布局）；调度为 scoped 简化——
-//!   http_server 串行队列按依赖满足 + 权重大优先排序（无 nginx
-//!   优先级树的带宽分配；无 priority_limit 限速）；
-//!   ENABLE_PUSH 忽略（无 server push）
+//!   ngx_http_v2_state_priority 字节布局）+ 优先级树 rank/
+//!   rel_weight 计算（对照 set_dependency 公式与 waiting_queue
+//!   比较键）；http_server 串行队列按依赖满足 + (rank 升序,
+//!   rel_weight 降序) 排序（偏差：无并发带宽分配——单活跃流语境；
+//!   无 priority_limit 限速）；ENABLE_PUSH 忽略（无 server push）
 //! - 连接特定头（Connection/Keep-Alive/Transfer-Encoding/Upgrade）
 //!   宽容丢弃（对照 RFC 7540 §8.1.2.2 应为 stream error）
 //! - 伪头必需性：:method/:path 必需；:scheme/:authority 宽容
@@ -92,7 +93,7 @@ pub struct InvalidPreface;
 ///
 /// 解析对照 ngx_http_v2_state_priority：dependency = payload 首
 /// u32（bit 31 = exclusive）；weight = payload[4] + 1（1..256）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct StreamPriority {
     /// 依赖流 id（0 = 无依赖/根）
     pub dependency: u32,
@@ -100,6 +101,28 @@ pub struct StreamPriority {
     pub weight: u32,
     /// exclusive 标志（对照 dependency bit 31）
     pub exclusive: bool,
+    /// 树深度（对照 ngx_http_v2_node_t.rank：根之子 = 1，逐层 +1——
+    /// 调度序第一键：浅者优先）
+    pub rank: u32,
+    /// 相对权重（对照 node->rel_weight：根之子 = weight/256，深处
+    /// = parent.rel_weight/256 * weight——同 rank 下大者优先；
+    /// ngx_http_v2_waiting_queue 的比较键）
+    pub rel_weight: f64,
+}
+
+/// 缺省优先级（无 PRIORITY 帧的流）：根之子形态（rank 1）+ 零
+/// 相对权重——调度上低于任何声明权重的同层流（保持既有排序语义：
+/// 权重大者优先），高于深层流（rank 升序）。
+impl Default for StreamPriority {
+    fn default() -> Self {
+        Self {
+            dependency: 0,
+            weight: 0,
+            exclusive: false,
+            rank: 1,
+            rel_weight: 0.0,
+        }
+    }
 }
 
 /// h2 连接状态机。
@@ -324,10 +347,41 @@ impl H2Conn {
         self.pending_data.retain(|(_, d)| !d.is_empty());
     }
 
-    /// 流优先级查询（对照 ngx_http_v2_node_t 的调度输入——
-    /// http_server 队列排序用；无记录 = 缺省根/权重 1）。
+    /// 流优先级查询（含树深度/相对权重计算——对照
+    /// ngx_http_v2_node_t 的 rank/rel_weight）：依赖链上行收集
+    /// （环守护：链长上限 64），自顶向下按 nginx 公式计算——
+    /// rank 逐层 +1（根之子 = 1）；rel_weight = (parent.rel / 256)
+    /// * weight（虚拟根 rel = 1.0——对照 set_dependency 4815 行与
+    /// NGX_HTTP_V2_ROOT）。调度语义对照 ngx_http_v2_waiting_queue
+    /// 的比较键（rank 升序，同 rank rel_weight 降序）。
     pub fn stream_priority(&self, id: u32) -> Option<StreamPriority> {
-        self.priorities.get(&id).copied()
+        let mut rec = *self.priorities.get(&id)?;
+        // 依赖链收集：[id, parent, grandparent, ...]（止于根/未知/环；
+        // 对照 set_dependency 4806 行：依赖未知/已关闭节点 → parent
+        // 回落 ROOT——本节点即根之子）
+        let mut chain: Vec<u32> = vec![id];
+        let mut cur = id;
+        while let Some(r) = self.priorities.get(&cur) {
+            let dep = r.dependency;
+            if dep == 0 || chain.contains(&dep) || chain.len() >= 64 {
+                break;
+            }
+            if self.priorities.contains_key(&dep) {
+                chain.push(dep);
+                cur = dep;
+            } else {
+                break;
+            }
+        }
+        // 自顶向下计算 rank/rel_weight（虚拟根 rel = 1.0）
+        let mut parent_rel = 1.0f64;
+        for &sid in chain.iter().rev() {
+            let w = self.priorities[&sid].weight as f64;
+            parent_rel = (parent_rel / 256.0) * w;
+        }
+        rec.rank = chain.len() as u32;
+        rec.rel_weight = parent_rel;
+        Some(rec)
     }
 
     /// PRIORITY 帧（对照 ngx_http_v2_state_priority 逐条校验）：
@@ -366,6 +420,9 @@ impl H2Conn {
                 dependency: depend,
                 weight,
                 exclusive: excl,
+                // rank/rel_weight 查询时沿依赖链计算（stream_priority）
+                rank: 0,
+                rel_weight: 0.0,
             },
         );
     }
@@ -1200,6 +1257,54 @@ mod tests {
             );
             assert!(c2.is_closed());
         }
+    }
+
+    /// 优先级树 rank/rel_weight 计算（对照 ngx_http_v2_set_dependency
+    /// 公式：根之子 rel = (1/256)*weight；深处 = parent.rel/256 *
+    /// weight；rank 逐层 +1）+ 环守护。
+    #[test]
+    fn priority_tree_rank_rel_weight() {
+        let mut c = H2Conn::new();
+        c.preface_seen = true;
+        let mut out = Vec::new();
+        let mut data = Vec::new();
+        // A(1, dep 0, w 256) → B(3, dep 1, w 256) → C(5, dep 3, w 16)
+        for (sid, dep, wbyte) in [(1u32, 0u32, 255u8), (3, 1, 255), (5, 3, 15)] {
+            let mut payload = Vec::new();
+            payload.extend_from_slice(&dep.to_be_bytes());
+            payload.push(wbyte); // weight = wbyte + 1
+            payload.extend_from_slice(&[0, 0, 0]);
+            write_frame(FrameType::Priority, 0, sid, &payload, &mut data);
+        }
+        c.feed(&data, &mut out);
+
+        let a = c.stream_priority(1).expect("A");
+        assert_eq!(a.rank, 1, "根之子 rank = 1");
+        assert!((a.rel_weight - 1.0).abs() < 1e-9, "rel_A = 256/256 = 1.0");
+
+        let b = c.stream_priority(3).expect("B");
+        assert_eq!(b.rank, 2);
+        assert!((b.rel_weight - 1.0).abs() < 1e-9, "rel_B = (1.0/256)*256");
+
+        let cc = c.stream_priority(5).expect("C");
+        assert_eq!(cc.rank, 3);
+        assert!((cc.rel_weight - 16.0 / 256.0).abs() < 1e-9, "rel_C = (1.0/256)*16");
+
+        // 环守护：7 ↔ 9 互相依赖 → 链在环处截断（不死循环）
+        let mut data2 = Vec::new();
+        for (sid, dep) in [(7u32, 9u32), (9, 7)] {
+            let mut payload = Vec::new();
+            payload.extend_from_slice(&dep.to_be_bytes());
+            payload.extend_from_slice(&[0, 0, 0, 0]);
+            write_frame(FrameType::Priority, 0, sid, &payload, &mut data2);
+        }
+        let mut out2 = Vec::new();
+        c.feed(&data2, &mut out2);
+        let p = c.stream_priority(7).expect("7");
+        assert_eq!(p.rank, 2, "环链截断：[7, 9]");
+
+        // 无 PRIORITY 记录的流 → None（调用方用 Default：rank 1）
+        assert!(c.stream_priority(999).is_none());
     }
 
     /// RST_STREAM 丢弃该流挂起 DATA（对照流重置语义）。
