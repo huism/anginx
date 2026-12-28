@@ -24,9 +24,10 @@ use crate::response::{error_page, HttpResponse};
 // core（对照 ngx_http_core_module.c）
 // ---------------------------------------------------------------------------
 
-/// 核心模块：结构性指令（server/location 块）+ 通用指令
-/// （listen/root/index/etag/autoindex/error_page/client_max_body_size/
-/// alias/server_name）。对照 ngx_http_core_module 的 ngx_http_commands[]。
+/// Core module: structural directives (server/location blocks) plus
+/// general ones (`listen`, `root`, `index`, `etag`, `autoindex`,
+/// `error_page`, `client_max_body_size`, `alias`, `server_name`).
+/// Mirrors `ngx_http_core_module`'s `ngx_http_commands[]`.
 pub struct CoreModule;
 
 const CORE_COMMANDS: &[CommandDef] = &[
@@ -231,8 +232,9 @@ impl HttpModule for CoreModule {
 // ssl（对照 ngx_http_ssl_module.c）
 // ---------------------------------------------------------------------------
 
-/// TLS 模块：证书指令（listen 的 ssl 标志由 core 的 listen 解析——
-/// 对照 nginx listen handler 与 ssl 模块的协作）。
+/// TLS module: certificate directives (the `ssl` flag on `listen` is
+/// parsed by the core `listen` directive — mirrors how nginx's listen
+/// handler cooperates with the ssl module).
 pub struct SslModule;
 
 const SSL_COMMANDS: &[CommandDef] = &[
@@ -283,9 +285,11 @@ impl HttpModule for SslModule {
 // access_log（对照 ngx_http_log_module.c）
 // ---------------------------------------------------------------------------
 
-/// 访问日志模块：`access_log` 指令（http 级）+ LOG 阶段处理器。
-/// 文件打开/重开/缓冲属传输层职责（http_server 管理日志文件生命周期）；
-/// 模块决定"记什么"（行内容），http_server 决定"写到哪"。
+/// Access-log module: the `access_log` directive (http level) plus
+/// the LOG-phase handler. File open/reopen/buffering belongs to the
+/// transport layer (`http_server` manages the log-file lifecycle);
+/// the module decides *what* is logged (line content), while
+/// `http_server` decides *where* it is written.
 pub struct AccessLogModule;
 
 const ACCESS_LOG_COMMANDS: &[CommandDef] = &[CommandDef {
@@ -366,9 +370,11 @@ fn log_handler(ctx: &LogCtx<'_>) -> Option<String> {
 // gzip（对照 ngx_http_gzip_module.c）
 // ---------------------------------------------------------------------------
 
-/// gzip 模块：指令组（三级）+ 响应过滤器（对照 output filter 链——
-/// 仅 200 + GET + 类型命中 + Accept-Encoding 有效 gzip + 长度阈值；
-/// HEAD 不压缩——无 body 语义）。
+/// gzip module: the directive group (three levels) plus the response
+/// filter (mirrors the output-filter chain — compresses only 200
+/// responses on GET, with a matching type, a valid `gzip` token in
+/// `Accept-Encoding`, and above the length threshold; HEAD is not
+/// compressed — no body semantics).
 pub struct GzipModule;
 
 const GZIP_COMMANDS: &[CommandDef] = &[
@@ -475,6 +481,11 @@ fn gzip_filter(ctx: &FilterCtx<'_>, resp: &mut HttpResponse) {
 // sub_filter（对照 ngx_http_sub_filter_module.c）
 // ---------------------------------------------------------------------------
 
+/// Sub-filter module: the `sub_filter` / `sub_filter_types` /
+/// `sub_filter_once` directive group plus the response filter that
+/// rewrites the response body text (mirrors
+/// `ngx_http_sub_filter_module`). Registered before gzip so the
+/// replacement operates on the uncompressed body.
 pub struct SubFilterModule;
 
 const SUB_FILTER_COMMANDS: &[CommandDef] = &[
@@ -604,8 +615,9 @@ fn sub_filter_filter(ctx: &FilterCtx<'_>, resp: &mut HttpResponse) {
 // try_files（对照 ngx_http_try_files_module.c）
 // ---------------------------------------------------------------------------
 
-/// try_files 模块：PREACCESS 阶段处理器（对照 ngx_http_try_files_module
-/// 注册于 NGX_HTTP_PREACCESS_PHASE）。
+/// try_files module: a PREACCESS-phase handler (mirrors
+/// `ngx_http_try_files_module`, registered in
+/// `NGX_HTTP_PREACCESS_PHASE`).
 pub struct TryFilesModule;
 
 const TRY_FILES_COMMANDS: &[CommandDef] = &[CommandDef {
@@ -787,9 +799,11 @@ fn try_files_fallback(
 // nginx 为独立 ngx_http_upstream_module）
 // ---------------------------------------------------------------------------
 
-/// 反向代理模块：proxy_pass/proxy_*_timeout 指令 + upstream 块 +
-/// CONTENT 阶段处理器（产出 ProxyPlan；io_uring 上游管线由
-/// http_server 执行——对照决策/执行分层）。
+/// Reverse-proxy module: the `proxy_pass` / `proxy_*_timeout`
+/// directives plus the `upstream` block and a CONTENT-phase handler
+/// that produces a `ProxyPlan`; the io_uring upstream pipeline itself
+/// is executed by `http_server` (mirroring nginx's
+/// decision/execution separation).
 pub struct ProxyModule;
 
 const PROXY_COMMANDS: &[CommandDef] = &[
@@ -912,8 +926,9 @@ fn proxy_content_handler(ctx: &PhaseCtx<'_>) -> PhaseOutcome {
 // static（对照 ngx_http_static_module.c）
 // ---------------------------------------------------------------------------
 
-/// 静态文件模块：CONTENT 阶段兜底处理器（root/alias 双路径映射 +
-/// 条件请求/Range/autoindex 在 static_mod 内处理）。
+/// Static-file module: the CONTENT-phase fallback handler (root/alias
+/// dual-path mapping; conditional requests, Range and autoindex are
+/// handled inside `static_mod`).
 pub struct StaticModule;
 
 impl HttpModule for StaticModule {
@@ -965,9 +980,11 @@ fn static_content_handler(ctx: &PhaseCtx<'_>) -> PhaseOutcome {
 // concat（对照 ngx_http_concat_module.c）
 // ---------------------------------------------------------------------------
 
-/// concat 模块：CONTENT 阶段处理器（对照 ngx_http_concat_module 注册于
-/// NGX_HTTP_CONTENT_PHASE）。偏差：nginx 以子请求链合并各文件输出；
-/// 本项目物化合并（同步读拼接为单 body——流式分片留后续）。
+/// Concat module: a CONTENT-phase handler (mirrors
+/// `ngx_http_concat_module`, registered in `NGX_HTTP_CONTENT_PHASE`).
+/// Deviation: nginx merges file outputs via a subrequest chain; this
+/// project materializes the merge (synchronous reads concatenated
+/// into a single body — streaming chunked output is deferred).
 pub struct ConcatModule;
 
 const CONCAT_COMMANDS: &[CommandDef] = &[
@@ -1090,9 +1107,20 @@ fn concat_handler(ctx: &PhaseCtx<'_>) -> PhaseOutcome {
 // 组装（对照 auto/modules 生成 ngx_modules[]）
 // ---------------------------------------------------------------------------
 
-/// 默认模块组装（对照 nginx 构建系统 auto/modules 生成的 ngx_modules[]
-/// 顺序）。自定义组装：构造 `Vec<Arc<dyn HttpModule>>` 传入
-/// [`ModuleRegistry::new`]——增删即改变可用指令与阶段行为。
+/// The default module assembly, following the order nginx's build
+/// system generates for `ngx_modules[]` (`auto/modules`). For custom
+/// assembly, build a `Vec<Arc<dyn HttpModule>>` and pass it to
+/// [`ModuleRegistry::new`] — adding or removing modules changes the
+/// available directives and phase behavior.
+///
+/// ```
+/// use ngx_http::modules::default_modules;
+///
+/// let mods = default_modules();
+/// let names: Vec<&str> = mods.iter().map(|m| m.name()).collect();
+/// assert!(names.contains(&"proxy"));
+/// assert!(names.contains(&"static"));
+/// ```
 pub fn default_modules() -> Vec<Arc<dyn HttpModule>> {
     vec![
         Arc::new(CoreModule),
@@ -1107,7 +1135,8 @@ pub fn default_modules() -> Vec<Arc<dyn HttpModule>> {
     ]
 }
 
-/// 默认注册表实例（HttpServer 缺省组装；对照 ngx_modules 全局数组）。
+/// The default registry instance (the assembly `HttpServer` uses by
+/// default; mirrors nginx's global `ngx_modules[]` array).
 pub fn default_registry() -> ModuleRegistry {
     ModuleRegistry::new(default_modules())
 }

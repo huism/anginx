@@ -1,21 +1,27 @@
-//! HPACK（RFC 7541）自研实现——对照 nginx `src/http/v2/ngx_http_v2.c`
-//! 依赖的头部压缩语义。
+//! A self-contained HPACK (RFC 7541) implementation — mirrors the
+//! header-compression semantics ngx_http_v2.c relies on.
 //!
-//! 自研理由（记录）：hpack 0.3 crate 静态表条目 15 错误（"accept-" vs
-//! RFC 的 accept-charset）且编码器把不同头名编成同一索引——与
-//! nghttp2/curl 不可互通；Huffman 解码复用 hpack crate 的
-//! `HuffmanDecoder`（公开 API；经 curl 真实 Huffman 输入验证正确）。
+//! Why self-contained (recorded): the hpack 0.3 crate has an error in
+//! static table entry 15 ("accept-" vs the RFC's accept-charset) and
+//! its encoder maps different header names to the same index —
+//! breaking interop with nghttp2/curl. Huffman decoding reuses the
+//! hpack crate's `HuffmanDecoder` (public API; verified correct
+//! against real Huffman input from curl).
 //!
-//! 表示形式位布局（RFC 7541 §6，经 h2 0.4 crate 源码核对）：
-//! - Indexed：`1xxxxxxx`（7 位前缀整数）
-//! - Literal 增量索引：`01xxxxxx`（6 位前缀）
-//! - Size update：`001xxxxx`（5 位前缀）
-//! - Literal never indexed：`0001xxxx`（4 位前缀）
-//! - Literal 不索引：`0000xxxx`（4 位前缀；索引 0 → 字面名跟随）
-//! - 字符串：H 位（0x80）+ 7 位前缀长度 + 字节
+//! Representation bit layouts (RFC 7541 §6, cross-checked against the
+//! h2 0.4 crate source):
+//! - Indexed: `1xxxxxxx` (7-bit prefix integer)
+//! - Literal with incremental indexing: `01xxxxxx` (6-bit prefix)
+//! - Size update: `001xxxxx` (5-bit prefix)
+//! - Literal never indexed: `0001xxxx` (4-bit prefix)
+//! - Literal without indexing: `0000xxxx` (4-bit prefix; index 0 →
+//!   the literal name follows)
+//! - String: H bit (0x80) + 7-bit prefix length + bytes
 //!
-//! 编码器简化（M7 记录）：不发 Huffman（原始字节合法）、不用动态表
-//! （全部 never-indexed / 新名形式）——互操作正确，压缩率略低。
+//! Encoder simplification (M7 record): no Huffman output (raw bytes
+//! are legal) and no dynamic-table insertion (everything is
+//! never-indexed / new-name form) — interoperable, slightly lower
+//! compression ratio.
 
 use std::collections::VecDeque;
 
@@ -101,12 +107,23 @@ pub enum HpackError {
     Huffman,
 }
 
-/// 解码结果：(name, value) 列表。
+/// Decode result: a list of (name, value) pairs.
 pub type DecodedHeaders = Vec<(Vec<u8>, Vec<u8>)>;
 
-/// HPACK 解码器（静态表 + 动态表 + Huffman）。
+/// HPACK decoder (static table + dynamic table + Huffman).
+///
+/// ```
+/// use ngx_http::h2::hpack::{encode, HpackDecoder};
+///
+/// // Encode a 200 response block, then decode it back.
+/// let block = encode(200, &[(b"content-type", b"text/html")]);
+/// let mut dec = HpackDecoder::new();
+/// let headers = dec.decode(&block).unwrap();
+/// assert_eq!(headers[0], (b":status".to_vec(), b"200".to_vec()));
+/// assert!(headers.iter().any(|(n, v)| n == b"content-type" && v == b"text/html"));
+/// ```
 pub struct HpackDecoder {
-    /// 动态表（前端 = 最新；索引 62 起对应 dynamic[0]）
+    /// Dynamic table (front = newest; index 62+ maps to dynamic[0])
     dynamic: VecDeque<(Vec<u8>, Vec<u8>)>,
     dynamic_size: usize,
     max_size: usize,
@@ -129,7 +146,8 @@ impl HpackDecoder {
         }
     }
 
-    /// SETTINGS_HEADER_TABLE_SIZE（对照 ngx_http_v2 的表大小更新）。
+    /// Apply `SETTINGS_HEADER_TABLE_SIZE` (mirrors the table-size
+    /// update in ngx_http_v2).
     pub fn set_max_table_size(&mut self, n: usize) {
         self.max_size = n;
         self.evict();
@@ -146,7 +164,8 @@ impl HpackDecoder {
         }
     }
 
-    /// 解码一个完整头部块（HEADERS + CONTINUATION 拼接后调用）。
+    /// Decode one complete header block (call after concatenating
+    /// HEADERS + CONTINUATION fragments).
     pub fn decode(&mut self, block: &[u8]) -> Result<DecodedHeaders, HpackError> {
         let mut out = Vec::new();
         let mut i = 0;
@@ -274,8 +293,17 @@ fn decode_int(buf: &[u8], prefix: u8) -> Result<(usize, usize), HpackError> {
 
 // ---- 编码器（M7 简化：无 Huffman、无动态表插入） ----
 
-/// 响应块编码：`:status`（常见码走索引）+ 普通头（静态表名索引或
-/// 新名形式；值原始字节）。
+/// Encode a response header block: `:status` (common codes via
+/// indexed form) plus regular headers (static-table name index or
+/// new-name form; values as raw bytes).
+///
+/// ```
+/// use ngx_http::h2::hpack::encode;
+///
+/// let block = encode(404, &[(b"content-length", b"9")]);
+/// // 0x8d is the indexed :status 404 form (RFC 7541 static table).
+/// assert_eq!(block[0], 0x8d);
+/// ```
 pub fn encode(status: u16, headers: &[(&[u8], &[u8])]) -> Vec<u8> {
     let mut out = Vec::new();
     // :status：静态表索引 8-14 的常见码走 Indexed（单字节）

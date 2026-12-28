@@ -1,15 +1,17 @@
-//! HTTP/2 帧编解码（对照 nginx `src/http/v2/ngx_http_v2.c` 的帧处理
-//! 子集；RFC 7540 §4.1 帧格式）。
+//! HTTP/2 frame codec (subset of nginx `src/http/v2/ngx_http_v2.c`
+//! frame handling; RFC 7540 §4.1 frame format).
 //!
-//! 帧头 9 字节：length(24) | type(8) | flags(8) | R(1) | stream-id(31)。
+//! Frame header, 9 bytes: length(24) | type(8) | flags(8) | R(1) |
+//! stream-id(31).
 
-/// h2 连接前言（对照 ngx_http_v2 的 preface 校验；RFC 7540 §3.5）。
+/// The h2 connection preface (mirrors ngx_http_v2's preface check;
+/// RFC 7540 §3.5).
 pub const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 
-/// 帧头长度。
+/// Frame header length in bytes.
 pub const FRAME_HEADER_LEN: usize = 9;
 
-/// 帧类型（对照 ngx_http_v2_frame_types）。
+/// Frame types (mirrors `ngx_http_v2_frame_types`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum FrameType {
@@ -43,7 +45,7 @@ impl FrameType {
     }
 }
 
-/// 帧标志位（对照 RFC 7540 §4）。
+/// Frame flag bits (RFC 7540 §4).
 pub mod flags {
     pub const END_STREAM: u8 = 0x1;
     pub const END_HEADERS: u8 = 0x4;
@@ -52,7 +54,7 @@ pub mod flags {
     pub const PRIORITY: u8 = 0x20;
 }
 
-/// SETTINGS 标识（对照 ngx_http_v2_settings）。
+/// SETTINGS identifiers (mirrors `ngx_http_v2_settings`).
 pub mod setting {
     pub const HEADER_TABLE_SIZE: u16 = 0x1;
     pub const ENABLE_PUSH: u16 = 0x2;
@@ -61,7 +63,7 @@ pub mod setting {
     pub const MAX_FRAME_SIZE: u16 = 0x5;
 }
 
-/// 解析出的帧。
+/// A parsed frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Frame {
     pub stream_id: u32,
@@ -79,16 +81,36 @@ impl Frame {
     }
 }
 
-/// 帧解析错误（对照 CONNECTION_ERROR/FRAME_SIZE_ERROR 路径）。
+/// Frame parsing error (mirrors the CONNECTION_ERROR /
+/// FRAME_SIZE_ERROR paths).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FrameError {
-    /// 帧类型未知（对照 NGHTTP2_FRAME_TYPE → connection error）
+    /// Unknown frame type (mirrors `NGHTTP2_FRAME_TYPE` →
+    /// connection error)
     UnknownType,
-    /// length 超上限（对照 max_frame_size 65535 缺省）
+    /// Length exceeds the limit (mirrors the default
+    /// `max_frame_size` of 65535)
     TooLarge,
 }
 
-/// 从缓冲解析一帧。缓冲不足一帧 → Ok(None)（调用方等待更多数据）。
+/// Parse one frame from a buffer. If the buffer holds less than a
+/// full frame, returns `Ok(None)` (the caller waits for more data).
+///
+/// ```
+/// use ngx_http::h2::frame::{parse_frame, FrameType, FRAME_HEADER_LEN};
+///
+/// // A zero-length DATA frame on stream 0.
+/// let mut buf = Vec::new();
+/// buf.extend_from_slice(&0u32.to_be_bytes()[1..]); // length = 0
+/// buf.push(FrameType::Data as u8);
+/// buf.push(0); // flags
+/// buf.extend_from_slice(&0u32.to_be_bytes()); // stream id 0
+/// assert_eq!(buf.len(), FRAME_HEADER_LEN);
+///
+/// let frame = parse_frame(&buf).unwrap().unwrap();
+/// assert_eq!(frame.kind, FrameType::Data);
+/// assert!(frame.payload.is_empty());
+/// ```
 pub fn parse_frame(buf: &[u8]) -> Result<Option<Frame>, FrameError> {
     if buf.len() < FRAME_HEADER_LEN {
         return Ok(None);
@@ -132,7 +154,8 @@ pub fn parse_frame(buf: &[u8]) -> Result<Option<Frame>, FrameError> {
     }))
 }
 
-/// 写一帧（无 padding；对照 ngx_http_v2 各帧构造）。
+/// Write a frame (no padding; mirrors the frame constructors in
+/// ngx_http_v2).
 pub fn write_frame(kind: FrameType, fl: u8, stream_id: u32, payload: &[u8], out: &mut Vec<u8>) {
     let len = payload.len();
     out.push((len >> 16) as u8);
@@ -144,7 +167,8 @@ pub fn write_frame(kind: FrameType, fl: u8, stream_id: u32, payload: &[u8], out:
     out.extend_from_slice(payload);
 }
 
-/// SETTINGS 帧 payload 解析（对照 ngx_http_v2_process_settings）。
+/// Parse a SETTINGS frame payload (mirrors
+/// `ngx_http_v2_process_settings`).
 pub fn parse_settings(payload: &[u8]) -> Vec<(u16, u32)> {
     let mut out = Vec::new();
     let mut i = 0;
@@ -162,7 +186,7 @@ pub fn parse_settings(payload: &[u8]) -> Vec<(u16, u32)> {
     out
 }
 
-/// WINDOW_UPDATE payload（增量，u31；对照 RFC 7540 §6.9）。
+/// WINDOW_UPDATE payload (increment, u31; RFC 7540 §6.9).
 pub fn parse_window_update(payload: &[u8]) -> Option<u32> {
     if payload.len() != 4 {
         return None;

@@ -1,35 +1,46 @@
-//! HTTP/2 连接状态机（对照 nginx `src/http/v2/ngx_http_v2.c` 的
-//! connection/stream 处理子集，M7）。
+//! HTTP/2 connection state machine (subset of nginx
+//! `src/http/v2/ngx_http_v2.c` connection/stream handling, M7).
 //!
-//! 设计：纯逻辑层（宿主机可测）——`feed` 输入字节产出事件 + 待输出
-//! 帧；调用方（http_server）驱动 I/O 与请求管线；`response_frames`
-//! 产出响应帧。
+//! Design: a pure logic layer (testable on the host) — `feed` takes
+//! bytes and emits events plus outgoing frames; the caller
+//! (http_server) drives I/O and the request pipeline;
+//! `response_frames` builds response frames.
 //!
-//! 流完成条件：`headers_done && end_stream_seen`（h2 请求 body 以
-//! END_STREAM 定界——对照 RFC 7540 §8.1）。
+//! Stream completion condition: `headers_done && end_stream_seen`
+//! (h2 request bodies are delimited by END_STREAM — RFC 7540 §8.1).
 //!
-//! M7 简化决策（记录于 docs/PROGRESS.md；流控后续已实现）：
-//! - 流控：连接级 + 流级双向窗口（对照 ngx_http_v2 的
-//!   connection/stream 双层 window）——发送侧 DATA 受
-//!   min(连接窗, 流窗) 约束，超窗 body 挂起待 WINDOW_UPDATE 续发
-//!   （END_STREAM 随末块）；接收侧按消费批量回连接级 WINDOW_UPDATE
-//!   并强制对端守窗：连接超窗 → CONNECTION_FLOW_CONTROL_ERROR +
-//!   GOAWAY；流超窗 → RST_STREAM(FLOW_CONTROL_ERROR)（对照
-//!   ngx_http_v2 流错误路径，连接继续）。INITIAL_WINDOW_SIZE 设置
-//!   生效（新流初值 + 开放流增量调整——对照
-//!   ngx_http_v2_update_stream_window_size）
-//! - PRIORITY：帧解析受理（dependency/weight/exclusive——对照
-//!   ngx_http_v2_state_priority 字节布局）+ 优先级树 rank/
-//!   rel_weight 计算（对照 set_dependency 公式与 waiting_queue
-//!   比较键）；http_server 串行队列按依赖满足 + (rank 升序,
-//!   rel_weight 降序) 排序（偏差：无并发带宽分配——单活跃流语境；
-//!   无 priority_limit 限速）；ENABLE_PUSH 忽略（无 server push）
-//! - 连接特定头（Connection/Keep-Alive/Transfer-Encoding/Upgrade）
-//!   宽容丢弃（对照 RFC 7540 §8.1.2.2 应为 stream error）
-//! - 伪头必需性：:method/:path 必需；:scheme/:authority 宽容
-//!   （对照 RFC 应为必需——留严格化）
-//! - HPACK：自研 [super::hpack]（RFC 7541 合规静态/动态表 + Huffman
-//!   经 hpack crate 解码器；crate 编码器不可互通——记录于 hpack.rs）
+//! M7 simplification decisions (recorded in docs/PROGRESS.md; flow
+//! control was implemented later):
+//! - Flow control: connection-level and stream-level windows in both
+//!   directions (mirrors ngx_http_v2's two-layer connection/stream
+//!   windows) — sent DATA is constrained by min(conn window, stream
+//!   window); over-window body is held and resumed on WINDOW_UPDATE
+//!   (END_STREAM rides the last chunk); on the receive side,
+//!   connection-level WINDOW_UPDATE is returned in batches per
+//!   consumption and the peer is forced to respect the window:
+//!   connection overrun → CONNECTION_FLOW_CONTROL_ERROR + GOAWAY;
+//!   stream overrun → RST_STREAM(FLOW_CONTROL_ERROR) (mirrors the
+//!   ngx_http_v2 stream error path; the connection continues).
+//!   INITIAL_WINDOW_SIZE takes effect (initial value for new streams
+//!   + delta adjustment for open streams — mirrors
+//!     ngx_http_v2_update_stream_window_size)
+//! - PRIORITY: frame parsing (dependency/weight/exclusive — mirrors
+//!   the ngx_http_v2_state_priority byte layout) plus priority-tree
+//!   rank/rel_weight computation (mirrors the set_dependency formula
+//!   and the waiting_queue comparison key); http_server's serial
+//!   queue orders by dependency satisfaction + (rank ascending,
+//!   rel_weight descending) (deviation: no concurrent bandwidth
+//!   allocation — single active-stream context; no priority_limit
+//!   throttling); ENABLE_PUSH ignored (no server push)
+//! - Connection-specific headers (Connection/Keep-Alive/
+//!   Transfer-Encoding/Upgrade) are leniently dropped (RFC 7540
+//!   §8.1.2.2 says stream error)
+//! - Pseudo-header strictness: :method/:path required;
+//!   :scheme/:authority lenient (the RFC requires them — strictness
+//!   deferred)
+//! - HPACK: the self-contained [super::hpack] (RFC 7541-compliant
+//!   static/dynamic tables + Huffman via the hpack crate decoder;
+//!   the crate encoder is not interoperable — recorded in hpack.rs)
 
 use std::collections::HashMap;
 
@@ -63,56 +74,65 @@ struct Stream {
     recv_window: i32,
 }
 
-/// feed 产出的事件。
+/// Events emitted by `feed`.
 #[derive(Debug, PartialEq)]
 pub enum H2Event {
-    /// 完整请求（头 + body 齐；伪头分解后要素）
+    /// A complete request (headers + body; pseudo-headers decomposed)
     RequestComplete {
         stream_id: u32,
         method: Method,
-        /// :path（含 ?args 原样）
+        /// `:path` (with `?args` verbatim)
         path: Vec<u8>,
-        /// :authority（对照 Host 语义）
+        /// `:authority` (Host-header semantics)
         authority: Option<Vec<u8>>,
-        /// 普通头（伪头剔除；h2 线路名字必小写）
+        /// Regular headers (pseudo-headers removed; h2 wire names
+        /// must be lowercase)
         headers: Vec<ParsedHeader>,
         body: Vec<u8>,
     },
-    /// 协议错误（调用方 → GOAWAY 已入 out + 关连接）
+    /// Protocol error (the caller should send the GOAWAY already in
+    /// `out` and close the connection)
     ProtocolError(&'static str),
-    /// RST_STREAM（调用方中止对应流的任务——对照 h2 proxy 流中止）
+    /// RST_STREAM (the caller aborts the task for this stream —
+    /// mirrors h2 proxy stream abort)
     StreamReset(u32),
 }
 
-/// preface 不匹配错误（对照 ngx_http_v2_state_preface：连接级错误）。
+/// Preface mismatch error (mirrors ngx_http_v2_state_preface: a
+/// connection-level error).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InvalidPreface;
 
-/// 流优先级要素（对照 ngx_http_v2_node_t 的 weight/dependency——
-/// PRIORITY 帧解析产物；http_server 队列调度的输入）。
+/// Stream priority fields (mirrors `ngx_http_v2_node_t`'s
+/// weight/dependency — the product of PRIORITY frame parsing; input
+/// to http_server's queue scheduling).
 ///
-/// 解析对照 ngx_http_v2_state_priority：dependency = payload 首
-/// u32（bit 31 = exclusive）；weight = payload[4] + 1（1..256）。
+/// Parsing mirrors ngx_http_v2_state_priority: dependency = the first
+/// u32 of the payload (bit 31 = exclusive); weight = payload[4] + 1
+/// (1..256).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct StreamPriority {
-    /// 依赖流 id（0 = 无依赖/根）
+    /// Dependency stream id (0 = no dependency / root)
     pub dependency: u32,
-    /// 权重（1..256）
+    /// Weight (1..256)
     pub weight: u32,
-    /// exclusive 标志（对照 dependency bit 31）
+    /// Exclusive flag (dependency bit 31)
     pub exclusive: bool,
-    /// 树深度（对照 ngx_http_v2_node_t.rank：根之子 = 1，逐层 +1——
-    /// 调度序第一键：浅者优先）
+    /// Tree depth (mirrors `ngx_http_v2_node_t.rank`: children of the
+    /// root = 1, +1 per level — first scheduling key: shallower wins)
     pub rank: u32,
-    /// 相对权重（对照 node->rel_weight：根之子 = weight/256，深处
-    /// = parent.rel_weight/256 * weight——同 rank 下大者优先；
-    /// ngx_http_v2_waiting_queue 的比较键）
+    /// Relative weight (mirrors `node->rel_weight`: child of root =
+    /// weight/256; deeper = parent.rel_weight/256 * weight — within
+    /// the same rank, larger wins; the ngx_http_v2_waiting_queue
+    /// comparison key)
     pub rel_weight: f64,
 }
 
-/// 缺省优先级（无 PRIORITY 帧的流）：根之子形态（rank 1）+ 零
-/// 相对权重——调度上低于任何声明权重的同层流（保持既有排序语义：
-/// 权重大者优先），高于深层流（rank 升序）。
+/// Default priority (streams with no PRIORITY frame): root-child form
+/// (rank 1) with zero relative weight — scheduled below any sibling
+/// that declares a weight (preserving the existing ordering
+/// semantics: higher weight first), above deeper streams (rank
+/// ascending).
 impl Default for StreamPriority {
     fn default() -> Self {
         Self {
@@ -125,7 +145,23 @@ impl Default for StreamPriority {
     }
 }
 
-/// h2 连接状态机。
+/// The h2 connection state machine.
+///
+/// ```
+/// use ngx_http::h2::conn::H2Conn;
+/// use ngx_http::h2::frame::PREFACE;
+///
+/// let mut conn = H2Conn::new();
+/// // Consume the 24-byte connection preface first.
+/// assert!(conn.consume_preface(PREFACE).unwrap());
+/// // Feeding a SETTINGS ack frame produces no events; the local
+/// // SETTINGS frame is emitted on the first feed.
+/// let mut out = Vec::new();
+/// let events = conn.feed(&[], &mut out);
+/// assert!(events.is_empty());
+/// assert!(conn.settings_sent());
+/// assert!(!out.is_empty());
+/// ```
 pub struct H2Conn {
     decoder: HpackDecoder,
     preface_seen: bool,
@@ -187,8 +223,8 @@ impl H2Conn {
         self.preface_seen
     }
 
-    /// 本端 SETTINGS 是否已产出（feed_h2 首 feed 判定——SETTINGS
-    /// 先行通道判据）。
+    /// Whether the local SETTINGS frame has been emitted (used on
+    /// the first `feed` — the SETTINGS-first channel criterion).
     pub fn settings_sent(&self) -> bool {
         self.settings_sent
     }
@@ -197,9 +233,11 @@ impl H2Conn {
         self.closed
     }
 
-    /// preface 校验（对照 ngx_http_v2_state_preface：前 24 字节必须
-    /// 等于常量）。buf 不足 24 → Ok(false)（等更多）；不匹配 → Err。
-    /// 匹配则置位并返回 Ok(true)（调用方剥离 24 字节后续喂 feed）。
+    /// Preface check (mirrors ngx_http_v2_state_preface: the first
+    /// 24 bytes must equal the constant). Fewer than 24 bytes →
+    /// `Ok(false)` (wait for more); mismatch → `Err`. On match, sets
+    /// the flag and returns `Ok(true)` (the caller strips the 24
+    /// bytes and feeds the rest to `feed`).
     pub fn consume_preface(&mut self, buf: &[u8]) -> Result<bool, InvalidPreface> {
         if buf.len() < PREFACE.len() {
             return Ok(false);
@@ -211,7 +249,8 @@ impl H2Conn {
         Ok(true)
     }
 
-    /// 喂入帧数据（preface 已剥离）→ 事件；待输出帧写入 `out`。
+    /// Feed frame data (preface already stripped) and get events;
+    /// outgoing frames are appended to `out`.
     pub fn feed(&mut self, data: &[u8], out: &mut Vec<u8>) -> Vec<H2Event> {
         let mut events = Vec::new();
         let mut buf = data;
@@ -347,13 +386,16 @@ impl H2Conn {
         self.pending_data.retain(|(_, d)| !d.is_empty());
     }
 
-    /// 流优先级查询（含树深度/相对权重计算——对照
-    /// ngx_http_v2_node_t 的 rank/rel_weight）：依赖链上行收集
-    /// （环守护：链长上限 64），自顶向下按 nginx 公式计算——
-    /// rank 逐层 +1（根之子 = 1）；rel_weight = parent.rel/256 再乘
-    /// weight（虚拟根 rel = 1.0——对照 set_dependency 4815 行与
-    /// NGX_HTTP_V2_ROOT）。调度语义对照 ngx_http_v2_waiting_queue
-    /// 的比较键（rank 升序，同 rank rel_weight 降序）。
+    /// Query stream priority (including tree depth / relative weight
+    /// computation — mirrors `ngx_http_v2_node_t`'s rank/rel_weight):
+    /// collects the dependency chain upward (cycle guard: chain length
+    /// capped at 64), then computes top-down using the nginx formula —
+    /// rank increments per level (children of root = 1);
+    /// rel_weight = parent.rel/256 times weight (virtual root rel =
+    /// 1.0 — mirrors set_dependency line 4815 and NGX_HTTP_V2_ROOT).
+    /// Scheduling semantics mirror the ngx_http_v2_waiting_queue
+    /// comparison key (rank ascending, rel_weight descending within
+    /// the same rank).
     pub fn stream_priority(&self, id: u32) -> Option<StreamPriority> {
         let mut rec = *self.priorities.get(&id)?;
         // 依赖链收集：[id, parent, grandparent, ...]（止于根/未知/环；
@@ -629,9 +671,10 @@ impl H2Conn {
         write_frame(FrameType::GoAway, 0, 0, &p, out);
     }
 
-    /// 响应帧构造（对照 ngx_http_v2 的 headers/data 序列化）：
-    /// `:status` + 普通头（连接特定头剔除）经 HPACK 编码；body →
-    /// DATA 帧（END_STREAM）。
+    /// Build response frames (mirrors ngx_http_v2's headers/data
+    /// serialization): `:status` + regular headers (connection-specific
+    /// headers removed) encoded with HPACK; body → DATA frame
+    /// (END_STREAM).
     pub fn response_frames(
         &mut self,
         stream_id: u32,
