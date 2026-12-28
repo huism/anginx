@@ -126,7 +126,11 @@ crate 适配 multishot 后切回。
   （规避共享 addr 缓冲的覆盖竞争，即使回到 multi-shot 也建议此法）
 - accept 后：`TCP_NODELAY`（对照 nginx `tcp_nodelay` 默认 on）→
   构造 Connection → 注册首个 Read SQE → 重注册下一个 accept SQE
-- accept 错误：记录并保持服务器运行（TODO：EMFILE 退避重试）
+- accept 错误（对照 ngx_event_accept 错误分支）：瞬态 errno
+  （EAGAIN/ECONNABORTED/ENOBUFS/EINTR/EMFILE/ENFILE）→ 暂停接受 +
+  心跳 tick 延迟重注册（500ms 退避——对照 accept_mutex_delay 定时
+  器语义；避免 fd 耗尽时忙轮询或静默失聪）；其余 errno → 禁用该
+  listener（对照 ngx_disable_accept_events）
 
 ### connection（对照 `ngx_connection_t`）
 

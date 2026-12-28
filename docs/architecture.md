@@ -158,8 +158,12 @@ The rest of the design is unchanged:
 - After accept: `TCP_NODELAY` (mirrors nginx `tcp_nodelay` default on)
   → build the Connection → register the first Read SQE → re-register
   the next accept SQE
-- accept errors: log and keep the server running (TODO: EMFILE
-  backoff retry)
+- accept errors (mirrors ngx_event_accept's error branches):
+  transient errno (EAGAIN/ECONNABORTED/ENOBUFS/EINTR/EMFILE/ENFILE)
+  → pause accepting and defer re-arming via the heartbeat tick
+  (500ms backoff — mirrors the accept_mutex_delay timer; avoids
+  busy-polling or going deaf on fd exhaustion); any other errno →
+  disable that listener (mirrors ngx_disable_accept_events)
 
 ### connection (mirrors `ngx_connection_t`)
 

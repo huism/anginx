@@ -6,7 +6,7 @@
 //! `ngx_connection_t` read/write path):
 //!
 //! ```text
-//! listen fd ──multi-shot Accept SQE──► CQE(res=新fd)
+//! listen fd ──single-shot Accept SQE──► CQE(res=新fd)
 //!     → getpeername → Connection(Reading) → Read SQE
 //!     → Read CQE(res>0) → 拷贝到 write_buf → Connection(Writing) → Write SQE
 //!     → Write CQE(完成) → Connection(Reading) → Read SQE（keepalive 循环）
@@ -14,11 +14,12 @@
 //!
 //! # Key design decisions
 //!
-//! 1. **multi-shot accept + getpeername**: the multi-shot addr buffer
-//!    is shared by all completions (addresses get overwritten when
-//!    the CQ backs up), so the peer address is fetched per connection
-//!    with `getpeername(fd)` to avoid the race; the addr buffer only
-//!    serves as the SQE reference placeholder.
+//! 1. **single-shot accept + getpeername**: each completion
+//!    re-arms the next accept SQE (chained); the peer address is
+//!    fetched per connection with `getpeername(fd)` — the addr
+//!    buffer only serves as the SQE reference placeholder. Transient
+//!    accept errors (EMFILE/ENFILE/…) defer re-arming via the
+//!    heartbeat tick (backoff) instead of busy-polling or going deaf.
 //! 2. **cookie semantics**: user_data holds the slab cookie directly;
 //!    the operation kind is derived from `Connection.state`
 //!    (Reading → this CQE completes a read, Writing → a write). The
@@ -71,9 +72,29 @@ const READ_BUF_CAP: usize = 4096;
 /// 心跳周期：stop 检查粒度 / ring 活性探测。
 const HEARTBEAT_MS: u64 = 100;
 
+/// accept 瞬态错误退避重试延迟（对照 ngx_accept_mutex_delay 缺省
+/// 500ms 语义——EMFILE/ENFILE 等后经心跳 tick 延迟重注册，避免
+/// fd 耗尽时忙轮询或静默失聪）。
+const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(500);
+
+/// accept 瞬态错误判定（对照 ngx_event_accept 的错误分支：
+/// EAGAIN/ECONNABORTED/ENOBUFS/EINTR → 照常重试；EMFILE/ENFILE →
+/// 禁用后延迟重试；其余 errno → 致命禁用）。
+fn accept_transient(errno: i32) -> bool {
+    matches!(
+        errno,
+        libc::EAGAIN
+            | libc::ECONNABORTED
+            | libc::ENOBUFS
+            | libc::EINTR
+            | libc::EMFILE
+            | libc::ENFILE
+    )
+}
+
 /// slab 任务类型。
 enum Task {
-    /// multi-shot accept 标记（占 slab 槽位，CQE 无需查对象）。
+    /// accept 标记（占 slab 槽位，CQE 无需查对象）。
     Accept,
     /// 心跳定时器标记。
     Heartbeat,
@@ -81,7 +102,7 @@ enum Task {
     Conn(Connection),
 }
 
-/// accept SQE 引用的地址缓冲（Box 堆地址稳定，multi-shot 常驻至 server drop）。
+/// accept SQE 引用的地址缓冲（Box 堆地址稳定，常驻至 server drop）。
 struct AcceptCtx {
     addr: sockaddr_storage,
     len: socklen_t,
@@ -154,10 +175,14 @@ pub struct EchoServer {
     running: bool,
     accept_cookie: Cookie,
     heartbeat_cookie: Cookie,
+    /// accept 瞬态错误退避起点（对照 ngx_event_accept 的
+    /// EMFILE/ENFILE 分支——disable_accept_events + 延迟重试；
+    /// 此处经心跳 tick 延迟重注册，Some = 暂停接受中）
+    accept_backoff: Option<std::time::Instant>,
 }
 
 impl EchoServer {
-    /// Bind the address and register the multi-shot accept plus the
+    /// Bind the address and register the accept plus the
     /// heartbeat timer.
     pub fn bind(addr: SocketAddr) -> io::Result<Self> {
         let listener = Listener::bind(addr)?;
@@ -177,6 +202,7 @@ impl EchoServer {
             heartbeat_ts: Box::new(Duration::from_millis(HEARTBEAT_MS).into()),
             stop: Arc::new(AtomicBool::new(false)),
             running: false,
+            accept_backoff: None,
             accept_cookie,
             heartbeat_cookie,
         };
@@ -331,10 +357,29 @@ impl EchoServer {
 
     fn on_accept(&mut self, res: i32) {
         if res < 0 {
-            // accept 失败（对照 ngx_event_accept 错误分支）：
-            // 记录并保持服务器运行。TODO：EMFILE 等瞬态错误的
-            // 退避重试策略，避免 fd 耗尽时忙轮询。
-            ngx_core::ngx_error!("accept failed: {}", res);
+            // accept 失败（对照 ngx_event_accept 错误分支，
+            // ngx_event_accept.c 70-127）：瞬态错误（EAGAIN/
+            // ECONNABORTED/ENOBUFS/EINTR/EMFILE/ENFILE）→ 暂停
+            // 接受 + 心跳 tick 延迟重注册（对照 disable_accept_
+            // events + accept_mutex_delay 定时器——避免 fd 耗尽
+            // 时忙轮询/静默死亡）；其余（EINVAL/ENOTSOCK 等）→
+            // 禁用该 listener（对照 ngx_disable_accept_events
+            // 致命分支）
+            let errno = -res;
+            if accept_transient(errno) {
+                ngx_core::ngx_error!(
+                    "accept failed (transient {}), retry deferred: {}",
+                    errno,
+                    res
+                );
+                self.accept_backoff = Some(std::time::Instant::now());
+            } else {
+                ngx_core::ngx_error!(
+                    "accept failed (fatal {}), listener disabled: {}",
+                    errno,
+                    res
+                );
+            }
             return;
         }
 
@@ -371,6 +416,14 @@ impl EchoServer {
         if res < 0 {
             // 心跳异常（正常不可达）：记录；服务器仍可靠连接 CQE 运转
             ngx_core::ngx_error!("heartbeat timeout error: {}", res);
+        }
+        // accept 退避重试（对照 ngx_add_timer(ev, accept_mutex_delay)
+        // 的延迟重注册——瞬态错误后暂停的 accept 到期重新挂 SQE）
+        if let Some(t) = self.accept_backoff {
+            if t.elapsed() >= ACCEPT_RETRY_DELAY {
+                self.accept_backoff = None;
+                self.register_accept();
+            }
         }
         if self.stop.load(Ordering::Relaxed) {
             self.running = false;
@@ -492,6 +545,27 @@ mod tests {
             server.run().expect("server run failed");
         });
         (jh, handle, addr)
+    }
+
+    /// accept 瞬态错误分类（对照 ngx_event_accept 错误分支：
+    /// 重试集 vs 致命禁用集）。
+    #[test]
+    fn accept_transient_classification() {
+        // 瞬态：照常重试/延迟重试
+        for e in [
+            libc::EAGAIN,
+            libc::ECONNABORTED,
+            libc::ENOBUFS,
+            libc::EINTR,
+            libc::EMFILE,
+            libc::ENFILE,
+        ] {
+            assert!(accept_transient(e), "{} 应为瞬态", e);
+        }
+        // 致命：禁用 listener
+        for e in [libc::EINVAL, libc::ENOTSOCK, libc::EBADF, libc::EIO] {
+            assert!(!accept_transient(e), "{} 应为致命", e);
+        }
     }
 
     #[test]
