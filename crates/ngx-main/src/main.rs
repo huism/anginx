@@ -65,6 +65,14 @@ fn run(args: &[String]) -> Result<i32, String> {
                 return signal_process(&cfg, sig, opts.prefix.as_deref());
             }
             if opts.test {
+                // 语义校验（对照 nginx -t 的完整 ngx_init_cycle 路径：
+                // 未知指令/配置期 EMERG 亦在此阶段拦截——仅词法通过
+                // 不足以宣告 test is successful）
+                if let Err(e) = master::build_config(&cfg, opts.prefix.as_deref()) {
+                    eprintln!("anginx: configuration file {} test failed", config_path);
+                    eprintln!("{}", e);
+                    return Ok(1);
+                }
                 // 对照 nginx -t 输出格式
                 if !opts.quiet {
                     println!(
@@ -289,7 +297,11 @@ mod tests {
 
     #[test]
     fn test_mode_success() {
-        let path = tmp_config("success", "worker_processes 1;\nevents { }\n");
+        // -t 现含语义校验（对照 nginx -t 完整路径）——配置须有 http 块
+        let path = tmp_config(
+            "success",
+            "worker_processes 1;\nevents { }\nhttp { server { listen 18080; } }\n",
+        );
         let code = run(&args(&["-t", "-c", path.to_str().unwrap()])).unwrap();
         assert_eq!(code, 0);
         fs::remove_file(&path).ok();
@@ -299,7 +311,10 @@ mod tests {
     /// syntax errors in the string → test fails)
     #[test]
     fn test_mode_with_g_param() {
-        let path = tmp_config("gparam_t", "worker_processes 1;\n");
+        let path = tmp_config(
+            "gparam_t",
+            "worker_processes 1;\nhttp { server { listen 18081; } }\n",
+        );
         let code = run(&args(&[
             "-t",
             "-c",
