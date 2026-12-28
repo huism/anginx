@@ -537,9 +537,30 @@ pub fn serve_path(
 
 /// 目录无尾斜杠 → 301 + Location: uri/（对照 static module 目录分支；
 /// args 附于 Location，uri 转义留后续）。
+/// Percent-escape a URI path (mirrors `ngx_escape_uri` with
+/// NGX_ESCAPE_URI: unescaped = RFC 1738 raw-unreserved — alphanumerics
+/// plus `-` `.` `_` `~` — plus the `/` path separator; everything
+/// else → `%XX`, including non-ASCII bytes).
+fn escape_uri_raw(src: &[u8]) -> Vec<u8> {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = Vec::with_capacity(src.len());
+    for &b in src {
+        let unreserved = b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'/');
+        if unreserved {
+            out.push(b);
+        } else {
+            out.push(b'%');
+            out.push(HEX[(b >> 4) as usize]);
+            out.push(HEX[(b & 0xf) as usize]);
+        }
+    }
+    out
+}
+
 fn redirect_dir(req: &StaticRequest, uri_path: &[u8]) -> HttpResponse {
-    let mut loc = Vec::with_capacity(uri_path.len() + 2);
-    loc.extend_from_slice(uri_path);
+    // 对照 ngx_http_static_module 目录分支 159-203：URI 经
+    // NGX_ESCAPE_URI 转义后拼 '/'；args 原样附加（nginx 不转义 args）
+    let mut loc = escape_uri_raw(uri_path);
     loc.push(b'/');
     if let Some(args) = req.args {
         if !args.is_empty() {
@@ -948,6 +969,35 @@ mod tests {
             .map(|(_, v)| v.clone())
             .expect("Location");
         assert_eq!(loc, "/sub/");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn escape_uri_raw_maps() {
+        // 对照 ngx_escape_uri NGX_ESCAPE_URI：raw-unreserved 保留，
+        // 其余 %XX（十六进制大写）
+        assert_eq!(escape_uri_raw(b"aZ09-._~"), b"aZ09-._~");
+        assert_eq!(escape_uri_raw(b"/a/b"), b"/a/b");
+        assert_eq!(escape_uri_raw(b"my dir"), b"my%20dir");
+        assert_eq!(escape_uri_raw(b"a+b=c&d"), b"a%2Bb%3Dc%26d");
+        assert_eq!(escape_uri_raw(b"100%"), b"100%25");
+        assert_eq!(escape_uri_raw("é".as_bytes()), b"%C3%A9");
+    }
+
+    #[test]
+    fn serve_directory_301_escapes_uri() {
+        // 目录名含空格 → Location 转义（对照 static module escape 分支）
+        let dir = test_dir("dir301esc");
+        fs::create_dir_all(dir.join("my dir")).unwrap();
+        let resp = serve(&dir, &["index.html".into()], b"/my dir", &base_req());
+        assert_eq!(resp.status, 301);
+        let loc = resp
+            .headers
+            .iter()
+            .find(|(n, _)| n == "Location")
+            .map(|(_, v)| v.clone())
+            .unwrap();
+        assert_eq!(loc, "/my%20dir/");
         let _ = fs::remove_dir_all(&dir);
     }
 
