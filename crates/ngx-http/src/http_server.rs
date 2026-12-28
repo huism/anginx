@@ -2147,7 +2147,12 @@ impl HttpServer {
                 // PREACCESS → ACCESS → CONTENT 决议在请求头完成期——proxy 决策
                 // 影响 body 接收模式（存储转发 vs 丢弃），对照
                 // ngx_http_proxy_handler 的分派时机）====
-                let keep_alive = decide_keep_alive(&req);
+                // keepalive_timeout 0 → 禁用 keepalive（对照 nginx
+                // keepalive handler：r->keepalive 置 0 → header filter
+                // 发 Connection: close、不复用连接；h2 多路复用不适用）
+                let keep_alive = decide_keep_alive(&req)
+                    && self.config.effective_keepalive_timeout(server, loc)
+                        > std::time::Duration::ZERO;
                 let phase_ctx = PhaseCtx {
                     req: &req,
                     normalized: &normalized,
@@ -5735,6 +5740,62 @@ mod tests {
         // 空闲 > 1s → 服务端关闭（EOF——对照 ngx_close_connection）
         let mut extra = [0u8; 1];
         assert_eq!(s.read(&mut extra).unwrap(), 0, "空闲超时后服务端应关闭连接");
+
+        handle.stop();
+        jh.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// keepalive_timeout 0 → 禁用 keepalive（对照 nginx：header filter
+    /// 发 Connection: close、响应后不复用连接）。
+    #[test]
+    fn keepalive_timeout_zero_disables_keepalive() {
+        let root = test_root("ka_zero");
+        let config = Arc::new(HttpConfig {
+            sub_filter: Default::default(),
+            if_modified_since: Default::default(),
+            servers: vec![ServerConfig {
+                sub_filter: Default::default(),
+                if_modified_since: None,
+                listen: "127.0.0.1:0".parse().unwrap(),
+                server_name: vec![],
+                root: root.to_path_buf(),
+                index: vec!["index.html".into()],
+                locations: vec![],
+                etag: false,
+                autoindex: false,
+                error_pages: None,
+                client_max_body_size: None,
+                gzip: crate::config::GzipOverride::default(),
+                proxy_pass: None,
+                proxy_timeout: Default::default(),
+                ssl: false,
+                ssl_certificate: None,
+                ssl_certificate_key: None,
+                keepalive_timeout: Some(Duration::ZERO),
+            }],
+            access_log: None,
+            error_pages: vec![],
+            client_max_body_size: crate::config::DEFAULT_CLIENT_MAX_BODY_SIZE,
+            gzip: crate::gzip::GzipConfig::default(),
+            upstreams: vec![],
+            module_kv: Vec::new(),
+            keepalive_timeout: Some(Duration::ZERO),
+        });
+        let (jh, handle, addr) = spawn_config(config);
+
+        let mut s = connect(addr);
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        s.write_all(b"GET /hello.txt HTTP/1.1\r\nHost: t\r\n\r\n")
+            .unwrap();
+        let mut r = BufReader::new(s.try_clone().unwrap());
+        let resp = read_message(&mut r);
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.header("Connection"), Some("close"), "0 → 强制关闭");
+
+        // 响应后连接已关（EOF）——顺序第二请求不可复用
+        let mut extra = [0u8; 1];
+        assert_eq!(s.read(&mut extra).unwrap(), 0, "0 → 响应后关闭连接");
 
         handle.stop();
         jh.join().unwrap();

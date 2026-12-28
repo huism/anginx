@@ -248,7 +248,7 @@ PING 回显、WINDOW_UPDATE 消费回补、RST/GOAWAY 错误路径；
 | 错误日志 reload/USR1 | 已实现 | reload 重应用 error_log 指令（对照 ngx_init_cycle：路径变化切换 writer / 级别更新——`log::reconfigure`）；USR1 master 自身 error_log 亦按路径重开（对照 ngx_reopen_logs）；worker fork 继承。偏差：`error_log` 多条指令仅首条生效；级别缺省 notice |
 | TLS 证书加载失败 | 宽容回退明文 | nginx 为配置期报错 |
 | PQ 加密套件 | 无 | ring 后端（aws-lc 需 cmake，未引入） |
-| keepalive_timeout | 已实现 | 空闲超时关闭已执行（对照 ngx_http_keepalive 的 idle 定时器；io_uring Timeout SQE + shutdown 发 FIN）。三级继承（location→server→http，缺省 75s 对照 nginx）。偏差：超时值按 accept 时 listener 默认 server 取值（Host 路由的 server/location 级覆盖不参与）；h2 连接不适用（多路复用空闲语义不同）；`0` 值（nginx 禁 keepalive）不强制 |
+| keepalive_timeout | 已实现 | 空闲超时关闭已执行（对照 ngx_http_keepalive 的 idle 定时器；io_uring Timeout SQE + shutdown 发 FIN）。三级继承（location→server→http，缺省 75s 对照 nginx）。偏差：空闲定时器时长按 accept 时 listener 默认 server 取值（Host 路由的 server/location 级覆盖不参与定时器）；h2 连接不适用（多路复用空闲语义不同）。`0` 值禁用 keepalive（Connection: close、不复用——按请求以完整 server/location 解析强制） |
 | 模块自定义 conf | `module_kv` 扩展槽 | nginx `void*` conf 槽的过渡替代（`docs/modules.md` D2） |
 | sub_filter | 已实现（scoped） | 对照 ngx_http_sub_filter_module：types/once/声明序逐对替换、HEAD 不替换（header_only）、Content-Type 媒体段匹配。偏差：流式文件响应物化全量再替换（同步读——nginx 为输出过滤链全缓冲）；替换串不递归重扫（与 nginx 一致）；变量替换（`sub_filter $var`）不支持 |
 | concat | 已实现（scoped） | 对照 ngx_http_concat_module：concat_files 列表合并交付（root 相对拼接）、unique 去重、delimiter 间隔、缺失文件 404。偏差：物化合并（同步读拼接单 body——nginx 为子请求链流式合并）；指令仅 location 级（nginx 的 unique/delimiter 允许 http/server）；Content-Type 取首文件、Last-Modified 取最新 mtime、无 ETag；子请求语义（gzip 各文件独立压缩等）不参与 |
