@@ -1,18 +1,39 @@
-//! 代理请求/响应头处理（对照 nginx `ngx_http_proxy_module.c` 的
-//! 头部处理子集；M5.1 缓冲式转发的纯逻辑层）。
+//! # Proxy request/response header handling
 //!
-//! 对照要点（vendor 源码核对）：
-//! - 上游请求构造：`ngx_http_proxy_create_request`——请求行
-//!   HTTP/1.1（`ngx_http_proxy_version_11`）、默认头列表
-//!   `ngx_http_proxy_headers`（Host/Connection/Content-Length/TE/
-//!   Keep-Alive/Expect/Upgrade）、客户端头转发过滤（headers->hash
-//!   集合排除）、空值头跳过（`val_len == 0 → continue`）
-//! - `$proxy_host`：`ngx_http_proxy_set_vars`——缺省端口（80）时
-//!   仅 host，否则 host:port
-//! - 响应隐藏头：`ngx_http_proxy_hide_headers`（Date/Server/X-Pad/
-//!   X-Accel-*）+ hop-by-hop/帧头（Connection/Keep-Alive/TE/
-//!   Transfer-Encoding/Upgrade/Trailer——M5.1 缓冲转发后按 CL 重新
-//!   帧化，上游 TE 不透传）
+//! Mirrors the header-handling subset of nginx
+//! `ngx_http_proxy_module.c`; the pure-logic layer of M5.1
+//! buffered relay.
+//!
+//! Reference points (verified against vendor source):
+//!
+//! - Upstream request construction: `ngx_http_proxy_create_request` —
+//!   HTTP/1.1 request line (`ngx_http_proxy_version_11`), the default
+//!   header list `ngx_http_proxy_headers` (Host/Connection/
+//!   Content-Length/TE/Keep-Alive/Expect/Upgrade), client header
+//!   forwarding filter (headers->hash set exclusion), empty-value
+//!   headers skipped (`val_len == 0 → continue`)
+//! - `$proxy_host`: `ngx_http_proxy_set_vars` — host only on the
+//!   default port (80), otherwise host:port
+//! - Response hidden headers: `ngx_http_proxy_hide_headers`
+//!   (Date/Server/X-Pad/X-Accel-*) + hop-by-hop/framing headers
+//!   (Connection/Keep-Alive/TE/Transfer-Encoding/Upgrade/Trailer —
+//!   M5.1 buffered relay re-frames by Content-Length; upstream TE is
+//!   not passed through)
+//!
+//! ```
+//! use ngx_http::proxy::{body_framing, proxy_host_header, BodyFraming};
+//! use ngx_http::parse::{Method, ParsedHeader};
+//!
+//! assert_eq!(proxy_host_header("example.com", 80), "example.com");
+//! assert_eq!(proxy_host_header("example.com", 8080), "example.com:8080");
+//!
+//! let h = |n: &[u8], v: &[u8]| ParsedHeader { name: n.to_vec(), value: v.to_vec(), invalid: false };
+//! assert_eq!(
+//!     body_framing(Method::Get, 200, &[h(b"content-length", b"5")]),
+//!     BodyFraming::Length(5)
+//! );
+//! assert_eq!(body_framing(Method::Head, 200, &[]), BodyFraming::None);
+//! ```
 
 use crate::parse::{Method, ParsedHeader};
 
@@ -54,8 +75,8 @@ fn is_hidden_response_header(name: &[u8]) -> bool {
     )
 }
 
-/// `$proxy_host` 计算（对照 ngx_http_proxy_set_vars：缺省端口 80 →
-/// 仅 host；否则 host:port）。
+/// Compute `$proxy_host` (per ngx_http_proxy_set_vars: default port
+/// 80 → host only; otherwise host:port).
 pub fn proxy_host_header(host: &str, port: u16) -> String {
     if port == 80 {
         host.to_string()
@@ -64,17 +85,41 @@ pub fn proxy_host_header(host: &str, port: u16) -> String {
     }
 }
 
-/// 上游请求构造（对照 ngx_http_proxy_create_request）。
+/// Build the upstream request (mirrors `ngx_http_proxy_create_request`).
 ///
-/// - 请求行：`{METHOD} {uri}[?args] HTTP/1.1`（M5.1 恒 1.1，对照
-///   ngx_http_proxy_version_11）
-/// - Host：`proxy_host_header`（对照默认头列表首项 $proxy_host）
-/// - 客户端头转发：排除 [EXCLUDED_REQUEST_HEADERS]（对照
-///   headers->hash 过滤）；M5.1 偏差：头名小写（解析器已 lowercase，
-///   对照 nginx 保留原 casing——HTTP 头大小写不敏感）
-/// - Connection: close（对照默认列表；M5.1 无上游 keepalive）
-/// - Content-Length：仅 body 非空时（对照空值头跳过）
-/// - TE/Keep-Alive/Expect/Upgrade：不发送（对照空值跳过）
+/// - Request line: `{METHOD} {uri}[?args] HTTP/1.1` (M5.1 always 1.1,
+///   per ngx_http_proxy_version_11)
+/// - Host: [`proxy_host_header`] (per the default header list's first
+///   entry, `$proxy_host`)
+/// - Client header forwarding: excluding the excluded set (per the
+///   headers->hash filter); M5.1 deviation: header names are
+///   lowercase (the parser lowercases; nginx preserves the original
+///   casing — HTTP header names are case-insensitive)
+/// - `Connection: keep-alive` when the upstream keepalive pool is
+///   enabled, otherwise `Connection: close` (per the default list;
+///   M5.1 had no upstream keepalive)
+/// - Content-Length: only when the body is non-empty (per empty-value
+///   header skipping)
+/// - TE/Keep-Alive/Expect/Upgrade: not sent (per empty-value skip)
+///
+/// ```
+/// use ngx_http::parse::{Method, ParsedHeader};
+/// use ngx_http::proxy::build_proxy_request;
+///
+/// let req = build_proxy_request(
+///     Method::Get,
+///     b"/api/x",
+///     None,
+///     &[ParsedHeader { name: b"user-agent".to_vec(), value: b"ua".to_vec(), invalid: false }],
+///     "backend",
+///     b"",
+///     false,
+/// );
+/// let s = String::from_utf8_lossy(&req);
+/// assert!(s.starts_with("GET /api/x HTTP/1.1\r\nHost: backend\r\n"));
+/// assert!(s.contains("user-agent: ua"));
+/// assert!(s.contains("Connection: close"));
+/// ```
 pub fn build_proxy_request(
     method: Method,
     upstream_uri: &[u8],
@@ -136,8 +181,9 @@ pub fn build_proxy_request(
     out
 }
 
-/// 上游响应头过滤（对照 hide_headers + hop-by-hop；invalid 头丢弃
-/// ——对照 ignore_invalid_headers 语义）。返回 (name, value) 对。
+/// Filter upstream response headers (per hide_headers + hop-by-hop;
+/// invalid headers are dropped — per ignore_invalid_headers
+/// semantics). Returns `(name, value)` pairs.
 pub fn filter_response_headers(headers: &[ParsedHeader]) -> Vec<(String, String)> {
     headers
         .iter()
@@ -151,21 +197,23 @@ pub fn filter_response_headers(headers: &[ParsedHeader]) -> Vec<(String, String)
         .collect()
 }
 
-/// 上游响应 body 帧判定（对照 RFC 7230 + nginx header_only/1xx 处理；
-/// HEAD 请求上游不回 body）。
+/// Upstream response body framing decision (per RFC 7230 + nginx
+/// header_only/1xx handling; a HEAD request gets no body from the
+/// upstream).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BodyFraming {
-    /// 无 body（HEAD / 1xx / 204 / 304）
+    /// No body (HEAD / 1xx / 204 / 304).
     None,
-    /// Content-Length: N
+    /// `Content-Length: N`.
     Length(usize),
-    /// chunked（解码后转发）
+    /// chunked (decoded before relay).
     Chunked,
-    /// 至连接关闭（无 CL 的 1.0 / 未帧化响应）
+    /// Until connection close (1.0 without CL / unframed response).
     UntilClose,
 }
 
-/// 帧判定（method 为客户端请求方法——HEAD 决定上游不回 body）。
+/// Framing decision (`method` is the client request method — HEAD
+/// means the upstream sends no body).
 pub fn body_framing(method: Method, status: u16, headers: &[ParsedHeader]) -> BodyFraming {
     // 对照 RFC 7230 §3.3 + nginx header_only：HEAD/1xx/204/304 无 body
     if method == Method::Head || (100..200).contains(&status) || status == 204 || status == 304 {

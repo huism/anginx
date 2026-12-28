@@ -39,25 +39,26 @@ use crate::response::HttpResponse;
 // 指令注册表条目（对照 ngx_command_t 子集：name + 上下文）
 // ---------------------------------------------------------------------------
 
-/// 指令生效上下文（对照 NGX_HTTP_MAIN_CONF / NGX_HTTP_SRV_CONF /
-/// NGX_HTTP_LOC_CONF）。
+/// Directive application context (mirrors NGX_HTTP_MAIN_CONF /
+/// NGX_HTTP_SRV_CONF / NGX_HTTP_LOC_CONF).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CmdContext {
-    /// http 块（NGX_HTTP_MAIN_CONF）
+    /// http block (NGX_HTTP_MAIN_CONF)
     Http,
-    /// server 块（NGX_HTTP_SRV_CONF）
+    /// server block (NGX_HTTP_SRV_CONF)
     Server,
-    /// location 块（NGX_HTTP_LOC_CONF）
+    /// location block (NGX_HTTP_LOC_CONF)
     Location,
 }
 
-/// 指令定义（对照 `ngx_command_t` 的 name + type 上下位子集；set
-/// 函数由 [`HttpModule::apply_command`] 承载）。
+/// Directive definition (the name + type-context subset of
+/// `ngx_command_t`; the set function lives in
+/// [`HttpModule::apply_command`]).
 #[derive(Debug, Clone, Copy)]
 pub struct CommandDef {
-    /// 指令名
+    /// Directive name.
     pub name: &'static str,
-    /// 生效上下文（可多级）
+    /// Application contexts (may be several).
     pub contexts: &'static [CmdContext],
 }
 
@@ -65,117 +66,130 @@ pub struct CommandDef {
 // 阶段引擎（对照 ngx_http_core_phase_engine 的阶段子集）
 // ---------------------------------------------------------------------------
 
-/// 请求处理阶段（对照 `NGX_HTTP_*_PHASE` 中本项目有实义者；
-/// POST_READ/SERVER_REWRITE/FIND_CONFIG/REWRITE/PRECONTENT/POST_ACCESS
-/// 未实现——偏差记录于 docs/modules.md）。
+/// Request processing phases (the meaningful subset of
+/// `NGX_HTTP_*_PHASE`; POST_READ/SERVER_REWRITE/FIND_CONFIG/REWRITE/
+/// PRECONTENT/POST_ACCESS are not implemented — deviation recorded
+/// in docs/modules.md).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Phase {
-    /// NGX_HTTP_PREACCESS_PHASE（try_files 对照 ngx_http_try_files_module）
+    /// NGX_HTTP_PREACCESS_PHASE (try_files per ngx_http_try_files_module)
     PreAccess,
-    /// NGX_HTTP_ACCESS_PHASE（访问控制——当前无内置模块，自定义模块扩展点）
+    /// NGX_HTTP_ACCESS_PHASE (access control — no built-in module
+    /// currently; an extension point for custom modules)
     Access,
-    /// NGX_HTTP_CONTENT_PHASE（proxy/static 对照 ngx_http_proxy_module /
-    /// ngx_http_static_module；注册表顺序决定同阶段优先级）
+    /// NGX_HTTP_CONTENT_PHASE (proxy/static per ngx_http_proxy_module /
+    /// ngx_http_static_module; registry order decides same-phase
+    /// priority)
     Content,
 }
 
-/// 代理计划（proxy 模块 → http_server 的数据面交接：模块决定"代理到
-/// 哪"，传输层（io_uring 状态机）执行——对照 ngx_http_proxy_module
-/// 的决策与 ngx_http_upstream 的执行分层）。
+/// Proxy plan (the data-plane handoff from the proxy module to
+/// http_server: the module decides "proxy where", the transport
+/// layer (io_uring state machine) executes — mirroring the
+/// decision/execution split between ngx_http_proxy_module and
+/// ngx_http_upstream).
 #[derive(Debug, Clone)]
 pub struct ProxyPlan {
-    /// proxy_pass 解析结果
+    /// Parsed proxy_pass result.
     pub pass: ProxyPassConfig,
-    /// 上游 URI（location 前缀替换后）
+    /// Upstream URI (after location prefix replacement).
     pub upstream_uri: Vec<u8>,
-    /// 合并后的超时三元组
+    /// Merged timeout triple.
     pub timeouts: ProxyTimeouts,
 }
 
-/// 阶段处理器输出（对照 `ngx_http_phase_handler_t` 返回值的
-/// NGX_DECLINED/NGX_OK/NGX_ERROR/NGX_DONE 语义子集）。
+/// Phase handler output (the NGX_DECLINED/NGX_OK/NGX_ERROR/NGX_DONE
+/// subset of `ngx_http_phase_handler_t` return values).
 #[derive(Debug)]
 pub enum PhaseOutcome {
-    /// NGX_DECLINED：交由后续处理器/阶段
+    /// NGX_DECLINED: pass to the following handler/phase.
     Next,
-    /// NGX_OK：终止性响应（try_files 命中/fallback 等）
+    /// NGX_OK: terminating response (try_files hit/fallback etc.).
     Response(HttpResponse),
-    /// 异步上游转发（proxy 模块产出；http_server 执行管线）
+    /// Async upstream relay (produced by the proxy module; executed
+    /// by the http_server pipeline).
     Proxy(ProxyPlan),
 }
 
-/// 请求阶段处理器上下文（一次请求周期内不可变视图）。
+/// Request phase handler context (an immutable view within one
+/// request cycle).
 pub struct PhaseCtx<'a> {
-    /// 已解析请求
+    /// Parsed request.
     pub req: &'a ParsedRequest,
-    /// 归一化后 URI 路径
+    /// Normalized URI path.
     pub normalized: &'a [u8],
-    /// http 级配置
+    /// http-level configuration.
     pub http: &'a crate::config::HttpConfig,
-    /// 匹配到的 server
+    /// Matched server.
     pub server: &'a ServerConfig,
-    /// 匹配到的 location（无则为 None——主 location 语义）
+    /// Matched location (`None` when absent — main-location
+    /// semantics).
     pub loc: Option<&'a LocationConfig>,
-    /// keepalive 意图
+    /// Keepalive intent.
     pub keep_alive: bool,
-    /// 有效 root（core 继承解析后）
+    /// Effective root (after core inheritance resolution).
     pub root: PathBuf,
-    /// 有效 index
+    /// Effective index.
     pub index: Vec<String>,
-    /// 有效 etag
+    /// Effective etag.
     pub etag: bool,
-    /// 有效 autoindex
+    /// Effective autoindex.
     pub autoindex: bool,
 }
 
-/// 请求阶段处理器（PreAccess/Access/Content）。
+/// Request phase handler (PreAccess/Access/Content).
 pub type RequestHandler = fn(&PhaseCtx<'_>) -> PhaseOutcome;
 
-/// 响应过滤器上下文（对照 ngx_http_output_filter 链可见的请求级信息：
-/// gzip 等变换需 method/accept-encoding/层级 conf）。
+/// Response filter context (request-level information visible to the
+/// ngx_http_output_filter chain: transforms like gzip need
+/// method/accept-encoding/tiered conf).
 pub struct FilterCtx<'a> {
-    /// 已解析请求
+    /// Parsed request.
     pub req: &'a ParsedRequest,
-    /// http 级配置
+    /// http-level configuration.
     pub http: &'a HttpConfig,
-    /// 匹配到的 server
+    /// Matched server.
     pub server: &'a ServerConfig,
-    /// 匹配到的 location
+    /// Matched location.
     pub loc: Option<&'a LocationConfig>,
 }
 
-/// 响应过滤器（对照 ngx_http_output_filter 链——gzip 等响应变换；
-/// 按注册表顺序链式执行，就地修改响应）。
+/// Response filter (the ngx_http_output_filter chain — response
+/// transforms like gzip; executed in registry order, modifying the
+/// response in place).
 pub type FilterHandler = fn(&FilterCtx<'_>, &mut HttpResponse);
 
-/// LOG 阶段处理器上下文（对照 NGX_HTTP_LOG_PHASE：响应定稿后记录）。
+/// LOG-phase handler context (per NGX_HTTP_LOG_PHASE: recorded after
+/// the response is finalized).
 pub struct LogCtx<'a> {
-    /// 已解析请求
+    /// Parsed request.
     pub req: &'a ParsedRequest,
-    /// 定稿响应
+    /// Finalized response.
     pub resp: &'a HttpResponse,
-    /// 客户端地址
+    /// Client address.
     pub remote_addr: &'a str,
-    /// 当前 Unix 秒
+    /// Current Unix seconds.
     pub now_secs: u64,
-    /// http 级配置（模块自取 conf）
+    /// http-level configuration (modules pull their own conf).
     pub http: &'a crate::config::HttpConfig,
 }
 
-/// LOG 阶段处理器：Some(日志行) / None（不记录——模块未配置）。
+/// LOG-phase handler: Some(line) / None (not recorded — module
+/// unconfigured).
 pub type LogHandler = fn(&LogCtx<'_>) -> Option<String>;
 
-/// 模块的阶段处理器表（对照 `ngx_phase_t phases[]` + 过滤器/日志链）。
+/// Per-module phase handler table (mirrors nginx `ngx_phase_t phases[]`
+/// plus the output-filter and log chains).
 pub struct PhaseHandlers {
-    /// 请求阶段处理器（同阶段内按注册表顺序）
+    /// Request-phase handlers (within a phase, registry order applies)
     pub request: &'static [(Phase, RequestHandler)],
-    /// 响应过滤器链
+    /// Response output-filter chain
     pub filter: &'static [FilterHandler],
-    /// LOG 阶段处理器（首个 Some 生效）
+    /// LOG-phase handlers (the first `Some` wins)
     pub log: &'static [LogHandler],
 }
 
-/// 空处理器表（常量）。
+/// Empty handler table (const).
 pub const NO_HANDLERS: PhaseHandlers = PhaseHandlers {
     request: &[],
     filter: &[],
@@ -186,7 +200,8 @@ pub const NO_HANDLERS: PhaseHandlers = PhaseHandlers {
 // 配置作用域（apply_command 的写入目标）
 // ---------------------------------------------------------------------------
 
-/// http 级作用域（parse_http 累积器的可变视图）。
+/// `http`-level config scope: a mutable view over the `parse_http`
+/// accumulator.
 pub struct HttpScope<'a> {
     pub servers: &'a mut Vec<ServerConfig>,
     pub access_log: &'a mut Option<AccessLogConfig>,
@@ -194,16 +209,19 @@ pub struct HttpScope<'a> {
     pub client_max_body_size: &'a mut u64,
     pub gzip_over: &'a mut GzipOverride,
     pub upstreams: &'a mut Vec<UpstreamConfig>,
-    /// 自定义模块扩展槽（键值对；nginx `void*` conf 的过渡替代——
-    /// docs/modules.md 偏差记录）
+    /// Extension slot for custom modules (key/value pairs; a
+    /// stand-in for nginx's `void *` conf pointer — see the
+    /// deviation note in docs/modules.md)
     pub module_kv: &'a mut Vec<(String, String)>,
-    /// keepalive_timeout（http 级累积）
+    /// `keepalive_timeout` (accumulated at http level)
     pub keepalive_timeout: &'a mut Option<std::time::Duration>,
-    /// sub_filter 覆盖（http 级累积——对照 ngx_http_sub_filter_module）
+    /// `sub_filter` override (accumulated at http level — mirrors
+    /// `ngx_http_sub_filter_module`)
     pub sub_filter_over: &'a mut SubFilterOverride,
 }
 
-/// server 级作用域（parse_server 累积器的可变视图）。
+/// `server`-level config scope: a mutable view over the
+/// `parse_server` accumulator.
 pub struct ServerScope<'a> {
     pub listen: &'a mut Option<(std::net::SocketAddr, bool)>,
     pub ssl_certificate: &'a mut Option<PathBuf>,
@@ -219,20 +237,21 @@ pub struct ServerScope<'a> {
     pub proxy_pass: &'a mut Option<ProxyPassConfig>,
     pub proxy_timeout: &'a mut ProxyTimeoutOverride,
     pub locations: &'a mut Vec<LocationConfig>,
-    /// keepalive_timeout（server 级覆盖）
+    /// `keepalive_timeout` (server-level override)
     pub keepalive_timeout: &'a mut Option<std::time::Duration>,
-    /// sub_filter 覆盖（server 级）
+    /// `sub_filter` override (server level)
     pub sub_filter_over: &'a mut SubFilterOverride,
 }
 
-/// location 级作用域（结构字段由 location 解析器预置；指令写入
-/// 块内累积器）。
+/// `location`-level config scope (structural fields are pre-filled by
+/// the location parser; directives write into the in-block
+/// accumulator).
 pub struct LocationScope<'a> {
-    /// 匹配类型（结构预置）
+    /// Match kind (pre-filled)
     pub kind: LocationKind,
-    /// pattern 文本（结构预置）
+    /// Pattern text (pre-filled)
     pub prefix: String,
-    /// 编译后正则（结构预置）
+    /// Compiled regex (pre-filled)
     pub regex: Option<CompiledRegex>,
     pub root: &'a mut Option<PathBuf>,
     pub index: &'a mut Option<Vec<String>>,
@@ -245,26 +264,28 @@ pub struct LocationScope<'a> {
     pub gzip_over: &'a mut GzipOverride,
     pub proxy_pass: &'a mut Option<ProxyPassConfig>,
     pub proxy_timeout: &'a mut ProxyTimeoutOverride,
-    /// keepalive_timeout（location 级覆盖）
+    /// `keepalive_timeout` (location-level override)
     pub keepalive_timeout: &'a mut Option<std::time::Duration>,
-    /// sub_filter 覆盖（location 级）
+    /// `sub_filter` override (location level)
     pub sub_filter_over: &'a mut SubFilterOverride,
-    /// concat 指令组（location 级——对照 ngx_http_concat_module）
+    /// `concat` directive group (location level — mirrors
+    /// `ngx_http_concat_module`)
     pub concat_over: &'a mut ConcatOverride,
 }
 
-/// 指令作用域句柄（apply_command 参数：按上下文恰有一级为 Some）。
+/// Directive scope handle (an `apply_command` argument: exactly one
+/// level is `Some`, matching the directive's context).
 pub struct ScopeMut<'a> {
-    /// http 级（CmdContext::Http）
+    /// http-level handle (`CmdContext::Http`)
     pub http: Option<HttpScope<'a>>,
-    /// server 级（CmdContext::Server）
+    /// server-level handle (`CmdContext::Server`)
     pub server: Option<ServerScope<'a>>,
-    /// location 级（CmdContext::Location）
+    /// location-level handle (`CmdContext::Location`)
     pub location: Option<LocationScope<'a>>,
 }
 
 impl<'a> ScopeMut<'a> {
-    /// http 级句柄
+    /// Build a handle carrying only the http-level scope.
     pub fn http(s: HttpScope<'a>) -> Self {
         ScopeMut {
             http: Some(s),
@@ -272,7 +293,7 @@ impl<'a> ScopeMut<'a> {
             location: None,
         }
     }
-    /// server 级句柄
+    /// Build a handle carrying only the server-level scope.
     pub fn server(s: ServerScope<'a>) -> Self {
         ScopeMut {
             http: None,
@@ -280,7 +301,7 @@ impl<'a> ScopeMut<'a> {
             location: None,
         }
     }
-    /// location 级句柄
+    /// Build a handle carrying only the location-level scope.
     pub fn location(s: LocationScope<'a>) -> Self {
         ScopeMut {
             http: None,
@@ -294,26 +315,33 @@ impl<'a> ScopeMut<'a> {
 // 模块 trait（对照 ngx_module_t + ngx_http_module_t）
 // ---------------------------------------------------------------------------
 
-/// HTTP 模块（对照 `ngx_module_t`（type = NGX_HTTP_MODULE）与
-/// `ngx_http_module_t` 的合并：nginx 将指令表/阶段表/conf 回调分散
-/// 于两个结构，本项目收敛为一个 trait——偏差记录于 docs/modules.md）。
+/// An HTTP module. Merges nginx's `ngx_module_t` (type
+/// `NGX_HTTP_MODULE`) and `ngx_http_module_t`: nginx spreads the
+/// command table, phase handlers and conf callbacks across two
+/// structs, while this project collapses them into a single trait —
+/// see the deviation note in docs/modules.md.
 pub trait HttpModule: Send + Sync {
-    /// 模块名（对照 ngx_module_t.name，如 "http_proxy_module"）
+    /// Module name (mirrors `ngx_module_t.name`, e.g.
+    /// `"http_proxy_module"`).
     fn name(&self) -> &'static str;
 
-    /// 拥有的指令表（对照 `ngx_command_t commands[]`；空 = 无指令）
+    /// Owned directive table (mirrors `ngx_command_t commands[]`;
+    /// empty = the module defines no directives).
     fn commands(&self) -> &'static [CommandDef] {
         &[]
     }
 
-    /// 阶段处理器表（对照 `ngx_phase_t phases[]` + 过滤器/日志链）
+    /// Phase handler table (mirrors `ngx_phase_t phases[]` plus the
+    /// filter/log chains).
     fn phase_handlers(&self) -> &'static PhaseHandlers {
         &NO_HANDLERS
     }
 
-    /// 指令应用（对照 ngx_command_t 的 set 函数）。模块只应收到
-    /// `commands()` 声明过的指令；scope 层级由指令上下文决定；
-    /// `reg` 供嵌套块指令（server/location）递归解析。
+    /// Apply one directive (mirrors the `set` function of
+    /// `ngx_command_t`). A module should only receive directives it
+    /// declared via `commands()`; the scope level is determined by
+    /// the directive context; `reg` lets block directives
+    /// (server/location) parse recursively.
     fn apply_command(
         &self,
         d: &Directive,
@@ -321,10 +349,11 @@ pub trait HttpModule: Send + Sync {
         reg: &ModuleRegistry,
     ) -> Result<(), ConfigError>;
 
-    /// 本模块对该 location 是否接受任意方法（对照 handler 分派期
-    /// 方法判定：proxy 接受任意方法；static 仅 GET/HEAD——否则
-    /// core 层 405）。注册表聚合查询见
-    /// [`ModuleRegistry::accepts_any_method_for`]。
+    /// Whether this module accepts any HTTP method for the given
+    /// location (mirrors the method check during handler dispatch:
+    /// proxy accepts any method; static only GET/HEAD — otherwise
+    /// the core layer answers 405). See the aggregate query
+    /// [`ModuleRegistry::accepts_any_method_for`].
     fn accepts_any_method_for(
         &self,
         _server: &ServerConfig,
@@ -338,27 +367,30 @@ pub trait HttpModule: Send + Sync {
 // 模块注册表（对照 ngx_modules[]）
 // ---------------------------------------------------------------------------
 
-/// 模块注册表：组装顺序即同阶段处理器执行顺序（对照 ngx_modules[]
-/// 由 auto/modules 生成顺序决定阶段 handler 次序）。Clone：h2
-/// proxy 流任务的 LOG 阶段依赖（模块 Arc 共享）。
+/// Module registry: assembly order defines handler execution order
+/// within each phase (mirrors `ngx_modules[]`, whose order — generated
+/// by `auto/modules` — determines phase handler sequencing). It is
+/// `Clone` because the h2 proxy stream task's LOG phase holds a
+/// reference (modules are shared via `Arc`).
 #[derive(Default, Clone)]
 pub struct ModuleRegistry {
     modules: Vec<Arc<dyn HttpModule>>,
 }
 
 impl ModuleRegistry {
-    /// 以给定模块列表建注册表（顺序保留）。
+    /// Build a registry from the given module list (order preserved).
     pub fn new(modules: Vec<Arc<dyn HttpModule>>) -> Self {
         ModuleRegistry { modules }
     }
 
-    /// 模块列表（只读）。
+    /// The module list (read-only).
     pub fn modules(&self) -> &[Arc<dyn HttpModule>] {
         &self.modules
     }
 
-    /// 指令查找（对照 ngx_conf_file 按 ngx_command_t 注册表分派）：
-    /// 名 + 上下文命中返回属主模块。
+    /// Directive lookup (mirrors `ngx_conf_file` dispatching against
+    /// the `ngx_command_t` registry): returns the owning module whose
+    /// declared command matches the name and context.
     pub fn find_command(&self, name: &str, ctx: CmdContext) -> Option<&dyn HttpModule> {
         self.modules.iter().find_map(|m| {
             m.commands()
@@ -368,7 +400,7 @@ impl ModuleRegistry {
         })
     }
 
-    /// 某请求阶段的处理器（注册表顺序）。
+    /// Handlers for a request phase, in registry order.
     pub fn request_handlers(&self, phase: Phase) -> Vec<&dyn HttpModule> {
         self.modules
             .iter()
@@ -377,7 +409,7 @@ impl ModuleRegistry {
             .collect()
     }
 
-    /// 响应过滤器链（注册表顺序）。
+    /// The response output-filter chain, in registry order.
     pub fn filter_chain(&self) -> Vec<FilterHandler> {
         self.modules
             .iter()
@@ -385,7 +417,7 @@ impl ModuleRegistry {
             .collect()
     }
 
-    /// LOG 阶段处理器（注册表顺序；首个 Some 生效）。
+    /// LOG-phase handlers, in registry order (the first `Some` wins).
     pub fn log_handlers(&self) -> Vec<LogHandler> {
         self.modules
             .iter()
@@ -393,8 +425,10 @@ impl ModuleRegistry {
             .collect()
     }
 
-    /// 是否存在接受任意方法的模块（对照 handler 分派期的方法判定
-    /// 聚合——proxy 注册且该 location 配置了 proxy_pass 时为 true）。
+    /// Whether any module accepts arbitrary methods for this
+    /// location (aggregate of the handler-dispatch method check —
+    /// true when a proxy module is registered and the location has
+    /// `proxy_pass` configured).
     pub fn accepts_any_method_for(
         &self,
         server: &ServerConfig,
@@ -405,7 +439,7 @@ impl ModuleRegistry {
             .any(|m| m.accepts_any_method_for(server, loc))
     }
 
-    /// 按名取模块（测试/自定义组装用）。
+    /// Look up a module by name (for tests and custom assembly).
     pub fn get(&self, name: &str) -> Option<&dyn HttpModule> {
         self.modules
             .iter()
@@ -413,8 +447,9 @@ impl ModuleRegistry {
             .map(|m| m.as_ref())
     }
 
-    /// 执行请求阶段（注册表顺序；首个非 Next 结果即胜——对照阶段
-    /// 引擎 handler 链语义 NGX_DECLINED → 下一处理器）。
+    /// Run a request phase (registry order; the first non-`Next`
+    /// outcome wins — mirrors the phase engine's handler chain where
+    /// `NGX_DECLINED` means "next handler").
     pub fn run_phase(&self, phase: Phase, ctx: &PhaseCtx<'_>) -> PhaseOutcome {
         for m in &self.modules {
             for (p, h) in m.phase_handlers().request {
@@ -429,8 +464,9 @@ impl ModuleRegistry {
         PhaseOutcome::Next
     }
 
-    /// 响应过滤器链（注册表顺序，就地修改——对照
-    /// ngx_http_output_filter 链）。
+    /// Run the response output-filter chain (registry order,
+    /// in-place mutation — mirrors the `ngx_http_output_filter`
+    /// chain).
     pub fn run_filters(&self, ctx: &FilterCtx<'_>, resp: &mut HttpResponse) {
         for m in &self.modules {
             for f in m.phase_handlers().filter {
@@ -439,8 +475,8 @@ impl ModuleRegistry {
         }
     }
 
-    /// LOG 阶段（注册表顺序；首个 Some 生效——对照
-    /// NGX_HTTP_LOG_PHASE handler 链）。
+    /// Run the LOG phase (registry order; the first `Some` wins —
+    /// mirrors the `NGX_HTTP_LOG_PHASE` handler chain).
     pub fn run_log(&self, ctx: &LogCtx<'_>) -> Option<String> {
         for m in &self.modules {
             for h in m.phase_handlers().log {
@@ -457,8 +493,9 @@ impl ModuleRegistry {
 // 请求解析辅助（模块处理器复用；从 http_server 迁移语义）
 // ---------------------------------------------------------------------------
 
-/// 由已解析请求构造 StaticRequest 所需字段集（static/try_files 模块
-/// 共用——对照 ngx_http_static_module 的 r->... 取用）。
+/// Collect the fields needed to build a `StaticRequest` from an
+/// already-parsed request (shared by the static/try_files modules —
+/// mirrors the `r->...` field gathering in `ngx_http_static_module`).
 pub fn static_request_of<'a>(
     ctx: &PhaseCtx<'a>,
     version: crate::parse::HttpVersion,
@@ -478,7 +515,8 @@ pub fn static_request_of<'a>(
     }
 }
 
-/// URI 路径映射（root/alias 双路径——对照 ngx_http_map_uri_to_path）。
+/// Map a URI to a filesystem path (root/alias dual paths — mirrors
+/// `ngx_http_map_uri_to_path`).
 pub fn map_uri_path(loc: Option<&LocationConfig>, root: &Path, uri: &[u8]) -> Option<PathBuf> {
     if let Some(l) = loc {
         if let Some(alias) = &l.alias {

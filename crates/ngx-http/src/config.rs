@@ -328,6 +328,19 @@ pub enum LocationKind {
 pub struct CompiledRegex(regex::Regex);
 
 impl CompiledRegex {
+    /// Compile a pattern (shared by location parsing and external
+    /// consumers, e.g. doc examples).
+    ///
+    /// ```
+    /// use ngx_http::config::CompiledRegex;
+    ///
+    /// let re = CompiledRegex::new(r"/avatar/(\d+)", false).unwrap();
+    /// assert!(re.is_match("/avatar/42"));
+    /// ```
+    pub fn new(pat: &str, case_insensitive: bool) -> Result<CompiledRegex, ConfigError> {
+        compile_regex(pat, case_insensitive)
+    }
+
     pub fn is_match(&self, s: &str) -> bool {
         self.0.is_match(s)
     }

@@ -1,29 +1,54 @@
-//! 静态文件服务（M4 扩展：条件请求 / Range / 目录跳转 / autoindex）。
+//! # Static file serving
 //!
-//! 对照 nginx：
-//! - 主处理：`src/http/modules/ngx_http_static_module.c`
-//!   （last_modified_time 恒设、etag 按指令、POST → 405、
-//!   allow_ranges = 1、目录无尾斜杠 → 301）
-//! - 条件请求：`src/http/modules/ngx_http_not_modified_filter_module.c`
-//!   （If-Unmodified-Since/If-Match → 412；If-Modified-Since/
-//!   If-None-Match → 304；304 清 Content-Type/Content-Length）
-//! - Range：`src/http/modules/ngx_http_range_filter_module.c`
-//!   （解析规则逐条对照 ngx_http_range_parse；206/416/Accept-Ranges）
-//! - URI → 路径：`ngx_http_map_uri_to_path`（src/http/ngx_http_request.c）
-//! - autoindex：`ngx_http_autoindex_module.c`（M4 简化列表格式）
+//! (M4 extensions: conditional requests / Range / directory redirect
+//! / autoindex.)
 //!
-//! # M4 简化决策
+//! Mirrors nginx:
 //!
-//! - **同步文件读**（io_uring 异步读留后续；单线程事件循环下大文件
-//!   阻塞为已知限制）
-//! - Range 多区间 multipart/byteranges 已实现（boundary 分段 +
-//!   每段 Content-Type/Content-Range）；偏差：body 物化（同步读
-//!   区间）而非 in-file 分段链、max_ranges 指令未实现（不设限）；
-//!   `If-Range` 头不处理
-//! - IMS 语义按 nginx 缺省 `if_modified_since exact`（指令化留后续）
-//! - autoindex 列表为简化 HTML（nginx 的表格/Mtime/Size 列留后续）
-//! - 301 Location 用归一化路径 + "/"（nginx 对原始 uri 转义；args
-//!   已附、转义留后续）
+//! - Main handler: `src/http/modules/ngx_http_static_module.c`
+//!   (last_modified_time always set, etag per directive, POST → 405,
+//!   allow_ranges = 1, directory without trailing slash → 301)
+//! - Conditional requests:
+//!   `src/http/modules/ngx_http_not_modified_filter_module.c`
+//!   (If-Unmodified-Since/If-Match → 412; If-Modified-Since/
+//!   If-None-Match → 304; 304 clears Content-Type/Content-Length)
+//! - Range: `src/http/modules/ngx_http_range_filter_module.c`
+//!   (parsing rules line up with ngx_http_range_parse;
+//!   206/416/Accept-Ranges)
+//! - URI → path: `ngx_http_map_uri_to_path`
+//!   (src/http/ngx_http_request.c)
+//! - autoindex: `ngx_http_autoindex_module.c` (M4 simplified list
+//!   format)
+//!
+//! # M4 simplification decisions
+//!
+//! - **Synchronous file reads** (io_uring async reads came later for
+//!   the streaming path; blocking on large files in a single-threaded
+//!   event loop is a known limitation of the fallback)
+//! - Range multi-interval multipart/byteranges implemented (boundary
+//!   segmentation + per-part Content-Type/Content-Range); deviations:
+//!   body materialized (synchronous interval reads) instead of an
+//!   in-file segment chain, the max_ranges directive is not
+//!   implemented (unlimited); the `If-Range` header is not handled
+//! - IMS semantics follow the nginx default `if_modified_since exact`
+//!   (directive support left for later)
+//! - autoindex lists are simplified HTML (nginx's table/Mtime/Size
+//!   columns left for later)
+//! - The 301 Location uses the normalized path + "/" (nginx escapes
+//!   the original uri; args are attached, escaping left for later)
+//!
+//! ```
+//! use std::path::Path;
+//! use ngx_http::static_mod::{content_type, map_uri_to_path};
+//!
+//! assert_eq!(content_type(Path::new("a.css")), "text/css");
+//! assert_eq!(content_type(Path::new("noext")), "application/octet-stream");
+//!
+//! // Traversal defense: .. segments are rejected
+//! assert!(map_uri_to_path(Path::new("/srv/www"), b"/../etc/passwd").is_none());
+//! assert_eq!(map_uri_to_path(Path::new("/srv/www"), b"/a/b.txt"),
+//!            Some(std::path::PathBuf::from("/srv/www/a/b.txt")));
+//! ```
 
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -33,7 +58,8 @@ use crate::http_date::parse_http_time;
 use crate::parse::{HttpVersion, Method};
 use crate::response::{error_page, format_http_date, server_string, HttpResponse, StreamedFile};
 
-/// serve 的请求上下文（http 层从 ParsedRequest + 配置组装）。
+/// Request context for serving (assembled by the http layer from
+/// ParsedRequest + configuration).
 pub struct StaticRequest<'a> {
     pub method: Method,
     pub version: HttpVersion,
@@ -52,8 +78,8 @@ pub struct StaticRequest<'a> {
     pub if_unmodified_since: Option<&'a [u8]>,
 }
 
-/// Content-Type 推断（对照 vendor conf/mime.types 常用子集 +
-/// `default_type application/octet-stream`）。
+/// Content-Type inference (a common subset of vendor conf/mime.types
+/// plus `default_type application/octet-stream`).
 pub fn content_type(path: &Path) -> &'static str {
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
     match ext {
@@ -74,10 +100,11 @@ pub fn content_type(path: &Path) -> &'static str {
     }
 }
 
-/// URI 路径 → 文件系统路径（对照 ngx_http_map_uri_to_path）。
+/// URI path → filesystem path (mirrors `ngx_http_map_uri_to_path`).
 ///
-/// 输入须为**归一化后**的 uri 路径段（`crate::uri::normalize` 产物，
-/// `..` 已折叠）；纵深防御：仍含 `..` 段则拒绝（None）。
+/// Input must be the **normalized** uri path segment (the
+/// `crate::uri::normalize` product, `..` already folded); defense in
+/// depth: any remaining `..` segment is rejected (`None`).
 pub fn map_uri_to_path(root: &Path, uri_path: &[u8]) -> Option<PathBuf> {
     // 纵深防御：拒绝 .. 段（正常已被 normalize 折叠）
     if uri_path.split(|&b| b == b'/').any(|seg| seg == b"..") {
@@ -91,10 +118,11 @@ pub fn map_uri_to_path(root: &Path, uri_path: &[u8]) -> Option<PathBuf> {
     Some(root.join(rel))
 }
 
-/// 静态服务主入口（流式文件模式）：返回 HttpResponse——200/206 携带
-/// [`StreamedFile`]（body 空、CL 显式；http_server io_uring 异步分块
-/// 发送），其余状态（301/304/403/404/412/416）完整响应。HEAD 的
-/// body 清空由 http 层统一处理。
+/// Main static-serving entry point (streamed file mode): returns an
+/// HttpResponse — 200/206 carry a [`StreamedFile`] (empty body,
+/// explicit CL; http_server sends it in io_uring async chunks), other
+/// statuses (301/304/403/404/412/416) are complete responses. HEAD
+/// body clearing is handled uniformly by the http layer.
 pub fn serve_file(
     root: &Path,
     index: &[String],
@@ -107,14 +135,16 @@ pub fn serve_file(
     }
 }
 
-/// 全缓冲静态服务（同步读回退路径：测试断言/需要 body 全量的消费方；
-/// 流式服务用 [`serve_file`]）。
+/// Fully-buffered static serving (synchronous-read fallback path:
+/// test assertions / consumers needing the whole body; streaming
+/// serving uses [`serve_file`]).
 pub fn serve(root: &Path, index: &[String], uri_path: &[u8], req: &StaticRequest) -> HttpResponse {
     materialize(serve_file(root, index, uri_path, req))
 }
 
-/// 物化流式响应为全量 body（同步读 [offset, offset+len)；读失败 →
-/// 404——对照旧同步读语义）。
+/// Materialize a streamed response into a full body (synchronous
+/// read of `[offset, offset+len)`; read failure → 404 — mirroring the
+/// old synchronous-read semantics).
 pub fn materialize(resp: HttpResponse) -> HttpResponse {
     let f = match resp.file.clone() {
         Some(f) => f,
@@ -129,7 +159,15 @@ pub fn materialize(resp: HttpResponse) -> HttpResponse {
     resp
 }
 
-/// 范围读取（物化/gzip 回退共用）。
+/// Range read (shared by materialization and the gzip fallback).
+///
+/// ```
+/// use std::path::Path;
+/// use ngx_http::static_mod::read_range;
+///
+/// // Missing file → Err (callers fold into 404)
+/// assert!(read_range(Path::new("/nonexistent-file"), 0, 1).is_err());
+/// ```
 pub fn read_range(path: &Path, offset: u64, len: u64) -> std::io::Result<Vec<u8>> {
     use std::io::{Read, Seek};
     let mut fh = std::fs::File::open(path)?;
@@ -139,20 +177,42 @@ pub fn read_range(path: &Path, offset: u64, len: u64) -> std::io::Result<Vec<u8>
     Ok(buf)
 }
 
-/// alias 路径映射（对照 ngx_http_map_uri_to_path 的 `uri[alias..]`
-/// 替换）：uri 去掉 location 前缀长度后拼接 alias 路径。
-/// M4 约定：alias 与 location 前缀均以 `/` 结尾（对照 nginx 配置
-/// 期检查的宽松子集）。
+/// alias path mapping (per the `uri[alias..]` splicing of
+/// ngx_http_map_uri_to_path): strip the location prefix length from
+/// the uri, then append to the alias path.
+///
+/// M4 convention: both the alias and the location prefix end with
+/// `/` (a lenient subset of the nginx config-time check).
 pub fn map_alias_path(alias: &Path, uri_path: &[u8], prefix_len: usize) -> PathBuf {
     let rest = uri_path.get(prefix_len..).unwrap_or(b"");
     alias.join(std::ffi::OsStr::from_bytes(rest))
 }
 
-/// 正则 location 的 alias 捕获展开（对照 ngx_http_sub_variables 的
-/// `$1..$9` 替换 + ngx_http_named_location 语义：regex location 下
-/// alias 整体为展开结果，无前缀剥离）。$N → 捕获组 N（未命中/缺失
-/// → 空串）。偏差：仅 $1..$9 单数字形式（`${name}` 多字符变量名
-/// 不支持）。
+/// alias capture expansion for regex locations (per the `$1..$9`
+/// substitution of ngx_http_sub_variables + ngx_http_named_location
+/// semantics: under a regex location the alias is the whole
+/// expansion result, with no prefix stripping).
+///
+/// Supported forms: `$N` / `$NN` (consecutive digits — `$12` means
+/// capture 12, not `$1` + "2", mirroring nginx's multi-digit
+/// parsing) and `${N}` / `${NN}` (brace form for disambiguation,
+/// e.g. `${1}x` vs `$1x`). An unmatched/missing capture expands to
+/// the empty string. Alphabetic names (`${host}` etc.) are kept
+/// literally (a variable-resolution layer is left for later).
+///
+/// ```
+/// use std::path::PathBuf;
+/// use ngx_http::static_mod::expand_alias_captures;
+/// use ngx_http::config::CompiledRegex;
+///
+/// let re = CompiledRegex::new(r"/avatar/(\d+)", false).unwrap();
+/// let out = expand_alias_captures(
+///     &PathBuf::from("/srv/img/$1.png"),
+///     Some(&re),
+///     b"/avatar/42",
+/// );
+/// assert_eq!(out, PathBuf::from("/srv/img/42.png"));
+/// ```
 pub fn expand_alias_captures(
     alias: &Path,
     regex: Option<&crate::config::CompiledRegex>,
@@ -219,8 +279,9 @@ pub fn expand_alias_captures(
     PathBuf::from(out)
 }
 
-/// 路径 → 响应主流程（root/alias 共用；对照 ngx_http_static_handler
-/// 映射之后的部分：目录分支 → 元数据 → 条件请求 → Range → 读文件）。
+/// Path → response main flow (shared by root/alias; mirrors the part
+/// of ngx_http_static_handler after mapping: directory branch →
+/// metadata → conditional requests → Range → file read).
 pub fn serve_path(
     fs_path: &Path,
     uri_path: &[u8],
