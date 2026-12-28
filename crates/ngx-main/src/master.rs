@@ -901,4 +901,152 @@ mod tests {
         std::fs::remove_file(&p2).ok();
         std::fs::remove_file(&state.conf_path).ok();
     }
+
+    /// oldbin 路径形态（对照 ngx_exec_new_binary 的 .oldbin 改名）。
+    #[test]
+    fn oldbin_path_suffix() {
+        let p = PathBuf::from("/tmp/anginx-unit.pid");
+        assert_eq!(
+            oldbin_path(&p),
+            PathBuf::from("/tmp/anginx-unit.pid.oldbin")
+        );
+    }
+
+    /// exec_new_binary 失败路径（对照 ngx_exec_new_binary 的三段
+    /// 失败：无 listener / pid 改名失败 / argv 缺失）。
+    #[test]
+    fn exec_new_binary_failure_paths() {
+        let mut state = test_state(PathBuf::from("/nonexistent.conf"), false);
+
+        // 1. 无 listener → NotConnected（改名前早退）
+        let err = exec_new_binary(&mut state).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotConnected);
+        assert!(state.oldbin_path.is_none());
+
+        // 2. pid 文件不存在 → rename 失败（listener 就绪前提下）
+        let l = Listener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        state.listeners.push(l);
+        state.pid_path = PathBuf::from("/nonexistent-dir/anginx-unit.pid");
+        let err = exec_new_binary(&mut state).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+
+        // 3. argv 缺失 → InvalidInput（改名已发生——.oldbin 在位；
+        //    对照 fork 前失败不回滚的既有语义）
+        let pid_file = tmp_conf("execbin-pid", "x"); // 复用临时文件工厂
+        state.pid_path = pid_file.clone();
+        state.argv = Vec::new();
+        let err = exec_new_binary(&mut state).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(oldbin_path(&pid_file).exists(), "改名应已发生");
+        // 清理：.oldbin → 原路径还原 + 删除
+        let _ = std::fs::rename(oldbin_path(&pid_file), &pid_file);
+        std::fs::remove_file(&pid_file).ok();
+    }
+
+    /// fork 类测试互斥（waitpid(-1) 会收割**任意**已退子进程——
+    /// 并发 fork 测试互相偷收割状态；串行化保证各自状态归属）。
+    static FORK_TEST_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// 故障注入：fork 真实子进程 → 干净退出（exit 0）→ 收割移除；
+    /// listeners 空 → 不 respawn（对照 NGX_PROCESS_RESPAWN 门槛）。
+    #[test]
+    fn reap_children_clean_exit() {
+        let _guard = FORK_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = test_state(PathBuf::from("/nonexistent.conf"), false);
+        let pid = unsafe { libc::fork() };
+        assert!(pid > 0);
+        if pid == 0 {
+            std::process::exit(0);
+        }
+        state.workers.push(pid);
+        // 子进程退出有延迟——轮询收割至多 1s
+        for _ in 0..100 {
+            reap_children(&mut state);
+            if state.workers.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(state.workers.is_empty(), "干净退出应被收割移除");
+    }
+
+    /// 故障注入：脏退出（exit 3）→ 移除且不 respawn（对照
+    /// WIFEXITED/WEXITSTATUS 非 0 分支）。
+    #[test]
+    fn reap_children_dirty_exit() {
+        let _guard = FORK_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = test_state(PathBuf::from("/nonexistent.conf"), false);
+        let pid = unsafe { libc::fork() };
+        assert!(pid > 0);
+        if pid == 0 {
+            std::process::exit(3);
+        }
+        state.workers.push(pid);
+        for _ in 0..100 {
+            reap_children(&mut state);
+            if state.workers.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(state.workers.is_empty());
+    }
+
+    /// 故障注入：USR2 新二进制提前退出 → 收割分支改名回滚
+    /// （对照 ngx_reap_children 的 ngx_new_binary 分支）。
+    #[test]
+    fn reap_children_new_binary_rollback() {
+        let _guard = FORK_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = test_state(PathBuf::from("/nonexistent.conf"), false);
+        let pid_file = tmp_conf("newbin-pid", "x");
+        state.pid_path = pid_file.clone();
+        let oldbin = oldbin_path(&pid_file);
+        std::fs::rename(&pid_file, &oldbin).unwrap();
+        state.oldbin_path = Some(oldbin.clone());
+
+        let pid = unsafe { libc::fork() };
+        assert!(pid > 0);
+        if pid == 0 {
+            std::process::exit(0);
+        }
+        state.new_binary = pid;
+        for _ in 0..100 {
+            reap_children(&mut state);
+            if state.new_binary == 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(state.new_binary, 0, "新二进制应被收割清零");
+        assert!(pid_file.exists(), "改名应回滚至原路径");
+        assert!(!oldbin.exists());
+        std::fs::remove_file(&pid_file).ok();
+    }
+
+    /// broadcast 对已死 pid 的容忍（对照 ngx_signal_worker_processes
+    /// 的 kill 失败告警路径——ESRCH 不 panic）。
+    #[test]
+    fn broadcast_dead_pid_tolerated() {
+        let _guard = FORK_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = test_state(PathBuf::from("/nonexistent.conf"), false);
+        // fork + 立即收割 → pid 已消亡（复用窗口极小；SIGCONT 无害）
+        let pid = unsafe { libc::fork() };
+        assert!(pid > 0);
+        if pid == 0 {
+            std::process::exit(0);
+        }
+        unsafe {
+            libc::waitpid(pid, std::ptr::null_mut(), 0);
+        }
+        state.workers.push(pid);
+        broadcast(&state, libc::SIGCONT); // 死 pid → warn 路径（不 panic）
+    }
+
+    /// arm_term_alarm 长延时武装（对照 setitimer 单发）——1h 延时
+    /// 测试期内不触发（SIGALRM 默认动作会终止进程——不武装短延时）。
+    #[test]
+    fn arm_term_alarm_arms_without_fire() {
+        arm_term_alarm(3_600_000);
+        // 到达此处即未触发（默认处置下触发 = 进程终止）
+    }
 }
