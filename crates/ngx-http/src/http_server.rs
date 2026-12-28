@@ -4392,6 +4392,11 @@ impl HttpServer {
                                 resp.body = compressed;
                                 resp.headers
                                     .push(("Content-Encoding".into(), "gzip".into()));
+                                // Vary（对照 gzip_vary 指令——与
+                                // gzip_filter 同语义）
+                                if gz.vary {
+                                    resp.headers.push(("Vary".into(), "Accept-Encoding".into()));
+                                }
                             }
                             Err(e) => {
                                 ngx_core::ngx_warn!("gzip fallback failed: {}", e);
@@ -6725,6 +6730,70 @@ mod tests {
         assert!(headers
             .iter()
             .any(|(n, v)| n.eq_ignore_ascii_case("content-length") && v == "200"));
+
+        handle.stop();
+        jh.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// gzip_vary（对照 ngx_http_header_filter 的 r->gzip_vary +
+    /// clcf->gzip_vary）：指令开启 → 压缩响应附加 Vary:
+    /// Accept-Encoding；未压缩响应不附加（对照 gzip_vary 仅在
+    /// 实际压缩时置位）。
+    #[test]
+    fn gzip_vary_end_to_end() {
+        let root = test_root("gzipvary");
+        let original: Vec<u8> = std::iter::repeat_n(b'q', 200).collect();
+        fs::write(root.join("page.html"), &original).unwrap();
+
+        let config = Arc::new(HttpConfig {
+            servers: vec![ServerConfig {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                server_name: vec![],
+                root: root.to_path_buf(),
+                index: vec!["index.html".into()],
+                locations: vec![],
+                etag: false,
+                autoindex: false,
+                error_pages: None,
+                client_max_body_size: None,
+                gzip: crate::config::GzipOverride {
+                    enabled: Some(true),
+                    vary: Some(true),
+                    ..Default::default()
+                },
+                proxy_pass: None,
+                proxy_timeout: Default::default(),
+                ssl: false,
+                ssl_certificate: None,
+                ssl_certificate_key: None,
+            }],
+            access_log: None,
+            error_pages: vec![],
+            client_max_body_size: crate::config::DEFAULT_CLIENT_MAX_BODY_SIZE,
+            gzip: crate::gzip::GzipConfig::default(),
+            upstreams: vec![],
+            module_kv: Vec::new(),
+        });
+        let (jh, handle, addr) = spawn_config(config);
+
+        // 压缩 → Vary: Accept-Encoding
+        let mut s = connect(addr);
+        s.write_all(b"GET /page.html HTTP/1.1\r\nHost: t\r\nAccept-Encoding: gzip\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut r = BufReader::new(s);
+        let resp = read_message(&mut r);
+        assert_eq!(resp.header("Content-Encoding"), Some("gzip"));
+        assert_eq!(resp.header("Vary"), Some("Accept-Encoding"));
+
+        // 未压缩（无 AE）→ 无 Vary
+        let mut s2 = connect(addr);
+        s2.write_all(b"GET /page.html HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut r2 = BufReader::new(s2);
+        let resp2 = read_message(&mut r2);
+        assert_eq!(resp2.header("Content-Encoding"), None);
+        assert_eq!(resp2.header("Vary"), None);
 
         handle.stop();
         jh.join().unwrap();

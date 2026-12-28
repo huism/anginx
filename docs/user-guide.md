@@ -105,6 +105,7 @@ server 级（对照 nginx 合并语义；gzip/client_max_body_size/error_page
 | `gzip_types` | `type...`，缺省 **text/html** | 压缩 MIME 列表 |
 | `gzip_min_length` | `size`，缺省 **20** | 小于此长度不压缩 |
 | `gzip_comp_level` | `1..9`，缺省 **1** | flate2 压缩级别 |
+| `gzip_vary` | `on\|off`，缺省 **off** | 压缩响应附加 `Vary: Accept-Encoding`（对照 ngx_http_header_filter 的 gzip_vary；未压缩响应不附加） |
 | `upstream` | `upstream name { server addr[:port] [weight=N]; keepalive N; }` | 上游组；加权轮询调度（对照 ngx_http_upstream_get_round_robin_peer）；keepalive 空闲连接池 |
 
 ### server 上下文

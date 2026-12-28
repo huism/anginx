@@ -415,6 +415,7 @@ fn fuzz_gzip_should_compress() {
         types: vec!["text/html".into(), "text/plain".into()],
         min_length: 20,
         comp_level: 1,
+        vary: false,
     };
     // 决策矩阵（对照 ngx_http_gzip_module 跳过条件链）
     assert!(should_compress(&cfg, Some("text/html"), 100, Some(b"gzip")));

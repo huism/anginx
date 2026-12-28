@@ -74,8 +74,10 @@
 - [x] access log（`access_log` 指令、combined 格式、4k 缓冲写）
 - [x] range 请求（单区间 206/416；multipart 留后续）
 - [x] ETag / Last-Modified / 304（条件请求全组：IMS/INM/IM/IUS）
-- [x] gzip（flate2；gzip/gzip_types/min_length/comp_level 指令组，
-      三级合并；通配 types/gzip_vary 留后续）
+- [x] gzip（flate2；gzip/gzip_types/min_length/comp_level/gzip_vary
+      指令组，三级合并；**gzip_vary 已完成——远期 backlog 批次**；
+      types 为精确哈希匹配——对照 nginx ngx_http_test_content_type，
+      通配非 nginx 特性）
 - [x] autoindex（简化列表）、alias（前缀替换）、try_files
       （$uri/$uri/ =CODE /uri fallback；@name **已完成——远期
       backlog 批次**：error_page/try_files 内部重定向）

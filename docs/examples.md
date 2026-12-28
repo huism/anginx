@@ -240,6 +240,7 @@ http {
     gzip_types text/html text/plain application/json;
     gzip_min_length 1024;      # 短响应不压缩
     gzip_comp_level 4;         # 1..9
+    gzip_vary on;              # 压缩响应附加 Vary: Accept-Encoding
 }
 ```
 
@@ -247,7 +248,7 @@ http {
 
 ```bash
 # Accept-Encoding: gzip → Content-Encoding: gzip
-#（注：gzip_vary 未实现——偏差见 user-guide §8）
+#（gzip_vary on → 另附 Vary: Accept-Encoding）
 curl -s -H 'Accept-Encoding: gzip' --compressed \
      http://127.0.0.1:8080/big.txt | head -c 200
 curl -sI -H 'Accept-Encoding: gzip' http://127.0.0.1:8080/big.txt \

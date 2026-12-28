@@ -76,6 +76,8 @@ pub struct GzipOverride {
     pub min_length: Option<usize>,
     /// `gzip_comp_level N`
     pub comp_level: Option<u32>,
+    /// `gzip_vary on/off`
+    pub vary: Option<bool>,
 }
 
 impl GzipOverride {
@@ -92,6 +94,9 @@ impl GzipOverride {
         }
         if let Some(v) = self.comp_level {
             base.comp_level = v;
+        }
+        if let Some(v) = self.vary {
+            base.vary = v;
         }
     }
 }
@@ -681,6 +686,7 @@ pub(crate) fn apply_gzip_directive(
             }
             over.comp_level = Some(n);
         }
+        "gzip_vary" => over.vary = Some(parse_bool_flag(d, "gzip_vary")?),
         _ => {}
     }
     Ok(())
@@ -1615,6 +1621,7 @@ mod tests {
         assert_eq!(cfg.gzip.types, vec!["text/html"]);
         assert_eq!(cfg.gzip.min_length, 20);
         assert_eq!(cfg.gzip.comp_level, 1);
+        assert!(!cfg.gzip.vary, "gzip_vary 缺省 off（对照 nginx）");
 
         // http 级全指令
         let block = http_block(
@@ -1623,6 +1630,7 @@ mod tests {
             gzip_types text/plain text/css;
             gzip_min_length 100;
             gzip_comp_level 5;
+            gzip_vary on;
             server { listen 80; }
         "#,
         );
@@ -1631,6 +1639,7 @@ mod tests {
         assert_eq!(cfg.gzip.types, vec!["text/plain", "text/css"]);
         assert_eq!(cfg.gzip.min_length, 100);
         assert_eq!(cfg.gzip.comp_level, 5);
+        assert!(cfg.gzip.vary);
 
         // 三级合并：http 基值 → server 覆盖 → location 覆盖
         let block = http_block(

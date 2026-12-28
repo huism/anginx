@@ -29,6 +29,9 @@ pub struct GzipConfig {
     pub min_length: usize,
     /// `gzip_comp_level`（对照 nginx 缺省 1）
     pub comp_level: u32,
+    /// `gzip_vary on/off`（对照 ngx_http_core_module.c gzip_vary；
+    /// 缺省 off——压缩响应附加 Vary: Accept-Encoding）
+    pub vary: bool,
 }
 
 impl Default for GzipConfig {
@@ -38,6 +41,7 @@ impl Default for GzipConfig {
             types: vec!["text/html".into()],
             min_length: 20,
             comp_level: 1,
+            vary: false,
         }
     }
 }
@@ -116,6 +120,7 @@ mod tests {
             types: vec!["text/html".into(), "text/plain".into()],
             min_length: 4,
             comp_level: 1,
+            vary: false,
         }
     }
 

@@ -380,6 +380,10 @@ const GZIP_COMMANDS: &[CommandDef] = &[
         name: "gzip_comp_level",
         contexts: &[CmdContext::Http, CmdContext::Server, CmdContext::Location],
     },
+    CommandDef {
+        name: "gzip_vary",
+        contexts: &[CmdContext::Http, CmdContext::Server, CmdContext::Location],
+    },
 ];
 
 impl HttpModule for GzipModule {
@@ -445,6 +449,12 @@ fn gzip_filter(ctx: &FilterCtx<'_>, resp: &mut HttpResponse) {
                 resp.body = compressed;
                 resp.headers
                     .push(("Content-Encoding".into(), "gzip".into()));
+                // Vary: Accept-Encoding（对照 ngx_http_header_filter
+                // 的 r->gzip_vary + clcf->gzip_vary——指令开启时附加，
+                // 缓存协商语义对照）
+                if gz.vary {
+                    resp.headers.push(("Vary".into(), "Accept-Encoding".into()));
+                }
                 // Content-Length 由 serialize 按压缩后 body 长度自动补
                 //（对照 gzip 链替换 content_length）
             }
