@@ -194,6 +194,19 @@ enum ProxyParseOutcome {
     BadGateway,
 }
 
+/// chunked 请求体推进结果（对照 ngx_http_request_body chunked 分支
+/// 的终态：完成/超限/格式错误）。
+enum ChunkedOutcome {
+    /// 未达终止序列，继续读
+    Continue,
+    /// 终止序列完成（body_buf 已替换为解码后字节）
+    Complete,
+    /// 累积超限（对照 NGX_HTTP_REQUEST_ENTITY_TOO_LARGE → 413）
+    TooLarge,
+    /// chunked 格式错误（对照 400 Bad Request）
+    Malformed,
+}
+
 /// HTTP 连接对象（对照 `ngx_connection_t` + `ngx_http_request_t` 生命周期
 /// 的最小子集）。
 struct HttpConn {
@@ -221,8 +234,16 @@ struct HttpConn {
     body_left: u64,
     /// proxy：body 存储转发标志（M5.1 缓冲转发；static 仍为丢弃）
     proxy_body_store: bool,
-    /// proxy：已收 body 字节（存储转发；对照 u->request_bufs 来源）
+    /// proxy：已收 body 字节（存储转发；对照 u->request_bufs 来源；
+    /// chunked 模式：原始 chunked 字节累积，完成后解码）
     body_buf: Vec<u8>,
+    /// chunked 请求体模式（TE: chunked；对照 ngx_http_request_body
+    /// 的 chunked 状态机——M5.x 全缓冲简化）
+    chunked_body: bool,
+    /// chunked body 累积上限（client_max_body_size；对照
+    /// ngx_http_validate_body_size——M5.x 按原始累积长度近似，
+    /// 偏差记录：nginx 按解码后长度）
+    body_limit: u64,
     /// proxy 会话（Some = 处于 proxy 相位；对照 ngx_http_request_t 的
     /// upstream 字段）
     proxy: Option<Box<ProxySession>>,
@@ -244,6 +265,8 @@ impl HttpConn {
             body_left: 0,
             proxy_body_store: false,
             body_buf: Vec::new(),
+            chunked_body: false,
+            body_limit: 0,
             proxy: None,
         }
     }
@@ -739,6 +762,31 @@ impl HttpServer {
             // 此阶段所有读入字节均属 body（pipelining 不支持：下一请求
             // 字节留 body 读尽后——M4 简化为丢弃超出 CL 的字节）。
             if conn.in_body_phase() {
+                // chunked body（对照 ngx_http_request_body chunked 状态机
+                // ——M5.x 全缓冲：累积原始字节，完成解码）
+                if conn.chunked_body {
+                    conn.body_buf.extend_from_slice(data);
+                    match self.advance_chunked(&mut conn) {
+                        ChunkedOutcome::Continue => {
+                            let nc = self.slab.insert(Task::Conn(conn));
+                            self.register_read(nc);
+                        }
+                        ChunkedOutcome::Complete => {
+                            let req = conn.pending_request.clone().expect("body 阶段有暂存请求");
+                            match self.proxy_context(&req) {
+                                Some((pp, uri)) => self.start_proxy(conn, pp, uri),
+                                None => {
+                                    let req =
+                                        conn.pending_request.take().expect("body 阶段有暂存请求");
+                                    self.finish_request(conn, &req);
+                                }
+                            }
+                        }
+                        ChunkedOutcome::TooLarge => self.chunked_body_error(conn, 413),
+                        ChunkedOutcome::Malformed => self.chunked_body_error(conn, 400),
+                    }
+                    return;
+                }
                 // M5.1 proxy：body 存储转发（对照 proxy body 转发源）；
                 // static 仍为丢弃语义（M4）。
                 if conn.proxy_body_store {
@@ -868,6 +916,38 @@ impl HttpServer {
                             return;
                         }
                     }
+                    // chunked body 阶段（对照 ngx_http_read_client_request_body
+                    // 的 chunked 分支；M5.x 全缓冲：原始字节累积、完成解码）
+                    let chunked_body = req
+                        .header("transfer-encoding")
+                        .map(|v| String::from_utf8_lossy(v).to_lowercase().trim() == "chunked")
+                        .unwrap_or(false);
+                    if chunked_body {
+                        conn.chunked_body = true;
+                        conn.proxy_body_store = proxy_ctx.is_some();
+                        conn.body_limit = server
+                            .effective_client_max_body_size(loc, self.config.client_max_body_size);
+                        let start = consumed.min(data.len());
+                        conn.body_buf.extend_from_slice(&data[start..]);
+                        conn.pending_request = Some(req);
+                        match self.advance_chunked(&mut conn) {
+                            ChunkedOutcome::Continue => {
+                                let nc = self.slab.insert(Task::Conn(conn));
+                                self.register_read(nc);
+                            }
+                            ChunkedOutcome::Complete => match proxy_ctx {
+                                Some((pp, uri)) => self.start_proxy(conn, pp, uri),
+                                None => {
+                                    let req =
+                                        conn.pending_request.take().expect("body 阶段有暂存请求");
+                                    self.finish_request(conn, &req);
+                                }
+                            },
+                            ChunkedOutcome::TooLarge => self.chunked_body_error(conn, 413),
+                            ChunkedOutcome::Malformed => self.chunked_body_error(conn, 400),
+                        }
+                        return;
+                    }
                     match proxy_ctx {
                         Some((pp, uri)) => {
                             conn.pending_request = Some(req);
@@ -935,6 +1015,8 @@ impl HttpServer {
                     conn.proxy_body_store = false;
                     conn.body_buf.clear();
                     conn.body_left = 0;
+                    conn.chunked_body = false;
+                    conn.body_limit = 0;
                     let nc = self.slab.insert(Task::Conn(conn));
                     self.register_read(nc);
                 }
@@ -947,6 +1029,40 @@ impl HttpServer {
         } else {
             ngx_core::ngx_warn!("connection write error: {}", res);
         }
+    }
+
+    // ---- chunked 请求体（对照 ngx_http_request_body chunked 分支） ----
+
+    /// chunked body 推进：累积超限判定 + 全缓冲解码（完成时
+    /// body_buf 替换为解码后字节——对照 proxy_request_buffering
+    /// 默认 on 的解码转发语义）。
+    fn advance_chunked(&self, conn: &mut HttpConn) -> ChunkedOutcome {
+        if conn.body_buf.len() as u64 > conn.body_limit {
+            return ChunkedOutcome::TooLarge;
+        }
+        match decode_chunked(&conn.body_buf) {
+            Ok((decoded, _)) => {
+                conn.body_buf = decoded;
+                ChunkedOutcome::Complete
+            }
+            Err(ChunkedError::Truncated) => ChunkedOutcome::Continue,
+            Err(_) => ChunkedOutcome::Malformed,
+        }
+    }
+
+    /// chunked body 错误响应（413/400；对照 request body 错误路径）。
+    fn chunked_body_error(&mut self, conn: HttpConn, status: u16) {
+        let version = conn
+            .pending_request
+            .as_ref()
+            .map(|r| r.line.version)
+            .unwrap_or(HttpVersion::HTTP_1_1);
+        let mut resp = error_page(version, status, false);
+        if !self.config.error_pages.is_empty() {
+            let server = &self.config.servers[0];
+            resp = self.apply_error_page(&self.config.error_pages, resp, version, server);
+        }
+        self.apply_response(conn, &resp, false, None);
     }
 
     // ---- proxy 状态机（对照 ngx_http_upstream.c 相位子集） ----
@@ -1463,8 +1579,8 @@ impl HttpServer {
                 // CL+TE 并存 → 400（对照 TE+CL 同时出现的拒绝分支）
                 return Err(err(400));
             }
-            // chunked 请求体接收留 M5（proxy 场景）
-            return Err(err(501));
+            // TE: chunked → 放行（body 阶段按 chunked 模式接收——对照
+            // ngx_http_read_client_request_body 的 chunked 分支）
         }
 
         // 3. Content-Length（对照 CL 分支 + client_max_body_size）
@@ -2298,7 +2414,9 @@ mod tests {
     }
 
     #[test]
-    fn chunked_te_501() {
+    fn chunked_te_accepted_invalid_te_501() {
+        // M5.x：TE: chunked 已放行（body 阶段接收）；static + POST →
+        // 方法校验 405（对照语义校验先于 handler 分派）。非法 TE 仍 501。
         let root = test_root("chunked");
         let (jh, handle, addr) = spawn(&root);
 
@@ -2306,7 +2424,14 @@ mod tests {
         s.write_all(b"POST /hello.txt HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n")
             .unwrap();
         let mut r = BufReader::new(s);
-        assert_eq!(read_message(&mut r).status, 501);
+        assert_eq!(read_message(&mut r).status, 405);
+
+        // 非法 TE（非 chunked）→ 501（TE 校验先于方法判定）
+        let mut s2 = connect(addr);
+        s2.write_all(b"POST /hello.txt HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: gzip\r\n\r\n")
+            .unwrap();
+        let mut r2 = BufReader::new(s2);
+        assert_eq!(read_message(&mut r2).status, 501);
 
         handle.stop();
         jh.join().unwrap();
@@ -3491,6 +3616,110 @@ mod tests {
         assert!(fwd_a.contains("Host: grp\r\n"), "期望组名 Host: {}", fwd_a);
         let _ = rx_b.recv().unwrap();
 
+        handle.stop();
+        jh.join().unwrap();
+    }
+
+    // ---- M5.x chunked 请求体 e2e ----
+
+    #[test]
+    fn chunked_request_static_discarded() {
+        // TE: chunked 请求体（分片写触发 Continue 路径）→ static 丢弃
+        let root = test_root("chunked_static");
+        let (jh, handle, addr) = spawn(&root);
+        let mut s = connect(addr);
+        s.write_all(b"GET /hello.txt HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n")
+            .unwrap();
+        s.flush().unwrap();
+        // 头先到（Continue 路径），body 后到（完成路径）
+        s.write_all(b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n")
+            .unwrap();
+        let mut r = BufReader::new(s);
+        let resp = read_message(&mut r);
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body, b"hello world");
+        handle.stop();
+        jh.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn chunked_request_proxy_decoded_forwarded() {
+        // proxy 场景：chunked 解码后按 CL 转发（对照
+        // proxy_request_buffering 默认 on 语义）
+        let (backend_addr, backend_rx) = spawn_backend(|req| {
+            let s = String::from_utf8_lossy(req).into_owned();
+            assert!(s.contains("Content-Length: 10\r\n"), "期望解码后 CL: {}", s);
+            assert!(!s.contains("transfer-encoding"), "TE 不透传: {}", s);
+            assert!(s.ends_with("\r\n\r\nhelloworld"), "{}", s);
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec()
+        });
+        let cfg = proxy_config(Some(pp("127.0.0.1", backend_addr.port(), None)), vec![]);
+        let (jh, handle, addr) = spawn_config(cfg);
+        let mut s = connect(addr);
+        s.write_all(
+            b"POST /up HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n5\r\nworld\r\n0\r\n\r\n",
+        )
+        .unwrap();
+        let mut r = BufReader::new(s);
+        let resp = read_message(&mut r);
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body, b"ok");
+        let _ = backend_rx.recv().unwrap();
+        handle.stop();
+        jh.join().unwrap();
+    }
+
+    #[test]
+    fn chunked_request_malformed_400() {
+        let root = test_root("chunked_bad");
+        let (jh, handle, addr) = spawn(&root);
+        let mut s = connect(addr);
+        // 首块 size 行非法（非 hex）
+        // 首块 size 行非法（非 hex）；GET（方法校验先于 body 阶段）
+        s.write_all(b"GET /x HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\nxyz\r\n")
+            .unwrap();
+        let mut r = BufReader::new(s);
+        let resp = read_message(&mut r);
+        assert_eq!(resp.status, 400);
+        handle.stop();
+        jh.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn chunked_request_too_large_413() {
+        // client_max_body_size 超限（M5.x：按原始累积长度近似）
+        let config = Arc::new(HttpConfig {
+            servers: vec![ServerConfig {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                server_name: vec![],
+                root: PathBuf::from("/nonexistent"),
+                index: vec!["index.html".into()],
+                locations: vec![],
+                etag: false,
+                autoindex: false,
+                error_pages: None,
+                client_max_body_size: Some(4),
+                gzip: crate::config::GzipOverride::default(),
+                proxy_pass: None,
+            }],
+            access_log: None,
+            error_pages: vec![],
+            client_max_body_size: crate::config::DEFAULT_CLIENT_MAX_BODY_SIZE,
+            gzip: crate::gzip::GzipConfig::default(),
+            upstreams: vec![],
+        });
+        let (jh, handle, addr) = spawn_config(config);
+        let mut s = connect(addr);
+        // 原始累积 20 字节 > 4 → 413；GET（方法校验先于 body 阶段）
+        s.write_all(
+            b"GET /x HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\na\r\n0123456789\r\n0\r\n\r\n",
+        )
+        .unwrap();
+        let mut r = BufReader::new(s);
+        let resp = read_message(&mut r);
+        assert_eq!(resp.status, 413);
         handle.stop();
         jh.join().unwrap();
     }
