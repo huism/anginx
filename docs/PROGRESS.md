@@ -9,13 +9,15 @@
   匹配、HTTP/1.1 pipelining）。架构性遗留项（流式三件套、h2
   proxy_pass 等）移入长期 backlog——依据见基准报告（缓冲架构无
   功能缺口，吞吐达 nginx 84%–98%）
-- **最后更新**：2026-12-27（会话 5）
+- **最后更新**：2026-12-27（会话 5：测试体系完备化——模糊测试/
+  覆盖率 ≥85%/功能示例文档）
 - **crate 命名**：内部 crate 统一 `ngx-*` 功能域命名——
   `crates/ioring-nginx` 已更名 `crates/ngx-main`；产物二进制名保持
   产品名 `ioring-nginx`（版本横幅 / Server 头 / 文档一致）
-- **测试基线**：VM 内 **337 测试全过**（bin 34 + conf 21 + core 18 +
-  event 23 + http 241）；宿主机纯逻辑跨平台；clippy
-  --all-targets -D warnings 零警告；cargo fmt 通过
+- **测试基线**：VM 内 **391 测试全过**（conf 24+5fuzz、core 18、
+  event 26、http 242+32fuzz、main 34+10e2e）；**行覆盖率 93.28%
+  （全部文件 ≥85%）**；宿主机纯逻辑子集跨平台；clippy
+  --all-targets -D warnings 双侧零警告；cargo fmt 通过
 
 ## 下一步（里程碑已全部完成——长期 backlog，不承诺时间）
 
@@ -166,6 +168,50 @@
     ngx_http_keepalive_handler）；e2e x2（同段双 GET、POST(CL)+GET
     上游 body 纯净断言）；偏差：chunked 终止块后超出字节仍丢弃
 - 测试增长：VM 326 → 336（http 230 → 240）；宿主机纯逻辑 179
+
+## 会话 5 记录（2026-12-27）
+
+- **crate 更名与警告清零**：`crates/ioring-nginx` → `crates/ngx-main`
+  （4974bf5，产品二进制名 ioring-nginx 保留）；宿主机 dead_code 按
+  平台静默（c98961c）；后台 code review（三提交正确性核验：location
+  对照 ngx_http_core_location 忠实、更名引用一致、cfg_attr 不影响
+  Linux 基线）+ 尾行换行 nit（2e45757）
+- **测试体系完备化**（本会话主体）：
+  - **模糊测试**（stable PRNG，无 nightly 依赖）：ngx-conf
+    `tests/fuzz.rs`（5 测试 × 6 种子 × 4 生成器：随机文本/半结构化/
+    对抗性/任意字节 lossy-UTF8；4ad1842）；ngx-http
+    `tests/fuzz_parsers.rs`（16）+ `tests/fuzz_protocol.rs`（16）：
+    解析器随机喂入/属性回归/往返一致/决策矩阵（7281f19）
+  - **fuzz 发现并修复真实 bug x2**：
+    ① ngx-conf 递归下降深嵌套栈溢出 → `MAX_NESTING_DEPTH=512` +
+    `ParseError::NestingTooDeep`（680d330；偏差记录：nginx 迭代
+    状态机无此限制）
+    ② ngx-http h2 帧 R 位检查字节位错误（误检 buf[8] 顶位，应为
+    Stream Identifier 首字节 MSB）→ 合法 stream_id ≥ 0x80 被误拒；
+    对照 vendor `ngx_http_v2.h:333 parse_sid` 改为屏蔽语义（ffdccfc）
+  - **覆盖率补强**：signal x3（mask_only/信号名全臂/空掩码
+    signalfd，6906f08）；status_line 边界形态 x1（major>99/码间
+    空格/无文本 LF/EOF，0733520）；master 单元 x5 + e2e x5
+    （prefix 校正/防御路径/reload 早退与三失败路径/respawn 与崩溃
+    不重生/USR2-WINCH deferred/reload 端口重绑与失败保留旧代/pid
+    创新删旧，cde39a8）
+  - **覆盖率工具链与基线**：llvm-tools-preview + cargo-llvm-cov
+    （VM 内安装，记录追加宿主机 ~/Desktop/README.md）；
+    **TOTAL 93.28% 行 / 92.66% 区域 / 95.27% 函数；全部文件
+    ≥85%**（最低 buf.rs 86.77%；残余为不可注入 OS 错误分支与
+    防御性死代码）。测试基线 VM 337 → **391**
+  - 语义核对产出：HTTP/0.9 三形态（无版本串合法/非 GET 拒绝/显式
+    HTTP/0.9 拒绝——vendor sw_first_major_digit 仅 '1'-'9'）；
+    header 值 trim 仅空格（vendor sw_space_after_value）；行首空格
+    → INVALID_HEADER（vendor sw_start ch<=0x20）
+- **文档**：`docs/examples.md` 新增（14 组功能特性示例：配置 +
+  验证命令 + 对照 nginx 源文件；§3 location 优先级经真实服务器
+  冒烟验证——五级匹配全部命中预期）；development.md 测试体系
+  章节 + 平台限制修正（宿主机可测 4 crate）；README 目录树/文档
+  链接补全；user-guide §9 基线更新
+- 示例文档自纠：h2c 为 preface 自动检测（无 listen http2 标志）；
+  `~*` 只影响 location 匹配、文件查找仍大小写敏感（对照 nginx，
+  冒烟首跑 404 为示例文件名小写所致——非实现 bug）
 
 ## 会话 4 日志（2026-12-27）
 

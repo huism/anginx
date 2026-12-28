@@ -231,11 +231,17 @@ PING 回显、WINDOW_UPDATE 消费回补、RST/GOAWAY 错误路径。
 ## 9. 测试与基准
 
 ```bash
-scripts/dev.sh test            # VM 内全量测试（当前基线 337）
-scripts/ci.sh                  # 本地 CI：build/test/clippy -D warnings/fmt
+scripts/dev.sh test            # VM 内全量测试（当前基线 391）
+scripts/ci.sh                  # 本地 CI：build/test/clippy -D warnings/fmt/release
 scripts/bench-m9.sh            # 基准（VM 内；nginx 对比报告见
                                # docs/benchmarks/m9-report.md）
+scripts/dev.sh llvm-cov --workspace   # 覆盖率（cargo-llvm-cov，VM 内）
 ```
 
-测试须在 colima VM（Linux）内运行；宿主机可跑纯逻辑子集
-（`cargo test -p ngx-http --lib h2::`）。
+测试体系（单元 / 集成 e2e / 模糊测试）与覆盖率工作流详见
+[development.md](development.md) 测试章节；各功能特性的可用示例见
+[examples.md](examples.md)。
+
+测试须在 colima VM（Linux）内全量运行；宿主机可跑平台无关子集
+（`cargo test -p ngx-core -p ngx-conf -p ngx-http -p ngx-main`——
+io_uring/fork 相关模块有 cfg 门禁自动跳过）。

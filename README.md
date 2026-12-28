@@ -34,7 +34,10 @@ ioring_nginx/
 │   ├── ROADMAP.md      # 里程碑规划（M0-M9）
 │   ├── PROGRESS.md     # 开发进度日志（每次开发后更新）
 │   ├── architecture.md # 架构设计（与 nginx 源码结构对照）
-│   └── development.md  # 开发环境搭建与日常工作流
+│   ├── development.md  # 开发环境、测试体系与日常工作流
+│   ├── user-guide.md   # 用户手册（指令参考/运维/偏差表）
+│   ├── examples.md     # 功能特性示例（配置 + 验证命令）
+│   └── benchmarks/     # 基准测试报告（ab vs nginx 1.27.4）
 ├── crates/
 │   ├── ngx-core/       # 基础设施：buffer、chain、链表、日志、工具
 │   ├── ngx-event/      # 事件层：io_uring 事件循环、定时器、信号
@@ -44,7 +47,9 @@ ioring_nginx/
 ├── scripts/
 │   ├── fetch-nginx.sh  # 下载 nginx 参考源码到 vendor/
 │   ├── vm-setup.sh     # colima VM 内环境初始化（幂等）
-│   └── dev.sh          # 在 VM 内执行 cargo 命令的助手脚本
+│   ├── dev.sh          # 在 VM 内执行 cargo 命令的助手脚本
+│   ├── ci.sh           # 本地 CI（build/test/clippy/fmt/release）
+│   └── bench-m9.sh     # 基准压测（ab vs nginx，VM 内）
 └── vendor/             # nginx 参考源码（gitignored）
 ```
 
@@ -69,4 +74,6 @@ scripts/dev.sh test
 - [开发路线图](docs/ROADMAP.md)
 - [当前进度](docs/PROGRESS.md)
 - [架构设计](docs/architecture.md)
-- [开发环境](docs/development.md)
+- [开发环境与测试体系](docs/development.md)
+- [用户手册](docs/user-guide.md)（指令参考 / 运维 / 已知偏差）
+- [功能特性示例](docs/examples.md)（配置示例 + 验证命令）
