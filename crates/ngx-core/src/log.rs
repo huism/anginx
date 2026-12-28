@@ -1,9 +1,25 @@
-//! 日志系统。
+//! # Logging system
 //!
-//! 对照 nginx `src/core/ngx_log.c` / `ngx_log.h`：
-//! - 级别数值对齐 nginx（emerg=1 .. debug=8，数值越小越严重）
-//! - 输出格式对照 `ngx_log_error`：`YYYY/MM/DD HH:MM:SS [level] message`
-//! - M1 简化：全局单 logger、UTC 时间戳（nginx 用 localtime，见 architecture.md 未决问题）
+//! Mirrors nginx `src/core/ngx_log.c` / `ngx_log.h`:
+//!
+//! - Level values match nginx (`EMERG`=1 .. `DEBUG`=8 — smaller means
+//!   more severe)
+//! - Line format mirrors `ngx_log_error`:
+//!   `YYYY/MM/DD HH:MM:SS [level] message`
+//! - Simplification: a single global logger with UTC timestamps
+//!   (nginx uses `localtime_r`; see the open question recorded in
+//!   `docs/architecture.md`)
+//!
+//! Typical use goes through the crate-level macros
+//! ([`ngx_error!`](crate::ngx_error) and friends); the functions here
+//! are the underlying implementation plus pure formatting helpers.
+//!
+//! ```
+//! use ngx_core::log;
+//!
+//! assert_eq!(log::level_name(log::ERROR), "error");
+//! assert_eq!(log::format_timestamp(0), "1970/01/01 00:00:00");
+//! ```
 
 use std::fmt;
 use std::fs::OpenOptions;
@@ -12,7 +28,10 @@ use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// 对照 ngx_log.h 的级别常量（数值一致）。
+/// Severity level constants — values identical to nginx `ngx_log.h`.
+///
+/// A message is emitted when `level <= threshold` (smaller value =
+/// more severe).
 pub const EMERG: u8 = 1;
 pub const ALERT: u8 = 2;
 pub const CRIT: u8 = 3;
@@ -22,7 +41,16 @@ pub const NOTICE: u8 = 6;
 pub const INFO: u8 = 7;
 pub const DEBUG: u8 = 8;
 
-/// 级别名，对照 nginx 错误行中的 `[error]` 等字样。
+/// Level name as it appears in nginx error lines (e.g. `[error]`).
+///
+/// Unknown levels render as `???`.
+///
+/// ```
+/// use ngx_core::log;
+///
+/// assert_eq!(log::level_name(log::WARN), "warn");
+/// assert_eq!(log::level_name(99), "???");
+/// ```
 pub fn level_name(level: u8) -> &'static str {
     match level {
         EMERG => "emerg",
@@ -37,10 +65,18 @@ pub fn level_name(level: u8) -> &'static str {
     }
 }
 
-/// Unix 时间戳 → `YYYY/MM/DD HH:MM:SS`（UTC）。
+/// Format a Unix timestamp as `YYYY/MM/DD HH:MM:SS` (UTC).
 ///
-/// 日期换算采用 Howard Hinnant civil-from-days 算法。
-/// 对照：nginx `ngx_log.c` 使用 `localtime_r`；M1 先 UTC（未决问题）。
+/// Date conversion uses Howard Hinnant's civil-from-days algorithm.
+/// Reference: nginx `ngx_log.c` uses `localtime_r`; this
+/// implementation stays on UTC for now (open question).
+///
+/// ```
+/// use ngx_core::log::format_timestamp;
+///
+/// assert_eq!(format_timestamp(0), "1970/01/01 00:00:00");
+/// assert_eq!(format_timestamp(1_704_067_200), "2024/01/01 00:00:00");
+/// ```
 pub fn format_timestamp(unix_secs: u64) -> String {
     let days = (unix_secs / 86_400) as i64;
     let secs_of_day = unix_secs % 86_400;
@@ -56,8 +92,17 @@ pub fn format_timestamp(unix_secs: u64) -> String {
     )
 }
 
-/// days since 1970-01-01 → (year, month, day)，Gregorian。
-/// pub 供 ngx-http 的 HTTP Date 头格式化复用（同一换算）。
+/// Days since 1970-01-01 → `(year, month, day)` (Gregorian calendar).
+///
+/// Public so ngx-http can reuse the same conversion for HTTP `Date`
+/// headers. Based on Howard Hinnant's `civil_from_days`.
+///
+/// ```
+/// use ngx_core::log::civil_from_days;
+///
+/// assert_eq!(civil_from_days(0), (1970, 1, 1));
+/// assert_eq!(civil_from_days(19_782), (2024, 2, 29)); // leap day
+/// ```
 pub fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let z = z + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
@@ -71,7 +116,17 @@ pub fn civil_from_days(z: i64) -> (i64, u32, u32) {
     (y + i64::from(m <= 2), m, d)
 }
 
-/// 完整日志行（含换行），对照 `ngx_log_error` 输出。
+/// Format a complete log line (with trailing newline), mirroring
+/// `ngx_log_error` output.
+///
+/// ```
+/// use ngx_core::log;
+///
+/// assert_eq!(
+///     log::format_line(0, log::ERROR, "boom"),
+///     "1970/01/01 00:00:00 [error] boom\n"
+/// );
+/// ```
 pub fn format_line(now_secs: u64, level: u8, message: &str) -> String {
     format!(
         "{} [{}] {}\n",
@@ -102,9 +157,18 @@ fn logger() -> &'static Mutex<LogCore> {
     })
 }
 
-/// 初始化全局 logger（仅首次生效，对照 nginx 启动时解析 error_log 指令）。
+/// Initialize the global logger (effective only once — mirrors nginx
+/// parsing the `error_log` directive at startup).
 ///
-/// `file` 为 None 时输出到 stderr；Some 时以追加模式打开。
+/// `file = None` writes to stderr; `Some(path)` opens the file in
+/// append mode. Returns `AlreadyExists` if the logger was already
+/// initialized.
+///
+/// ```no_run
+/// use ngx_core::log;
+///
+/// let _ = log::init(log::NOTICE, None); // stderr at notice level
+/// ```
 pub fn init(level: u8, file: Option<&Path>) -> io::Result<()> {
     let writer: Box<dyn Write + Send> = match file {
         None => Box::new(io::stderr()),
@@ -124,9 +188,12 @@ pub fn init(level: u8, file: Option<&Path>) -> io::Result<()> {
     }
 }
 
-/// 重开日志文件（对照 `ngx_reopen_files`/worker 的 NGX_REOPEN 处理：
-/// USR1 后按原路径 close+open——日志轮转场景旧内容留在改名后的文件）。
-/// stderr 输出无需重开（恒为 Ok）。
+/// Reopen the log file (mirrors `ngx_reopen_files` / the worker's
+/// `NGX_REOPEN` handling: after USR1, close+open at the original
+/// path — in log-rotation setups the old content stays in the
+/// renamed file).
+///
+/// stderr output needs no reopening (always `Ok`).
 pub fn reopen() -> io::Result<()> {
     let mut core = logger().lock().unwrap_or_else(|e| e.into_inner());
     match core.path.clone() {
@@ -139,10 +206,13 @@ pub fn reopen() -> io::Result<()> {
     }
 }
 
-/// 重配置 logger（对照 ngx_init_cycle 对 error_log 指令的重新解析：
-/// HUP reload 后路径变化 → 切换 writer；级别恒更新。同路径不重开
-/// ——避免无谓 churn；轮转场景走 [`reopen`]）。
-/// 打开失败 → 保留旧 writer 并返回 Err。
+/// Reconfigure the logger (mirrors `ngx_init_cycle` re-parsing the
+/// `error_log` directive: after a HUP reload a changed path switches
+/// the writer; the level is always updated).
+///
+/// Same path → no reopen (avoids churn; rotation goes through
+/// [`reopen`]). On open failure the old writer is kept and `Err` is
+/// returned.
 pub fn reconfigure(level: u8, file: Option<&Path>) -> io::Result<()> {
     let mut core = logger().lock().unwrap_or_else(|e| e.into_inner());
     let changed = match (core.path.as_deref(), file) {
@@ -163,7 +233,12 @@ pub fn reconfigure(level: u8, file: Option<&Path>) -> io::Result<()> {
     Ok(())
 }
 
-/// 输出一条日志，对照 `ngx_log_error(level, log, ...)`。
+/// Emit one log message — the counterpart of
+/// `ngx_log_error(level, log, ...)`.
+///
+/// Messages with `level > threshold` are dropped. Write failures are
+/// tolerated (mirrors nginx ignoring log write errors). Prefer the
+/// [`ngx_error!`](crate::ngx_error) macros at call sites.
 pub fn log(level: u8, args: fmt::Arguments) {
     let core = logger();
     let mut core = core.lock().unwrap_or_else(|e| e.into_inner());
@@ -179,7 +254,14 @@ pub fn log(level: u8, args: fmt::Arguments) {
     let _ = writeln!(core.writer, "{}", format_line(now, level, &msg));
 }
 
-/// 当前输出阈值（测试/诊断用）。
+/// Current output threshold (for tests/diagnostics).
+///
+/// ```
+/// use ngx_core::log;
+///
+/// // Default threshold is ERROR until init() changes it.
+/// assert!(log::level() >= log::ERROR);
+/// ```
 pub fn level() -> u8 {
     logger().lock().unwrap_or_else(|e| e.into_inner()).level
 }

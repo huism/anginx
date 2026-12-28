@@ -1,49 +1,93 @@
-//! 缓冲区与缓冲链。
+//! # Buffers and buffer chains
 //!
-//! 对照 nginx：
-//! - `Buf` ↔ `ngx_buf_t`（src/core/ngx_buf.h）
-//! - `Chain` ↔ `ngx_chain_t`（src/core/ngx_chain.h）及 `ngx_chain_add_copy` 等操作
+//! Mirrors nginx `src/core/ngx_buf.h` / `ngx_chain.h`:
 //!
-//! 设计决策（见 docs/architecture.md）：数据用 `bytes::Bytes`（零拷贝共享），
-//! 链用 `Vec<Buf>`；不复刻 ngx_buf_t 的标志位（C 内存池实现细节）。
+//! - [`Buf`] ↔ `ngx_buf_t` — one immutable byte segment
+//! - [`Chain`] ↔ `ngx_chain_t` — an ordered list of [`Buf`] segments
+//! - [`WritableBuf`] — a writable segment used as a `readv`/read target
+//! - [`ReadChain`] — a batch of pre-allocated [`WritableBuf`] segments
+//!
+//! Design: data is held in [`bytes::Bytes`] (zero-copy sharing) and
+//! chains are `Vec<Buf>`. The `ngx_buf_t` flag bits are deliberately
+//! not replicated (they are C memory-pool implementation details).
+//!
+//! ```
+//! use ngx_core::buf::{Buf, Chain};
+//!
+//! let mut chain = Chain::new();
+//! chain.push_slice(b"HTTP/1.1 ");
+//! chain.push(Buf::from(&b"200 OK"[..]));
+//! assert_eq!(chain.total_len(), 15);
+//! assert_eq!(chain.to_vec(), b"HTTP/1.1 200 OK");
+//! ```
 
 use bytes::{BufMut, Bytes};
 
-/// 单段缓冲区，对照 `ngx_buf_t`。
+/// One immutable byte segment — the counterpart of nginx `ngx_buf_t`.
 ///
-/// 不可变字节视图；可写场景使用 [`WritableBuf`]，写完转为 `Buf`。
+/// For writable scenarios use [`WritableBuf`], then convert with
+/// [`WritableBuf::into_buf`].
+///
+/// ```
+/// use ngx_core::buf::Buf;
+///
+/// let b = Buf::from(&b"hello"[..]);
+/// assert_eq!(b.as_slice(), b"hello");
+/// assert_eq!(b.len(), 5);
+/// ```
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Buf {
     data: Bytes,
 }
 
 impl Buf {
-    /// 从任意字节源创建（拷贝/共享由 Bytes 决定），
-    /// 对照 `ngx_buf_t` 直接挂载已有内存的用法。
+    /// Create from any byte source (copy vs. share is decided by
+    /// [`Bytes`]). Mirrors mounting existing memory into `ngx_buf_t`.
+    ///
+    /// ```
+    /// use ngx_core::buf::Buf;
+    ///
+    /// let b = Buf::new(vec![1u8, 2, 3]);
+    /// assert_eq!(b.as_slice(), &[1, 2, 3]);
+    /// ```
     pub fn new(data: impl Into<Bytes>) -> Buf {
         Buf { data: data.into() }
     }
 
-    /// 只读切片视图。
+    /// Read-only slice view of the segment.
     pub fn as_slice(&self) -> &[u8] {
         &self.data
     }
 
-    /// 共享底层字节（零拷贝），供异步写出的 iovec 场景。
+    /// Shared access to the underlying bytes (zero-copy), for iovec
+    /// style async write paths.
     pub fn as_bytes(&self) -> &Bytes {
         &self.data
     }
 
-    /// 长度，对照 `ngx_buf_t` 的 `last - pos`。
+    /// Length in bytes — the counterpart of `ngx_buf_t`'s
+    /// `last - pos`.
     pub fn len(&self) -> usize {
         self.data.len()
     }
 
+    /// Whether the segment holds no bytes.
     pub fn is_empty(&self) -> bool {
         self.data.is_empty()
     }
 
-    /// 前 `n` 字节切成独立 Buf，对照 ngx_buf 拆分语义（如分块发送）。
+    /// Split off the first `n` bytes into an independent [`Buf`]
+    /// (mirrors ngx_buf splitting, e.g. chunked transmission).
+    /// `n` is clamped to the segment length.
+    ///
+    /// ```
+    /// use ngx_core::buf::Buf;
+    ///
+    /// let b = Buf::from(&b"abcdef"[..]);
+    /// let (head, tail) = b.split_off(4);
+    /// assert_eq!(head.as_slice(), b"abcd");
+    /// assert_eq!(tail.as_slice(), b"ef");
+    /// ```
     pub fn split_off(&self, n: usize) -> (Buf, Buf) {
         let n = n.min(self.len());
         let head = self.data.slice(..n);
@@ -70,10 +114,22 @@ impl From<Bytes> for Buf {
     }
 }
 
-/// 可写缓冲段，对照 `ngx_create_temp_buf` + `pos`/`last` 移动语义。
+/// A writable buffer segment — mirrors `ngx_create_temp_buf` plus the
+/// `pos`/`last` advance semantics.
 ///
-/// 用于：读入连接（io_uring READV 的 target）、构造响应体。
-/// 写满后 [`into_buf`](WritableBuf::into_buf) 转为只读 [`Buf`] 进入 chain。
+/// Used as read targets (io_uring `READV`) and for building response
+/// bodies. Once filled, convert with [`into_buf`](Self::into_buf) to
+/// obtain a read-only [`Buf`] for a chain.
+///
+/// ```
+/// use ngx_core::buf::WritableBuf;
+///
+/// let mut wb = WritableBuf::with_capacity(8);
+/// assert_eq!(wb.write(b"abc"), 3);
+/// assert_eq!(wb.written_slice(), b"abc");
+/// let buf = wb.into_buf();
+/// assert_eq!(buf.as_slice(), b"abc");
+/// ```
 #[derive(Debug, Default)]
 pub struct WritableBuf {
     vec: Vec<u8>,
@@ -81,7 +137,8 @@ pub struct WritableBuf {
 }
 
 impl WritableBuf {
-    /// 分配容量 `cap` 字节，对照 `ngx_create_temp_buf(cap)`。
+    /// Allocate capacity for `cap` bytes — mirrors
+    /// `ngx_create_temp_buf(cap)`.
     pub fn with_capacity(cap: usize) -> WritableBuf {
         WritableBuf {
             vec: Vec::with_capacity(cap),
@@ -89,28 +146,37 @@ impl WritableBuf {
         }
     }
 
-    /// 已写字节数（`last - pos`）。
+    /// Number of bytes written so far (`last - pos`).
     pub fn written(&self) -> usize {
         self.written
     }
 
-    /// 剩余可写空间（`last - pos` 的反面）。
+    /// Remaining writable space (`capacity - written`).
     pub fn spare(&self) -> usize {
         self.vec.capacity() - self.written
     }
 
-    /// 已写数据的只读视图。
+    /// Read-only view of the written data.
     pub fn written_slice(&self) -> &[u8] {
         &self.vec[..self.written]
     }
 
-    /// 未写区域的只读视图（校验/探测用）。
+    /// Read-only view of the unwritten region (inspection/probing).
     pub fn spare_slice(&self) -> &[u8] {
         &self.vec[self.written..]
     }
 
-    /// 追加写入，返回实际写入字节数（空间不足时截断），
-    /// 对照 read 系统调用返回值语义。
+    /// Append `data`, returning the number of bytes actually written
+    /// (truncated when space runs out). Mirrors the return-value
+    /// semantics of the `read(2)` syscall.
+    ///
+    /// ```
+    /// use ngx_core::buf::WritableBuf;
+    ///
+    /// let mut wb = WritableBuf::with_capacity(4);
+    /// assert_eq!(wb.write(b"abcdef"), 4); // truncated to spare space
+    /// assert_eq!(wb.written_slice(), b"abcd");
+    /// ```
     pub fn write(&mut self, data: &[u8]) -> usize {
         let n = data.len().min(self.spare());
         self.vec.put_slice(&data[..n]);
@@ -118,7 +184,8 @@ impl WritableBuf {
         n
     }
 
-    /// 已写数据转只读 Buf（容量即长度，无浪费）。
+    /// Convert the written data into a read-only [`Buf`] (length
+    /// equals capacity — no waste).
     pub fn into_buf(self) -> Buf {
         let Self { mut vec, written } = self;
         vec.truncate(written);
@@ -126,58 +193,79 @@ impl WritableBuf {
         Buf::new(vec)
     }
 
-    /// 清空重写（对照 buffer 复用；容量保留）。
-    /// 须同时清 Vec——write 经 put_slice 追加至 len，仅归零 written
-    /// 会让下次写入落在旧数据之后且 written_slice 错位。
+    /// Reset for reuse (capacity is kept).
+    ///
+    /// Must clear the underlying `Vec` as well: [`write`](Self::write)
+    /// appends via `put_slice` at the `Vec` length, so zeroing only
+    /// `written` would place the next write after stale data and
+    /// misalign [`written_slice`](Self::written_slice).
     pub fn clear(&mut self) {
         self.vec.clear();
         self.written = 0;
     }
 }
 
-/// 缓冲链，对照 `ngx_chain_t` 链表。
+/// A buffer chain — the counterpart of nginx `ngx_chain_t`.
 ///
-/// nginx 中 chain 用于：readv 目标段列表、writev 源段列表、filter 输出传递。
-/// 本实现用 `Vec<Buf>` 承载，[`slices`](Chain::slices) 可直接构造 iovec。
+/// In nginx, chains serve as `readv` target lists, `writev` source
+/// lists, and filter output carriers. Here the chain is backed by a
+/// `Vec<Buf>`; [`slices`](Self::slices) feeds iovec construction
+/// directly.
+///
+/// ```
+/// use ngx_core::buf::{Buf, Chain};
+///
+/// let chain: Chain = vec![Buf::from(&b"ab"[..]), Buf::from(&b"cd"[..])]
+///     .into_iter()
+///     .collect();
+/// assert_eq!(chain.total_len(), 4);
+/// assert_eq!(chain.slices().collect::<Vec<_>>(), vec![&b"ab"[..], &b"cd"[..]]);
+/// ```
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Chain {
     bufs: Vec<Buf>,
 }
 
 impl Chain {
+    /// Create an empty chain.
     pub fn new() -> Chain {
         Chain::default()
     }
 
-    /// 追加一段，对照 `ngx_chain_add_copy` / `ngx_chain_add_buf`。
+    /// Append a segment — mirrors `ngx_chain_add_copy` /
+    /// `ngx_chain_add_buf`.
     pub fn push(&mut self, buf: Buf) {
         self.bufs.push(buf);
     }
 
-    /// 追加原始字节段（便捷方法）。
+    /// Append raw bytes as a new segment (convenience).
     pub fn push_slice(&mut self, data: &[u8]) {
         self.bufs.push(Buf::from(data));
     }
 
+    /// Number of segments.
     pub fn len(&self) -> usize {
         self.bufs.len()
     }
 
+    /// Whether the chain holds no segments.
     pub fn is_empty(&self) -> bool {
         self.bufs.is_empty()
     }
 
-    /// 总字节数（对照累加各 `ngx_buf_t` 的 `last - pos`）。
+    /// Total bytes across all segments (sum of each `ngx_buf_t`'s
+    /// `last - pos`).
     pub fn total_len(&self) -> usize {
         self.bufs.iter().map(|b| b.len()).sum()
     }
 
-    /// 各段只读切片，对照 writev 的 iovec 源。
+    /// Read-only slices of every segment — the `writev` iovec source.
     pub fn slices(&self) -> impl Iterator<Item = &[u8]> + '_ {
         self.bufs.iter().map(|b| b.as_slice())
     }
 
-    /// 拼接为单一字节串（测试/简单场景；热路径应直接用 slices 做 writev）。
+    /// Concatenate into a single byte vector (tests/simple scenarios;
+    /// hot paths should use [`slices`](Self::slices) with `writev`).
     pub fn to_vec(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.total_len());
         for s in self.slices() {
@@ -186,12 +274,12 @@ impl Chain {
         out
     }
 
-    /// 清空（对照 chain 释放回缓冲池）。
+    /// Drop all segments (mirrors releasing a chain back to the pool).
     pub fn clear(&mut self) {
         self.bufs.clear();
     }
 
-    /// 迭代各段。
+    /// Iterate over the segments.
     pub fn iter(&self) -> std::slice::Iter<'_, Buf> {
         self.bufs.iter()
     }
@@ -205,22 +293,48 @@ impl FromIterator<Buf> for Chain {
     }
 }
 
-/// 读入用缓冲链：预分配若干 [`WritableBuf`] 段，
-/// 对照 nginx 读事件前准备的 temp buf 数组（readv 目标）。
+/// Read-side buffer chain: a batch of pre-allocated [`WritableBuf`]
+/// segments, mirroring the temp-buf array nginx prepares before a
+/// read event (the `readv` targets).
+///
+/// Usage pattern: [`with_segments`](Self::with_segments) →
+/// [`segments_mut`](Self::segments_mut) (fill via the kernel) →
+/// [`commit_read`](Self::commit_read) → [`into_chain`](Self::into_chain).
+///
+/// ```
+/// use ngx_core::buf::ReadChain;
+///
+/// let mut rc = ReadChain::with_segments(2, 4);
+/// {
+///     let mut segs = rc.segments_mut();
+///     segs[0][..4].copy_from_slice(b"abcd");
+///     segs[1][..2].copy_from_slice(b"ef");
+/// }
+/// rc.commit_read(6); // pretend 6 bytes were read
+/// let chain = rc.into_chain();
+/// assert_eq!(chain.to_vec(), b"abcdef");
+/// ```
 #[derive(Debug, Default)]
 pub struct ReadChain {
     segs: Vec<WritableBuf>,
 }
 
 impl ReadChain {
-    /// 预分配 `n` 段、每段 `cap` 字节的可写缓冲。
+    /// Pre-allocate `n` segments of `cap` writable bytes each.
     pub fn with_segments(n: usize, cap: usize) -> ReadChain {
         ReadChain {
             segs: (0..n).map(|_| WritableBuf::with_capacity(cap)).collect(),
         }
     }
 
-    /// 各段的可写目标区（对照 readv 的 iovec 数组）。
+    /// Writable target regions of every segment (the `readv` iovec
+    /// array).
+    ///
+    /// # Safety contract
+    ///
+    /// The caller must write only within the returned spare region
+    /// `[written, capacity)` and then call [`commit_read`](Self::commit_read)
+    /// with the total byte count before touching the segments again.
     pub fn segments_mut(&mut self) -> Vec<&mut [u8]> {
         self.segs
             .iter_mut()
@@ -239,9 +353,12 @@ impl ReadChain {
             .collect()
     }
 
-    /// readv 返回后，同步各段已写长度（对照 `ngx_recv` 后更新 buf->last）。
+    /// Commit the bytes reported by `readv` (mirrors updating
+    /// `buf->last` after `ngx_recv`).
     ///
-    /// `nread` 为总读取字节数，按段容量顺序填充。
+    /// `nread` is the total byte count; segments are filled in
+    /// capacity order. Call after [`segments_mut`](Self::segments_mut)
+    /// writes, before any further access.
     pub fn commit_read(&mut self, nread: usize) {
         let mut remaining = nread;
         for seg in &mut self.segs {
@@ -261,8 +378,9 @@ impl ReadChain {
         }
     }
 
-    /// 已完成读取的段转为只读 Buf 链（跳过未写满的段），
-    /// 对照 nginx 将读入的 temp buf 挂入 `ngx_chain_t`。
+    /// Consume the chain, converting segments with written data into
+    /// a read-only [`Chain`] (segments without writes are skipped) —
+    /// mirrors hanging read temp bufs onto an `ngx_chain_t`.
     pub fn into_chain(self) -> Chain {
         let mut chain = Chain::new();
         for seg in self.segs {

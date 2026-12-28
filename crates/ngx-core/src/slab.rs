@@ -1,16 +1,40 @@
-//! Cookie 对象表（slab + generation）。
+//! # Cookie object slab (slot index + generation)
 //!
-//! 背景：io_uring 的 SQE 通过 `user_data: u64` 关联完成事件。nginx 在
-//! epoll_data 中直存对象指针；Rust 下用"索引表 + 世代号"替代原始指针：
-//! - cookie 低 32 位 = 槽位索引，高 32 位 = 世代号
-//! - 槽位回收时世代 +1，陈旧 cookie（旧世代）自动失效，
-//!   防止"索引复用后旧 CQE 误命中新对象"（对照 nginx 用事件机制规避的同类问题）
+//! Background: io_uring SQEs correlate completions through
+//! `user_data: u64`. nginx stores raw object pointers in
+//! `epoll_data`; in Rust an *index table plus generation counter*
+//! replaces raw pointers:
 //!
-//! M2 起由 ngx-event 用于在途操作（accept/read/write/timeout）→ 任务对象映射。
+//! - cookie low 32 bits = slot index, high 32 bits = generation
+//! - recycling a slot bumps its generation, so stale cookies (old
+//!   generation) fail validation automatically — preventing a stale
+//!   CQE from hitting a newly allocated object after index reuse
+//!   (the same class of problem nginx avoids via its event machinery)
+//!
+//! Since M2, ngx-event uses this slab to map in-flight operations
+//! (accept/read/write/timeout) to task objects.
+//!
+//! ```
+//! use ngx_core::slab::Slab;
+//!
+//! let mut slab = Slab::new();
+//! let c1 = slab.insert(String::from("conn-1"));
+//! let c2 = slab.insert(String::from("conn-2"));
+//! assert_eq!(slab.get(c1).as_deref().map(String::as_str), Some("conn-1"));
+//!
+//! slab.remove(c1);
+//! assert!(slab.get(c1).is_none(), "removed cookie is invalid");
+//!
+//! // Reusing the slot bumps the generation — the old cookie stays dead
+//! let c3 = slab.insert(String::from("conn-3")); // reuses c1's slot
+//! assert!(slab.get(c1).is_none(), "stale generation never matches");
+//! assert_eq!(slab.get(c3).as_deref().map(String::as_str), Some("conn-3"));
+//! let _ = c2;
+//! ```
 
 use std::sync::Arc;
 
-/// cookie：低 32 位索引，高 32 位世代。
+/// Cookie layout: low 32 bits = slot index, high 32 bits = generation.
 pub type Cookie = u64;
 
 const INDEX_MASK: u64 = 0xffff_ffff;
@@ -33,7 +57,9 @@ struct Entry<T> {
     generation: u32,
 }
 
-/// 带世代校验的对象槽表。单线程使用（事件循环模型），无内部锁。
+/// Object slot table with generation validation.
+///
+/// Single-threaded use only (event-loop model); no internal locking.
 #[derive(Debug)]
 pub struct Slab<T> {
     entries: Vec<Entry<T>>,
@@ -52,11 +78,13 @@ impl<T> Default for Slab<T> {
 }
 
 impl<T> Slab<T> {
+    /// Create an empty slab.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// 存入对象，返回 cookie。
+    /// Store an object and return its cookie. Reusing a freed slot
+    /// bumps the slot generation (see the module docs).
     pub fn insert(&mut self, value: T) -> Cookie {
         let index = match self.free.pop() {
             Some(i) => {
@@ -77,8 +105,10 @@ impl<T> Slab<T> {
         make_cookie(index, self.entries[index as usize].generation)
     }
 
-    /// 按 cookie 取对象快照（Arc clone）。
-    /// 返回 None：cookie 无效（越界/已移除/世代不匹配）。
+    /// Look up an object snapshot (`Arc` clone) by cookie.
+    ///
+    /// Returns `None` for invalid cookies (out of range, removed, or
+    /// generation mismatch).
     pub fn get(&self, cookie: Cookie) -> Option<Arc<T>> {
         let idx = cookie_index(cookie) as usize;
         let entry = self.entries.get(idx)?;
@@ -88,7 +118,8 @@ impl<T> Slab<T> {
         entry.value.clone()
     }
 
-    /// 按 cookie 移除对象。返回被移除对象（若存在且世代匹配）。
+    /// Remove the object behind a cookie; returns it if present and
+    /// the generation matches. The slot becomes reusable.
     pub fn remove(&mut self, cookie: Cookie) -> Option<Arc<T>> {
         let idx = cookie_index(cookie) as usize;
         let entry = self.entries.get_mut(idx)?;
@@ -100,8 +131,9 @@ impl<T> Slab<T> {
         value
     }
 
-    /// 遍历全表移除满足谓词的对象（对照 ngx_close_idle_connections
-    /// 的批量清理语义）。返回移除数。
+    /// Remove every object satisfying `pred` (bulk-cleanup semantics
+    /// mirroring `ngx_close_idle_connections`). Returns the number of
+    /// removals.
     pub fn remove_if(&mut self, mut pred: impl FnMut(&T) -> bool) -> usize {
         let mut removed = 0;
         for (idx, e) in self.entries.iter_mut().enumerate() {
@@ -116,11 +148,12 @@ impl<T> Slab<T> {
         removed
     }
 
-    /// 当前存活对象数（诊断/测试）。
+    /// Number of live objects (diagnostics/tests).
     pub fn len(&self) -> usize {
         self.entries.iter().filter(|e| e.value.is_some()).count()
     }
 
+    /// Whether no live objects remain.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
