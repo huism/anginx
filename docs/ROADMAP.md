@@ -188,9 +188,43 @@
   `${name}` 多字符变量名余留）
 - ~~多 listener/多 server 路由~~、~~命名 location `@name`~~——
   **已完成（远期 backlog 批次）**
-- HTTP/3（quiche）
-- sub_filter、concat 等第三方模块等价物
-- 动态模块加载
-- Windows/macOS 兼容后端（kqueue，仅开发用途）
-- DNS resolver TTL / 多地址轮询（现状首地址语义——§8 偏差行）
-- 结构化模块配置（现状 module_kv 扩展槽过渡——docs/modules.md D2）
+- ~~sub_filter、concat 等第三方模块等价物~~（**已完成——远期 backlog
+  批次**：sub_filter 响应体替换 + concat 合并交付，scoped——偏差见
+  user-guide §8）
+- ~~DNS resolver TTL / 多地址轮询~~（**已完成——远期 backlog 批次**：
+  30s TTL 缓存 + 地址级轮询/失败切换——§8 偏差行）
+- ~~结构化模块配置~~（**已评估——维持现状**：类型化字段 + module_kv
+  双层结构为最优解，分析见 `docs/modules.md` §4.1）
+- **HTTP/3（quiche）**：延后——见下节分析（里程碑级工程）；
+  动态模块加载 / kqueue 后端同样见下节（不做）
+
+### 远期延后项分析（评估结论：诚实延后，非增量可做）
+
+- **动态模块加载**（nginx `--with-compat` + dlopen `.so`）：**不做**。
+  理由：(1) Rust 无稳定 ABI——`HttpModule` trait 对象跨动态库边界
+  不可保证（符号修饰/分配器/类型布局均不稳定），cdylib 插件契约在
+  语言层面不存在；(2) nginx 动态模块的前提是核心结构体跨版本 ABI
+  兼容承诺，Rust 生态无此机制；(3) 本项目已提供等价能力——
+  `ModuleRegistry` 运行期组装（进程启动时任意增删模块改变指令集与
+  阶段行为，`docs/modules.md` §3），差异仅在"不重启热加载"。若未来
+  出现脚本化需求，方向是嵌入解释器（ngx_http_lua 模式）而非 dlopen。
+- **kqueue / macOS 开发后端**：**不做**。理由：(1) ngx-event 与
+  io_uring 深度耦合——SQE/CQE 语义（注册文件、超时 SQE、accept 多发）
+  直接织入 http_server/h2/master 的信号与连接状态机，抽象出
+  epoll/kqueue/io_uring 三态事件接口是对 ngx-event 及全部使用方的
+  重构级改动（nginx 的 `ngx_event_module_t` 抽象层无对应物）；
+  (2) 边际价值低——开发/测试工作流已固化在 colima Linux VM
+  （CLAUDE.md），macOS 原生运行非需求。若未来需要，前置工作 =
+  ngx-event 事件原语抽象层 + 各使用方改造清单。
+- **HTTP/3（quiche）**：**延后**（里程碑级工程，非 backlog 增量）。
+  评估：(1) 传输层——QUIC 面向 UDP 数据报（recvmsg/sendmsg + 每包
+  AEAD + 丢包/拥塞由 quiche 管理），与现有 io_uring TCP 请求/响应
+  状态机是不同 I/O 模式，ngx-event 需新增 UDP 事件源与包缓冲管理；
+  (2) TLS——quiche 依赖 rustls QUIC API（密钥抽取/0-RTT），当前
+  rustls+ring 组合的 QUIC 支持需先行验证（aws-lc-rs 因 cmake 依赖
+  已被排除，见 §8 PQ 行）；(3) 协议映射——h3 = quiche 流上的 h3
+  帧 + QPACK（QUIC 禁 HPACK 动态表，需独立 QPACK 实现）；(4) 参考
+  实现——nginx HTTP/3 依赖 QUIC-capable OpenSSL/BoringSSL（quictls），
+  vendor 快照（1.27.4 裁剪版）不含 quic 模块可对照。推进路径：
+  quiche 最小集成验证（UDP 回环 + TLS 握手）→ ngx-event UDP 事件源
+  → h3 映射层 → 与 h2 conn 逻辑复用评估。

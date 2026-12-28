@@ -115,11 +115,36 @@ let reg = ModuleRegistry::new(
 | # | 偏差 | nginx 做法 | 本项目做法与理由 |
 |---|---|---|---|
 | D1 | 模块结构收敛 | `ngx_module_t`（指令表/钩子）与 `ngx_http_module_t`（11 个 conf 回调）两个结构 | 合并为一个 `HttpModule` trait；conf 回调由 `apply_command` + 类型化字段替代（D2） |
-| D2 | conf 承载 | 每模块 `void*` conf 槽 + merge 回调（`ngx_conf_merge_*`） | 内置模块 conf 为 `HttpConfig`/`ServerConfig`/`LocationConfig` 类型化字段（继承合并已在 `effective_*` 实现）；自定义模块 conf 走 `HttpConfig.module_kv: Vec<(String,String)>` 扩展槽——过渡替代，结构化 conf 留 backlog |
+| D2 | conf 承载 | 每模块 `void*` conf 槽 + merge 回调（`ngx_conf_merge_*`） | 内置模块 conf 为 `HttpConfig`/`ServerConfig`/`LocationConfig` 类型化字段（继承合并已在 `effective_*` 实现）；自定义模块 conf 走 `HttpConfig.module_kv: Vec<(String,String)>` 扩展槽。结构化 slot 的评估结论见 §4.1——维持现状 |
 | D3 | upstream 独立模块 | `ngx_http_upstream_module`（`upstream {}` 块 + 负载均衡） | 并入 proxy 模块（`upstream` 指令由 ProxyModule 拥有；加权轮询已实现——会话 6 rr_pick；least_conn/hash 等留 backlog） |
 | D4 | 阶段子集 | 11 阶段（POST_READ/SERVER_REWRITE/FIND_CONFIG/REWRITE/PREACCESS/ACCESS/POST_ACCESS/CONTENT/FINAL/LOG） | 实现 PreAccess/Access/Content + 过滤器链 + LOG 链；其余阶段无对应功能需求，指令解析期已完成 location 匹配（FIND_CONFIG 语义前置） |
 | D5 | 决策/执行分层 | proxy 模块 handler 内直接驱动上游状态机 | 模块产出 `ProxyPlan`（决策），http_server io_uring 状态机执行（传输）——对照 `ngx_http_proxy_module` 与 `ngx_http_upstream` 的分层，适配 Rust 所有权 |
 | D6 | keepalive_timeout | 控制连接 keepalive 时长 | 指令三级继承已实现；空闲超时关闭已执行（io_uring Timeout SQE，对照 ngx_add_timer/ngx_close_connection）。偏差：超时值按 accept 时默认 server 取值（per-request loc_conf 留后续）；h2 不适用 |
+
+### 4.1 结构化模块 conf 评估（远期 backlog 项，结论：维持现状）
+
+nginx 的 `void* ctx` conf 槽（每模块每层级一个，`ngx_http_conf_get_module_*_conf`
+读取、`ngx_conf_merge_*` 回调合并）在本项目的映射与备选方案分析：
+
+1. **内置模块**：已由类型化字段覆盖——`HttpConfig`/`ServerConfig`/
+   `LocationConfig` 上的具体结构（如 `GzipOverride`/`SubFilterOverride`/
+   `ConcatOverride`）+ `effective_*` 合并。这比 nginx 的 `void*` 更强：
+   编译期类型检查替代运行期 downcast，且层级合并语义集中可读。
+2. **自定义模块**：`module_kv: Vec<(String, String)>` 字符串扩展槽
+   （http 级），消费方按键名取用（`tests/modules_assembly.rs` DemoModule
+   范例）。类型化替代方案：
+   - `HashMap<&str, Arc<dyn Any + Send + Sync>>` 槽 + downcast：可行但
+     丢失编译期保证（键名约定 + 类型约定变成运行时契约），对演示级
+     自定义 conf 收益为负；
+   - GAT/泛型 conf 槽：`dyn HttpModule` 对象安全限制下不可表达；
+   - per-module 注册类型表：等价于把类型字段搬进 HashMap，同上。
+3. **时机**：真正需要结构化 conf 的场景是动态模块加载（远期 backlog
+   项，见 ROADMAP——Rust 无稳定动态 ABI，已单独评估为不做的诚实延后）。
+   动态模块不存在时，结构化 slot 的唯一消费者仍是编译期已知模块，
+   类型化字段已是最优解。
+
+**结论**：维持"类型化字段 + module_kv 字符串槽"双层结构；若未来出现
+真实的第三方 conf 需求（如外部配置源），再评估 `Any` 槽方案。
 
 ## 5. 测试
 
