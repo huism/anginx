@@ -134,7 +134,9 @@ server 级（对照 nginx 合并语义；gzip/client_max_body_size/error_page
 4. **前缀** `location /uri`——最长优先兜底
 
 命名 location（`@name`）与正则捕获变量（alias `$1` 等）不支持
-（§8）。块内指令：
+（§8）。修饰符支持空格与粘连两种形式（对照
+ngx_http_core_location：`location = /x` 与 `location =/x` 等价；
+`~`/`~*`/`^~` 同）。块内指令：
 
 | 指令 | 说明 |
 |---|---|
