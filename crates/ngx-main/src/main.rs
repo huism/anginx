@@ -147,6 +147,8 @@ fn run_http(opts: &Options, cfg: &config::LoadedConfig) -> Result<i32, String> {
         worker_connections: max_conns,
         conf_path: cfg.path.clone(),
         prefix: opts.prefix.clone(),
+        // 完整 argv（USR2 execv 重执行——对照 ngx_argv）
+        argv: std::env::args_os().collect(),
     })
 }
 

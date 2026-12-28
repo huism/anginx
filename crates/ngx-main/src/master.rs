@@ -13,8 +13,10 @@
 //!
 //! M8 偏差记录：
 //! - 前台运行（无 daemonize/setsid——对照 ngx_daemon；-d/-g 选项留后续）
-//! - USR2 二进制升级：留后续（仅告警）；WINCH noaccept 已实现
-//!   （master 广播 → worker 停止接受、在途照常服务）
+//! - USR2 二进制升级：已实现（scoped——对照 ngx_exec_new_binary：
+//!   NGINX 环境继承 listen fd + execv；pid 文件 .oldbin 让位；偏差：
+//!   单 listener、无 upgrade lock、argv[0] 直 execv（不解析 PATH））；
+//!   WINCH noaccept 已实现（master 广播 → worker 停止接受、在途照常服务）
 //! - terminate 无 SIGALRM 50ms escalation/KILL（本实现 worker 对 TERM
 //!   即时响应，无需重发）
 //! - QUIT 优雅（worker 侧已实现排空：停止接受 + 关闭空闲
@@ -28,8 +30,10 @@
 //! - worker 非零退出/信号崩溃不 respawn（对照 NGX_PROCESS_RESPAWN 的
 //!   无条件重生——避免崩溃循环；仅干净退出且非停止期才重生）
 
+use std::ffi::OsString;
 use std::io;
 use std::net::SocketAddr;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -103,6 +107,8 @@ pub struct MasterParams {
     pub conf_path: PathBuf,
     /// -p prefix（reload 重读时用）。
     pub prefix: Option<String>,
+    /// 完整 argv（含 argv[0]——USR2 execv 重执行用；对照 ngx_argv）。
+    pub argv: Vec<OsString>,
 }
 
 /// master 循环状态（对照 ngx_master_process_cycle 的局部变量：
@@ -123,6 +129,12 @@ struct MasterState {
     workers: Vec<i32>,
     /// 旧代 worker pids（reload 优雅退出期）。
     old_workers: Vec<i32>,
+    /// USR2 新二进制进程 pid（0 = 无——对照 ngx_new_binary）。
+    new_binary: i32,
+    /// .oldbin pid 文件路径（USR2 后——对照 ccf->oldpid）。
+    oldbin_path: Option<PathBuf>,
+    /// 完整 argv（USR2 execv——对照 ngx_argv）。
+    argv: Vec<OsString>,
     terminate: bool,
     quit: bool,
 }
@@ -130,9 +142,22 @@ struct MasterState {
 /// master 主进程（对照 ngx_master_process_cycle）。返回退出码。
 pub fn run(params: MasterParams) -> Result<i32, String> {
     // 1. 绑定 listen（master 持 fd，fork 后 worker 继承——对照
-    //    ngx_open_listening_sockets 在 fork 前完成）
-    let listener =
-        Listener::bind(params.listen_addr).map_err(|e| format!("listen error: {}", e))?;
+    //    ngx_open_listening_sockets 在 fork 前完成）。USR2 升级
+    //    场景：NGINX 环境继承旧代 listen fd（对照
+    //    ngx_add_inherited_sockets——不重绑，新旧代共享同一
+    //    open file description，内核分发 accept）
+    let listener = match std::env::var("NGINX") {
+        Ok(v) => {
+            let fd: i32 = v
+                .split([':', ';'])
+                .find(|s| !s.is_empty())
+                .and_then(|s| s.parse().ok())
+                .ok_or_else(|| format!("invalid NGINX env: {}", v))?;
+            ngx_core::ngx_notice!("using inherited sockets from \"{}\"", v);
+            Listener::from_raw_fd(fd, params.listen_addr)
+        }
+        Err(_) => Listener::bind(params.listen_addr).map_err(|e| format!("listen error: {}", e))?,
+    };
     ngx_core::ngx_notice!("listening on {}", listener.addr);
 
     // 2. pid 文件（对照 ngx_create_pidfile）
@@ -168,6 +193,9 @@ pub fn run(params: MasterParams) -> Result<i32, String> {
         worker_connections: params.worker_connections,
         workers,
         old_workers: Vec::new(),
+        new_binary: 0,
+        oldbin_path: None,
+        argv: params.argv,
         terminate: false,
         quit: false,
     };
@@ -204,7 +232,16 @@ pub fn run(params: MasterParams) -> Result<i32, String> {
                 broadcast(&state, libc::SIGUSR1);
             }
             libc::SIGUSR2 => {
-                ngx_core::ngx_warn!("SIGUSR2 (changing binary): deferred (M8 deviation)");
+                // 对照 ngx_change_binary 分支：fork + execv 新二进制
+                // （NGINX 环境继承 listen fd）；旧代继续服务至
+                // WINCH（noaccept）+ QUIT
+                ngx_core::ngx_notice!("changing binary");
+                match exec_new_binary(&mut state) {
+                    Ok(pid) => {
+                        state.new_binary = pid;
+                    }
+                    Err(e) => ngx_core::ngx_error!("changing binary failed: {}", e),
+                }
             }
             libc::SIGWINCH => {
                 // noaccept 广播（对照 ngx_signal_worker_processes：
@@ -221,7 +258,74 @@ pub fn run(params: MasterParams) -> Result<i32, String> {
 
     // 6. 清理：删 pid 文件（对照 ngx_master_process_exit → ngx_delete_pidfile）
     pid::remove(&state.pid_path);
+    // .oldbin 清理（对照 ngx_new_binary=1 时 ngx_delete_pidfile → oldpid）
+    if let Some(ob) = state.oldbin_path.take() {
+        let _ = std::fs::remove_file(ob);
+    }
     Ok(0)
+}
+
+/// .oldbin pid 文件路径（对照 ccf->oldpid / NGX_OLDPID_EXT）。
+fn oldbin_path(pid_path: &std::path::Path) -> PathBuf {
+    let mut s = pid_path.as_os_str().as_bytes().to_vec();
+    s.extend_from_slice(b".oldbin");
+    PathBuf::from(OsString::from_vec(s))
+}
+
+/// USR2 新二进制 exec（对照 ngx_exec_new_binary，src/core/nginx.c）：
+/// pid 文件改名 .oldbin → fork → 子进程置 NGINX=<fd>; → execv(argv[0])。
+/// master 单线程——fork 安全（对照 fork_worker 注释）。偏差：单
+/// listener；无 upgrade lock；execv 以 argv[0] 直exec（不解析 PATH——
+/// nginx 同为 execv）。
+fn exec_new_binary(state: &mut MasterState) -> io::Result<i32> {
+    let fd = state
+        .listener
+        .as_ref()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "no listener"))?
+        .fd();
+    // pid 文件让位：改名 .oldbin（新 master 启动后重写原路径）
+    let oldbin = oldbin_path(&state.pid_path);
+    std::fs::rename(&state.pid_path, &oldbin)?;
+    state.oldbin_path = Some(oldbin);
+
+    if state.argv.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "argv unavailable for exec",
+        ));
+    }
+    unsafe {
+        let pid = libc::fork();
+        if pid < 0 {
+            // 回滚改名（失败不留 .oldbin 残留）
+            if let Some(ob) = state.oldbin_path.take() {
+                let _ = std::fs::rename(&ob, &state.pid_path);
+            }
+            return Err(io::Error::last_os_error());
+        }
+        if pid == 0 {
+            // ---- 子进程 ----
+            use std::os::unix::process::CommandExt;
+            // Command::exec：argv/env 构造由 std 承担（对照
+            // ngx_exec_new_binary 的 execv——偏差：经 std exec）
+            let err = std::process::Command::new(&state.argv[0])
+                .args(state.argv.iter().skip(1))
+                .env("NGINX", format!("{};", fd))
+                .exec();
+            // exec 失败 → 诊断 + 127 退出（master 收割 → 改名回滚）
+            let _ = std::io::Write::write_all(
+                &mut std::io::stderr(),
+                format!(
+                    "exec failed ({}): {}\n",
+                    state.argv[0].to_string_lossy(),
+                    err
+                )
+                .as_bytes(),
+            );
+            std::process::exit(127);
+        }
+        Ok(pid)
+    }
 }
 
 /// 收割子进程（对照 ngx_reap_children）：waitpid 循环。当前代 worker
@@ -233,6 +337,22 @@ fn reap_children(state: &mut MasterState) {
         let pid = unsafe { libc::waitpid(-1, &mut status, libc::WNOHANG) };
         if pid <= 0 {
             break;
+        }
+        // USR2 新二进制提前退出 → 改名回滚（对照 ngx_reap_children
+        // 的 ngx_new_binary 收割分支：oldbin → pid 恢复）
+        if state.new_binary != 0 && pid == state.new_binary {
+            state.new_binary = 0;
+            if let Some(ob) = state.oldbin_path.take() {
+                if let Err(e) = std::fs::rename(&ob, &state.pid_path) {
+                    ngx_core::ngx_warn!(
+                        "rename {} back to {} failed: {}",
+                        ob.display(),
+                        state.pid_path.display(),
+                        e
+                    );
+                }
+            }
+            continue;
         }
         if let Some(pos) = state.old_workers.iter().position(|&p| p == pid) {
             state.old_workers.remove(pos);
@@ -456,6 +576,9 @@ mod tests {
             worker_connections: config::DEFAULT_WORKER_CONNECTIONS,
             workers: Vec::new(),
             old_workers: Vec::new(),
+            new_binary: 0,
+            oldbin_path: None,
+            argv: Vec::new(),
             terminate: false,
             quit,
         }
@@ -508,6 +631,7 @@ mod tests {
             worker_connections: config::DEFAULT_WORKER_CONNECTIONS,
             conf_path: path.clone(),
             prefix: None,
+            argv: Vec::new(),
         });
         let err = r.unwrap_err();
         assert!(err.contains("greater than 0"), "错误消息不符: {}", err);
@@ -530,6 +654,7 @@ mod tests {
             worker_connections: config::DEFAULT_WORKER_CONNECTIONS,
             conf_path: path.clone(),
             prefix: None,
+            argv: Vec::new(),
         });
         let err = r.unwrap_err();
         assert!(err.contains("failed"), "错误消息不符: {}", err);

@@ -8,7 +8,8 @@
 //! - HUP reload：新旧代切换 + 新配置生效（对照 ngx_reconfigure）；
 //!   listen 地址变化重绑；重绑失败保留旧代；pid 路径变化创新删旧
 //! - USR1 日志轮转重开（对照 ngx_reopen：改名后新文件重建、旧内容留存）
-//! - USR2/WINCH：deferred 告警不重启（M8 偏差记录）
+//! - USR2 二进制升级：execv 新二进制 + listen fd 继承 + .oldbin 让位
+//!   （usr2_binary_upgrade_handoff）；WINCH noaccept
 //! - respawn 分支（对照 ngx_reap_children）：worker 干净退出 → 重生；
 //!   崩溃（SIGKILL）→ 不重生
 
@@ -454,20 +455,13 @@ mod e2e {
         env.cleanup();
     }
 
-    /// USR2/WINCH：deferred（M8 偏差——仅告警），master 不退出、服务
-    /// 持续、worker 数不变。
+    /// WINCH noaccept：worker 停止接受、在途照常；HUP 恢复。
+    /// （USR2 升级链覆盖见 usr2_binary_upgrade_handoff。）
     #[test]
-    fn usr2_deferred_winch_noaccept() {
+    fn winch_noaccept_and_hup_resume() {
         use std::io::{Read, Write};
         let mut env = setup("usr2winch", "1", false);
         wait_ready(&env);
-        signal_master(&env, "USR2");
-        std::thread::sleep(Duration::from_millis(200));
-        assert!(
-            env.child.try_wait().ok().flatten().is_none(),
-            "USR2 不应终止 master"
-        );
-        assert_eq!(worker_count(env.master_pid()), 1);
 
         // WINCH → worker noaccept（对照 ngx_noaccepting：停止接受，
         // master/worker 均不退出）
@@ -505,8 +499,80 @@ mod e2e {
 
         signal_master(&env, "QUIT");
         env.wait_exit(Duration::from_secs(5));
-        let err = env.stderr_tail();
-        assert!(err.contains("SIGUSR2"), "stderr 缺 USR2 告警: {}", err);
+        env.cleanup();
+    }
+
+    /// USR2 二进制升级（对照 ngx_exec_new_binary + 升级链）：
+    /// - .oldbin pid 文件出现；新 master 接管 pid 文件（新 pid）
+    /// - 共享 listen fd——新代服务持续
+    /// - 旧代 WINCH（noaccept）+ QUIT 优雅退出；.oldbin 清理
+    /// - 新代继续服务
+    #[test]
+    fn usr2_binary_upgrade_handoff() {
+        let mut env = setup("usr2upgrade", "1", false);
+        wait_ready(&env);
+        let old_pid = env.master_pid();
+        assert!(curl_get(env.port, "/hello.txt").contains("hello"));
+        let oldbin = PathBuf::from(format!("{}.oldbin", env.pid_path.display()));
+
+        signal_master(&env, "USR2");
+
+        // .oldbin 出现 + 新 master 重写 pid 文件（pid 不同）
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let new_pid = loop {
+            if oldbin.exists() && env.pid_path.exists() {
+                if let Ok(text) = fs::read_to_string(&env.pid_path) {
+                    if let Ok(p) = text.trim().parse::<i32>() {
+                        if p != old_pid {
+                            break p;
+                        }
+                    }
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "新 master 未接管 pid 文件；stderr: {}",
+                env.stderr_tail()
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        };
+
+        // 新代服务持续（共享 listen fd——内核分发）
+        assert!(curl_get(env.port, "/hello.txt").contains("hello"));
+        // 新代 fork 自己的 worker
+        assert_eq!(worker_count(new_pid), 1, "新 master 应有自己的 worker");
+
+        // 旧代让位：WINCH（noaccept）→ QUIT（排空退出）
+        let _ = Command::new("kill")
+            .args(["-WINCH", &old_pid.to_string()])
+            .output();
+        let _ = Command::new("kill")
+            .args(["-QUIT", &old_pid.to_string()])
+            .output();
+        let st = env.wait_exit(Duration::from_secs(5));
+        assert!(st.success(), "旧代应干净退出: {:?}", st);
+
+        // 旧代退出：.oldbin 清理；新代继续服务
+        assert!(!oldbin.exists(), ".oldbin 应随旧代退出清理");
+        assert!(curl_get(env.port, "/hello.txt").contains("hello"));
+
+        // 清理新代
+        let _ = Command::new("kill")
+            .args(["-QUIT", &new_pid.to_string()])
+            .output();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            let alive = Command::new("kill")
+                .args(["-0", &new_pid.to_string()])
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false);
+            if !alive {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(!env.pid_path.exists(), "新代退出应删 pid 文件");
         env.cleanup();
     }
 
