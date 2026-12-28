@@ -9,13 +9,16 @@
   匹配、HTTP/1.1 pipelining）。架构性遗留项（流式三件套、h2
   proxy_pass 等）移入长期 backlog——依据见基准报告（缓冲架构无
   功能缺口，吞吐达 nginx 84%–98%）
-- **最后更新**：2026-12-28（会话 7：backlog 收尾——chunked 响应
-  发送、h2c proxy_pass（独立流任务架构）、USR2 二进制升级）
+- **最后更新**：2026-12-28（会话 8：长期 backlog 第二批——upstream
+  死连接重试、multipart range、h2 流级窗口、h2 PRIORITY scoped
+  调度、-g 全局指令、error_log reload/USR1 重开、≥300 状态流式
+  回传、terminate escalation；本地 CI 五步全过含 release）
 - **crate 命名**：内部 crate 统一 `ngx-*` 功能域命名——
   原 `crates/ioring-nginx` 已更名 `crates/ngx-main`；产物二进制名即
   产品名 **`iouring-nginx`**（2026-12-27 用户要求全局更名；版本横幅 /
   Server 头 / 文档一致；仓库目录名不变）
-- **测试基线**：VM 内 **432 测试全过**（conf 24+5fuzz、core 18、
+- **测试基线**：VM 内 **459 测试全过**（conf 24+5fuzz、core 18+2
+  集成、
   event 26、http 单元+fuzz+组装集成、main e2e 等）；
   宿主机纯逻辑子集跨平台；clippy --all-targets -D warnings 双侧
   零警告；cargo fmt 通过；**行覆盖率 92.93%（会话 6 backlog 批次
@@ -29,13 +32,15 @@
    （基准：大文件 84% nginx——sendfile 缺位余留）
 2. ~~h2 下 proxy_pass~~ **h2c scoped 实现（会话 7）**：独立流任务 +
    单活跃流 + 排队串行；偏差见 user-guide §8（TLS-h2 → 501、无池
-   复用、同步 resolve、无流级窗口强制）
+   复用、同步 resolve）。~~无流级窗口强制~~ **已完成（会话 8）**：
+   连接/流双层窗口 + INITIAL_WINDOW_SIZE 生效；~~PRIORITY 受理不调度~~
+   **scoped 已完成（会话 8）**：队列依赖/权重排序
 3. ~~小项清理~~ **已完成（会话 6 backlog 批次）**：SNI 多证书、
    daemon 模式、WINCH noaccept、QUIT 在途排空、chunked
    pipelining 超出字节、upstream 加权轮询、异步 DNS、h2 发送侧
    流控、worker_connections 强制；USR2 二进制升级（会话 7——
    execv + listen fd 继承 + .oldbin 让位）。余留：h2 PRIORITY
-   调度（无队列——受理不调度）
+   调度（会话 8 scoped 完成）
 4. CI remote 化（GitHub Actions 生效）；基准换 wrk/wrk2（外部仓库
    构建受安全策略限制时维持 ab）
 
@@ -177,6 +182,55 @@
     ngx_http_keepalive_handler）；e2e x2（同段双 GET、POST(CL)+GET
     上游 body 纯净断言）；偏差：chunked 终止块后超出字节仍丢弃
 - 测试增长：VM 326 → 336（http 230 → 240）；宿主机纯逻辑 179
+
+## 会话 8 记录（2026-12-28，长期 backlog 第二批）
+
+- **upstream 死连接重试**（9b133f5）：`PeerMeta`（attempts/
+  peer_tries 预算 + cached 递增——对照 ngx_http_upstream_next
+  4413 行）；`proxy_can_retry`/`proxy_retry_next`（响应头未达前
+  error/timeout → 组内轮询换对等或同主机重连；POST/LOCK/PATCH
+  全发后不重试——对照 FT_NON_IDEMPOTENT）；start_proxy 尾部抽取
+  `proxy_begin`（首发/重试共用派发）；e2e x2（陈旧 keepalive
+  静默重试、组内失败对等切换）。排障记录：failover 测试首版
+  挂死——测试自身 backend 线程未发信号（非服务器缺陷）
+- **multipart range**（82fd8e8）：多有效区间 → 206
+  multipart/byteranges（字节级对照 ngx_http_range_multipart_
+  header/body：boundary 十进制序号 + 每段 Content-Type/
+  Content-Range + 收尾边界）；偏差：body 物化（同步 seek/read）
+  而非 in-file 分段、max_ranges 指令未实现；测试 x2
+- **h2 流级窗口**（856c56a）：连接/流双层流控——发送侧 DATA 受
+  min(连接窗, 流窗)；接收侧连接超窗 → GOAWAY、流超窗 →
+  RST_STREAM(FLOW_CONTROL_ERROR)（连接继续）；INITIAL_WINDOW_SIZE
+  设置生效（新流初值 + 开放流增量调整——对照
+  update_stream_window_size）；测试 x2 + 既有用例适配双窗回补
+- **h2 PRIORITY scoped 调度**（cc392fb）：PRIORITY 帧解析（对照
+  ngx_http_v2_state_priority 字节布局：dependency bit31 =
+  exclusive、weight = payload[4] + 1；sid 0/自环/长度校验）；
+  H2Shared::take_next_queued 串行队列依赖满足 + 权重大优先
+  （环依赖 FIFO 兜底）；偏差：无优先级树带宽分配、无
+  priority_limit 限速；测试 x2
+- **-g 全局指令**（19d5201）：cli 两形（`-g "v"` / `-g"v"`——
+  对照 getopt if (*p)）；`load_with_param`（串先行解析——对照
+  ngx_conf_param 前置；指令并入文件树之后——首命中查找 → 同名
+  标量文件值生效，对照 nginx 文件后解析胜语义一致）；reload
+  沿用（MasterParams/MasterState 携带）；测试 x3
+- **error_log reload/USR1 重开**（d91e832）：`log::reconfigure`
+  （路径切换 / 级别更新；同路径不重开）；error_log 指令解析
+  （path + 可选级别）；启动指令优先于 -e；reload 重应用（worker
+  fork 继承）；master USR1 自身 error_log 按路径重开（对照
+  ngx_reopen_logs）；偏差：多条指令仅首条生效；测试 x2
+- **≥300 状态流式回传**（8ba2f7e）：流式 eligibility 去
+  status < 300 门槛（对照 copy 循环不看状态码；
+  proxy_intercept_errors 缺省 off——上游错误体透传）；缓冲回退
+  保留无体状态/0.9；e2e x1
+- **terminate escalation**（c4b976f）：MASTER_SIGNALS 增 SIGALRM
+  （signalfd 承载 setitimer(ITIMER_REAL) → ngx_sigalrm 机制）；
+  TERM 首次激活 50ms 退避 → SIGALRM 拍 delay *= 2 重发 TERM →
+  delay > 1000 SIGKILL 一次性兜底；偏差：无 sigio 计数限额；
+  测试 x1
+- **基线**：444 → 459；本地 CI 五步全过（含 release）；文档同步
+  （ROADMAP M4/M5/M7/M8 注记 + 余留清单、user-guide §5/§8、
+  modules 无涉）
 
 ## 会话 7 记录（2026-12-28）
 

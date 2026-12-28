@@ -192,3 +192,5 @@
 - sub_filter、concat 等第三方模块等价物
 - 动态模块加载
 - Windows/macOS 兼容后端（kqueue，仅开发用途）
+- DNS resolver TTL / 多地址轮询（现状首地址语义——§8 偏差行）
+- 结构化模块配置（现状 module_kv 扩展槽过渡——docs/modules.md D2）
