@@ -37,9 +37,10 @@ use ngx_core::slab::{Cookie, Slab};
 use ngx_event::listener::{from_sockaddr, to_sockaddr, Listener};
 use ngx_event::ring::EventLoop;
 use ngx_event::signal::SignalWatcher;
+use ngx_event::timer::{one_shot, timespec};
 
 use crate::chunked::{decode_chunked, ChunkedError};
-use crate::config::{ErrorPageConfig, HttpConfig, ProxyPassConfig, ServerConfig};
+use crate::config::{ErrorPageConfig, HttpConfig, ProxyPassConfig, ProxyTimeouts, ServerConfig};
 use crate::parse::status_line::{parse_status_line, ParsedStatusLine};
 use crate::parse::{
     HeaderError, HeadersFeed, HeadersParser, HttpVersion, Method, ParseError, ParsedHeader,
@@ -144,6 +145,15 @@ struct ProxySession {
     body_expect: Option<BodyFraming>,
     /// 客户端请求方法（HEAD → 上游无 body；对照 header_only）
     method: Method,
+    /// 超时三元组（对照 proxy_connect/read/send_timeout；每次操作
+    /// 注册时按相位重臂——对照相邻两次操作间的上限语义）
+    timeouts: ProxyTimeouts,
+    /// Timeout SQE 的 timespec（**堆上**：SQE 引用其地址，内核在
+    /// 处理时读取）。UnsafeCell 纪律：相位间重写可能与旧 SQE 的
+    /// 内核读取竞态——旧 SQE 的 CQE user_data 已世代失效（相位
+    /// 切换即重插入），dispatch 忽略之，后果无害（对照 read_buf
+    /// 的 no-alias 纪律）。
+    timeout_ts: UnsafeCell<Timespec>,
 }
 
 impl Drop for ProxySession {
@@ -566,6 +576,10 @@ impl HttpServer {
             },
             _ => return,
         };
+        let timeout = match &*task {
+            Task::Conn(c) => c.proxy.as_ref().map(|s| s.timeouts.connect),
+            _ => None,
+        };
         drop(task);
         let sqe = opcode::Connect::new(Fd(fd), ptr, len)
             .build()
@@ -576,6 +590,10 @@ impl HttpServer {
         unsafe {
             self.ring.push(sqe);
         };
+        // 连接超时臂（对照 proxy_connect_timeout）
+        if let Some(d) = timeout {
+            self.push_proxy_timeout(cookie, d);
+        }
     }
 
     /// 上游请求发送 SQE（部分写余量重提交，对照 ngx_write_chain）。
@@ -594,6 +612,10 @@ impl HttpServer {
             },
             _ => return,
         };
+        let timeout = match &*task {
+            Task::Conn(c) => c.proxy.as_ref().map(|s| s.timeouts.send),
+            _ => None,
+        };
         drop(task);
         let sqe = opcode::Write::new(Fd(fd), ptr, len as u32)
             .build()
@@ -603,6 +625,10 @@ impl HttpServer {
         unsafe {
             self.ring.push(sqe);
         };
+        // 写超时臂（对照 proxy_send_timeout：相邻两次写操作间上限）
+        if let Some(d) = timeout {
+            self.push_proxy_timeout(cookie, d);
+        }
     }
 
     /// 上游响应读 SQE（复用 conn.read_buf：proxy 相位客户端 fd 无
@@ -619,6 +645,10 @@ impl HttpServer {
             },
             _ => return,
         };
+        let timeout = match &*task {
+            Task::Conn(c) => c.proxy.as_ref().map(|s| s.timeouts.read),
+            _ => None,
+        };
         drop(task);
         let sqe = opcode::Read::new(Fd(fd), buf, READ_BUF_CAP as u32)
             .build()
@@ -627,6 +657,35 @@ impl HttpServer {
         // ProxyReceiving 在途期间状态机不访问。
         unsafe {
             self.ring.push(sqe);
+        };
+        // 读超时臂（对照 proxy_read_timeout：相邻两次读之间上限）
+        if let Some(d) = timeout {
+            self.push_proxy_timeout(cookie, d);
+        }
+    }
+
+    /// proxy 相位 Timeout SQE 臂（对照 ngx_add_timer 语义：每次操作
+    /// 注册时重臂——到期 res=-ETIME 按当前状态分发到 on_proxy_*
+    /// 走 504 分支；操作先完成则本 CQE 的 ud 世代失效被忽略，
+    /// 无需显式取消——对照 ngx_del_timer 的省略理由）。
+    fn push_proxy_timeout(&mut self, cookie: Cookie, d: Duration) {
+        let ts = match self.slab.get(cookie) {
+            Some(t) => match &*t {
+                Task::Conn(c) => c.proxy.as_ref().map(|s| s.timeout_ts.get()),
+                _ => None,
+            },
+            None => None,
+        };
+        let ts = match ts {
+            Some(p) => p,
+            None => return,
+        };
+        // SAFETY: timeout_ts 位于 Box<ProxySession> 堆（相位切换经
+        // take-out-reinsert 不移动 Box 目标，地址稳定）；重臂写入与
+        // 旧 SQE 内核读取的竞态后果无害（见字段注释）。
+        unsafe {
+            *ts = timespec(d);
+            self.ring.push(one_shot(&*ts, cookie));
         };
     }
 
@@ -774,7 +833,7 @@ impl HttpServer {
                         ChunkedOutcome::Complete => {
                             let req = conn.pending_request.clone().expect("body 阶段有暂存请求");
                             match self.proxy_context(&req) {
-                                Some((pp, uri)) => self.start_proxy(conn, pp, uri),
+                                Some((pp, uri, to)) => self.start_proxy(conn, pp, uri, to),
                                 None => {
                                     let req =
                                         conn.pending_request.take().expect("body 阶段有暂存请求");
@@ -797,7 +856,7 @@ impl HttpServer {
                     if conn.proxy_body_store {
                         let req = conn.pending_request.clone().expect("body 阶段有暂存请求");
                         match self.proxy_context(&req) {
-                            Some((pp, uri)) => self.start_proxy(conn, pp, uri),
+                            Some((pp, uri, to)) => self.start_proxy(conn, pp, uri, to),
                             None => {
                                 let req = conn.pending_request.take().expect("body 阶段有暂存请求");
                                 self.finish_request(conn, &req);
@@ -868,9 +927,10 @@ impl HttpServer {
                     // content phase 的分派时机）：proxy_pass 命中 →
                     // 上游转发管线。上游 uri：location 前缀替换
                     // （对照 plcf->location.len 替换 + 尾部拼接）。
-                    let proxy_ctx: Option<(ProxyPassConfig, Vec<u8>)> =
+                    let proxy_ctx: Option<(ProxyPassConfig, Vec<u8>, ProxyTimeouts)> =
                         server.effective_proxy_pass(loc).map(|pp| {
                             let pp = pp.clone();
+                            let timeouts = server.effective_proxy_timeouts(loc);
                             let upstream_uri = match (pp.uri.as_ref(), loc) {
                                 (Some(u), Some(l)) => {
                                     let mut v = u.as_bytes().to_vec();
@@ -882,7 +942,7 @@ impl HttpServer {
                                 (Some(u), None) => u.as_bytes().to_vec(),
                                 (None, _) => normalized.to_vec(),
                             };
-                            (pp, upstream_uri)
+                            (pp, upstream_uri, timeouts)
                         });
 
                     // body 阶段入口（对照 CL 校验通过后 discard 时机）：
@@ -900,7 +960,7 @@ impl HttpServer {
                             conn.pending_request = Some(req);
                             if conn.body_left == 0 {
                                 match proxy_ctx {
-                                    Some((pp, uri)) => self.start_proxy(conn, pp, uri),
+                                    Some((pp, uri, to)) => self.start_proxy(conn, pp, uri, to),
                                     None => {
                                         let req = conn
                                             .pending_request
@@ -936,7 +996,7 @@ impl HttpServer {
                                 self.register_read(nc);
                             }
                             ChunkedOutcome::Complete => match proxy_ctx {
-                                Some((pp, uri)) => self.start_proxy(conn, pp, uri),
+                                Some((pp, uri, to)) => self.start_proxy(conn, pp, uri, to),
                                 None => {
                                     let req =
                                         conn.pending_request.take().expect("body 阶段有暂存请求");
@@ -949,9 +1009,9 @@ impl HttpServer {
                         return;
                     }
                     match proxy_ctx {
-                        Some((pp, uri)) => {
+                        Some((pp, uri, to)) => {
                             conn.pending_request = Some(req);
-                            self.start_proxy(conn, pp, uri);
+                            self.start_proxy(conn, pp, uri, to);
                         }
                         None => self.finish_request(conn, &req),
                     }
@@ -1070,7 +1130,13 @@ impl HttpServer {
     /// proxy 启动（对照 ngx_http_proxy_handler → proxy_create_request →
     /// connect 期）：resolve → socket → Connect SQE。
     /// resolve/socket 失败 → 502（对照 upstream 失败路径）。
-    fn start_proxy(&mut self, mut conn: HttpConn, pp: ProxyPassConfig, upstream_uri: Vec<u8>) {
+    fn start_proxy(
+        &mut self,
+        mut conn: HttpConn,
+        pp: ProxyPassConfig,
+        upstream_uri: Vec<u8>,
+        timeouts: ProxyTimeouts,
+    ) {
         let req = conn
             .pending_request
             .as_ref()
@@ -1121,7 +1187,7 @@ impl HttpServer {
                         target_host,
                         target_port
                     );
-                    self.proxy_bad_gateway(conn);
+                    self.proxy_upstream_failed(conn, 502);
                     return;
                 }
             },
@@ -1132,7 +1198,7 @@ impl HttpServer {
                     target_port,
                     e
                 );
-                self.proxy_bad_gateway(conn);
+                self.proxy_upstream_failed(conn, 502);
                 return;
             }
         };
@@ -1143,7 +1209,7 @@ impl HttpServer {
         let fd = unsafe { libc::socket(domain, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
         if fd < 0 {
             ngx_core::ngx_warn!("proxy socket failed: {}", io::Error::last_os_error());
-            self.proxy_bad_gateway(conn);
+            self.proxy_upstream_failed(conn, 502);
             return;
         }
         // 非阻塞（io_uring 语义要求；对照 ngx_nonblocking）
@@ -1160,7 +1226,7 @@ impl HttpServer {
                 unsafe {
                     libc::close(fd);
                 }
-                self.proxy_bad_gateway(conn);
+                self.proxy_upstream_failed(conn, 502);
                 return;
             }
         };
@@ -1182,6 +1248,8 @@ impl HttpServer {
             hdr_end: 0,
             body_expect: None,
             method: req.line.method,
+            timeouts,
+            timeout_ts: UnsafeCell::new(unsafe { mem::zeroed() }),
         }));
         conn.state = ConnState::ProxyConnecting;
         let nc = self.slab.insert(Task::Conn(conn));
@@ -1192,7 +1260,10 @@ impl HttpServer {
     /// body 阶段完成路径复用（Done 分支已算过一次，此处重算——
     /// M5.1 简化，避免跨相位携带借用）。
     #[allow(dead_code)]
-    fn proxy_context(&self, req: &ParsedRequest) -> Option<(ProxyPassConfig, Vec<u8>)> {
+    fn proxy_context(
+        &self,
+        req: &ParsedRequest,
+    ) -> Option<(ProxyPassConfig, Vec<u8>, ProxyTimeouts)> {
         let normalized = normalize(&req.line.uri, req.line.uri_flags).ok()?;
         let path_str = String::from_utf8_lossy(&normalized).into_owned();
         let host = req
@@ -1210,7 +1281,8 @@ impl HttpServer {
             (Some(u), None) => u.as_bytes().to_vec(),
             (None, _) => normalized.to_vec(),
         };
-        Some((pp, upstream_uri))
+        let timeouts = server.effective_proxy_timeouts(loc);
+        Some((pp, upstream_uri, timeouts))
     }
 
     /// Connect CQE（对照 ngx_event_connect_peer 回调）。
@@ -1232,10 +1304,15 @@ impl HttpServer {
             conn.state = ConnState::ProxySending;
             let nc = self.slab.insert(Task::Conn(conn));
             self.register_proxy_write(nc);
+        } else if res == -libc::ETIME {
+            // 连接超时（对照 proxy_connect_timeout → 504）
+            ngx_core::ngx_warn!("proxy connect timeout");
+            drop(sess);
+            self.proxy_upstream_failed(conn, 504);
         } else {
             ngx_core::ngx_warn!("proxy connect failed: {}", res);
             drop(sess); // 关上游 fd（对照 ngx_close_connection）
-            self.proxy_bad_gateway(conn);
+            self.proxy_upstream_failed(conn, 502);
         }
     }
 
@@ -1270,10 +1347,15 @@ impl HttpServer {
             } else {
                 self.register_proxy_write(nc);
             }
+        } else if res == -libc::ETIME {
+            // 写超时（对照 proxy_send_timeout → 504）
+            ngx_core::ngx_warn!("proxy send timeout");
+            drop(sess);
+            self.proxy_upstream_failed(conn, 504);
         } else {
             ngx_core::ngx_warn!("proxy write error: {}", res);
             drop(sess);
-            self.proxy_bad_gateway(conn);
+            self.proxy_upstream_failed(conn, 502);
         }
     }
 
@@ -1295,9 +1377,15 @@ impl HttpServer {
                 unsafe { std::slice::from_raw_parts(conn.read_buf.get() as *const u8, n) };
             sess.resp_buf.extend_from_slice(data);
         } else if res < 0 {
-            ngx_core::ngx_warn!("proxy read error: {}", res);
+            // 读超时 → 504（对照 proxy_read_timeout）；其余 IO 错误 → 502
+            let timeout = res == -libc::ETIME;
+            if timeout {
+                ngx_core::ngx_warn!("proxy read timeout");
+            } else {
+                ngx_core::ngx_warn!("proxy read error: {}", res);
+            }
             drop(sess);
-            self.proxy_bad_gateway(conn);
+            self.proxy_upstream_failed(conn, if timeout { 504 } else { 502 });
             return;
         }
         // eof（res==0）或新数据 → 推进解析
@@ -1313,7 +1401,7 @@ impl HttpServer {
             }
             ProxyParseOutcome::BadGateway => {
                 drop(sess);
-                self.proxy_bad_gateway(conn);
+                self.proxy_upstream_failed(conn, 502);
             }
         }
     }
@@ -1448,13 +1536,14 @@ impl HttpServer {
         self.apply_response(conn, &resp, body_only, log_line);
     }
 
-    /// 502 Bad Gateway（对照 upstream 失败 → ngx_http_special_response
-    /// 内置 502 + error_page 后处理）。上游 fd 已在调用方 drop。
-    fn proxy_bad_gateway(&mut self, conn: HttpConn) {
+    /// upstream 失败响应（对照 ngx_http_special_response 内置错误页 +
+    /// error_page 后处理）：连接/IO 错误 → 502；相位超时 → 504
+    /// （对照 NGX_HTTP_GATEWAY_TIME_OUT）。上游 fd 已在调用方 drop。
+    fn proxy_upstream_failed(&mut self, conn: HttpConn, status: u16) {
         let req = conn.pending_request.as_ref();
         let version = req.map(|r| r.line.version).unwrap_or(HttpVersion::HTTP_1_1);
         let ka = req.map(decide_keep_alive).unwrap_or(false);
-        let mut resp = error_page(version, 502, ka);
+        let mut resp = error_page(version, status, ka);
         if !self.config.error_pages.is_empty() {
             let server = &self.config.servers[0];
             resp = self.apply_error_page(&self.config.error_pages, resp, version, server);
@@ -2076,6 +2165,7 @@ mod tests {
                 client_max_body_size: None,
                 gzip: crate::config::GzipOverride::default(),
                 proxy_pass: None,
+                proxy_timeout: Default::default(),
             }],
             access_log,
             error_pages: vec![],
@@ -2702,6 +2792,7 @@ mod tests {
                 client_max_body_size: None,
                 gzip: crate::config::GzipOverride::default(),
                 proxy_pass: None,
+                proxy_timeout: Default::default(),
             }],
             access_log: None,
             error_pages: http_level,
@@ -2872,6 +2963,7 @@ mod tests {
                 client_max_body_size: max_body,
                 gzip: crate::config::GzipOverride::default(),
                 proxy_pass: None,
+                proxy_timeout: Default::default(),
             }],
             access_log: None,
             error_pages: vec![],
@@ -2993,6 +3085,7 @@ mod tests {
                     try_files: None,
                     gzip: crate::config::GzipOverride::default(),
                     proxy_pass: None,
+                    proxy_timeout: Default::default(),
                 }],
                 etag: false,
                 autoindex: false,
@@ -3000,6 +3093,7 @@ mod tests {
                 client_max_body_size: None,
                 gzip: crate::config::GzipOverride::default(),
                 proxy_pass: None,
+                proxy_timeout: Default::default(),
             }],
             access_log: None,
             error_pages: vec![],
@@ -3062,6 +3156,7 @@ mod tests {
                     try_files: Some(tf),
                     gzip: crate::config::GzipOverride::default(),
                     proxy_pass: None,
+                    proxy_timeout: Default::default(),
                 }],
                 etag: false,
                 autoindex: false,
@@ -3069,6 +3164,7 @@ mod tests {
                 client_max_body_size: None,
                 gzip: crate::config::GzipOverride::default(),
                 proxy_pass: None,
+                proxy_timeout: Default::default(),
             }],
             access_log: None,
             error_pages: vec![],
@@ -3173,6 +3269,7 @@ mod tests {
                     ..Default::default()
                 },
                 proxy_pass: None,
+                proxy_timeout: Default::default(),
             }],
             access_log: None,
             error_pages: vec![],
@@ -3272,8 +3369,9 @@ mod tests {
                 assert!(n > 0, "backend: unexpected EOF reading request");
                 buf.extend_from_slice(&tmp[..n]);
             }
-            stream.write_all(&resp(&buf)).unwrap();
-            stream.flush().unwrap();
+            // 宽容写：超时路径下对端可能已关闭（504 测试场景）
+            let _ = stream.write_all(&resp(&buf));
+            let _ = stream.flush();
             // 半关闭写端 → 对端读到 EOF（UntilClose 帧判定）
             let _ = stream.shutdown(std::net::Shutdown::Write);
             // 排空对端余量（不阻塞：短超时）
@@ -3320,6 +3418,7 @@ mod tests {
                         try_files: None,
                         gzip: crate::config::GzipOverride::default(),
                         proxy_pass: pp,
+                        proxy_timeout: Default::default(),
                     })
                     .collect(),
                 etag: false,
@@ -3328,6 +3427,7 @@ mod tests {
                 client_max_body_size: None,
                 gzip: crate::config::GzipOverride::default(),
                 proxy_pass: server_pp,
+                proxy_timeout: Default::default(),
             }],
             access_log: None,
             error_pages: vec![],
@@ -3703,6 +3803,7 @@ mod tests {
                 client_max_body_size: Some(4),
                 gzip: crate::config::GzipOverride::default(),
                 proxy_pass: None,
+                proxy_timeout: Default::default(),
             }],
             access_log: None,
             error_pages: vec![],
@@ -3720,6 +3821,49 @@ mod tests {
         let mut r = BufReader::new(s);
         let resp = read_message(&mut r);
         assert_eq!(resp.status, 413);
+        handle.stop();
+        jh.join().unwrap();
+    }
+
+    #[test]
+    fn proxy_read_timeout_504() {
+        // 后端慢响应（1.5s）+ read 超时 200ms → 504（对照
+        // proxy_read_timeout → NGX_HTTP_GATEWAY_TIME_OUT）
+        let (backend_addr, _rx) = spawn_backend(|_| {
+            std::thread::sleep(Duration::from_millis(1500));
+            b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nL".to_vec()
+        });
+        let config = Arc::new(HttpConfig {
+            servers: vec![ServerConfig {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                server_name: vec![],
+                root: PathBuf::from("/nonexistent"),
+                index: vec!["index.html".into()],
+                locations: vec![],
+                etag: false,
+                autoindex: false,
+                error_pages: None,
+                client_max_body_size: None,
+                gzip: crate::config::GzipOverride::default(),
+                proxy_pass: Some(pp("127.0.0.1", backend_addr.port(), None)),
+                proxy_timeout: crate::config::ProxyTimeoutOverride {
+                    read: Some(Duration::from_millis(200)),
+                    ..Default::default()
+                },
+            }],
+            access_log: None,
+            error_pages: vec![],
+            client_max_body_size: crate::config::DEFAULT_CLIENT_MAX_BODY_SIZE,
+            gzip: crate::gzip::GzipConfig::default(),
+            upstreams: vec![],
+        });
+        let (jh, handle, addr) = spawn_config(config);
+        let mut s = connect(addr);
+        s.write_all(b"GET /slow HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut r = BufReader::new(s);
+        let resp = read_message(&mut r);
+        assert_eq!(resp.status, 504);
         handle.stop();
         jh.join().unwrap();
     }

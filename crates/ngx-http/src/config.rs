@@ -16,6 +16,7 @@
 use std::fmt;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use ngx_conf::Directive;
 
@@ -135,6 +136,40 @@ pub struct UpstreamConfig {
     pub servers: Vec<UpstreamServer>,
 }
 
+/// proxy 超时缺省值（对照 ngx_http_proxy_module 的 proxy_*_timeout
+/// 缺省 60s）。
+pub const DEFAULT_PROXY_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// 已解析的 proxy 超时三元组（server/location 合并后）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProxyTimeouts {
+    /// proxy_connect_timeout（对照 upstream 连接建立期）
+    pub connect: Duration,
+    /// proxy_read_timeout（对照相邻两次读之间的上限）
+    pub read: Duration,
+    /// proxy_send_timeout（对照相邻两次写之间的上限）
+    pub send: Duration,
+}
+
+impl Default for ProxyTimeouts {
+    fn default() -> Self {
+        ProxyTimeouts {
+            connect: DEFAULT_PROXY_TIMEOUT,
+            read: DEFAULT_PROXY_TIMEOUT,
+            send: DEFAULT_PROXY_TIMEOUT,
+        }
+    }
+}
+
+/// proxy 超时指令的层级部分覆盖（None = 继承上级；对照
+/// ngx_conf_merge 语义——逐指令独立继承）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProxyTimeoutOverride {
+    pub connect: Option<Duration>,
+    pub read: Option<Duration>,
+    pub send: Option<Duration>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerConfig {
     pub listen: SocketAddr,
@@ -154,6 +189,8 @@ pub struct ServerConfig {
     pub gzip: GzipOverride,
     /// server 级 proxy_pass（对照 ngx_http_proxy_module NGX_HTTP_SRV_CONF）
     pub proxy_pass: Option<ProxyPassConfig>,
+    /// server 级 proxy 超时覆盖（对照 proxy_*_timeout NGX_HTTP_SRV_CONF）
+    pub proxy_timeout: ProxyTimeoutOverride,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -185,6 +222,8 @@ pub struct LocationConfig {
     pub gzip: GzipOverride,
     /// location 级 proxy_pass（对照 NGX_HTTP_LOC_CONF：覆盖 server 级）
     pub proxy_pass: Option<ProxyPassConfig>,
+    /// location 级 proxy 超时覆盖（对照 NGX_HTTP_LOC_CONF）
+    pub proxy_timeout: ProxyTimeoutOverride,
 }
 
 impl ServerConfig {
@@ -207,6 +246,19 @@ impl ServerConfig {
     /// autoindex 指令继承。
     pub fn effective_autoindex(&self, loc: Option<&LocationConfig>) -> bool {
         loc.and_then(|l| l.autoindex).unwrap_or(self.autoindex)
+    }
+
+    /// proxy 超时继承（对照 ngx_conf_merge 逐指令：location 字段 →
+    /// server 字段 → 缺省 60s）。
+    pub fn effective_proxy_timeouts(&self, loc: Option<&LocationConfig>) -> ProxyTimeouts {
+        let pick =
+            |lf: Option<Duration>, sf: Option<Duration>| lf.or(sf).unwrap_or(DEFAULT_PROXY_TIMEOUT);
+        let lf = loc.map(|l| &l.proxy_timeout);
+        ProxyTimeouts {
+            connect: pick(lf.and_then(|o| o.connect), self.proxy_timeout.connect),
+            read: pick(lf.and_then(|o| o.read), self.proxy_timeout.read),
+            send: pick(lf.and_then(|o| o.send), self.proxy_timeout.send),
+        }
     }
 
     /// proxy_pass 继承（对照 NGX_HTTP_LOC_CONF merge：location 覆盖
@@ -318,6 +370,7 @@ pub enum ConfigError {
     AddressInvalid(String),
     UpstreamNoBlock,
     UpstreamInvalid(String),
+    TimeInvalid(String),
 }
 
 impl fmt::Display for ConfigError {
@@ -339,6 +392,7 @@ impl fmt::Display for ConfigError {
             ConfigError::AddressInvalid(s) => write!(f, "invalid address: {}", s),
             ConfigError::UpstreamNoBlock => write!(f, "upstream directive requires a block"),
             ConfigError::UpstreamInvalid(s) => write!(f, "invalid upstream: {}", s),
+            ConfigError::TimeInvalid(s) => write!(f, "invalid time value: {}", s),
         }
     }
 }
@@ -628,6 +682,41 @@ fn parse_upstream(name: &str, block: &[Directive]) -> Result<UpstreamConfig, Con
     })
 }
 
+/// 时间值解析（对照 ngx_parse_time 子集）：`Ns`/`Nm`/`Nh`/`Nms`/
+/// 裸数字（秒）。0 值合法（对照 nginx 0 = 禁用——M5.x 语义：0 即
+/// 立即超时，禁用语义留后续）。
+fn parse_time_value(s: &str, what: &str) -> Result<Duration, ConfigError> {
+    let (num, mult): (&str, Duration) = if let Some(v) = s.strip_suffix("ms") {
+        (v, Duration::from_millis(1))
+    } else if let Some(v) = s.strip_suffix('s') {
+        (v, Duration::from_secs(1))
+    } else if let Some(v) = s.strip_suffix('m') {
+        (v, Duration::from_secs(60))
+    } else if let Some(v) = s.strip_suffix('h') {
+        (v, Duration::from_secs(3600))
+    } else {
+        (s, Duration::from_secs(1))
+    };
+    let n: u32 = num
+        .trim()
+        .parse()
+        .map_err(|_| ConfigError::TimeInvalid(format!("{}: '{}'", what, s)))?;
+    Ok(mult * n)
+}
+
+/// proxy 超时指令分派（对照 proxy_connect_timeout/read/send）。
+fn apply_proxy_timeout(d: &Directive, over: &mut ProxyTimeoutOverride) -> Result<(), ConfigError> {
+    let what = d.name.as_str();
+    let v = parse_time_value(&first_arg(d, what)?, what)?;
+    match what {
+        "proxy_connect_timeout" => over.connect = Some(v),
+        "proxy_read_timeout" => over.read = Some(v),
+        "proxy_send_timeout" => over.send = Some(v),
+        _ => unreachable!(),
+    }
+    Ok(())
+}
+
 fn parse_server(block: &[Directive]) -> Result<ServerConfig, ConfigError> {
     let mut listen: Option<SocketAddr> = None;
     let mut server_name = Vec::new();
@@ -640,6 +729,7 @@ fn parse_server(block: &[Directive]) -> Result<ServerConfig, ConfigError> {
     let mut client_max_body_size: Option<u64> = None;
     let mut gzip_over = GzipOverride::default();
     let mut proxy_pass: Option<ProxyPassConfig> = None;
+    let mut proxy_timeout_over = ProxyTimeoutOverride::default();
 
     for d in block {
         match d.name.as_str() {
@@ -682,6 +772,10 @@ fn parse_server(block: &[Directive]) -> Result<ServerConfig, ConfigError> {
             "proxy_pass" => {
                 proxy_pass = Some(parse_proxy_pass(d)?);
             }
+            // 对照 proxy_*_timeout 指令组（server 级）
+            "proxy_connect_timeout" | "proxy_read_timeout" | "proxy_send_timeout" => {
+                apply_proxy_timeout(d, &mut proxy_timeout_over)?;
+            }
             "location" => {
                 locations.push(parse_location(d)?);
             }
@@ -704,6 +798,7 @@ fn parse_server(block: &[Directive]) -> Result<ServerConfig, ConfigError> {
         client_max_body_size,
         gzip: gzip_over,
         proxy_pass,
+        proxy_timeout: proxy_timeout_over,
     })
 }
 
@@ -741,6 +836,7 @@ fn parse_location(d: &Directive) -> Result<LocationConfig, ConfigError> {
     let mut try_files: Option<Vec<String>> = None;
     let mut gzip_over = GzipOverride::default();
     let mut proxy_pass: Option<ProxyPassConfig> = None;
+    let mut proxy_timeout_over = ProxyTimeoutOverride::default();
     if let Some(block) = &d.block {
         for inner in block {
             match inner.name.as_str() {
@@ -776,6 +872,10 @@ fn parse_location(d: &Directive) -> Result<LocationConfig, ConfigError> {
                 "proxy_pass" => {
                     proxy_pass = Some(parse_proxy_pass(inner)?);
                 }
+                // 对照 proxy_*_timeout 指令组（location 级）
+                "proxy_connect_timeout" | "proxy_read_timeout" | "proxy_send_timeout" => {
+                    apply_proxy_timeout(inner, &mut proxy_timeout_over)?;
+                }
                 _ => {
                     ngx_core::ngx_warn!("location: ignoring unknown directive '{}'", inner.name);
                 }
@@ -794,6 +894,7 @@ fn parse_location(d: &Directive) -> Result<LocationConfig, ConfigError> {
         try_files,
         gzip: gzip_over,
         proxy_pass,
+        proxy_timeout: proxy_timeout_over,
     })
 }
 
@@ -1467,6 +1568,62 @@ mod tests {
         // 组名查找
         assert_eq!(cfg.find_upstream("backend"), Some(0));
         assert_eq!(cfg.find_upstream("other"), None);
+    }
+
+    #[test]
+    fn time_value_parsing() {
+        assert_eq!(
+            parse_time_value("60s", "x").unwrap(),
+            Duration::from_secs(60)
+        );
+        assert_eq!(
+            parse_time_value("30", "x").unwrap(),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            parse_time_value("5m", "x").unwrap(),
+            Duration::from_secs(300)
+        );
+        assert_eq!(
+            parse_time_value("2h", "x").unwrap(),
+            Duration::from_secs(7200)
+        );
+        assert_eq!(
+            parse_time_value("250ms", "x").unwrap(),
+            Duration::from_millis(250)
+        );
+        assert!(parse_time_value("abc", "x").is_err());
+    }
+
+    #[test]
+    fn proxy_timeout_directives_and_inheritance() {
+        let block = http_block(
+            r#"
+            server {
+                listen 80;
+                proxy_connect_timeout 5s;
+                proxy_read_timeout 30s;
+                location /a { proxy_pass http://b/; proxy_read_timeout 100ms; }
+                location /c { proxy_pass http://d/; }
+            }
+        "#,
+        );
+        let cfg = parse_http(&block).unwrap();
+        let s = &cfg.servers[0];
+        let loc = |pfx: &str| s.locations.iter().find(|l| l.prefix == pfx).unwrap();
+        // location 覆盖 server（逐指令继承）
+        let ta = s.effective_proxy_timeouts(Some(loc("/a")));
+        assert_eq!(ta.connect, Duration::from_secs(5));
+        assert_eq!(ta.read, Duration::from_millis(100));
+        assert_eq!(ta.send, DEFAULT_PROXY_TIMEOUT);
+        // location 未配置字段 → 继承 server
+        let tc = s.effective_proxy_timeouts(Some(loc("/c")));
+        assert_eq!(tc.read, Duration::from_secs(30));
+        // 无 location → 继承 server 级指令
+        let td = s.effective_proxy_timeouts(None);
+        assert_eq!(td.connect, Duration::from_secs(5));
+        assert_eq!(td.read, Duration::from_secs(30));
+        assert_eq!(td.send, DEFAULT_PROXY_TIMEOUT);
     }
 
     #[test]
