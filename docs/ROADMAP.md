@@ -229,3 +229,62 @@
   vendor 快照（1.27.4 裁剪版）不含 quic 模块可对照。推进路径：
   quiche 最小集成验证（UDP 回环 + TLS 握手）→ ngx-event UDP 事件源
   → h3 映射层 → 与 h2 conn 逻辑复用评估。
+## 候选开发任务池（优先级分析——2026-12-28 整理，**等待用户确认后再开发**）
+
+> 里程碑与远期 backlog 已全部了结；本节为剩余可开发任务的候选池
+> 与优先级分析。**未经确认不启动开发。**
+
+### 优先级总览
+
+| 优先级 | 主题 | 理由 |
+|---|---|---|
+| **P0 快速清尾** | 小任务打包（确定性高、成本小） | 单项 ≤1 天，一次批量清掉指令/语义差距，测试与文档同步可控 |
+| **P1 生产可用性** | upstream 完善 + log_format + TLS 完善 | 真实部署最常用能力（重试策略/调度算法/健康检查/日志定制） |
+| **P2 解锁与性能** | 变量解析层、gzip 完善、sendfile、h2 完善 | 中大型；变量层是多项任务的解锁前置；性能项收益明确但需对照基准验证 |
+| **P3 工程化** | 打包安装、覆盖率补强 | 非功能差距，按需排期 |
+| **待重评估** | HTTP/3（quiche） | 里程碑级；启动前需先做 rustls+ring QUIC 支持验证 |
+| **不做/已排除** | 动态模块加载、kqueue、CI remote、wrk、PQ 套件 | 结论见"远期延后项分析"与既定排除项 |
+
+### P0 快速清尾（建议第一批）
+
+| # | 任务 | nginx 对照 | 规模 | 依赖/备注 |
+|---|---|---|---|---|
+| 1 | 杂项语义批：`if_modified_since exact\|substring`、301 Location URI 转义、autoindex 表格（Mtime/Size + 转义）、`keepalive_timeout 0` 强制、chunked trailer、状态行流式解析、getopt 合并短选项 | 各模块 | 小（打包） | 相互独立，可逐项独立 commit |
+| 2 | `resolver valid=` TTL 指令化（现固定 30s）+ resolver 指令组 | ngx_resolver | 小 | — |
+| 3 | `max_ranges` 指令（multipart 区间上限） | range 模块 | 小 | — |
+| 4 | error_log 多条指令 + `server_name default_server` 标志 | core/ssl | 小 | — |
+| 5 | ngx-event echo EMFILE 瞬态错误处理（代码内 TODO） | — | 小 | — |
+| 6 | 基准方法学：多轮取中位 + 调度对冲（会话 10 实证 run 间方差 ±50%） | — | 小 | 脚本层；为 P2 性能项提供可信度量 |
+
+### P1 生产可用性（建议第二批）
+
+| # | 任务 | nginx 对照 | 规模 | 依赖/备注 |
+|---|---|---|---|---|
+| 7 | `proxy_next_upstream`/`_tries`/`_timeout` 指令组 + `max_fails`/`fail_timeout`/`down` 健康标记 | ngx_http_upstream | 中 | 重试骨架已有（PeerMeta），补指令与状态机 |
+| 8 | upstream 调度算法：`least_conn` / `ip_hash` / `hash` / `random` | upstream 算法模块 | 中 | 与 #7 同域，宜同批 |
+| 9 | `log_format` 自定义格式（含时区换算） | ngx_http_log_module | 中 | 完整变量版依赖 P2 #10；先做固定段+已知变量子集 |
+| 10 | TLS 完善：SNI 优先选 server、正则 server_name、最长后缀优先 | ngx_http_ssl_module | 小-中 | — |
+| 11 | `SO_REUSEPORT` / `reuseport` 指令 | listener | 小 | — |
+
+### P2 解锁与性能（建议第三批）
+
+| # | 任务 | nginx 对照 | 规模 | 依赖/备注 |
+|---|---|---|---|---|
+| 12 | **变量解析层**（`$host`/`$uri`/`${name}` 字母名、sub_filter/proxy 变量） | ngx_http_variables + script 引擎 | 大 | **解锁项**：完成后 #9 全量版、sub_filter `$var`、proxy_pass 变量 URI 一并打通 |
+| 13 | gzip 完善：流式文件压缩、`gzip_types` 通配、206 交互 | ngx_http_gzip_filter | 中 | 流式压缩需与输出过滤链协调（现互斥回退） |
+| 14 | TLS-h2 proxy_pass（现 501）+ h2 上游池复用 + 异步 DNS | h2c 实现扩展 | 中 | — |
+| 15 | h2 PRIORITY 带宽分配 + priority_limit（现 rank/rel 仅排序） | ngx_http_v2 优先级树 | 中 | — |
+| 16 | **sendfile/splice 零拷贝**（io_uring splice） | — | 中 | 大文件性能根因项；用 P0 #6 的方法学验证收益 |
+
+### P3 工程化（按需）
+
+| # | 任务 | 说明 |
+|---|---|---|
+| 17 | 安装/打包：install 脚本、systemd unit、deb/rpm | 现仅裸二进制 |
+| 18 | 覆盖率补强：master.rs fork/kill 故障注入测试（现 92.34%，余留集中于此） | 测试基建 |
+
+### 建议执行顺序
+
+**P0（#1–#6 一批）→ P1（#7+#8 同批、#9–#11）→ P2（#12 变量层先行，
+随后 #13/#14/#15/#16）→ P3**。每批完成即全量测试 + CI + 文档同步 +
+独立 commit（沿用既有约定）。
