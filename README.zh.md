@@ -64,6 +64,8 @@ ioring_nginx/
 │   ├── fetch-nginx.sh  # 下载 nginx 参考源码到 vendor/
 │   ├── ci.sh           # 本地 CI（build/test/clippy/fmt/release）
 │   └── bench-m9.sh     # 基准压测（ab vs nginx，Linux 直接运行）
+├── logs/               # 运行时产物（默认配置 pid/日志；gitignored）
+├── html/               # 运行时产物（默认配置静态根；gitignored）
 └── vendor/             # nginx 参考源码（gitignored）
 ```
 

@@ -15,6 +15,11 @@
 /example/certs/
 /example/www/downloads/large.bin
 
+# 仓库根运行时产物（默认配置 quick-start 生成：pid/日志/静态根——
+# conf/nginx.conf 的 logs/ 与 root html；测试/冒烟亦会生成）
+/logs/
+/html/
+
 # 本地宿主机辅助（不入 git 管理——项目脚本/测试/压测均在 Linux
 # 直接运行，见 docs/development.md；本地 Claude 指引亦不入库）
 /scripts/dev.sh

@@ -69,6 +69,8 @@ ioring_nginx/
 │   ├── fetch-nginx.sh  # download the nginx reference source into vendor/
 │   ├── ci.sh           # local CI (build/test/clippy/fmt/release)
 │   └── bench-m9.sh     # benchmark (ab vs nginx, runs directly on Linux)
+├── logs/               # runtime artifacts (pid/logs from the default config; gitignored)
+├── html/               # runtime artifact (default-config static root; gitignored)
 └── vendor/             # nginx reference source (gitignored)
 ```
 
