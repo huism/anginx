@@ -4,7 +4,7 @@
 > 每个特性在代码库中都有对应的完备测试（单元 / 集成 e2e / 模糊测试，
 > 见 `docs/development.md` 测试章节）；示例行为与测试断言一致。
 >
-> 约定：示例在 Linux（或 colima VM）内运行；`./target/release/ioring-nginx`
+> 约定：示例在 Linux（或 colima VM）内运行；`./target/release/iouring-nginx`
 > 为构建产物（`scripts/dev.sh build --release`）；端口避开常用服务。
 
 ## 目录
@@ -50,10 +50,10 @@ http {
 
 ```bash
 mkdir -p logs html && echo hello > html/index.html
-./target/release/ioring-nginx -t -c conf/nginx.conf   # 配置语法测试
-./target/release/ioring-nginx -c conf/nginx.conf &    # 前台启动
+./target/release/iouring-nginx -t -c conf/nginx.conf   # 配置语法测试
+./target/release/iouring-nginx -c conf/nginx.conf &    # 前台启动
 curl -s http://127.0.0.1:8080/                        # → hello
-./target/release/ioring-nginx -s quit                 # 优雅退出
+./target/release/iouring-nginx -s quit                 # 优雅退出
 ```
 
 对照 nginx：`src/core/nginx.c`（main/指令分派）、`ngx_core_module.c`
@@ -379,7 +379,7 @@ openssl req -x509 -newkey rsa:2048 -nodes -days 365 \
 ```bash
 curl -sk https://127.0.0.1:8443/index.html          # 明文 HTTP over TLS
 curl -sk --http2 https://127.0.0.1:8443/ -o /dev/null -w "%{http_version}\n"  # → 2
-./target/release/ioring-nginx -s quit               # 退出时 TLS close_notify
+./target/release/iouring-nginx -s quit               # 退出时 TLS close_notify
 ```
 
 实现对照 `ngx_http_ssl_module` + `ngx_ssl_shutdown`：连接关闭时发送
@@ -413,7 +413,7 @@ pid logs/nginx.pid;
 ```
 
 ```bash
-./target/release/ioring-nginx -c conf/nginx.conf &
+./target/release/iouring-nginx -c conf/nginx.conf &
 MASTER=$(cat logs/nginx.pid)
 
 ps -o pid,ppid,cmd --ppid "$MASTER"        # 2 个 worker（父 = master）
@@ -427,7 +427,7 @@ kill -TERM "$MASTER"     # 快速退出
 WPID=$(pgrep -P "$MASTER" | head -1); kill -9 "$WPID"; sleep 0.5
 ps -o pid,ppid --ppid "$MASTER"        # worker 数恢复
 
-./target/release/ioring-nginx -s quit  # -s：读 pidfile → 发信号（ngx_signal_process）
+./target/release/iouring-nginx -s quit  # -s：读 pidfile → 发信号（ngx_signal_process）
 ```
 
 测试覆盖：`ngx-main/tests/master_e2e.rs` x5（fork 数、QUIT/TERM 干净

@@ -1,6 +1,6 @@
 [package]
 name = "ngx-conf"
-description = "ioring-nginx 配置解析：nginx 配置文件语法（对照 nginx ngx_conf_file.c）"
+description = "iouring-nginx 配置解析：nginx 配置文件语法（对照 nginx ngx_conf_file.c）"
 version.workspace = true
 edition.workspace = true
 

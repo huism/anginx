@@ -1,4 +1,4 @@
-//! ioring-nginx 主程序。
+//! iouring-nginx 主程序。
 //!
 //! 对照 nginx `src/core/nginx.c`：main 入口、命令行解析、
 //! master/worker 进程模型（M8）、信号分发（M8）。
@@ -22,7 +22,7 @@ fn main() {
     match run(&args) {
         Ok(code) => std::process::exit(code),
         Err(e) => {
-            eprintln!("ioring-nginx: {}", e);
+            eprintln!("iouring-nginx: {}", e);
             std::process::exit(1);
         }
     }
@@ -41,11 +41,11 @@ fn run(args: &[String]) -> Result<i32, String> {
     }
     if opts.version {
         // 对照 nginx -v："nginx version: nginx/1.27.4"
-        println!("nginx version: ioring-nginx/{}", env!("CARGO_PKG_VERSION"));
+        println!("nginx version: iouring-nginx/{}", env!("CARGO_PKG_VERSION"));
         return Ok(0);
     }
     if opts.version_full {
-        println!("nginx version: ioring-nginx/{}", env!("CARGO_PKG_VERSION"));
+        println!("nginx version: iouring-nginx/{}", env!("CARGO_PKG_VERSION"));
         println!("built with: rust (io_uring async nginx)");
         // 对照 nginx -V 输出 configure arguments；M9 补充构建信息
         return Ok(0);
@@ -67,11 +67,11 @@ fn run(args: &[String]) -> Result<i32, String> {
                 // 对照 nginx -t 输出格式
                 if !opts.quiet {
                     println!(
-                        "ioring-nginx: the configuration file {} syntax is ok",
+                        "iouring-nginx: the configuration file {} syntax is ok",
                         config_path
                     );
                     println!(
-                        "ioring-nginx: configuration file {} test is successful",
+                        "iouring-nginx: configuration file {} test is successful",
                         config_path
                     );
                 }
@@ -82,7 +82,7 @@ fn run(args: &[String]) -> Result<i32, String> {
         }
         Err(e) => {
             eprintln!(
-                "ioring-nginx: configuration file {} test failed",
+                "iouring-nginx: configuration file {} test failed",
                 config_path
             );
             eprintln!("{}", e);
@@ -104,7 +104,7 @@ fn run_server(opts: &Options, cfg: &config::LoadedConfig) -> Result<i32, String>
     }
 
     ngx_core::ngx_notice!(
-        "ioring-nginx {} starting, config: {} ({} directives)",
+        "iouring-nginx {} starting, config: {} ({} directives)",
         env!("CARGO_PKG_VERSION"),
         cfg.path.display(),
         cfg.directives.len()
@@ -189,7 +189,7 @@ mod tests {
     /// 每个测试用唯一文件名，避免并行测试间相互覆盖/删除。
     fn tmp_config(name: &str, content: &str) -> PathBuf {
         let path = std::env::temp_dir().join(format!(
-            "ioring-nginx-main-test-{}-{}.conf",
+            "iouring-nginx-main-test-{}-{}.conf",
             std::process::id(),
             name
         ));

@@ -1,4 +1,4 @@
-# CLAUDE.md — ioring-nginx 开发指南
+# CLAUDE.md — iouring-nginx 开发指南
 
 > **本文件是项目续作的入口。** 任何新会话开始开发前，先读这里，再读 `docs/PROGRESS.md`。
 

@@ -10,10 +10,11 @@
   proxy_pass 等）移入长期 backlog——依据见基准报告（缓冲架构无
   功能缺口，吞吐达 nginx 84%–98%）
 - **最后更新**：2026-12-27（会话 6：模块插件化——注册表组装 +
-  阶段引擎 + 内置模块拆分；增删模块即增删功能）
+  阶段引擎 + 内置模块拆分；产品更名 ioring-nginx → **iouring-nginx**）
 - **crate 命名**：内部 crate 统一 `ngx-*` 功能域命名——
-  `crates/ioring-nginx` 已更名 `crates/ngx-main`；产物二进制名保持
-  产品名 `ioring-nginx`（版本横幅 / Server 头 / 文档一致）
+  原 `crates/ioring-nginx` 已更名 `crates/ngx-main`；产物二进制名即
+  产品名 **`iouring-nginx`**（2026-12-27 用户要求全局更名；版本横幅 /
+  Server 头 / 文档一致；仓库目录名不变）
 - **测试基线**：VM 内 **404 测试全过**（conf 24+5fuzz、core 18、
   event 26、http 249 单元+32fuzz+6 组装集成、main 34+10e2e）；
   **行覆盖率 93.13%（全部文件 ≥85%，会话 6 重测；最低
@@ -209,11 +210,15 @@
   - 排障记录：`req.map(|r| run_log_phase(...))` 双重 Option——
     map 闭包返回 Option 时需 flatten/match 直返（E0308 排查绕弯，
     教训：替换内层函数返回类型时检查外层组合子语义）
+- **产品更名**（用户要求）：`ioring-nginx` → **`iouring-nginx`**
+  全局替换——产物二进制名（`[[bin]] name`）、版本横幅、Server 响应头、
+  README/CLAUDE.md/docs/scripts/conf 全部同步；历史记录中旧 crate 名
+  一并替换；更名记录追加宿主机 ~/Desktop/README.md（只追加约束）
 
 ## 会话 5 记录（2026-12-27）
 
-- **crate 更名与警告清零**：`crates/ioring-nginx` → `crates/ngx-main`
-  （4974bf5，产品二进制名 ioring-nginx 保留）；宿主机 dead_code 按
+- **crate 更名与警告清零**：`crates/iouring-nginx` → `crates/ngx-main`
+  （4974bf5，产品二进制名 iouring-nginx 保留）；宿主机 dead_code 按
   平台静默（c98961c）；后台 code review（三提交正确性核验：location
   对照 ngx_http_core_location 忠实、更名引用一致、cfg_attr 不影响
   Linux 基线）+ 尾行换行 nit（2e45757）

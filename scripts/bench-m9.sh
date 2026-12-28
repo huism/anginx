@@ -1,17 +1,17 @@
 #!/bin/sh
-# M9 基准测试：ioring-nginx vs nginx 1.27.4（colima VM 内运行）。
+# M9 基准测试：iouring-nginx vs nginx 1.27.4（colima VM 内运行）。
 #
 # 前提（见 docs/PROGRESS.md M9 记录与宿主机 ~/Desktop/README.md 安装记录）：
 # - nginx 1.27.4 已构建：vendor/nginx-1.27.4 内
 #   `./configure --prefix=/tmp/nginx-bench && make -j4`（objs/nginx 存在）
 # - release 二进制：宿主机 `scripts/dev.sh build --release -p ngx-main`
-#   （产物 target/release/ioring-nginx，二进制名保持产品名）
+#   （产物 target/release/iouring-nginx，二进制名保持产品名）
 # - ab 已装：`sudo apt-get install apache2-utils`
 #   （wrk/wrk2 路线因外部仓库构建安全策略受阻——用官方仓库 ab 替代；
 #   两侧同一压测器，对比公平）
 #
 # 拓扑：origin(8081, nginx 静态源站) ← 两被测服务器 /p/ 代理至 origin；
-#       nginx 被测(8082) vs ioring-nginx 被测(8083)；两侧 worker_processes 4。
+#       nginx 被测(8082) vs iouring-nginx 被测(8083)；两侧 worker_processes 4。
 # 场景：A 静态小文件（无 keep-alive）/ B 静态小文件（keep-alive）/
 #       C 静态大文件 1MB / D 代理小文件（keep-alive）
 # 公平性说明：同机回环、同压测器、同 worker 数；顺序执行（先 nginx 后
@@ -23,7 +23,7 @@ set -eu
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 NGX="$ROOT/vendor/nginx-1.27.4/objs/nginx"
-OUR="$ROOT/target/release/ioring-nginx"
+OUR="$ROOT/target/release/iouring-nginx"
 BENCH=/tmp/bench-m9
 WWW=$BENCH/www
 RESULTS=$BENCH/results

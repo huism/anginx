@@ -20,7 +20,7 @@ mod e2e {
     use std::process::Command;
     use std::time::{Duration, Instant};
 
-    const BIN: &str = env!("CARGO_BIN_EXE_ioring-nginx");
+    const BIN: &str = env!("CARGO_BIN_EXE_iouring-nginx");
 
     /// 测试环境（独立临时目录；master 子进程句柄）。
     struct Env {
@@ -132,7 +132,7 @@ mod e2e {
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::from(err_file))
             .spawn()
-            .expect("spawn ioring-nginx");
+            .expect("spawn iouring-nginx");
         Env {
             dir,
             conf,

@@ -14,7 +14,7 @@ use crate::parse::HttpVersion;
 
 /// Server 头值（对照 nginx `ngx_http_server_string` = "nginx/x.y.z"）。
 pub fn server_string() -> String {
-    format!("ioring-nginx/{}", env!("CARGO_PKG_VERSION"))
+    format!("iouring-nginx/{}", env!("CARGO_PKG_VERSION"))
 }
 
 /// Reason phrase 表（对照 nginx 内置状态行短语）。
@@ -238,7 +238,7 @@ mod tests {
         let out = resp.serialize(0);
         let s = String::from_utf8(out).unwrap();
         assert!(s.starts_with("HTTP/1.1 200 OK\r\n"));
-        assert!(s.contains("Server: ioring-nginx/"));
+        assert!(s.contains("Server: iouring-nginx/"));
         assert!(s.contains("Date: Thu, 01 Jan 1970 00:00:00 GMT\r\n"));
         assert!(s.contains("Content-Type: text/plain\r\n"));
         assert!(s.contains("Content-Length: 5\r\n"));
@@ -262,7 +262,7 @@ mod tests {
             .with_body(b"x".to_vec());
         let s = String::from_utf8(resp.serialize(0)).unwrap();
         assert!(s.contains("Server: custom\r\n"));
-        assert!(!s.contains("ioring-nginx/"));
+        assert!(!s.contains("iouring-nginx/"));
         assert!(s.contains("Content-Length: 0\r\n"));
     }
 
@@ -275,7 +275,7 @@ mod tests {
         assert!(s.starts_with("<!DOCTYPE html>\r\n<html>\r\n"));
         assert!(s.contains("<head><title>404 Not Found</title></head>"));
         assert!(s.contains("<center><h1>404 Not Found</h1></center>"));
-        assert!(s.contains("<hr><center>ioring-nginx/"));
+        assert!(s.contains("<hr><center>iouring-nginx/"));
         assert!(!resp.keep_alive);
     }
 

@@ -117,7 +117,7 @@ mod tests {
 
     fn tmp_config(name: &str, content: &str) -> PathBuf {
         let path = std::env::temp_dir().join(format!(
-            "ioring-nginx-test-{}-{}.conf",
+            "iouring-nginx-test-{}-{}.conf",
             std::process::id(),
             name
         ));

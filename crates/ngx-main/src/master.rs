@@ -395,7 +395,7 @@ mod tests {
     fn tmp_conf(name: &str, content: &str) -> PathBuf {
         // 含线程 id：并行测试间不冲突（libtest 每测试一线程）
         let path = std::env::temp_dir().join(format!(
-            "ioring-nginx-master-unit-{}-{:?}-{}.conf",
+            "iouring-nginx-master-unit-{}-{:?}-{}.conf",
             std::process::id(),
             std::thread::current().id(),
             name
@@ -416,7 +416,7 @@ mod tests {
         MasterState {
             conf_path,
             prefix: None,
-            pid_path: PathBuf::from("/tmp/ioring-nginx-unit-test.pid"),
+            pid_path: PathBuf::from("/tmp/iouring-nginx-unit-test.pid"),
             listen: built.listen,
             listener: None,
             config: built.config,
@@ -463,7 +463,7 @@ mod tests {
         let cfg = loaded(&path);
         let built = build_config(&cfg, None).unwrap();
         let pid_path = std::env::temp_dir().join(format!(
-            "ioring-nginx-master-unit-{}.pid",
+            "iouring-nginx-master-unit-{}.pid",
             std::process::id()
         ));
         let r = run(MasterParams {
@@ -490,7 +490,7 @@ mod tests {
         let r = run(MasterParams {
             config: built.config,
             listen_addr: built.listen,
-            pid_path: PathBuf::from("/proc/ioring-nginx-unit-test/x.pid"),
+            pid_path: PathBuf::from("/proc/iouring-nginx-unit-test/x.pid"),
             worker_processes: 1,
             conf_path: path.clone(),
             prefix: None,

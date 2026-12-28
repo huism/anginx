@@ -101,7 +101,7 @@ pub fn parse(args: &[String]) -> Result<Options, CliError> {
 /// 帮助文本（对照 nginx -h 输出风格）。
 pub fn help_text() -> String {
     concat!(
-        "nginx: usage: ioring-nginx [-?hvVtq] [-s signal] [-e file] [-c file] [-p prefix]\n",
+        "nginx: usage: iouring-nginx [-?hvVtq] [-s signal] [-e file] [-c file] [-p prefix]\n",
         "\n",
         "Options:\n",
         "  -s signal: send signal to a master process: stop, quit, reopen, reload\n",
