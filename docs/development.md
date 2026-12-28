@@ -124,16 +124,17 @@ scripts/dev.sh llvm-cov --workspace --lcov --output-path /tmp/coverage.lcov
 # 未覆盖行提取：对 lcov 的 DA:<line>,<count> 记录过滤 count=0
 ```
 
-**当前基线**（2026-12-27）：VM **391 测试全过**；行覆盖率
-**93.28%**（TOTAL，cargo-llvm-cov；regions 92.66%、functions
-95.27%）；**全部文件 ≥ 85%**（最低 ngx-core/buf.rs 86.77%）。
+**当前基线**（2026-12-27，会话 6 重测）：VM **404 测试全过**；行覆盖率
+**93.13%**（TOTAL，cargo-llvm-cov；regions 95.62%、functions
+93.54%）；**全部文件 ≥ 85%**（最低 ngx-http/modules/builtin.rs
+85.99%）。
 残余未覆盖 = 不可注入的 OS 错误分支（signalfd 读错、kill 竞态、
 fork 失败）与防御性死代码，均有注释说明。
 
 ### 运行方式速查
 
 ```bash
-scripts/dev.sh test                                   # VM 全量（391）
+scripts/dev.sh test                                   # VM 全量（404）
 cargo test -p ngx-core -p ngx-conf -p ngx-http -p ngx-main   # 宿主机子集
 cargo test -p ngx-http --test fuzz_parsers --test fuzz_protocol   # 单 fuzz 文件
 scripts/ci.sh                                         # 本地 CI 全流程

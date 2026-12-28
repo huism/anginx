@@ -9,14 +9,15 @@
   匹配、HTTP/1.1 pipelining）。架构性遗留项（流式三件套、h2
   proxy_pass 等）移入长期 backlog——依据见基准报告（缓冲架构无
   功能缺口，吞吐达 nginx 84%–98%）
-- **最后更新**：2026-12-27（会话 5：测试体系完备化——模糊测试/
-  覆盖率 ≥85%/功能示例文档）
+- **最后更新**：2026-12-27（会话 6：模块插件化——注册表组装 +
+  阶段引擎 + 内置模块拆分；增删模块即增删功能）
 - **crate 命名**：内部 crate 统一 `ngx-*` 功能域命名——
   `crates/ioring-nginx` 已更名 `crates/ngx-main`；产物二进制名保持
   产品名 `ioring-nginx`（版本横幅 / Server 头 / 文档一致）
-- **测试基线**：VM 内 **391 测试全过**（conf 24+5fuzz、core 18、
-  event 26、http 242+32fuzz、main 34+10e2e）；**行覆盖率 93.28%
-  （全部文件 ≥85%）**；宿主机纯逻辑子集跨平台；clippy
+- **测试基线**：VM 内 **404 测试全过**（conf 24+5fuzz、core 18、
+  event 26、http 249 单元+32fuzz+6 组装集成、main 34+10e2e）；
+  **行覆盖率 93.13%（全部文件 ≥85%，会话 6 重测；最低
+  modules/builtin.rs 85.99%）**；宿主机纯逻辑子集跨平台；clippy
   --all-targets -D warnings 双侧零警告；cargo fmt 通过
 
 ## 下一步（里程碑已全部完成——长期 backlog，不承诺时间）
@@ -168,6 +169,46 @@
     ngx_http_keepalive_handler）；e2e x2（同段双 GET、POST(CL)+GET
     上游 body 纯净断言）；偏差：chunked 终止块后超出字节仍丢弃
 - 测试增长：VM 326 → 336（http 230 → 240）；宿主机纯逻辑 179
+
+## 会话 6 记录（2026-12-27）
+
+- **模块插件化改造**（nginx 核心竞争力对齐；提交 9910a11 +
+  139f678 + 文档提交）：
+  - **模块基础设施**（`modules/mod.rs`，对照 ngx_module_t/
+    ngx_command_t/ngx_modules[]/phase engine）：`HttpModule` trait
+    （指令表 + 阶段处理器 + apply_command + 方法支持声明）、
+    `CommandDef{name, contexts}`（Http/Server/Location 三级上下文）、
+    `ModuleRegistry`（顺序保留 = 同阶段执行序）、阶段
+    `Phase{PreAccess, Access, Content}` + `PhaseOutcome{Next,
+    Response, Proxy}` + 过滤器链 `FilterHandler` + LOG 链
+    `LogHandler`；`PhaseCtx/FilterCtx/LogCtx` 只读上下文
+  - **内置模块拆分**（`modules/builtin.rs`）：7 模块按组装序
+    core→ssl→access_log→gzip→try_files→proxy→static；
+    `default_modules()`/`default_registry()` 组装入口；proxy
+    决策与传输分层——`ProxyPlan`（pass/uri/timeouts）交
+    http_server io_uring 状态机执行
+  - **配置层注册表分派**（`config.rs`）：未知指令 →
+    `ConfigError::UnknownDirective`（对照 nginx EMERG；原"warn 忽略"
+    废弃）；`parse_http_with`/`parse_server_with`/
+    `parse_location_with` 自定义注册表入口；`HttpConfig.module_kv`
+    自定义 conf 扩展槽（void* 槽过渡替代，偏差 D2）
+  - **http_server 阶段引擎**：请求头完成期决议
+    `run_phases`（PreAccess→Access→Content 推进，首个非 Next
+    终止；全 Next → 404）；决议产物存 conn（pending_plan/
+    pending_resp），body 读尽 `body_complete` 分派代理/定稿；
+    方法校验经 `accepts_any_method_for`（无 proxy → 405）；
+    LOG 阶段三路径（定稿/校验失败/上游失败）统一 `run_log_phase`
+  - **测试**：模块单元（注册表契约/上下文分派/阶段顺序/移除行为）
+    + 组装集成 `tests/modules_assembly.rs` x6（DemoModule 范例：
+    指令→module_kv→过滤器头/Access 短路 503/移除 static→404/
+    移除模块→unknown directive/未组装指令不可用/顺序语义）；
+    基线 VM 391 → **404** 全过；clippy/fmt 双侧零警告
+  - **文档**：`docs/modules.md` 新增（对照映射表 + 编写指南 +
+    组装/增删操作 + 偏差记录 D1–D6）；architecture.md 模块系统
+    决策落地；user-guide 偏差表补 2 行；README 链接
+  - 排障记录：`req.map(|r| run_log_phase(...))` 双重 Option——
+    map 闭包返回 Option 时需 flatten/match 直返（E0308 排查绕弯，
+    教训：替换内层函数返回类型时检查外层组合子语义）
 
 ## 会话 5 记录（2026-12-27）
 

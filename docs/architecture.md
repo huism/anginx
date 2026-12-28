@@ -82,9 +82,13 @@ EventLoop
 - 解析状态机：对照 `ngx_http_parse.c`（`ngx_http_process_request_line`、
   `ngx_http_process_request_headers`）；Rust 中倾向用更声明式的解析器组合，
   但**语义必须对齐** nginx（含边界情况：坏请求 400、header 过大 494 等）
-- 请求处理阶段：nginx 的 11 个 phase（`ngx_http_phase_engine_t`）是否复刻，M3 时决策
-  （简化方案：先实现 请求行→header→location 匹配→handler 的直线流程）
-- 模块系统：nginx `ngx_http_module_t` 回调集 → Rust trait `HttpModule`
+- 请求处理阶段：nginx 11 phase 取实义子集——PreAccess/Access/Content
+  三阶段 + 输出过滤器链 + LOG 链（决策记录见 `docs/modules.md` 偏差 D4）
+- 模块系统（插件化组装）：`ngx_module_t`/`ngx_http_module_t` → Rust
+  trait `HttpModule`；`ngx_command_t` → `CommandDef` + `apply_command`；
+  `ngx_modules[]`（auto/modules）→ `ModuleRegistry` + `default_modules()`。
+  增删模块即增删功能：指令可用性（`parse_http_with` 注册表分派，未知
+  指令报错）与阶段行为随注册表变化。详见 `docs/modules.md`
 
 ## M2 设计：TCP 层（listen / accept / connection）
 

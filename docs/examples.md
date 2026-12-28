@@ -23,6 +23,7 @@
 12. [请求体限制 413](#12-请求体限制-413)
 13. [进程模型与信号运维](#13-进程模型与信号运维)
 14. [keepalive 与 pipelining](#14-keepalive-与-pipelining)
+15. [模块组装与增删](#15-模块组装与增删)
 
 ---
 
@@ -457,8 +458,77 @@ exec 3<&-
 
 ---
 
+## 15. 模块组装与增删
+
+模块体系对照 nginx：`ngx_modules[]`（auto/modules 构建期选择）→
+`ModuleRegistry`；`ngx_command_t` → `CommandDef`。完整编写指南与
+偏差记录见 [modules.md](modules.md)；此处为可运行范例
+（`crates/ngx-http/tests/modules_assembly.rs` 同源）。
+
+### 自定义模块（响应头 + Access 短路）
+
+```rust
+use ngx_http::modules::{
+    default_modules, CommandDef, CmdContext, FilterCtx, HttpModule,
+    ModuleRegistry, Phase, PhaseCtx, PhaseHandlers, PhaseOutcome, ScopeMut,
+};
+use ngx_http::config::ConfigError;
+
+struct DemoModule;
+
+static DEMO_COMMANDS: &[CommandDef] = &[CommandDef {
+    name: "demo_header", contexts: &[CmdContext::Http],
+}];
+
+static DEMO_HANDLERS: PhaseHandlers = PhaseHandlers {
+    request: &[],
+    filter: &[|ctx: &FilterCtx<'_>, resp: &mut ngx_http::response::HttpResponse| {
+        if let Some((_, v)) = ctx.http.module_kv.iter().find(|(k, _)| k == "demo_header") {
+            resp.headers.push(("X-Demo".to_string(), v.to_string()));
+        }
+    }],
+    log: &[],
+};
+
+impl HttpModule for DemoModule {
+    fn name(&self) -> &'static str { "demo" }
+    fn commands(&self) -> &'static [CommandDef] { DEMO_COMMANDS }
+    fn phase_handlers(&self) -> &'static PhaseHandlers { &DEMO_HANDLERS }
+    fn apply_command(&self, d: &ngx_conf::Directive, scope: &mut ScopeMut<'_>,
+                     _reg: &ModuleRegistry) -> Result<(), ConfigError> {
+        let v = d.args.first().cloned().ok_or(ConfigError::SizeInvalid(d.name.clone()))?;
+        scope.http.unwrap().module_kv.push((d.name.clone(), v));
+        Ok(())
+    }
+}
+```
+
+### 组装 / 删除
+
+```rust
+// 组装：内置 + 自定义（对照 auto/modules 选择）
+let mut mods = default_modules();
+mods.push(Arc::new(DemoModule));
+let reg = ModuleRegistry::new(mods);
+
+let config = ngx_http::config::parse_http_with(&directives, &reg)?;
+let server = ngx_http::http_server::HttpServer::with_modules(config, listener, reg)?;
+
+// 删除：过滤注册表——gzip 指令变为 unknown directive，
+// 移除 static 后静态请求 404（对照 nginx EMERG / 阶段无 handler）
+let reg = ModuleRegistry::new(
+    default_modules().into_iter().filter(|m| m.name() != "static").collect(),
+);
+```
+
+验证：`scripts/dev.sh test -p ngx-http --test modules_assembly`
+（6 测试：自定义指令/过滤器生效、Access 503 短路、移除后果、顺序语义）。
+
+---
+
 ## 相关文档
 
 - 指令完整参考与偏差表：[user-guide.md](user-guide.md)
 - 架构与 nginx 源码对照：[architecture.md](architecture.md)
 - 测试体系（单元/集成/模糊/覆盖率）：[development.md](development.md)
+- 模块系统（编写/组装/增删/nginx 对照）：[modules.md](modules.md)

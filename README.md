@@ -77,3 +77,4 @@ scripts/dev.sh test
 - [开发环境与测试体系](docs/development.md)
 - [用户手册](docs/user-guide.md)（指令参考 / 运维 / 已知偏差）
 - [功能特性示例](docs/examples.md)（配置示例 + 验证命令）
+- [模块系统](docs/modules.md)（插件化组装：编写 / 增删 / nginx 对照映射）

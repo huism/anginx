@@ -227,6 +227,8 @@ PING 回显、WINDOW_UPDATE 消费回补、RST/GOAWAY 错误路径。
 | 错误日志 reload | 不重开 | logger 进程级 OnceLock（access_log 可重开） |
 | TLS 证书加载失败 | 宽容回退明文 | nginx 为配置期报错 |
 | PQ 加密套件 | 无 | ring 后端（aws-lc 需 cmake，未引入） |
+| keepalive_timeout | 仅校验 | 指令解析校验值；连接恒 close，超时执行留 backlog（`docs/modules.md` D6） |
+| 模块自定义 conf | `module_kv` 扩展槽 | nginx `void*` conf 槽的过渡替代（`docs/modules.md` D2） |
 
 ## 9. 测试与基准
 
