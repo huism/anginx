@@ -38,6 +38,39 @@ scripts/ci.sh                      # one-shot local CI (build/test/clippy/fmt/re
 bash scripts/bench-m9.sh           # benchmark (needs the nginx vendor build + ab)
 ```
 
+## Commit and documentation rules
+
+**Git discipline**:
+
+- One commit per feature / bug fix / doc update; message format
+  `<type>: <summary>`, type ∈ {feat, fix, docs, refactor, test,
+  build, chore}, ending with
+  `Co-Authored-By: Claude Code <noreply@anthropic.com>`
+- **Never auto-push after a local commit** (user rule,
+  2026-12-28): stop at the local commit; `git push` only after
+  explicit user confirmation
+
+**Documentation discipline** (two layers):
+
+1. **Markdown docs** (`docs/*.md`, `README.md`, `CONTRIBUTING.md`):
+   bilingual — English occupies the canonical path, Chinese lives
+   in a sibling `<name>.zh.md` with cross-linking banners; any doc
+   update syncs both versions **in the same commit**. Link
+   discipline: English docs link English siblings only; Chinese
+   docs link `.zh.md` targets (except banners). Exceptions:
+   `CLAUDE.md` is Chinese-only by design; `CLAUDE.local.md` /
+   `docs/development-local.md` are untracked and not bilingual.
+2. **Rustdoc** (`///` and `//!` doc comments, user rule,
+   2026-12-28): **English only**, and **no task-management
+   language** — no task-pool numbers, session numbers, milestones,
+   or "separate task"-style phrasing. Document only **functional
+   behavior, caveats (deviations/limitations), and examples**;
+   nginx source references (`mirrors ngx_xxx`) are functional and
+   stay. Plain `//` code comments are exempt (the nginx-correspondence
+   convention keeps Chinese). Watch for line-leading `+` / numbered
+   list continuations (clippy `doc_lazy_continuation`). Self-check:
+   `grep -rnP "^\s*(///|//!).*[一-鿿]" crates/` must be empty.
+
 ## Platform limitations (important)
 
 - `ngx-event` depends on io_uring and is **compilable on Linux only**

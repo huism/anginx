@@ -46,6 +46,8 @@
 1. **Git 提交**：每个功能特性 / bug 修复 / 文档更新单独 commit。
    - 提交信息格式：`<type>: <简述>`，type ∈ {feat, fix, docs, refactor, test, build, chore}
    - 结尾加 `Co-Authored-By: Claude Code <noreply@anthropic.com>`
+   - **提交后不自动推送远程**（用户定，2026-12-28）：本地 commit
+     完成后停在本地，推送（`git push`）须等用户明确确认
 2. **测试**：每个功能特性必须有完备测试。
    - 单元测试：`#[cfg(test)]` 模块，跟随源码
    - 集成测试：`crates/*/tests/` 或 workspace 级 `tests/`
@@ -66,6 +68,14 @@
 5. **代码风格**：`cargo fmt`；尽量 `cargo clippy` 无警告。
 6. **对照 nginx**：复刻某 nginx 模块/行为时，在代码注释中注明对应的 nginx 源文件
    （如 `// 对照: nginx src/http/ngx_http_request.c ngx_http_process_request_line`）。
+7. **rustdoc 纪律**（用户定，2026-12-28）：Rust 文档注释（`///`
+   与 `//!`）**必须英文**，且**不涉及任务说明**（禁止任务池编号 /
+   会话号 / 里程碑 / "separate task" 等项目管理措辞），只注释
+   **功能特性、注意事项和示例**——nginx 源文件对照（mirrors
+   ngx_xxx）属功能性信息，保留。普通 `//` 代码注释不受此限
+   （第 6 条"对照 nginx"惯例照旧，可中文）。注意行首避免 `+` /
+   数字列表续行（clippy doc_lazy_continuation）。
+   自查：`grep -rnP "^\s*(///|//!).*[一-鿿]" crates/` 应为 0。
 
 ## 构建与测试（Linux 直接运行）
 

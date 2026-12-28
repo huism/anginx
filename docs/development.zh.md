@@ -34,6 +34,34 @@ scripts/ci.sh                      # 一键本地 CI（build/test/clippy/fmt/rel
 bash scripts/bench-m9.sh           # 基准压测（需 nginx vendor 构建 + ab）
 ```
 
+## 提交与文档纪律
+
+**Git 纪律**：
+
+- 每个功能特性 / bug 修复 / 文档更新单独 commit；提交信息格式
+  `<type>: <简述>`，type ∈ {feat, fix, docs, refactor, test, build,
+  chore}，结尾加 `Co-Authored-By: Claude Code
+  <noreply@anthropic.com>`
+- **本地提交后不自动推送远程**（用户定，2026-12-28）：停在本地
+  commit，`git push` 须等用户明确确认
+
+**文档纪律**（两层）：
+
+1. **Markdown 文档**（`docs/*.md`、`README.md`、`CONTRIBUTING.md`）：
+   中英双版——英文占规范路径，中文 `<name>.zh.md` 同级并存、
+   文首横幅互链；任何文档更新**同一 commit 内同步两版**。链接
+   纪律：英文文档只链英文同级；中文文档链 `.zh.md` 目标（横幅
+   除外）。例外：`CLAUDE.md` 按设计仅中文；`CLAUDE.local.md` /
+   `docs/development-local.md` 不入库且不双语。
+2. **rustdoc**（`///` 与 `//!` 文档注释，用户定，2026-12-28）：
+   **必须英文**，且**不涉及任务说明**——禁止任务池编号 / 会话号 /
+   里程碑 / "separate task" 等项目管理措辞；只注释**功能特性、
+   注意事项（偏差/局限）与示例**；nginx 源文件对照（mirrors
+   ngx_xxx）属功能性信息，保留。普通 `//` 代码注释不受此限
+   （"对照 nginx"惯例照旧，可中文）。注意行首 `+` / 数字列表
+   续行（clippy doc_lazy_continuation）。自查：
+   `grep -rnP "^\s*(///|//!).*[一-鿿]" crates/` 应为空。
+
 ## 平台限制（重要）
 
 - `ngx-event` 依赖 io_uring，**仅 Linux 可编译**（crate 内有
