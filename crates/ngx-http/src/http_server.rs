@@ -638,25 +638,15 @@ impl HttpServer {
             .map(|u| RrGroup::new(&u.servers))
             .collect();
 
-        // TLS server 配置（对照 ngx_http_ssl_module 的证书/密钥加载；
-        // M6 偏差：单证书无 SNI 多证书选择。加载失败宽容：warn 并
-        // 明文运行——对照 nginx 配置期报错，M6 简化）
+        // TLS server 配置（对照 ngx_http_ssl_module：SNI 多证书选择
+        // 经 [`build_sni_tls_config`]——server_name 精确/通配匹配 +
+        // default 回退。加载失败宽容：warn 并明文运行——对照 nginx
+        // 配置期报错，M6 简化保持）
         let tls_config = if server.ssl {
-            match (&server.ssl_certificate, &server.ssl_certificate_key) {
-                (Some(cert), Some(key)) => match load_tls_config(cert, key) {
-                    Ok(c) => Some(c),
-                    Err(e) => {
-                        ngx_core::ngx_warn!(
-                            "ssl: cannot load cert/key: {} (plaintext fallback)",
-                            e
-                        );
-                        None
-                    }
-                },
-                _ => {
-                    ngx_core::ngx_warn!(
-                        "ssl: listen ssl without ssl_certificate[_key] (plaintext fallback)"
-                    );
+            match build_sni_tls_config(&config.servers) {
+                Ok(c) => Some(c),
+                Err(e) => {
+                    ngx_core::ngx_warn!("ssl: cannot load cert/key: {} (plaintext fallback)", e);
                     None
                 }
             }
@@ -2836,8 +2826,14 @@ fn decide_keep_alive(req: &ParsedRequest) -> bool {
 
 // ---- helpers ----
 
-/// TLS server 配置加载（对照 ngx_http_ssl_module 证书/密钥；PEM）。
-fn load_tls_config(cert_path: &Path, key_path: &Path) -> io::Result<Arc<rustls::ServerConfig>> {
+/// TLS 证书/密钥材料加载（对照 ngx_http_ssl_module 证书/密钥；PEM）。
+fn load_tls_material(
+    cert_path: &Path,
+    key_path: &Path,
+) -> io::Result<(
+    Vec<rustls::pki_types::CertificateDer<'static>>,
+    rustls::pki_types::PrivateKeyDer<'static>,
+)> {
     let cert_pem = std::fs::read(cert_path)?;
     let key_pem = std::fs::read(key_path)?;
     let mut cert_input = cert_pem.as_slice();
@@ -2853,8 +2849,90 @@ fn load_tls_config(cert_path: &Path, key_path: &Path) -> io::Result<Arc<rustls::
     let mut key_input = key_pem.as_slice();
     let key = rustls_pemfile::private_key(&mut key_input)?
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "no private key in PEM"))?;
-    // ring provider 无 post-quantum 支持（rustls 0.23.48+ 弃用标注）；
-    // PQ 套件需 aws-lc-rs（cmake 依赖）——M6 偏差记录，留后续切换
+    Ok((certs, key))
+}
+
+/// SNI 多证书解析器（对照 ngx_http_ssl_module 的 server_name → 证书
+/// 选择 + 缺省回退）。匹配规则（偏差记录：nginx 还有正则 server_name
+/// 与最长后缀优先——本项目支持精确与首段通配 `*.name`）：
+/// 1. 精确匹配（大小写不敏感）优先
+/// 2. 通配 `*.suffix` 次之
+/// 3. 无 SNI / 未命中 → fallback（首个无 server_name 的 ssl server，
+///    否则首条目——对照 default_server 语义）
+#[derive(Debug)]
+struct SniResolver {
+    entries: Vec<(Vec<String>, Arc<rustls::sign::CertifiedKey>)>,
+    fallback: Arc<rustls::sign::CertifiedKey>,
+}
+
+impl rustls::server::ResolvesServerCert for SniResolver {
+    fn resolve(
+        &self,
+        client_hello: rustls::server::ClientHello<'_>,
+    ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+        // ClientHello::server_name 已归一为 DNS 小写名（IP 形态 → None）
+        let sni: Option<String> = client_hello.server_name().map(|n| n.to_lowercase());
+        if let Some(name) = sni.as_deref() {
+            if !name.is_empty() {
+                // 精确匹配
+                if let Some((_, ck)) = self
+                    .entries
+                    .iter()
+                    .find(|(names, _)| names.iter().any(|n| n.eq_ignore_ascii_case(name)))
+                {
+                    return Some(ck.clone());
+                }
+                // 首段通配 *.suffix
+                if let Some(dot) = name.find('.') {
+                    let suffix = &name[dot..];
+                    if let Some((_, ck)) = self.entries.iter().find(|(names, _)| {
+                        names
+                            .iter()
+                            .any(|n| n.len() > 2 && n.starts_with("*.") && &n[1..] == suffix)
+                    }) {
+                        return Some(ck.clone());
+                    }
+                }
+            }
+        }
+        Some(self.fallback.clone())
+    }
+}
+
+/// SNI 多证书 TLS 配置组装（对照 ngx_http_ssl_module：遍历 ssl server
+/// 的证书/密钥 + server_name 列表）。失败（读文件/私钥不匹配）→
+/// Err（调用方宽容降级明文——M6 偏差保持）。
+fn build_sni_tls_config(servers: &[ServerConfig]) -> io::Result<Arc<rustls::ServerConfig>> {
+    let mut entries: Vec<(Vec<String>, Arc<rustls::sign::CertifiedKey>)> = Vec::new();
+    for s in servers {
+        if !s.ssl {
+            continue;
+        }
+        let (cert, key) = match (&s.ssl_certificate, &s.ssl_certificate_key) {
+            (Some(c), Some(k)) => load_tls_material(c, k)?,
+            _ => continue,
+        };
+        let signing = rustls::crypto::ring::sign::any_supported_type(&key)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        entries.push((
+            s.server_name.clone(),
+            Arc::new(rustls::sign::CertifiedKey::new(cert, signing)),
+        ));
+    }
+    if entries.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "no ssl certificate available",
+        ));
+    }
+    // fallback：无 server_name 条目优先（对照 default_server），否则首条目
+    let fallback = entries
+        .iter()
+        .find(|(names, _)| names.is_empty())
+        .or(entries.first())
+        .expect("非空")
+        .1
+        .clone();
     #[allow(deprecated)]
     let mut cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
         rustls::crypto::ring::default_provider(),
@@ -2862,9 +2940,7 @@ fn load_tls_config(cert_path: &Path, key_path: &Path) -> io::Result<Arc<rustls::
     .with_safe_default_protocol_versions()
     .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
     .with_no_client_auth()
-    .with_single_cert(certs, key)
-    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    // ALPN h2（对照 ngx_http_v2 的 ALPN 协商；M7：TLS 仅 h2）
+    .with_cert_resolver(Arc::new(SniResolver { entries, fallback }));
     cfg.alpn_protocols = vec![b"h2".to_vec()];
     Ok(Arc::new(cfg))
 }
@@ -5464,5 +5540,103 @@ mod tests {
         handle.stop();
         jh.join().unwrap();
         let _ = fs::remove_dir_all(std::env::temp_dir().join("ioring-http-test-tlsalpn"));
+    }
+
+    /// SNI 多证书选择（对照 ngx_http_ssl_module 的 server_name → 证书）：
+    /// 精确 / 首段通配 / 未命中回退（default_server 语义）三路，断言
+    /// 对端证书与期望 DER 一致。
+    #[test]
+    fn tls_sni_multi_cert_selection() {
+        let cert_a = rcgen::generate_simple_self_signed(vec!["alpha.local".to_string()]).unwrap();
+        let cert_w = rcgen::generate_simple_self_signed(vec!["wild.local".to_string()]).unwrap();
+        let cert_f =
+            rcgen::generate_simple_self_signed(vec!["fallback.local".to_string()]).unwrap();
+        let root = test_root("sni");
+        let write_cert = |name: &str, c: &rcgen::Certificate, kp: &rcgen::KeyPair| {
+            let cp = root.join(format!("{}.pem", name));
+            let kpath = root.join(format!("{}.key", name));
+            fs::write(&cp, c.pem()).unwrap();
+            fs::write(&kpath, kp.serialize_pem()).unwrap();
+            (cp, kpath)
+        };
+        let (ca, ka) = write_cert("a", &cert_a.cert, &cert_a.key_pair);
+        let (cw, kw) = write_cert("w", &cert_w.cert, &cert_w.key_pair);
+        let (cf, kf) = write_cert("f", &cert_f.cert, &cert_f.key_pair);
+        let server = |names: Vec<&str>, cert: PathBuf, key: PathBuf| ServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            server_name: names.into_iter().map(String::from).collect(),
+            root: root.clone(),
+            index: vec!["index.html".into()],
+            locations: vec![],
+            etag: false,
+            autoindex: false,
+            error_pages: None,
+            client_max_body_size: None,
+            gzip: crate::config::GzipOverride::default(),
+            proxy_pass: None,
+            proxy_timeout: Default::default(),
+            ssl: true,
+            ssl_certificate: Some(cert),
+            ssl_certificate_key: Some(key),
+        };
+        let config = Arc::new(HttpConfig {
+            servers: vec![
+                server(vec!["alpha.local"], ca, ka),
+                server(vec!["*.wild.local"], cw, kw),
+                server(vec![], cf, kf), // fallback（default_server 语义）
+            ],
+            access_log: None,
+            error_pages: vec![],
+            client_max_body_size: crate::config::DEFAULT_CLIENT_MAX_BODY_SIZE,
+            gzip: crate::gzip::GzipConfig::default(),
+            upstreams: vec![],
+            module_kv: Vec::new(),
+        });
+        let (jh, handle, addr) = spawn_config(config);
+
+        let check_cert = |sni: &str, expect: &rcgen::Certificate| {
+            let mut stream = TcpStream::connect(addr).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            #[allow(deprecated)]
+            let provider = rustls::crypto::ring::default_provider();
+            let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(AcceptAnyVerifier))
+                .with_no_client_auth();
+            let mut client = rustls::ClientConnection::new(
+                Arc::new(cfg),
+                rustls::pki_types::ServerName::try_from(sni.to_string()).unwrap(),
+            )
+            .unwrap();
+            client.write_tls(&mut stream).unwrap();
+            let mut tmp = [0u8; 4096];
+            while client.is_handshaking() {
+                let n = stream.read(&mut tmp).unwrap();
+                assert!(n > 0, "SNI {} 握手中断", sni);
+                client.read_tls(&mut &tmp[..n]).unwrap();
+                client.process_new_packets().unwrap();
+                client.write_tls(&mut stream).unwrap();
+            }
+            let peer = client.peer_certificates();
+            assert_eq!(
+                peer.and_then(|p| p.first()).map(|c| c.as_ref()),
+                Some(expect.der().as_ref()),
+                "SNI {} 证书不符期望",
+                sni
+            );
+        };
+
+        check_cert("alpha.local", &cert_a.cert); // 精确匹配
+        check_cert("x.wild.local", &cert_w.cert); // 首段通配
+        check_cert("no.match.local", &cert_f.cert); // 未命中 → fallback
+        check_cert("localhost", &cert_f.cert); // 未注册名 → fallback
+
+        handle.stop();
+        jh.join().unwrap();
+        let _ = fs::remove_dir_all(root);
     }
 }

@@ -113,7 +113,7 @@ server 级（对照 nginx 合并语义；gzip/client_max_body_size/error_page
 | `listen` | `addr[:port] [ssl]` | 监听地址；ssl 标志启用 TLS（须配证书指令）。单 listener（M3 决策） |
 | `ssl_certificate` | `path` | PEM 证书链（rustls + ring；bind 期加载，失败宽容回退明文——§8） |
 | `ssl_certificate_key` | `path` | PEM 私钥 |
-| `server_name` | `name...` | 解析存储；**不参与路由**（单 server 模型；SNI 未实现——§8） |
+| `server_name` | `name...` | TLS SNI 证书选择参与（精确/首段通配，§8）；HTTP Host 路由不参与（单 server 模型） |
 | `root` | `path`，缺省 **html** | 静态根 |
 | `index` | `file...`，缺省 **index.html** | 目录默认文件 |
 | `etag` | `on\|off`，缺省 off | ETag（"%xT-%xO" 格式对照 nginx） |
@@ -212,7 +212,7 @@ PING 回显、WINDOW_UPDATE 消费回补、RST/GOAWAY 错误路径。
 |---|---|---|
 | 流式架构 | 未实现 | 静态同步读、代理缓冲转发、响应恒 CL——缓冲架构无功能缺口；性能差距见 `docs/benchmarks/m9-report.md`（大文件 84%） |
 | h2 × proxy | 501 | 多路复用与按连接上游状态机冲突，留后续设计 |
-| SNI 多证书 | 未实现 | 单证书模型 |
+| SNI 多证书 | 已实现 | 精确 + 首段通配 `*.name` + default 回退（对照 ngx_http_ssl_module）；偏差：正则 server_name / 最长后缀优先未实现 |
 | close_notify 送达 | best-effort | 连接销毁前发 alert；非阻塞 fd EAGAIN/短写容忍（对照 nginx 亦不保证送达） |
 | daemon 模式 | 未实现 | 前台运行（容器友好） |
 | USR2 / WINCH | 未实现 | 告警忽略 |
