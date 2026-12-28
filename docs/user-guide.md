@@ -254,7 +254,7 @@ PING 回显、WINDOW_UPDATE 消费回补、RST/GOAWAY 错误路径；
 ## 9. 测试与基准
 
 ```bash
-scripts/dev.sh test            # VM 内全量测试（当前基线 467）
+scripts/dev.sh test            # VM 内全量测试（当前基线 480）
 scripts/ci.sh                  # 本地 CI：build/test/clippy -D warnings/fmt/release
 scripts/bench-m9.sh            # 基准（VM 内；nginx 对比报告见
                                # docs/benchmarks/m9-report.md）
