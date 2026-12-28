@@ -1,7 +1,17 @@
 //! ngx-http：HTTP 协议与模块层。
 //!
 //! 对照 nginx `src/http/`：
-//! - 请求解析状态机（`ngx_http_parse.c`）→ M3
-//! - 请求处理（`ngx_http_request.c`）→ M3
-//! - 核心模块（`ngx_http_core_module.c`：location/server 等）→ M3
-//! - 功能模块（static/proxy/gzip/...）→ M3-M5
+//! - [`parse`]：请求解析状态机（`ngx_http_parse.c`：请求行/头部，增量跨边界）
+//! - [`uri`]：URI 归一化（`ngx_http_parse_complex_uri`：解码/折叠/合并斜杠）
+//! - [`response`]：响应构造（状态行/头部/body）
+//! - [`http_server`]：HTTP 连接处理（基于 ngx-event 框架，仅 Linux）
+//! - 功能模块（static/proxy/...）→ M3-M5
+//!
+//! 调研参考：docs/research/nginx-http-parsing.md
+
+pub mod parse;
+pub mod response;
+pub mod uri;
+
+#[cfg(target_os = "linux")]
+pub mod http_server;
