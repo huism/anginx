@@ -59,9 +59,9 @@
 - [x] 静态文件服务：`root`、`index`（对照 `ngx_http_static_module.c`；
       同步读，io_uring 异步读移 M4）
 - [x] 虚拟主机：`server` / `server_name` / `listen`（M3 简化：精确匹配
-      优先 + 首 server 默认；**server_name 全语义已完成——远期
-      backlog 批次**：通配/正则/优先级/配置期校验；单 listener
-      余留多 listener 任务）
+      优先 + 首 server 默认；**server_name 全语义与多 listener 均
+      已完成——远期 backlog 批次**：通配/正则/优先级/配置期校验；
+      listen 地址数组（同地址共享 socket + per-listener 默认 server））
 - [x] location 匹配（M3 仅前缀最长优先；精确/通配/正则 + radix tree 移 M4）
 - [x] 错误语义：400/405/414/501/505 + URI 归一化 400（调研文档第 3 节）
 - [x] 集成测试：200/404/405/400/501/505、HEAD、keepalive、

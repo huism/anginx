@@ -141,7 +141,7 @@ fn run_http(opts: &Options, cfg: &config::LoadedConfig) -> Result<i32, String> {
     }
     master::run(master::MasterParams {
         config: built.config,
-        listen_addr: built.listen,
+        listen_addrs: built.listen_addrs,
         pid_path,
         worker_processes: n,
         worker_connections: max_conns,

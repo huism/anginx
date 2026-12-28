@@ -393,18 +393,26 @@ impl HttpConfig {
 }
 
 impl HttpConfig {
-    /// server 选择（对照 ngx_http_find_virtual_server + ngx_hash_
-    /// find_combined + ngx_http_core_server_name）：
-    /// 精确（大小写不敏感）> 前导通配 `*.suffix`（suffix 本身与子域）
-    /// > 尾通配 `prefix.*`（至少一个子域标签）> 正则 `~pat`（声明序）
-    /// > 默认 server（第一个——nginx default_server 标志未解析，偏差）。
+    /// server 选择（默认 server = servers[0]——单 listener 语义）。
     pub fn find_server(&self, host: Option<&str>) -> &ServerConfig {
+        self.find_server_for(host, 0)
+    }
+
+    /// server 选择（对照 ngx_http_find_virtual_server + ngx_hash_
+    /// find_combined + ngx_http_core_server_name）。优先级：精确
+    /// （大小写不敏感）→ 前导通配 `*.suffix`（suffix 本身与子域）→
+    /// 尾通配 `prefix.*`（至少一个子域标签）→ 正则 `~pat`（声明序）
+    /// → 默认 server（`default_idx`——多 listener 时为该地址首个
+    /// 声明 server，对照 nginx per-addr_conf 默认；nginx
+    /// default_server 标志未解析，偏差）。
+    pub fn find_server_for(&self, host: Option<&str>, default_idx: usize) -> &ServerConfig {
+        let default_idx = default_idx.min(self.servers.len() - 1);
         let h = match host {
             Some(h) => h.to_lowercase(),
-            None => return &self.servers[0],
+            None => return &self.servers[default_idx],
         };
         if h.is_empty() {
-            return &self.servers[0];
+            return &self.servers[default_idx];
         }
         // 1. 精确匹配（nginx ngx_strlow 大小写不敏感）
         for s in &self.servers {
@@ -423,16 +431,13 @@ impl HttpConfig {
                     if head {
                         if let Some(suffix) = nl.strip_prefix("*.") {
                             if h == suffix
-                                || h.len() > suffix.len()
-                                    && h.ends_with(&format!(".{suffix}"))
+                                || h.len() > suffix.len() && h.ends_with(&format!(".{suffix}"))
                             {
                                 return s;
                             }
                         }
                     } else if let Some(prefix) = nl.strip_suffix(".*") {
-                        if h.len() > prefix.len()
-                            && h.starts_with(&format!("{prefix}."))
-                        {
+                        if h.len() > prefix.len() && h.starts_with(&format!("{prefix}.")) {
                             return s;
                         }
                     }
@@ -454,8 +459,8 @@ impl HttpConfig {
                 }
             }
         }
-        // 5. 默认 server
-        &self.servers[0]
+        // 5. 默认 server（per-listener：default_idx）
+        &self.servers[default_idx]
     }
 
     /// upstream 组查找（proxy_pass host 命中组名；对照
@@ -1175,8 +1180,7 @@ pub(crate) fn compile_regex(
 /// 命中缓存免重复编译。大小写规则对照 nginx：模式含大写 →
 /// NGX_REGEX_CASELESS）。
 fn server_name_regex(pat: &str) -> Option<CompiledRegex> {
-    static CACHE: OnceLock<Mutex<HashMap<String, CompiledRegex>>> =
-        OnceLock::new();
+    static CACHE: OnceLock<Mutex<HashMap<String, CompiledRegex>>> = OnceLock::new();
     let cache = CACHE.get_or_init(Default::default);
     {
         let c = cache.lock().expect("sn regex cache");
@@ -1454,10 +1458,7 @@ mod tests {
         assert!(ok(".example").is_ok(), "`.example` 合法（len ≥ 2）");
         // 非法：空正则 / 不可编译正则
         assert!(matches!(ok("~"), Err(ConfigError::ServerNameInvalid(_))));
-        assert!(matches!(
-            ok("~(["),
-            Err(ConfigError::ServerNameInvalid(_))
-        ));
+        assert!(matches!(ok("~(["), Err(ConfigError::ServerNameInvalid(_))));
     }
 
     #[test]

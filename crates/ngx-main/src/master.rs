@@ -12,10 +12,13 @@
 //!   （独立 io_uring——fork 后创建）→ 事件循环 → 退出
 //!
 //! M8 偏差记录：
-//! - 前台运行（无 daemonize/setsid——对照 ngx_daemon；-d/-g 选项留后续）
+//! - daemon 模式 -d 已实现（对照 ngx_daemon；-g 全局指令留后续）
+//! - 多 listener 已实现（对照 ngx_open_listening_sockets 数组：
+//!   listen 地址去重、按 server 声明序；worker 继承全部 fd；
+//!   USR2 NGINX 环境携带全部 fd）
 //! - USR2 二进制升级：已实现（scoped——对照 ngx_exec_new_binary：
 //!   NGINX 环境继承 listen fd + execv；pid 文件 .oldbin 让位；偏差：
-//!   单 listener、无 upgrade lock、argv[0] 直 execv（不解析 PATH））；
+//!   无 upgrade lock、argv[0] 直 execv（不解析 PATH））；
 //!   WINCH noaccept 已实现（master 广播 → worker 停止接受、在途照常服务）
 //! - terminate 无 SIGALRM 50ms escalation/KILL（本实现 worker 对 TERM
 //!   即时响应，无需重发）
@@ -47,10 +50,11 @@ use ngx_http::http_server::{HttpServer, WORKER_SIGNAL_SET};
 use crate::config::{self, LoadedConfig};
 use crate::pid;
 
-/// 配置构建产物（http 块解释 + 首 listen 地址——M3 单 listener 决策）。
+/// 配置构建产物（http 块解释 + listen 地址列表——去重、按 server
+/// 声明序；对照 ngx_open_listening_sockets 的 listening 数组）。
 pub struct Built {
     pub config: Arc<HttpConfig>,
-    pub listen: SocketAddr,
+    pub listen_addrs: Vec<SocketAddr>,
 }
 
 /// 配置构建（对照 ngx_init_cycle 的 http 块解释部分：找 http 块 →
@@ -83,10 +87,17 @@ pub fn build_config(cfg: &LoadedConfig, prefix: Option<&str>) -> Result<Built, S
         }
     }
 
-    let listen = http_config.servers[0].listen;
+    // listen 地址去重（server 声明序——同地址多 server 共享 socket；
+    // :0 ephemeral 每次声明独立 socket——测试场景）
+    let mut listen_addrs: Vec<SocketAddr> = Vec::new();
+    for s in &http_config.servers {
+        if s.listen.port() == 0 || !listen_addrs.contains(&s.listen) {
+            listen_addrs.push(s.listen);
+        }
+    }
     Ok(Built {
         config: Arc::new(http_config),
-        listen,
+        listen_addrs,
     })
 }
 
@@ -94,8 +105,8 @@ pub fn build_config(cfg: &LoadedConfig, prefix: Option<&str>) -> Result<Built, S
 pub struct MasterParams {
     /// 首代配置。
     pub config: Arc<HttpConfig>,
-    /// 首代 listen 地址。
-    pub listen_addr: SocketAddr,
+    /// 首代 listen 地址列表（去重、server 声明序）。
+    pub listen_addrs: Vec<SocketAddr>,
     /// pid 文件路径。
     pub pid_path: PathBuf,
     /// worker 数（worker_processes 指令）。
@@ -117,10 +128,10 @@ struct MasterState {
     conf_path: PathBuf,
     prefix: Option<String>,
     pid_path: PathBuf,
-    listen: SocketAddr,
-    /// master 持有的 listener（quit 后关闭——对照
+    listen_addrs: Vec<SocketAddr>,
+    /// master 持有的 listeners（quit 后关闭——对照
     /// ngx_close_listening_sockets；worker 继承 fd 不受影响）。
-    listener: Option<Listener>,
+    listeners: Vec<Listener>,
     /// 当前代配置（reload 后更新）。
     config: Arc<HttpConfig>,
     /// 每 worker 连接上限（reload 重读更新——对照 ngx_init_cycle 周期级）。
@@ -143,22 +154,41 @@ struct MasterState {
 pub fn run(params: MasterParams) -> Result<i32, String> {
     // 1. 绑定 listen（master 持 fd，fork 后 worker 继承——对照
     //    ngx_open_listening_sockets 在 fork 前完成）。USR2 升级
-    //    场景：NGINX 环境继承旧代 listen fd（对照
+    //    场景：NGINX 环境继承旧代 listen fd 列表（对照
     //    ngx_add_inherited_sockets——不重绑，新旧代共享同一
     //    open file description，内核分发 accept）
-    let listener = match std::env::var("NGINX") {
+    let listeners: Vec<Listener> = match std::env::var("NGINX") {
         Ok(v) => {
-            let fd: i32 = v
-                .split([':', ';'])
-                .find(|s| !s.is_empty())
-                .and_then(|s| s.parse().ok())
-                .ok_or_else(|| format!("invalid NGINX env: {}", v))?;
             ngx_core::ngx_notice!("using inherited sockets from \"{}\"", v);
-            Listener::from_raw_fd(fd, params.listen_addr)
+            let fds: Vec<i32> = v
+                .split([':', ';'])
+                .filter(|s| !s.is_empty())
+                .map(|s| s.parse().ok())
+                .collect::<Option<Vec<_>>>()
+                .ok_or_else(|| format!("invalid NGINX env: {}", v))?;
+            if fds.len() != params.listen_addrs.len() {
+                return Err(format!(
+                    "NGINX env fd count {} != listen count {}",
+                    fds.len(),
+                    params.listen_addrs.len()
+                ));
+            }
+            fds.iter()
+                .zip(&params.listen_addrs)
+                .map(|(&fd, &addr)| Listener::from_raw_fd(fd, addr))
+                .collect()
         }
-        Err(_) => Listener::bind(params.listen_addr).map_err(|e| format!("listen error: {}", e))?,
+        Err(_) => {
+            let mut v = Vec::with_capacity(params.listen_addrs.len());
+            for a in &params.listen_addrs {
+                v.push(Listener::bind(*a).map_err(|e| format!("listen error: {}", e))?);
+            }
+            v
+        }
     };
-    ngx_core::ngx_notice!("listening on {}", listener.addr);
+    for l in &listeners {
+        ngx_core::ngx_notice!("listening on {}", l.addr);
+    }
 
     // 2. pid 文件（对照 ngx_create_pidfile）
     pid::write(&params.pid_path, std::process::id())
@@ -176,19 +206,20 @@ pub fn run(params: MasterParams) -> Result<i32, String> {
     let mut workers = Vec::with_capacity(n);
     for _ in 0..n {
         workers.push(fork_worker(
-            &listener,
+            &listeners,
             &params.config,
             params.worker_connections,
         )?);
     }
     ngx_core::ngx_notice!("started {} worker process(es)", n);
 
+    let listen_addrs = listeners.iter().map(|l| l.addr).collect();
     let mut state = MasterState {
         conf_path: params.conf_path,
         prefix: params.prefix,
         pid_path: params.pid_path,
-        listen: listener.addr,
-        listener: Some(listener),
+        listen_addrs,
+        listeners,
         config: params.config,
         worker_connections: params.worker_connections,
         workers,
@@ -223,7 +254,7 @@ pub fn run(params: MasterParams) -> Result<i32, String> {
                 // （worker 继承 fd 不受影响——open file description 引用计数）
                 state.quit = true;
                 broadcast(&state, libc::SIGQUIT);
-                state.listener = None;
+                state.listeners.clear();
             }
             libc::SIGHUP => reload(&mut state),
             libc::SIGUSR1 => {
@@ -273,16 +304,25 @@ fn oldbin_path(pid_path: &std::path::Path) -> PathBuf {
 }
 
 /// USR2 新二进制 exec（对照 ngx_exec_new_binary，src/core/nginx.c）：
-/// pid 文件改名 .oldbin → fork → 子进程置 NGINX=<fd>; → execv(argv[0])。
-/// master 单线程——fork 安全（对照 fork_worker 注释）。偏差：单
-/// listener；无 upgrade lock；execv 以 argv[0] 直exec（不解析 PATH——
-/// nginx 同为 execv）。
+/// pid 文件改名 .oldbin → fork → 子进程置 NGINX=<fd1>;<fd2>;... →
+/// execv(argv[0])（对照 ngx_set_environment 的 listening fd 列表）。
+/// master 单线程——fork 安全（对照 fork_worker 注释）。偏差：无
+/// upgrade lock；execv 以 argv[0] 直exec（不解析 PATH——nginx 同为
+/// execv）。
 fn exec_new_binary(state: &mut MasterState) -> io::Result<i32> {
-    let fd = state
-        .listener
-        .as_ref()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "no listener"))?
-        .fd();
+    if state.listeners.is_empty() {
+        return Err(io::Error::new(io::ErrorKind::NotConnected, "no listener"));
+    }
+    // 全部 listen fd（NGINX 环境列表——对照 ngx_add_inherited_sockets）
+    let fds: Vec<i32> = state.listeners.iter().map(|l| l.fd()).collect();
+    let nginx_env = {
+        let mut s = String::new();
+        for fd in &fds {
+            s.push_str(&fd.to_string());
+            s.push(';');
+        }
+        s
+    };
     // pid 文件让位：改名 .oldbin（新 master 启动后重写原路径）
     let oldbin = oldbin_path(&state.pid_path);
     std::fs::rename(&state.pid_path, &oldbin)?;
@@ -310,7 +350,7 @@ fn exec_new_binary(state: &mut MasterState) -> io::Result<i32> {
             // ngx_exec_new_binary 的 execv——偏差：经 std exec）
             let err = std::process::Command::new(&state.argv[0])
                 .args(state.argv.iter().skip(1))
-                .env("NGINX", format!("{};", fd))
+                .env("NGINX", nginx_env.clone())
                 .exec();
             // exec 失败 → 诊断 + 127 退出（master 收割 → 改名回滚）
             let _ = std::io::Write::write_all(
@@ -362,8 +402,8 @@ fn reap_children(state: &mut MasterState) {
             let clean = libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0;
             if !state.terminate && !state.quit && clean {
                 ngx_core::ngx_warn!("worker {} exited, respawning", pid);
-                if let Some(l) = state.listener.as_ref() {
-                    match fork_worker(l, &state.config, state.worker_connections) {
+                if !state.listeners.is_empty() {
+                    match fork_worker(&state.listeners, &state.config, state.worker_connections) {
                         Ok(np) => state.workers.push(np),
                         Err(e) => ngx_core::ngx_error!("respawn failed: {}", e),
                     }
@@ -445,29 +485,31 @@ fn reload(state: &mut MasterState) {
         state.pid_path = new_pid_path;
     }
 
-    // listen 地址：不变则复用 fd（对照 ngx_init_cycle 的 listening
-    // 复用）；变化 → master 重绑（旧 worker 继承 fd 不受影响）
-    if built.listen != state.listen {
-        match Listener::bind(built.listen) {
-            Ok(l) => {
-                state.listener = Some(l);
-                state.listen = built.listen;
-            }
-            Err(e) => {
-                ngx_core::ngx_error!("reconfiguring failed: listen error: {}", e);
-                return;
+    // listen 地址集：不变则复用 fd（对照 ngx_init_cycle 的 listening
+    // 复用）；变化 → master 全量重绑（旧 worker 继承 fd 不受影响；
+    // 偏差：逐 socket 增量对照留后续——集合变化即全绑）
+    if built.listen_addrs != state.listen_addrs {
+        let mut new_listeners = Vec::with_capacity(built.listen_addrs.len());
+        for a in &built.listen_addrs {
+            match Listener::bind(*a) {
+                Ok(l) => new_listeners.push(l),
+                Err(e) => {
+                    ngx_core::ngx_error!("reconfiguring failed: listen error: {}", e);
+                    return;
+                }
             }
         }
+        state.listeners = new_listeners;
+        state.listen_addrs = built.listen_addrs;
     }
 
     // fork 新一代（对照 ngx_start_worker_processes(JUST_RESPAWN)）
-    let listener = match state.listener.as_ref() {
-        Some(l) => l,
-        None => return,
-    };
+    if state.listeners.is_empty() {
+        return;
+    }
     let mut new_workers = Vec::with_capacity(n);
     for _ in 0..n {
-        match fork_worker(listener, &built.config, max_conns) {
+        match fork_worker(&state.listeners, &built.config, max_conns) {
             Ok(p) => new_workers.push(p),
             Err(e) => {
                 ngx_core::ngx_error!("reconfiguring failed: fork: {}", e);
@@ -498,7 +540,7 @@ fn reload(state: &mut MasterState) {
 /// io_uring，fork 后创建）→ 事件循环 → exit。
 /// master fork 时单线程（logger 无后台线程）——fork 安全。
 fn fork_worker(
-    listener: &Listener,
+    listeners: &[Listener],
     config: &Arc<HttpConfig>,
     max_conns: usize,
 ) -> Result<i32, String> {
@@ -510,8 +552,11 @@ fn fork_worker(
         if pid == 0 {
             // ---- 子进程 ----
             let _ = signal::mask_only(&WORKER_SIGNAL_SET);
-            let l = Listener::from_raw_fd(listener.fd(), listener.addr);
-            let code = match HttpServer::with_listener(config.clone(), l) {
+            let ls: Vec<Listener> = listeners
+                .iter()
+                .map(|l| Listener::from_raw_fd(l.fd(), l.addr))
+                .collect();
+            let code = match HttpServer::with_listeners(config.clone(), ls) {
                 Ok(mut srv) => {
                     // worker_connections 强制（对照 ngx_get_connection）
                     srv.set_connection_limit(max_conns);
@@ -570,8 +615,8 @@ mod tests {
             conf_path,
             prefix: None,
             pid_path: PathBuf::from("/tmp/iouring-nginx-unit-test.pid"),
-            listen: built.listen,
-            listener: None,
+            listen_addrs: built.listen_addrs,
+            listeners: Vec::new(),
             config: built.config,
             worker_connections: config::DEFAULT_WORKER_CONNECTIONS,
             workers: Vec::new(),
@@ -625,7 +670,7 @@ mod tests {
         ));
         let r = run(MasterParams {
             config: built.config,
-            listen_addr: built.listen,
+            listen_addrs: built.listen_addrs,
             pid_path: pid_path.clone(),
             worker_processes: 0,
             worker_connections: config::DEFAULT_WORKER_CONNECTIONS,
@@ -648,7 +693,7 @@ mod tests {
         let built = build_config(&cfg, None).unwrap();
         let r = run(MasterParams {
             config: built.config,
-            listen_addr: built.listen,
+            listen_addrs: built.listen_addrs,
             pid_path: PathBuf::from("/proc/iouring-nginx-unit-test/x.pid"),
             worker_processes: 1,
             worker_connections: config::DEFAULT_WORKER_CONNECTIONS,

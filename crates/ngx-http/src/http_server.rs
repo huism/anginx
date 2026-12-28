@@ -70,8 +70,9 @@ const READ_BUF_CAP: usize = 8192;
 /// 心跳周期（stop 检查 + ring 活性探测）。
 const HEARTBEAT_MS: u64 = 100;
 
-/// 常驻任务数（accept/heartbeat/signal——连接数判定基线）
-const PERSISTENT_TASKS: usize = 3;
+/// 常驻任务基数（heartbeat/signal——连接数判定基线；accept 任务
+/// 按 listener 数动态计入，见 active_connections）
+const PERSISTENT_TASKS_BASE: usize = 2;
 
 /// M3 停止信号集（对照 ngx_signal.c：单进程即 worker 角色子集）。
 /// worker 信号集（对照 ngx_worker_process_init：QUIT 优雅停止、
@@ -92,7 +93,9 @@ pub const WORKER_SIGNAL_SET: [libc::c_int; 5] = [
 // Task 本体不上栈热点路径；差异可接受，不再 box parser。
 #[allow(clippy::large_enum_variant)]
 enum Task {
-    Accept,
+    /// accept 任务（携带 listener 索引——多 listener 链式注册与
+    /// TLS 归组判据）
+    Accept(usize),
     Heartbeat,
     Signal(SignalTask),
     Conn(HttpConn),
@@ -494,6 +497,9 @@ enum ChunkedOutcome {
 struct HttpConn {
     fd: RawFd,
     peer: SocketAddr,
+    /// 受理 listener 索引（多 listener——默认 server 判据，对照
+    /// nginx per-addr_conf 虚拟 server 默认）。on_accept 置位。
+    listener_idx: usize,
     state: ConnState,
     /// 读目标缓冲。no-alias 纪律：Read SQE 在途期间状态机不访问。
     /// Box 堆上：缩小 slab Task 变体体积（clippy large_enum_variant）。
@@ -559,6 +565,7 @@ impl HttpConn {
         HttpConn {
             fd,
             peer,
+            listener_idx: 0,
             state: ConnState::Reading,
             read_buf: Box::new(UnsafeCell::new([0u8; READ_BUF_CAP])),
             parser: RequestParser::new(),
@@ -783,8 +790,13 @@ impl ServerHandle {
 pub struct HttpServer {
     ring: EventLoop,
     slab: Slab<Task>,
-    listener: Listener,
-    accept_ctx: Box<AcceptCtx>,
+    /// 监听 socket 列表（多 listener——对照 ngx_open_listening_sockets
+    /// 的 cycle->listening 数组；索引 ↔ Task::Accept(i) ↔
+    /// accept_ctxs/accept_cookies/tls_listeners 同下标）
+    listeners: Vec<Listener>,
+    /// Vec 元素地址稳定（构造后不再 push/realloc——SQE addr 指针
+    /// 纪律，对照原单 accept_ctx Box 语义）
+    accept_ctxs: Vec<AcceptCtx>,
     /// 心跳 timespec：**必须堆上**（生命周期纪律，见 echo.rs）。
     heartbeat_ts: Box<Timespec>,
     config: Arc<HttpConfig>,
@@ -811,7 +823,7 @@ pub struct HttpServer {
     /// 挂起等待解析的连接（对照 ngx_resolver 的 waiting 队列；
     /// 不入 slab——无 fd 无 SQE）
     dns_waiters: HashMap<u64, (HttpConn, DnsWait)>,
-    accept_cookie: Cookie,
+    accept_cookies: Vec<Cookie>,
     heartbeat_cookie: Cookie,
     signal_cookie: Cookie,
     /// access log 文件（对照 ngx_http_log_module 的打开日志；
@@ -828,9 +840,15 @@ pub struct HttpServer {
     /// 死连接复用不重试——写/读错误 → 502，对照 nginx 的
     /// next_upstream 重连）
     upstream_pool: HashMap<(String, u16), Vec<RawFd>>,
-    /// TLS server 配置（listen ssl 时加载；对照 ngx_http_ssl_module
-    /// 的 ssl 配置。M6 偏差记录：单证书，无 SNI 多证书选择）
-    tls: Option<Arc<rustls::ServerConfig>>,
+    /// TLS server 配置（按 listener：该地址首个声明 server 的 ssl
+    /// 标志决定；对照 ngx_http_ssl_module——nginx ssl 为 listen
+    /// 套接字级标志，本项目按 server.listen 归组。偏差：同地址
+    /// ssl/非 ssl 混配取首 server）
+    tls_listeners: Vec<Option<Arc<rustls::ServerConfig>>>,
+    /// 每 listener 默认 server 索引（该地址首个声明 server——
+    /// 对照 nginx per-addr_conf default_server；Host 未命中时
+    /// 判据，对照 ngx_http_find_virtual_server DECLINED 回退）
+    default_server_idx: Vec<usize>,
 }
 
 impl Drop for HttpServer {
@@ -851,25 +869,35 @@ impl Drop for HttpServer {
 const LOG_BUFFER_CAP: usize = 4096;
 
 impl HttpServer {
-    /// 绑定 M3 决策：使用 config 的第一个 server（单 listener）。
-    /// 多 server/多 listener 留 M4。
+    /// 绑定全部 listen 地址（去重、按 server 声明序——对照
+    /// ngx_open_listening_sockets 的 listening 数组；同地址多 server
+    /// 共享一个 socket，Host/SNI 路由区分）。
     pub fn bind(config: Arc<HttpConfig>) -> io::Result<Self> {
-        // clone 首个 server（bind_with 需 &server 且 config 移入）
-        let server = config.servers[0].clone();
-        Self::bind_with(config, &server)
+        let mut addrs: Vec<SocketAddr> = Vec::new();
+        for s in &config.servers {
+            // 同地址多 server 共享 socket（Host/SNI 路由）；:0 为
+            // ephemeral（每次声明独立 socket——测试场景）
+            if s.listen.port() == 0 || !addrs.contains(&s.listen) {
+                addrs.push(s.listen);
+            }
+        }
+        let mut listeners = Vec::with_capacity(addrs.len());
+        for a in &addrs {
+            listeners.push(Listener::bind(*a)?);
+        }
+        Self::with_listeners_for(config, listeners, default_registry())
     }
 
-    pub fn bind_with(config: Arc<HttpConfig>, server: &ServerConfig) -> io::Result<Self> {
-        let listener = Listener::bind(server.listen)?;
-        Self::with_listener_for(config, listener, server, default_registry())
-    }
-
-    /// 以预绑定 listener 构造（M8 master/worker fork 继承：master 绑定
-    /// 后 worker 子进程持同一 listen fd 构造；server 信息取
-    /// config.servers[0]——M3 单 listener 决策）。
+    /// 以预绑定 listener 构造（单 listener 便捷入口——master/worker
+    /// fork 继承与测试用；多 listener 走 [`Self::with_listeners`]）。
     pub fn with_listener(config: Arc<HttpConfig>, listener: Listener) -> io::Result<Self> {
-        let server = config.servers[0].clone();
-        Self::with_listener_for(config, listener, &server, default_registry())
+        Self::with_listeners(config, vec![listener])
+    }
+
+    /// 以预绑定 listener 列表构造（对照 ngx_open_listening_sockets
+    /// 继承路径——master 绑定后 worker 子进程持同一批 listen fd）。
+    pub fn with_listeners(config: Arc<HttpConfig>, listeners: Vec<Listener>) -> io::Result<Self> {
+        Self::with_listeners_for(config, listeners, default_registry())
     }
 
     /// 自定义模块注册表构造（**组装入口**——对照 ngx_modules[] 选择：
@@ -879,14 +907,21 @@ impl HttpServer {
         listener: Listener,
         registry: ModuleRegistry,
     ) -> io::Result<Self> {
-        let server = config.servers[0].clone();
-        Self::with_listener_for(config, listener, &server, registry)
+        Self::with_modules_listeners(config, vec![listener], registry)
     }
 
-    fn with_listener_for(
+    /// 自定义注册表 + 多 listener。
+    pub fn with_modules_listeners(
         config: Arc<HttpConfig>,
-        listener: Listener,
-        server: &ServerConfig,
+        listeners: Vec<Listener>,
+        registry: ModuleRegistry,
+    ) -> io::Result<Self> {
+        Self::with_listeners_for(config, listeners, registry)
+    }
+
+    fn with_listeners_for(
+        config: Arc<HttpConfig>,
+        listeners: Vec<Listener>,
         registry: ModuleRegistry,
     ) -> io::Result<Self> {
         // DNS 解析线程（对照 ngx_resolver 线程池的简化单线程：
@@ -914,7 +949,6 @@ impl HttpServer {
 
         let ring = EventLoop::new()?;
         let mut slab = Slab::new();
-        let accept_cookie = slab.insert(Task::Accept);
         let heartbeat_cookie = slab.insert(Task::Heartbeat);
 
         // 信号任务：signalfd + 读缓冲（对照 ngx_signal_process 读循环）
@@ -956,8 +990,10 @@ impl HttpServer {
         // TLS server 配置（对照 ngx_http_ssl_module：SNI 多证书选择
         // 经 [`build_sni_tls_config`]——server_name 精确/通配匹配 +
         // default 回退。加载失败宽容：warn 并明文运行——对照 nginx
-        // 配置期报错，M6 简化保持）
-        let tls_config = if server.ssl {
+        // 配置期报错，M6 简化保持）。按 listener 归组：该地址首个
+        // 声明 server 的 ssl 标志决定（listener 索引 ↔ 去重 server
+        // 声明序——bind/master 构造序一致）
+        let sni_config = if config.servers.iter().any(|s| s.ssl) {
             match build_sni_tls_config(&config.servers) {
                 Ok(c) => Some(c),
                 Err(e) => {
@@ -968,15 +1004,43 @@ impl HttpServer {
         } else {
             None
         };
+        // 每 listener 默认 server 索引（该地址首个声明 server——与
+        // listeners 构造序对齐；:0 ephemeral 每次声明独立——同 bind
+        // 去重规则）
+        let mut default_server_idx: Vec<usize> = Vec::new();
+        for (i, s) in config.servers.iter().enumerate() {
+            if s.listen.port() == 0
+                || !default_server_idx
+                    .iter()
+                    .any(|&d| config.servers[d].listen == s.listen)
+            {
+                default_server_idx.push(i);
+            }
+        }
+        let tls_listeners: Vec<Option<Arc<rustls::ServerConfig>>> = default_server_idx
+            .iter()
+            .map(|&i| match config.servers[i].ssl {
+                true => sni_config.clone(),
+                false => None,
+            })
+            .collect();
+
+        let n = listeners.len();
+        let mut accept_ctxs = Vec::with_capacity(n);
+        let mut accept_cookies = Vec::with_capacity(n);
+        for i in 0..n {
+            accept_ctxs.push(AcceptCtx {
+                addr: unsafe { mem::zeroed() },
+                len: mem::size_of::<sockaddr_storage>() as socklen_t,
+            });
+            accept_cookies.push(slab.insert(Task::Accept(i)));
+        }
 
         let mut srv = HttpServer {
             ring,
             slab,
-            listener,
-            accept_ctx: Box::new(AcceptCtx {
-                addr: unsafe { mem::zeroed() },
-                len: mem::size_of::<sockaddr_storage>() as socklen_t,
-            }),
+            listeners,
+            accept_ctxs,
             heartbeat_ts: Box::new(Duration::from_millis(HEARTBEAT_MS).into()),
             config,
             registry,
@@ -989,25 +1053,42 @@ impl HttpServer {
             dns_rx: dns_rx_srv,
             dns_seq: 0,
             dns_waiters: HashMap::new(),
-            accept_cookie,
+            accept_cookies,
             heartbeat_cookie,
             signal_cookie,
             log_file,
             log_buf: Vec::new(),
             rr_state,
             upstream_pool: HashMap::new(),
-            tls: tls_config,
+            tls_listeners,
+            default_server_idx,
         };
 
-        srv.register_accept();
+        for i in 0..srv.listeners.len() {
+            srv.register_accept(i);
+        }
         srv.register_heartbeat();
         srv.register_signal(srv.signal_cookie);
         Ok(srv)
     }
 
-    /// 实际监听地址（`:0` 端口场景，集成测试使用）。
+    /// 受理 listener 的默认 server 索引（对照 nginx per-addr_conf
+    /// 默认——Host 未命中回退）。
+    fn default_idx_for(&self, conn: &HttpConn) -> usize {
+        self.default_server_idx
+            .get(conn.listener_idx)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// 实际监听地址（`:0` 端口场景，集成测试使用——首个 listener）。
     pub fn local_addr(&self) -> SocketAddr {
-        self.listener.addr
+        self.listeners[0].addr
+    }
+
+    /// 全部实际监听地址（多 listener——集成测试使用）。
+    pub fn local_addrs(&self) -> Vec<SocketAddr> {
+        self.listeners.iter().map(|l| l.addr).collect()
     }
 
     /// 设置每 worker 连接上限（worker_connections 指令；对照
@@ -1019,7 +1100,10 @@ impl HttpServer {
     /// 当前活跃连接数（slab 总量扣除常驻任务；含 DNS 挂起连接——
     /// 对照 ngx_get_connection 计数语义）。
     fn active_connections(&self) -> usize {
-        self.slab.len().saturating_sub(PERSISTENT_TASKS) + self.dns_waiters.len()
+        self.slab
+            .len()
+            .saturating_sub(PERSISTENT_TASKS_BASE + self.listeners.len())
+            + self.dns_waiters.len()
     }
 
     /// 取跨线程停止句柄。
@@ -1100,14 +1184,20 @@ impl HttpServer {
     // ---- SQE 注册 ----
 
     /// 注册 accept SQE（**single-shot 链式**；kernel 6.8 ABI 坑见 echo.rs）。
-    fn register_accept(&mut self) {
-        let addr_ptr = &mut self.accept_ctx.addr as *mut sockaddr_storage as *mut sockaddr;
-        let len_ptr = &mut self.accept_ctx.len as *mut socklen_t;
-        let fd = self.listener.fd();
+    /// 注册第 `idx` 个 listener 的 accept SQE（single-shot 链式——
+    /// 对照 ngx_event_accept 完成后重注册；每 listener 独立
+    /// AcceptCtx/cookie，对照 ngx_open_listening_sockets 数组）。
+    fn register_accept(&mut self, idx: usize) {
+        let ctx = &mut self.accept_ctxs[idx];
+        let addr_ptr = &mut ctx.addr as *mut sockaddr_storage as *mut sockaddr;
+        let len_ptr = &mut ctx.len as *mut socklen_t;
+        let fd = self.listeners[idx].fd();
+        let cookie = self.accept_cookies[idx];
         let sqe = opcode::Accept::new(Fd(fd), addr_ptr, len_ptr)
             .build()
-            .user_data(self.accept_cookie);
-        // SAFETY: accept_ctx 为 Box 堆对象，地址稳定且存活至 server drop。
+            .user_data(cookie);
+        // SAFETY: accept_ctxs 元素地址稳定（Vec 构造后无 push/realloc）
+        // 且存活至 server drop。
         assert!(
             unsafe { self.ring.push(sqe) },
             "accept SQE push 失败（SQ 满？）"
@@ -1341,7 +1431,7 @@ impl HttpServer {
         }
         let action = match self.slab.get(ud) {
             Some(t) => match &*t {
-                Task::Accept => Action::Accept,
+                Task::Accept(_) => Action::Accept,
                 Task::H2Stream(_) => Action::H2Stream,
                 Task::Heartbeat => Action::Heartbeat,
                 Task::Signal(_) => Action::Signal,
@@ -1360,7 +1450,7 @@ impl HttpServer {
             None => return,
         };
         match action {
-            Action::Accept => self.on_accept(res),
+            Action::Accept => self.on_accept(res, ud),
             Action::Heartbeat => self.on_heartbeat(res),
             Action::Signal => self.on_signal(res, ud),
             Action::Read => self.on_read(res, ud),
@@ -1375,7 +1465,15 @@ impl HttpServer {
         }
     }
 
-    fn on_accept(&mut self, res: i32) {
+    fn on_accept(&mut self, res: i32, ud: Cookie) {
+        // listener 索引（Task::Accept(i)——链式注册与 TLS 归组判据）
+        let idx = match self.slab.get(ud) {
+            Some(t) => match &*t {
+                Task::Accept(i) => *i,
+                _ => return,
+            },
+            None => return,
+        };
         if res < 0 {
             // 对照 ngx_event_accept 错误分支。TODO(M9)：EMFILE 退避重试
             ngx_core::ngx_error!("accept failed: {}", res);
@@ -1391,8 +1489,8 @@ impl HttpServer {
             }
             return;
         }
-        // single-shot 链式：立即注册下一个 accept SQE
-        self.register_accept();
+        // single-shot 链式：立即注册同 listener 下一个 accept SQE
+        self.register_accept(idx);
         // worker_connections 强制（对照 ngx_get_connection
         // "worker_connections are not enough"：accept 完成后超限 →
         // 关闭 + 告警）
@@ -1415,9 +1513,10 @@ impl HttpServer {
         set_nodelay(fd); // 对照 nginx tcp_nodelay 默认 on
 
         let mut conn = HttpConn::new(fd, peer);
-        // TLS 连接（对照 ngx_ssl_init + 握手启动）：rustls
-        // ServerConnection + TlsHandshake 状态
-        if let Some(cfg) = self.tls.clone() {
+        conn.listener_idx = idx; // 受理 listener（默认 server 判据）
+                                 // TLS 连接（对照 ngx_ssl_init + 握手启动）：rustls
+                                 // ServerConnection + TlsHandshake 状态
+        if let Some(cfg) = self.tls_listeners[idx].clone() {
             match ServerConnection::new(cfg) {
                 Ok(inner) => {
                     conn.tls = Some(TlsSession {
@@ -1797,7 +1896,9 @@ impl HttpServer {
                 let host = req
                     .header("host")
                     .map(|v| String::from_utf8_lossy(v).into_owned());
-                let server = self.config.find_server(host.as_deref());
+                let server = self
+                    .config
+                    .find_server_for(host.as_deref(), self.default_idx_for(&conn));
                 let loc = self.config.find_location(server, &path_str);
 
                 // 语义校验（header 处理期 + handler 方法）
@@ -2126,7 +2227,7 @@ impl HttpServer {
     /// h2 多路复用冲突，留后续）；access log 即时记录。
     fn serve_h2_request(
         &self,
-        _conn: &HttpConn,
+        conn: &HttpConn,
         method: Method,
         path: &[u8],
         authority: Option<&[u8]>,
@@ -2168,7 +2269,9 @@ impl HttpServer {
         let host = req
             .header("host")
             .map(|v| String::from_utf8_lossy(v).into_owned());
-        let server = self.config.find_server(host.as_deref());
+        let server = self
+            .config
+            .find_server_for(host.as_deref(), self.default_idx_for(conn));
         let err_resp = |status| -> HttpResponse {
             let mut resp = error_page(version, status, false);
             if !self.config.error_pages.is_empty() {
@@ -2223,7 +2326,7 @@ impl HttpServer {
         };
         // 后处理链（error_page → 过滤器 → HEAD；LOG 阶段由调用方执行
         // ——h2 响应构造即记录，M7 偏差）
-        let resp = self.postprocess_response(&req, plan);
+        let resp = self.postprocess_response(&req, plan, self.default_idx_for(conn));
         // 流式文件 → 物化为全量 body（偏差记录：h2 流式发送留后续；
         // 帧构造需全量 body）
         let resp = static_mod::materialize(resp);
@@ -2376,7 +2479,8 @@ impl HttpServer {
             .as_ref()
             .and_then(|r| r.header("host"))
             .map(|v| String::from_utf8_lossy(v).into_owned());
-        let server = self.config.find_server(host.as_deref());
+        let default_idx = self.default_idx_for(&conn);
+        let server = self.config.find_server_for(host.as_deref(), default_idx);
         let mut resp = error_page(version, status, false);
         if !self.config.error_pages.is_empty() {
             resp = self.apply_error_page(&self.config.error_pages, resp, version, server);
@@ -4045,7 +4149,8 @@ impl HttpServer {
             let host = req
                 .and_then(|r| r.header("host"))
                 .map(|v| String::from_utf8_lossy(v).into_owned());
-            let server = self.config.find_server(host.as_deref());
+            let default_idx = self.default_idx_for(&conn);
+            let server = self.config.find_server_for(host.as_deref(), default_idx);
             resp = self.apply_error_page(&self.config.error_pages, resp, pc.version, server);
         }
         // LOG 阶段（对照 NGX_HTTP_LOG_PHASE；模块未配置 → None）
@@ -4068,7 +4173,8 @@ impl HttpServer {
             let host = req
                 .and_then(|r| r.header("host"))
                 .map(|v| String::from_utf8_lossy(v).into_owned());
-            let server = self.config.find_server(host.as_deref());
+            let default_idx = self.default_idx_for(&conn);
+            let server = self.config.find_server_for(host.as_deref(), default_idx);
             resp = self.apply_error_page(&self.config.error_pages, resp, version, server);
         }
         // LOG 阶段（对照 NGX_HTTP_LOG_PHASE；模块未配置 → None）
@@ -4170,7 +4276,12 @@ impl HttpServer {
     /// error_page → 响应过滤器（模块注册表：gzip 等）→ HEAD body 语义。
     /// server/loc 重推导（M4 简化：请求周期上下文重算——与原
     /// serve_response 同源；模块阶段决议产物已含内容响应）。
-    fn postprocess_response(&self, req: &ParsedRequest, mut resp: HttpResponse) -> HttpResponse {
+    fn postprocess_response(
+        &self,
+        req: &ParsedRequest,
+        mut resp: HttpResponse,
+        default_idx: usize,
+    ) -> HttpResponse {
         let version = req.line.version;
         let normalized = match normalize(&req.line.uri, req.line.uri_flags) {
             Ok(n) => n,
@@ -4182,7 +4293,7 @@ impl HttpServer {
         let host = req
             .header("host")
             .map(|v| String::from_utf8_lossy(v).into_owned());
-        let server = self.config.find_server(host.as_deref());
+        let server = self.config.find_server_for(host.as_deref(), default_idx);
         let loc = self.config.find_location(server, &path_str);
 
         // error_page 后处理（对照 ngx_http_special_response_handler：
@@ -4271,7 +4382,7 @@ impl HttpServer {
     /// 日志行内容由 access_log 模块的 LOG 处理器产出；文件写入/缓冲
     /// 属传输层职责（log_file/log_buf）。
     fn finalize_response(&mut self, conn: HttpConn, req: &ParsedRequest, resp: HttpResponse) {
-        let resp = self.postprocess_response(req, resp);
+        let resp = self.postprocess_response(req, resp, self.default_idx_for(&conn));
         // LOG 阶段（对照 NGX_HTTP_LOG_PHASE：ngx_http_log_handler
         // finalize 记录）
         let log_line = self.run_log_phase(&conn, req, &resp);
@@ -7059,6 +7170,64 @@ mod tests {
         let _ = fs::remove_dir_all(&root_a);
         let _ = fs::remove_dir_all(&root_w);
         let _ = fs::remove_dir_all(&root_d);
+    }
+
+    /// 多 listener e2e（对照 ngx_open_listening_sockets 数组）：
+    /// 两个不同 listen 地址各服务自己的 server root；同地址多
+    /// server 去重共享 socket（Host 路由区分——上一测试）。
+    #[test]
+    fn multi_listener_bind_and_serve() {
+        let root_a = test_root("ml_a");
+        let root_b = test_root("ml_b");
+        fs::write(root_a.join("who.txt"), b"A").unwrap();
+        fs::write(root_b.join("who.txt"), b"B").unwrap();
+        let srv = |root: &Path| ServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            server_name: vec![],
+            root: root.to_path_buf(),
+            index: vec!["index.html".into()],
+            locations: vec![],
+            etag: false,
+            autoindex: false,
+            error_pages: None,
+            client_max_body_size: None,
+            gzip: crate::config::GzipOverride::default(),
+            proxy_pass: None,
+            proxy_timeout: Default::default(),
+            ssl: false,
+            ssl_certificate: None,
+            ssl_certificate_key: None,
+        };
+        let config = Arc::new(HttpConfig {
+            servers: vec![srv(&root_a), srv(&root_b)],
+            access_log: None,
+            error_pages: vec![],
+            client_max_body_size: crate::config::DEFAULT_CLIENT_MAX_BODY_SIZE,
+            gzip: crate::gzip::GzipConfig::default(),
+            upstreams: vec![],
+            module_kv: Vec::new(),
+        });
+        let mut server = HttpServer::bind(config).unwrap();
+        let addrs = server.local_addrs();
+        assert_eq!(addrs.len(), 2, "两个去重 listen 地址");
+        assert_ne!(addrs[0], addrs[1]);
+        let handle = server.handle();
+        let jh = std::thread::spawn(move || {
+            server.run().expect("server run failed");
+        });
+        for (addr, expect) in [(addrs[0], b"A"), (addrs[1], b"B")] {
+            let mut s = connect(addr);
+            s.write_all(b"GET /who.txt HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+                .unwrap();
+            let mut r = BufReader::new(s);
+            let resp = read_message(&mut r);
+            assert_eq!(resp.status, 200);
+            assert_eq!(resp.body, expect, "listener {:?} root 错误", addr);
+        }
+        handle.stop();
+        jh.join().unwrap();
+        let _ = fs::remove_dir_all(&root_a);
+        let _ = fs::remove_dir_all(&root_b);
     }
 
     // ---- M5.x chunked 请求体 e2e ----

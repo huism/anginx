@@ -111,7 +111,7 @@ server 级（对照 nginx 合并语义；gzip/client_max_body_size/error_page
 
 | 指令 | 语法 / 缺省 | 说明 |
 |---|---|---|
-| `listen` | `addr[:port] [ssl]` | 监听地址；ssl 标志启用 TLS（须配证书指令）。单 listener（M3 决策） |
+| `listen` | `addr[:port] [ssl]` | 监听地址；ssl 标志启用 TLS（须配证书指令）。多 listener 已实现（对照 ngx_open_listening_sockets 数组：地址去重、同地址多 server 共享 socket 由 Host/SNI 路由；ssl 按该地址首 server 归组——偏差：同地址 ssl 混配取首 server） |
 | `ssl_certificate` | `path` | PEM 证书链（rustls + ring；bind 期加载，失败宽容回退明文——§8） |
 | `ssl_certificate_key` | `path` | PEM 私钥 |
 | `server_name` | `name...` | Host 路由参与（对照 ngx_http_find_virtual_server：精确 > 前导通配 `*.suffix` > 尾通配 `prefix.*` > 正则 `~pat` > 默认 server；大小写不敏感；配置期校验 EMERG）。TLS SNI 证书选择参与（精确/首段通配，§8）；偏差：`default_server` 标志未解析（默认 = 第一个 server）；TLS 连接 server 选择按 Host（nginx 以 SNI 优先） |

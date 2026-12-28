@@ -634,8 +634,76 @@ mod e2e {
         env.cleanup();
     }
 
-    /// reload listen 重绑失败（端口被占）：保留旧代继续服务，
-    /// stderr 报 listen error（对照失败回滚——偏差：master 直接 return）。
+    /// 多 listener e2e（对照 ngx_open_listening_sockets 数组）：
+    /// 两个 listen 地址各服务自己的 server root；worker 继承全部 fd。
+    #[test]
+    fn multi_listener_master_serves_both() {
+        let dir = std::env::temp_dir().join(format!("ioring-master-e2e-{}-ml", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let www_a = dir.join("www_a");
+        let www_b = dir.join("www_b");
+        fs::create_dir_all(&www_a).unwrap();
+        fs::create_dir_all(&www_b).unwrap();
+        fs::write(www_a.join("hello.txt"), b"A-root").unwrap();
+        fs::write(www_b.join("hello.txt"), b"B-root").unwrap();
+        let pid_path = dir.join("nginx.pid");
+        let p1 = free_port();
+        let p2 = free_port();
+        let conf = dir.join("nginx.conf");
+        fs::write(
+            &conf,
+            format!(
+                "worker_processes 1;\npid {};\nevents {{ }}\n\
+                 http {{\n\
+                 \x20   server {{\n        listen 127.0.0.1:{};\n        root {};\n    }}\n\
+                 \x20   server {{\n        listen 127.0.0.1:{};\n        root {};\n    }}\n\
+                 }}\n",
+                pid_path.display(),
+                p1,
+                www_a.display(),
+                p2,
+                www_b.display(),
+            ),
+        )
+        .unwrap();
+        let stderr_path = dir.join("stderr.log");
+        let err_file = fs::File::create(&stderr_path).unwrap();
+        let mut child = Command::new(BIN)
+            .arg("-c")
+            .arg(&conf)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::from(err_file))
+            .spawn()
+            .expect("spawn iouring-nginx");
+
+        // 双端口就绪
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let c1 = TcpStream::connect(("127.0.0.1", p1)).is_ok();
+            let c2 = TcpStream::connect(("127.0.0.1", p2)).is_ok();
+            if c1 && c2 && pid_path.exists() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "双 listener 未就绪: {} {}; stderr: {}",
+                c1,
+                c2,
+                fs::read_to_string(&stderr_path).unwrap_or_default()
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+
+        assert_eq!(curl_get(p1, "/hello.txt"), "A-root", "listener 1 root");
+        assert_eq!(curl_get(p2, "/hello.txt"), "B-root", "listener 2 root");
+
+        let _ = Command::new("kill")
+            .args(["-QUIT", &child.id().to_string()])
+            .output();
+        let st = child.wait().expect("wait");
+        assert!(st.success(), "master 应干净退出: {:?}", st);
+        let _ = fs::remove_dir_all(&dir);
+    }
     #[test]
     fn reload_listen_busy_keeps_old_generation() {
         let mut env = setup("busyport", "1", false);
