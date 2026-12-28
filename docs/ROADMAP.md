@@ -69,11 +69,11 @@
 
 - [ ] **自 M3 移入**：chunked 发送（随 gzip/range）、请求体读取/discard、
       io_uring 异步文件读、pipelining、location 完整匹配（radix tree/正则）
-- [ ] access log（`access_log` 指令、日志格式、缓冲写）
-- [ ] range 请求（`ngx_http_ranges`）
-- [ ] ETag / Last-Modified / 304
+- [x] access log（`access_log` 指令、combined 格式、4k 缓冲写）
+- [x] range 请求（单区间 206/416；multipart 留后续）
+- [x] ETag / Last-Modified / 304（条件请求全组：IMS/INM/IM/IUS）
 - [ ] gzip（可后置，用 flate2）
-- [ ] autoindex、alias、try_files
+- [x] autoindex（简化列表）；alias、try_files 留后续
 - [ ] client_max_body_size、body 限制类指令
 - [ ] 错误页（`error_page`）
 - [ ] **里程碑出口：核心功能可运行 → 开始补充 CI（GitHub Actions：VM 内 build+test）**

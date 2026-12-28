@@ -37,10 +37,10 @@ use ngx_event::listener::{from_sockaddr, Listener};
 use ngx_event::ring::EventLoop;
 use ngx_event::signal::SignalWatcher;
 
-use crate::config::{HttpConfig, ServerConfig};
+use crate::config::{ErrorPageConfig, HttpConfig, ServerConfig};
 use crate::parse::{
     HeaderError, HttpVersion, Method, ParseError, ParsedRequest, RequestError, RequestFeed,
-    RequestParser,
+    RequestParser, UriFlags,
 };
 use crate::response::{error_page, HttpResponse};
 use crate::static_mod;
@@ -525,7 +525,19 @@ impl HttpServer {
                 }
                 RequestFeed::Err(e) => {
                     ngx_core::ngx_warn!("request parse error: {:?}", e);
-                    let resp = self.parse_error_response(&e);
+                    let mut resp = self.parse_error_response(&e);
+                    // error_page：解析失败时 location 未知 → 仅 http 级
+                    // 配置生效，server 取默认（M4 简化，对照 nginx
+                    // 解析错误走默认 server 主 location 的近似）
+                    if !self.config.error_pages.is_empty() {
+                        let server = &self.config.servers[0];
+                        resp = self.apply_error_page(
+                            &self.config.error_pages,
+                            resp,
+                            HttpVersion::HTTP_1_1,
+                            server,
+                        );
+                    }
                     self.apply_response(conn, &resp, false, None);
                 }
             }
@@ -745,6 +757,16 @@ impl HttpServer {
         };
         let mut resp = static_mod::serve(&root, &index, &normalized, &sreq);
 
+        // error_page 后处理（对照 ngx_http_special_response_handler：
+        // 状态码命中配置 → 内部错误页/外部重定向；M4：仅一层，
+        // 目标自身出错回退内置页——对照 recursive_error_pages off）
+        if resp.status >= 400 {
+            let err_pages = self.config.effective_error_pages(server, loc);
+            if !err_pages.is_empty() {
+                resp = self.apply_error_page(err_pages, resp, version, server);
+            }
+        }
+
         // HEAD：空 body + Content-Length = 原始大小（对照 header_only
         // 语义：长度头保留，body 不发；304 例外——无 CL/无 body）
         if req.line.method == Method::Head && resp.status != 304 {
@@ -754,6 +776,88 @@ impl HttpServer {
                 .push(("Content-Length".into(), len.to_string()));
         }
         resp
+    }
+
+    /// error_page 处理（对照 ngx_http_send_error_page）：
+    /// - `/uri` 目标：内部错误页（强制 GET 语义、重匹配 location、
+    ///   状态码 = overwrite 或原错误码——对照 err_status 恒覆盖）
+    /// - `http(s)://` 目标：外部重定向（overwrite 为 3xx 用之，否则 302）
+    /// - `@name`（命名 location）：M4 不支持 → 内置页
+    fn apply_error_page(
+        &self,
+        err_pages: &[ErrorPageConfig],
+        resp: HttpResponse,
+        version: HttpVersion,
+        server: &ServerConfig,
+    ) -> HttpResponse {
+        let ep = match err_pages.iter().find(|e| e.codes.contains(&resp.status)) {
+            Some(e) => e,
+            None => return resp,
+        };
+        let final_status = ep.overwrite.unwrap_or(resp.status);
+
+        if ep.target.starts_with('/') {
+            // 内部错误页目标（可带 ?args——对照 split_args）
+            let path_part = ep.target.split('?').next().unwrap_or(&ep.target);
+            let flags = UriFlags {
+                complex: path_part.contains('.') || path_part.contains('#'),
+                quoted: path_part.contains('%'),
+                plus: path_part.contains('+'),
+            };
+            let normalized = match normalize(path_part.as_bytes(), flags) {
+                Ok(n) => n,
+                Err(_) => return error_page(version, final_status, resp.keep_alive),
+            };
+            let path_str = String::from_utf8_lossy(&normalized).into_owned();
+            // 内部重定向重匹配 location（对照 ngx_http_internal_redirect）
+            let tloc = self.config.find_location(server, &path_str);
+            let root = server.effective_root(tloc);
+            let index = server.effective_index(tloc);
+            let sreq = static_mod::StaticRequest {
+                // 对照：错误页强制 GET（HEAD 由外层统一处理）
+                method: Method::Get,
+                version,
+                keep_alive: resp.keep_alive,
+                // M4 简化：错误页不带条件请求/Range 语义
+                etag_enabled: false,
+                autoindex: server.effective_autoindex(tloc),
+                args: None,
+                range: None,
+                if_modified_since: None,
+                if_none_match: None,
+                if_match: None,
+                if_unmodified_since: None,
+            };
+            let served = static_mod::serve(&root, &index, &normalized, &sreq);
+            if served.status == 200 {
+                let mut r = served;
+                // 对照 ngx_http_send_header：err_status 恒覆盖 handler 状态
+                r.status = final_status;
+                r.keep_alive = resp.keep_alive;
+                return r;
+            }
+            // 目标自身出错 → 内置页（递归防护，对照 error_page=1 标志）
+            return error_page(version, final_status, resp.keep_alive);
+        }
+
+        if ep.target.starts_with("http://") || ep.target.starts_with("https://") {
+            // 外部重定向（对照 send_error_page Location 分支）
+            let redir = match ep.overwrite {
+                Some(c) if (300..400).contains(&c) => c,
+                _ => 302,
+            };
+            let mut r = HttpResponse::new(version, redir);
+            r.headers.push(("Location".into(), ep.target.clone()));
+            r.keep_alive = resp.keep_alive;
+            return r;
+        }
+
+        // @name（命名 location）或其余形式：M4 不支持 → 内置页
+        ngx_core::ngx_debug!(
+            "error_page target '{}' unsupported (M4, named location deferred)",
+            ep.target
+        );
+        error_page(version, final_status, resp.keep_alive)
     }
 
     /// 解析错误 → 状态码映射（对照 research 文档第 3 节；
@@ -863,14 +967,21 @@ mod tests {
                 locations: vec![],
                 etag,
                 autoindex,
+                error_pages: None,
             }],
             access_log,
+            error_pages: vec![],
         })
     }
 
     /// 启动 server 线程，返回 (join handle, stop handle, 监听地址)。
     fn spawn(root: &Path) -> (std::thread::JoinHandle<()>, ServerHandle, SocketAddr) {
-        let config = test_config(root);
+        spawn_config(test_config(root))
+    }
+
+    fn spawn_config(
+        config: Arc<HttpConfig>,
+    ) -> (std::thread::JoinHandle<()>, ServerHandle, SocketAddr) {
         let mut server = HttpServer::bind(config).unwrap();
         let addr = server.local_addr();
         let handle = server.handle();
@@ -1444,6 +1555,174 @@ mod tests {
         let mut r2 = BufReader::new(s2);
         let (status, _) = read_head(&mut r2);
         assert_eq!(status, 304);
+
+        handle.stop();
+        jh.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // ---- M4 error_page 端到端 ----
+
+    fn server_config_with_error_pages(
+        root: &Path,
+        server_level: Option<Vec<ErrorPageConfig>>,
+        http_level: Vec<ErrorPageConfig>,
+    ) -> Arc<HttpConfig> {
+        Arc::new(HttpConfig {
+            servers: vec![ServerConfig {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                server_name: vec![],
+                root: root.to_path_buf(),
+                index: vec!["index.html".into()],
+                locations: vec![],
+                etag: false,
+                autoindex: false,
+                error_pages: server_level,
+            }],
+            access_log: None,
+            error_pages: http_level,
+        })
+    }
+
+    #[test]
+    fn error_page_internal_404() {
+        let root = test_root("ep404");
+        fs::write(root.join("404.html"), b"custom not found page").unwrap();
+        let config = server_config_with_error_pages(
+            &root,
+            Some(vec![ErrorPageConfig {
+                codes: vec![404],
+                overwrite: None,
+                target: "/404.html".into(),
+            }]),
+            vec![],
+        );
+        let (jh, handle, addr) = spawn_config(config);
+
+        let mut s = connect(addr);
+        s.write_all(b"GET /missing.txt HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut r = BufReader::new(s);
+        let resp = read_message(&mut r);
+        // 无 "=" → 保留原错误码（对照 err_status 恒覆盖 handler 状态）
+        assert_eq!(resp.status, 404);
+        assert_eq!(resp.body, b"custom not found page");
+        // 目标文件扩展名推断 Content-Type
+        assert_eq!(resp.header("Content-Type"), Some("text/html"));
+
+        handle.stop();
+        jh.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn error_page_overwrite_200() {
+        let root = test_root("ep200");
+        fs::write(root.join("fallback.txt"), b"fallback body").unwrap();
+        let config = server_config_with_error_pages(
+            &root,
+            Some(vec![ErrorPageConfig {
+                codes: vec![404],
+                overwrite: Some(200),
+                target: "/fallback.txt".into(),
+            }]),
+            vec![],
+        );
+        let (jh, handle, addr) = spawn_config(config);
+
+        let mut s = connect(addr);
+        s.write_all(b"GET /missing.txt HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut r = BufReader::new(s);
+        let resp = read_message(&mut r);
+        assert_eq!(resp.status, 200, "=200 覆盖原错误码");
+        assert_eq!(resp.body, b"fallback body");
+
+        handle.stop();
+        jh.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn error_page_external_redirect() {
+        let root = test_root("epext");
+        let config = server_config_with_error_pages(
+            &root,
+            Some(vec![ErrorPageConfig {
+                codes: vec![404],
+                overwrite: None,
+                target: "http://example.com/404".into(),
+            }]),
+            vec![],
+        );
+        let (jh, handle, addr) = spawn_config(config);
+
+        let mut s = connect(addr);
+        s.write_all(b"GET /missing.txt HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut r = BufReader::new(s);
+        let resp = read_message(&mut r);
+        // 外部目标 → 302（overwrite 非 3xx 缺省）+ Location
+        assert_eq!(resp.status, 302);
+        assert_eq!(resp.header("Location"), Some("http://example.com/404"));
+
+        handle.stop();
+        jh.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn error_page_target_missing_falls_back_builtin() {
+        // 目标自身 404 → 内置错误页（递归防护，对照 error_page=1）
+        let root = test_root("epmiss");
+        let config = server_config_with_error_pages(
+            &root,
+            Some(vec![ErrorPageConfig {
+                codes: vec![404],
+                overwrite: None,
+                target: "/no-such-page.html".into(),
+            }]),
+            vec![],
+        );
+        let (jh, handle, addr) = spawn_config(config);
+
+        let mut s = connect(addr);
+        s.write_all(b"GET /missing.txt HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut r = BufReader::new(s);
+        let resp = read_message(&mut r);
+        assert_eq!(resp.status, 404);
+        // 内置页含 ioring-nginx 签名（对照 special_response 格式）
+        assert!(String::from_utf8_lossy(&resp.body).contains("404 Not Found"));
+
+        handle.stop();
+        jh.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn error_page_parse_error_400() {
+        // http 级 error_page 400：解析错误（无效方法）也走自定义页
+        let root = test_root("ep400");
+        fs::write(root.join("400.html"), b"bad request page").unwrap();
+        let config = server_config_with_error_pages(
+            &root,
+            None,
+            vec![ErrorPageConfig {
+                codes: vec![400],
+                overwrite: None,
+                target: "/400.html".into(),
+            }],
+        );
+        let (jh, handle, addr) = spawn_config(config);
+
+        let mut s = connect(addr);
+        s.write_all(b"BADDOWN / HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut r = BufReader::new(s);
+        let resp = read_message(&mut r);
+        assert_eq!(resp.status, 400);
+        assert_eq!(resp.body, b"bad request page");
 
         handle.stop();
         jh.join().unwrap();

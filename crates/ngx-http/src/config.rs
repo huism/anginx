@@ -30,6 +30,26 @@ pub struct HttpConfig {
     /// None = 关闭）。nginx 默认开启（logs/access.log combined）——
     /// M4 简化为显式配置才开启，默认行为对齐留后续。
     pub access_log: Option<AccessLogConfig>,
+    /// http 级 error_page（对照 ngx_http_core_module error_page；
+    /// server/location 未配置时继承至此级）
+    pub error_pages: Vec<ErrorPageConfig>,
+}
+
+/// error_page 指令条目（对照 ngx_http_err_page_t）。
+///
+/// 语法：`error_page codes... [=CODE] target;`
+/// - target `/uri`：内部错误页（M4：仅一层，目标自身出错回退内置页，
+///   对照 recursive_error_pages off 缺省）
+/// - target `http(s)://...`：外部重定向（对照 send_error_page Location
+///   分支：overwrite 为 3xx 时用之，否则 302）
+/// - target `@name`：命名 location（M4 不支持，回退内置页）
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ErrorPageConfig {
+    pub codes: Vec<u16>,
+    /// `=` 覆盖状态码（None = 无 `=`，保留原错误码；Some(200) =
+    /// `=` 或 `=200`；对照 err_page->overwrite）
+    pub overwrite: Option<u16>,
+    pub target: String,
 }
 
 /// access log 配置（对照 `access_log path [format];` / `off`）。
@@ -50,6 +70,8 @@ pub struct ServerConfig {
     pub etag: bool,
     /// `autoindex` 指令（对照 ngx_http_autoindex_module，缺省 off）
     pub autoindex: bool,
+    /// server 级 error_page（None = 继承 http 级；对照 merge 语义）
+    pub error_pages: Option<Vec<ErrorPageConfig>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,6 +86,9 @@ pub struct LocationConfig {
     pub etag: Option<bool>,
     /// 覆盖 server 级 autoindex（None = 继承）
     pub autoindex: Option<bool>,
+    /// 覆盖 server 级 error_page（None = 继承；对照 merge：location
+    /// 未配置则整体继承上级，不逐项合并）
+    pub error_pages: Option<Vec<ErrorPageConfig>>,
 }
 
 impl ServerConfig {
@@ -86,6 +111,20 @@ impl ServerConfig {
     /// autoindex 指令继承。
     pub fn effective_autoindex(&self, loc: Option<&LocationConfig>) -> bool {
         loc.and_then(|l| l.autoindex).unwrap_or(self.autoindex)
+    }
+}
+
+impl HttpConfig {
+    /// error_page 三级解析（对照 ngx_conf_merge：location 未配置 →
+    /// server → http 级整体继承）。
+    pub fn effective_error_pages<'a>(
+        &'a self,
+        server: &'a ServerConfig,
+        loc: Option<&'a LocationConfig>,
+    ) -> &'a [ErrorPageConfig] {
+        loc.and_then(|l| l.error_pages.as_deref())
+            .or(server.error_pages.as_deref())
+            .unwrap_or(self.error_pages.as_slice())
     }
 }
 
@@ -133,6 +172,7 @@ pub enum ConfigError {
     LocationNoPrefix,
     LocationNoBlockArg(String),
     AccessLogNoPath,
+    ErrorPageInvalid(String),
 }
 
 impl fmt::Display for ConfigError {
@@ -147,6 +187,7 @@ impl fmt::Display for ConfigError {
                 write!(f, "invalid directive argument in location: {}", s)
             }
             ConfigError::AccessLogNoPath => write!(f, "access_log requires a path argument"),
+            ConfigError::ErrorPageInvalid(s) => write!(f, "invalid error_page: {}", s),
         }
     }
 }
@@ -157,6 +198,7 @@ impl std::error::Error for ConfigError {}
 pub fn parse_http(block: &[Directive]) -> Result<HttpConfig, ConfigError> {
     let mut servers = Vec::new();
     let mut access_log = None;
+    let mut error_pages = Vec::new();
     for d in block {
         match d.name.as_str() {
             "server" => {
@@ -166,6 +208,10 @@ pub fn parse_http(block: &[Directive]) -> Result<HttpConfig, ConfigError> {
             // 对照 ngx_http_log_module 的 access_log 指令
             "access_log" => {
                 access_log = parse_access_log(d)?;
+            }
+            // 对照 ngx_http_core_module 的 error_page 指令（多条累积）
+            "error_page" => {
+                error_pages.push(parse_error_page(d)?);
             }
             _ => {
                 // M3：warn 并忽略（对照 nginx 未知指令报错）
@@ -179,6 +225,52 @@ pub fn parse_http(block: &[Directive]) -> Result<HttpConfig, ConfigError> {
     Ok(HttpConfig {
         servers,
         access_log,
+        error_pages,
+    })
+}
+
+/// error_page 指令解析（对照 ngx_http_core_module 的 error_page 处理）：
+/// `error_page 404 403 [=CODE| =] target;`
+/// - 前导数字参数 = 状态码列表
+/// - `=CODE` / `=` → overwrite（`=` 单独 = 200）
+/// - 末位参数 = target（`/uri`、`@name`、`http(s)://...`）
+fn parse_error_page(d: &Directive) -> Result<ErrorPageConfig, ConfigError> {
+    let mut codes: Vec<u16> = Vec::new();
+    let mut overwrite: Option<u16> = None;
+    let mut target: Option<String> = None;
+
+    for a in &d.args {
+        if target.is_some() {
+            return Err(ConfigError::ErrorPageInvalid(format!(
+                "unexpected argument '{}' after target",
+                a
+            )));
+        }
+        if let Some(rest) = a.strip_prefix('=') {
+            overwrite = Some(if rest.is_empty() {
+                200
+            } else {
+                rest.parse()
+                    .map_err(|_| ConfigError::ErrorPageInvalid(a.clone()))?
+            });
+        } else if !a.is_empty() && a.chars().all(|c| c.is_ascii_digit()) {
+            codes.push(
+                a.parse()
+                    .map_err(|_| ConfigError::ErrorPageInvalid(a.clone()))?,
+            );
+        } else {
+            target = Some(a.clone());
+        }
+    }
+
+    if codes.is_empty() {
+        return Err(ConfigError::ErrorPageInvalid("no status codes".into()));
+    }
+    let target = target.ok_or_else(|| ConfigError::ErrorPageInvalid("no target".into()))?;
+    Ok(ErrorPageConfig {
+        codes,
+        overwrite,
+        target,
     })
 }
 
@@ -219,6 +311,7 @@ fn parse_server(block: &[Directive]) -> Result<ServerConfig, ConfigError> {
     let mut locations = Vec::new();
     let mut etag = false;
     let mut autoindex = false;
+    let mut error_pages: Option<Vec<ErrorPageConfig>> = None;
 
     for d in block {
         match d.name.as_str() {
@@ -244,6 +337,12 @@ fn parse_server(block: &[Directive]) -> Result<ServerConfig, ConfigError> {
             "autoindex" => {
                 autoindex = parse_bool_flag(d, "autoindex")?;
             }
+            "error_page" => {
+                // 多条累积（对照 nginx error_pages 数组 append）
+                error_pages
+                    .get_or_insert_with(Vec::new)
+                    .push(parse_error_page(d)?);
+            }
             "location" => {
                 locations.push(parse_location(d)?);
             }
@@ -262,6 +361,7 @@ fn parse_server(block: &[Directive]) -> Result<ServerConfig, ConfigError> {
         locations,
         etag,
         autoindex,
+        error_pages,
     })
 }
 
@@ -293,6 +393,7 @@ fn parse_location(d: &Directive) -> Result<LocationConfig, ConfigError> {
     let mut index = None;
     let mut etag = None;
     let mut autoindex = None;
+    let mut error_pages: Option<Vec<ErrorPageConfig>> = None;
     if let Some(block) = &d.block {
         for inner in block {
             match inner.name.as_str() {
@@ -304,6 +405,11 @@ fn parse_location(d: &Directive) -> Result<LocationConfig, ConfigError> {
                 }
                 "etag" => etag = Some(parse_bool_flag(inner, "etag")?),
                 "autoindex" => autoindex = Some(parse_bool_flag(inner, "autoindex")?),
+                "error_page" => {
+                    error_pages
+                        .get_or_insert_with(Vec::new)
+                        .push(parse_error_page(inner)?);
+                }
                 _ => {
                     ngx_core::ngx_warn!("location: ignoring unknown directive '{}'", inner.name);
                 }
@@ -316,6 +422,7 @@ fn parse_location(d: &Directive) -> Result<LocationConfig, ConfigError> {
         index,
         etag,
         autoindex,
+        error_pages,
     })
 }
 
@@ -529,6 +636,72 @@ mod tests {
         // 非法 flag → 错误
         let block = http_block("server { listen 80; etag yes; }");
         assert!(parse_http(&block).is_err());
+    }
+
+    #[test]
+    fn error_page_directive() {
+        // 基本形式：codes + target
+        let block = http_block("error_page 404 /404.html; server { listen 80; }");
+        let cfg = parse_http(&block).unwrap();
+        assert_eq!(
+            cfg.error_pages,
+            vec![ErrorPageConfig {
+                codes: vec![404],
+                overwrite: None,
+                target: "/404.html".into(),
+            }]
+        );
+
+        // 多码 + =CODE 覆盖
+        let block = http_block("error_page 500 502 503 =503 /err.html; server { listen 80; }");
+        let cfg = parse_http(&block).unwrap();
+        let ep = &cfg.error_pages[0];
+        assert_eq!(ep.codes, vec![500, 502, 503]);
+        assert_eq!(ep.overwrite, Some(503));
+
+        // 单独 = → 200
+        let block = http_block("error_page 404 = /ok.html; server { listen 80; }");
+        let cfg = parse_http(&block).unwrap();
+        assert_eq!(cfg.error_pages[0].overwrite, Some(200));
+
+        // server 级 + location 级继承
+        let block = http_block(
+            r#"
+            server {
+                listen 80;
+                error_page 404 /srv404.html;
+                location /api {
+                    error_page 404 /api404.html;
+                }
+            }
+        "#,
+        );
+        let cfg = parse_http(&block).unwrap();
+        let s = &cfg.servers[0];
+        let api = cfg.find_location(s, "/api/x").unwrap();
+        let pages = cfg.effective_error_pages(s, Some(api));
+        assert_eq!(pages[0].target, "/api404.html", "location 级覆盖");
+        let pages = cfg.effective_error_pages(s, None);
+        assert_eq!(pages[0].target, "/srv404.html", "server 级");
+
+        // http 级继承（server 未配置）
+        let block = http_block(
+            r#"
+            error_page 404 /http404.html;
+            server { listen 80; }
+        "#,
+        );
+        let cfg = parse_http(&block).unwrap();
+        let s = &cfg.servers[0];
+        assert_eq!(
+            cfg.effective_error_pages(s, None)[0].target,
+            "/http404.html"
+        );
+
+        // 非法形式
+        assert!(parse_http(&http_block("error_page /404.html; server { listen 80; }")).is_err());
+        assert!(parse_http(&http_block("error_page 404; server { listen 80; }")).is_err());
+        assert!(parse_http(&http_block("error_page 404 =xyz /x; server { listen 80; }")).is_err());
     }
 
     #[test]
