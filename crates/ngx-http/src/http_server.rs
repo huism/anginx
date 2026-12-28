@@ -4714,15 +4714,24 @@ impl HttpServer {
 
         // HEAD：空 body + Content-Length = 原始大小（对照 header_only
         // 语义：长度头保留，body 不发；304 例外——无 CL/无 body；
-        // 流式文件：长度 = 计划发送字节）
+        // 流式文件：长度 = 计划发送字节。已有 CL（静态 200/206 路径）
+        // → 就地更新，避免重复头）
         if req.line.method == Method::Head && resp.status != 304 {
             let len = match &resp.file {
                 Some(f) => f.len as usize,
                 None => resp.body.len(),
             };
             resp.body.clear();
-            resp.headers
-                .push(("Content-Length".into(), len.to_string()));
+            match resp
+                .headers
+                .iter_mut()
+                .find(|(n, _)| n.eq_ignore_ascii_case("content-length"))
+            {
+                Some((_, v)) => *v = len.to_string(),
+                None => resp
+                    .headers
+                    .push(("Content-Length".into(), len.to_string())),
+            }
         }
         resp
     }
