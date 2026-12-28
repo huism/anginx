@@ -126,7 +126,7 @@ server 级（对照 nginx 合并语义；gzip/client_max_body_size/error_page
 | `root` | `path`，缺省 **html** | 静态根 |
 | `index` | `file...`，缺省 **index.html** | 目录默认文件 |
 | `etag` | `on\|off`，缺省 off | ETag（"%xT-%xO" 格式对照 nginx） |
-| `autoindex` | `on\|off`，缺省 off | 目录列表 |
+| `autoindex` | `on\|off`，缺省 off | 目录列表（nginx `<pre>` 格式：条目补齐 32 列 + `dd-Mon-yyyy hh:mm` 日期（UTC）与人类可读尺寸列；`autoindex_localtime`/`exact_size` 未实现） |
 | `error_page` | 见下 | server 级错误页 |
 | `client_max_body_size` / `gzip*` / `sub_filter*` | 同 http 级 | 继承覆盖 |
 | `proxy_pass` | `URL`（`http://host[:port][/uri]` 或 `http://upstream名[/uri]`） | 反向代理；带 URI 时 location 前缀替换（对照 plcf->uri 语义）；h2c 已支持（scoped——§8）；TLS-h2 → 501 |

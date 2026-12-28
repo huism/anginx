@@ -131,7 +131,7 @@ support three-level merging).
 | `root` | `path`, default **html** | static root |
 | `index` | `file...`, default **index.html** | default files for directories |
 | `etag` | `on\|off`, default off | ETag ("%xT-%xO" format mirrors nginx) |
-| `autoindex` | `on\|off`, default off | directory listing |
+| `autoindex` | `on\|off`, default off | directory listing (nginx `<pre>` format: entries padded to 32 columns with `dd-Mon-yyyy hh:mm` date (UTC) and human-readable size columns; `autoindex_localtime`/`exact_size` not implemented) |
 | `error_page` | see below | server-level error pages |
 | `client_max_body_size` / `gzip*` / `sub_filter*` | same as http level | inheritance override |
 | `proxy_pass` | `URL` (`http://host[:port][/uri]` or `http://upstream-name[/uri]`) | reverse proxy; with a URI, location prefix replacement (mirrors plcf->uri semantics); supported over h2c (scoped — §8); TLS-h2 → 501 |

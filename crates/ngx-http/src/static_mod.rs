@@ -591,46 +591,147 @@ fn not_modified(req: &StaticRequest, mtime: u64, etag: Option<&str>) -> HttpResp
 
 /// autoindex 列表（对照 ngx_http_autoindex_module 的 简化：
 /// ul/li 结构，无 Mtime/Size 列）。
-fn autoindex_listing(req: &StaticRequest, uri_path: &[u8], dir: &Path) -> HttpResponse {
-    let uri = String::from_utf8_lossy(uri_path).into_owned();
-    let mut entries: Vec<String> = Vec::new();
-    if let Ok(rd) = std::fs::read_dir(dir) {
-        for e in rd.flatten() {
-            entries.push(e.file_name().to_string_lossy().into_owned());
+/// Month abbreviations (mirrors the `months[]` table of
+/// ngx_http_autoindex_module.c).
+const AUTOINDEX_MONTHS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+
+/// Display-name width (mirrors NGX_HTTP_AUTOINDEX_NAME_LEN = 32).
+const AUTOINDEX_NAME_LEN: usize = 32;
+
+/// Percent-escape a URI **component** (mirrors `ngx_escape_uri` with
+/// NGX_ESCAPE_URI_COMPONENT: unreserved only — alphanumerics plus
+/// `-` `.` `_` `~`; the `/` separator is escaped, unlike the URI
+/// context used for redirects).
+fn escape_uri_component(src: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(src.len());
+    for &b in src {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0xf) as usize] as char);
         }
     }
-    entries.sort();
+    out
+}
 
+/// Human-readable size (mirrors the autoindex K/M/G scaling with
+/// rounding; `exact_size` directive not implemented — deviation).
+fn autoindex_size(is_dir: bool, len: u64) -> String {
+    const G: u64 = 1024 * 1024 * 1024;
+    const M: u64 = 1024 * 1024;
+    if is_dir {
+        return "      -".to_string();
+    }
+    if len > G - 1 {
+        let mut s = len / G;
+        if len % G > G / 2 - 1 {
+            s += 1;
+        }
+        format!("{:6}G", s)
+    } else if len > M - 1 {
+        let mut s = len / M;
+        if len % M > M / 2 - 1 {
+            s += 1;
+        }
+        format!("{:6}M", s)
+    } else if len > 9999 {
+        let mut s = len / 1024;
+        if len % 1024 > 511 {
+            s += 1;
+        }
+        format!("{:6}K", s)
+    } else {
+        format!(" {:6}", len)
+    }
+}
+
+/// Directory listing in the nginx autoindex format (mirrors
+/// `ngx_http_autoindex_html`): `<pre>` block with `<a href>` entries
+/// padded to 32 display columns, a `dd-Mon-yyyy hh:mm` date column
+/// (UTC — `autoindex_localtime` not implemented), and a human-readable
+/// size column (`-` for directories).
+fn autoindex_listing(req: &StaticRequest, uri_path: &[u8], dir: &Path) -> HttpResponse {
+    let uri = String::from_utf8_lossy(uri_path).into_owned();
+    let mut entries: Vec<(String, bool, u64, u64)> = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let meta = e.metadata().ok();
+            let is_dir = meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
+            let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+            let mtime = meta
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            entries.push((name, is_dir, size, mtime));
+        }
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let uri_esc = html_escape(&uri);
     let mut body = String::new();
-    body.push_str(&format!(
-        "<!DOCTYPE html>\r\n<html>\r\n<head><title>Index of {}</title></head>\r\n\
-         <body>\r\n<h1>Index of {}</h1>\r\n<ul>\r\n",
-        html_escape(&uri),
-        html_escape(&uri)
-    ));
-    // 父目录链接（非根时）
-    if uri != "/" {
-        let parent = match uri.rfind('/') {
-            Some(0) | None => "/".to_string(),
-            Some(p) => uri[..p].to_string(),
-        };
+    body.push_str("<html>\r\n<head><title>Index of ");
+    body.push_str(&uri_esc);
+    body.push_str("</title></head>\r\n<body>\r\n<h1>Index of ");
+    body.push_str(&uri_esc);
+    body.push_str("</h1>\r\n<hr><pre><a href=\"../\">../</a>\r\n");
+
+    for (name, is_dir, size, mtime) in &entries {
+        // href：URI 分量转义；目录追加 '/'（对照 nginx 545-560）
+        body.push_str("<a href=\"");
+        body.push_str(&escape_uri_component(name.as_bytes()));
+        if *is_dir {
+            body.push('/');
+        }
+        body.push_str("\">");
+        // 显示名：>32 字节截断（29 字符 + "..&gt;"）；目录追加 '/'；
+        // 空格补齐至 32 列（对照 NGX_HTTP_AUTOINDEX_NAME_LEN 逻辑）
+        let nb = name.as_bytes();
+        let truncated = nb.len() > AUTOINDEX_NAME_LEN;
+        let mut display = String::new();
+        if truncated {
+            let mut end = AUTOINDEX_NAME_LEN - 3;
+            while end > 0 && !name.is_char_boundary(end) {
+                end -= 1;
+            }
+            display.push_str(&html_escape(&name[..end]));
+            display.push_str("..&gt;");
+        } else {
+            display.push_str(&html_escape(name));
+            if *is_dir {
+                display.push('/');
+            }
+            let pad = AUTOINDEX_NAME_LEN.saturating_sub(display.chars().count());
+            for _ in 0..pad {
+                display.push(' ');
+            }
+        }
+        body.push_str(&display);
+        body.push_str("</a> ");
+        // 日期列：%02d-%s-%d %02d:%02d（UTC——autoindex_localtime 未实现）
+        let days = (*mtime / 86400) as i64;
+        let (y, m, d) = ngx_core::log::civil_from_days(days);
+        let secs = mtime % 86400;
         body.push_str(&format!(
-            "<li><a href=\"{}\">../a></li>\r\n",
-            html_escape(&parent)
+            "{:02}-{}-{} {:02}:{:02} ",
+            d,
+            AUTOINDEX_MONTHS[(m - 1) as usize],
+            y,
+            secs / 3600,
+            (secs % 3600) / 60
         ));
+        // 尺寸列
+        body.push_str(&autoindex_size(*is_dir, *size));
+        body.push_str("\r\n");
     }
-    for name in &entries {
-        body.push_str(&format!(
-            "<li><a href=\"{}{}\">{}</a></li>\r\n",
-            html_escape(&uri),
-            html_escape(name),
-            html_escape(name)
-        ));
-    }
-    body.push_str(&format!(
-        "</ul>\r\n<hr><center>{}</center>\r\n</body>\r\n</html>\r\n",
-        server_string()
-    ));
+
+    body.push_str("</pre><hr>\r\n</body>\r\n</html>\r\n");
 
     let mut resp = HttpResponse::new(req.version, 200);
     resp.headers
@@ -973,6 +1074,33 @@ mod tests {
     }
 
     #[test]
+    fn autoindex_size_columns() {
+        // 对照 ngx_http_autoindex_module 尺寸列（K/M/G 舍入 + 目录占位）
+        assert_eq!(autoindex_size(true, 0), "      -");
+        assert_eq!(autoindex_size(false, 1), "      1");
+        assert_eq!(autoindex_size(false, 9999), "   9999");
+        assert_eq!(autoindex_size(false, 10_000), "    10K"); // 10000/1024≈9.77 → 舍入 10
+        assert_eq!(autoindex_size(false, 1536), "   1536"); // ≤9999 → 原样（对照 >9999 才走 K）
+        assert_eq!(autoindex_size(false, 10753), "    11K"); // 余数 >511 → 舍入 +1
+        assert_eq!(autoindex_size(false, 1024 * 1024), "     1M");
+    }
+
+    #[test]
+    fn autoindex_long_name_truncated() {
+        // >32 字节名 → 29 字符 + "..&gt;"（对照 NGX_HTTP_AUTOINDEX_NAME_LEN）
+        let long = "a".repeat(40);
+        let dir = test_dir("aitrunc");
+        fs::write(dir.join(&long), b"x").unwrap();
+        let mut req = base_req();
+        req.autoindex = true;
+        let resp = serve(&dir, &["index.html".into()], b"/", &req);
+        let body = String::from_utf8_lossy(&resp.body).into_owned();
+        assert!(body.contains(&"a".repeat(29)), "截断前缀");
+        assert!(body.contains("..&gt;"), "截断标记");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn escape_uri_raw_maps() {
         // 对照 ngx_escape_uri NGX_ESCAPE_URI：raw-unreserved 保留，
         // 其余 %XX（十六进制大写）
@@ -1035,14 +1163,19 @@ mod tests {
         let resp = serve(&dir, &["index.html".into()], b"/sub/", &base_req());
         assert_eq!(resp.status, 403);
 
-        // autoindex on → 200 列表
+        // autoindex on → 200 列表（补一个普通文件验证条目行）
+        fs::write(dir.join("sub").join("a.txt"), b"x").unwrap();
         let mut req = base_req();
         req.autoindex = true;
         let resp = serve(&dir, &["index.html".into()], b"/sub/", &req);
         assert_eq!(resp.status, 200);
         let body = String::from_utf8_lossy(&resp.body).into_owned();
         assert!(body.contains("Index of /sub/"));
-        assert!(body.contains("<ul>"));
+        // 对照 ngx_http_autoindex_html：<pre> 块 + 条目行 + 父目录链接
+        assert!(body.contains("<hr><pre><a href=\"../\">../</a>"));
+        assert!(body.contains("</pre><hr>"));
+        // 日期列（dd-Mon-yyyy hh:mm）与尺寸列（" -" 目录占位）
+        assert!(body.contains("</a> "));
         let _ = fs::remove_dir_all(&dir);
     }
 
