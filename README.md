@@ -52,6 +52,10 @@ ioring_nginx/
 │   ├── ngx-conf/       # 配置解析（nginx 配置文件语法）
 │   ├── ngx-http/       # HTTP 协议层：解析、响应、模块
 │   └── ngx-main/       # 主程序：master/worker 进程模型
+├── example/            # 演示站：静态网站 + API + 一键部署/测试脚本
+│   ├── deploy.sh       # 一键部署（构建 → 启动 → 自检）
+│   ├── test.sh         # 功能测试套件（53 项断言）
+│   └── README.md       # 功能地图与使用指南
 ├── scripts/
 │   ├── fetch-nginx.sh  # 下载 nginx 参考源码到 vendor/
 │   ├── vm-setup.sh     # colima VM 内环境初始化（幂等）
@@ -85,4 +89,5 @@ scripts/dev.sh test
 - [开发环境与测试体系](docs/development.md)
 - [用户手册](docs/user-guide.md)（指令参考 / 运维 / 已知偏差）
 - [功能特性示例](docs/examples.md)（配置示例 + 验证命令）
+- [演示站](example/README.md)（一键部署的完整示例网站 + API + 功能测试）
 - [模块系统](docs/modules.md)（插件化组装：编写 / 增删 / nginx 对照映射）

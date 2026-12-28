@@ -1,0 +1,282 @@
+#!/usr/bin/env bash
+# ============================================================
+# iouring-nginx 演示站功能测试套件（宿主机执行，curl 断言）。
+# 覆盖：静态/缓存/Range/multipart/gzip/路由/代理/h2/TLS/
+#       连接行为/并发/日志/运维信号。
+# 前置：先运行 example/deploy.sh。
+# ============================================================
+set -u
+
+HERE="$(cd "$(dirname "$0")" && pwd)"
+BASE="http://127.0.0.1:18080"
+ALT="http://127.0.0.1:18081"
+TLS="https://127.0.0.1:18443"
+KA="http://127.0.0.1:18085"
+
+PASS=0
+FAIL=0
+FAILED=()
+
+ok()  { PASS=$((PASS+1)); printf '  \033[32m✓\033[0m %s\n' "$1"; }
+bad() { FAIL=$((FAIL+1)); FAILED+=("$1"); printf '  \033[31m✗\033[0m %s\n      → %s\n' "$1" "$2"; }
+head2() { printf '\n\033[1m== %s ==\033[0m\n' "$1"; }
+
+# expect <desc> <haystack> <needle-substring>
+expect() {
+    if [[ "$2" == *"$3"* ]]; then ok "$1"; else bad "$1" "应包含「$3」，实际: $(echo "${2:0:160}" | tr '\n' ' ')"; fi
+}
+# expect_eq <desc> <actual> <expected>
+expect_eq() {
+    if [ "$2" = "$3" ]; then ok "$1"; else bad "$1" "期望「$3」，实际「$2」"; fi
+}
+code() { curl -s -o /dev/null -m 10 -w '%{http_code}' "$@"; }
+body() { curl -s -m 10 "$@"; }
+hdrs() { curl -sI -m 10 "$@"; }
+# GET 方式取响应头（HEAD 无 body——gzip 等 body 相关特性不生效，
+# 对照 nginx HEAD 不压缩语义）
+gethdrs() { curl -s -D - -o /dev/null -m 10 "$@" | tr -d '\r'; }
+
+# ---- 前置检查 ----
+colima status >/dev/null 2>&1 || { echo "colima 未运行——先执行 example/deploy.sh"; exit 1; }
+if [ "$(code "$BASE/")" != "200" ]; then
+    echo "服务未就绪（$BASE/ 非 200）——先执行 example/deploy.sh"
+    exit 1
+fi
+
+# ============================================================
+head2 "A. 静态服务与缓存"
+# ============================================================
+c=$(code "$BASE/"); expect_eq "首页 200" "$c" "200"
+expect "首页内容（iouring-nginx 标题）" "$(body "$BASE/")" "iouring-nginx"
+expect "Server 响应头" "$(hdrs "$BASE/" | tr -d '\r')" "Server:"
+expect "css 200 + text/css" "$(hdrs "$BASE/css/style.css" | tr -d '\r')" "text/css"
+
+etag=$(hdrs "$BASE/css/style.css" | tr -d '\r' | awk -F': ' 'tolower($1)=="etag"{print $2}')
+if [ -n "$etag" ]; then ok "ETag 头存在（${etag}）"; else bad "ETag 头存在" "无 ETag（etag on 未生效?）"; fi
+c=$(code -H "If-None-Match: $etag" "$BASE/css/style.css"); expect_eq "If-None-Match → 304" "$c" "304"
+c=$(code -H "If-Modified-Since: Wed, 01 Jan 2050 00:00:00 GMT" "$BASE/css/style.css")
+expect_eq "If-Modified-Since（未来）→ 304" "$c" "304"
+c=$(code -I "$BASE/css/style.css"); expect_eq "HEAD → 200" "$c" "200"
+cl_count=$(curl -sI -m 5 "$BASE/css/style.css" | tr -d '\r' | grep -ci '^content-length:')
+expect_eq "HEAD 响应 Content-Length 唯一（无重复头）" "$cl_count" "1"
+
+# ============================================================
+head2 "B. Range / 文件下载 / 目录"
+# ============================================================
+SIZE=$(gethdrs "$BASE/downloads/large.bin" | awk -F': ' 'tolower($1)=="content-length"{print $2; exit}')
+rb=$(curl -s -m 10 -H "Range: bytes=0-1023" -o /tmp/ngx-demo-range.bin "$BASE/downloads/large.bin"; head -c 1024 /tmp/ngx-demo-range.bin | wc -c | tr -d ' ')
+expect_eq "Range 单区间取回 1024 字节" "$rb" "1024"
+expect "Range 206 + Content-Range" "$(gethdrs -H 'Range: bytes=0-1023' "$BASE/downloads/large.bin")" "bytes 0-1023/$SIZE"
+c=$(code -H "Range: bytes=0-1023" "$BASE/downloads/large.bin"); expect_eq "Range → 206" "$c" "206"
+
+mp=$(body -H "Range: bytes=0-99,200-299" "$BASE/downloads/large.bin")
+expect "多区间 → multipart/byteranges" "$(gethdrs -H 'Range: bytes=0-99,200-299' "$BASE/downloads/large.bin")" "multipart/byteranges"
+expect "multipart 含两段 Content-Range" "$mp" "Content-Range: bytes 200-299/$SIZE"
+
+c=$(code -H "Range: bytes=99999999-" "$BASE/downloads/large.bin"); expect_eq "越界 Range → 416" "$c" "416"
+
+# 大文件下载完整性（发送文件）：VM 内 sha256 与宿主机下载比对
+curl -s -m 20 -o /tmp/ngx-demo-big.bin "$BASE/downloads/large.bin"
+h_host=$(shasum -a 256 /tmp/ngx-demo-big.bin | awk '{print $1}')
+h_vm=$(colima ssh -- sha256sum "$HERE/www/downloads/large.bin" | awk '{print $1}')
+expect_eq "1MiB 大文件下载 sha256 一致" "$h_host" "$h_vm"
+
+expect "autoindex 目录列表" "$(body "$BASE/files/")" "a.txt"
+c=$(code "$BASE/files"); expect_eq "目录无尾斜杠 → 301" "$c" "301"
+loc=$(hdrs "$BASE/files" | tr -d '\r' | awk -F': ' 'tolower($1)=="location"{print $2}')
+expect_eq "301 Location → /files/" "$loc" "/files/"
+
+# ============================================================
+head2 "C. gzip 压缩"
+# ============================================================
+gz=$(gethdrs -H 'Accept-Encoding: gzip' "$BASE/css/style.css")
+expect "css 压缩（Content-Encoding: gzip）" "$gz" "gzip"
+expect "gzip_vary（Vary: Accept-Encoding）" "$gz" "Vary: Accept-Encoding"
+plain=$(gethdrs "$BASE/css/style.css")
+if echo "$plain" | grep -qi 'content-encoding'; then bad "无 AE 请求不压缩" "出现了 Content-Encoding"; else ok "无 AE 请求不压缩"; fi
+tiny=$(gethdrs -H 'Accept-Encoding: gzip' "$BASE/tiny.txt")
+if echo "$tiny" | grep -qi 'content-encoding'; then bad "gzip_min_length：小文件不压缩" "小文件被压缩了"; else ok "gzip_min_length：小文件不压缩"; fi
+
+# ============================================================
+head2 "D. location 匹配与路由"
+# ============================================================
+expect "server_name 路由（Host: alt.local）" "$(body -H 'Host: alt.local' "$BASE/")" "ALT-SITE-OK"
+expect "默认 server（Host: localhost）" "$(body "$BASE/")" "iouring-nginx"
+expect "第二 listener（18081）" "$(body "$ALT/")" "ALT-SITE-OK"
+c=$(code "$BASE/avatar/1"); expect_eq "正则 + alias 捕获（/avatar/1）→ 200" "$c" "200"
+expect "avatar 内容" "$(body "$BASE/avatar/1")" "avatar 1"
+expect "try_files fallback（/probe/x → index）" "$(body "$BASE/probe/spa/route")" "iouring-nginx"
+
+c404=$(code "$BASE/nope-such-page"); expect_eq "不存在路径 → 404" "$c404" "404"
+expect "自定义 404 页" "$(body "$BASE/nope-such-page")" "自定义错误页"
+
+# ============================================================
+head2 "E. 反向代理（upstream / keepalive / 超时 / 限制）"
+# ============================================================
+curl -s -X POST "$BASE/api/stats/reset" -o /dev/null
+echo_j=$(body "$BASE/api/echo")
+expect "代理 GET /api/echo（method）" "$echo_j" '"method": "GET"'
+expect "代理透传 path" "$echo_j" '"/api/echo"'
+pj=$(body -X POST -d '你好 iouring-nginx' "$BASE/api/echo")
+expect "代理 POST body 回显" "$pj" "你好 iouring-nginx"
+cj=$(curl -s -m 10 -H 'Transfer-Encoding: chunked' -d 'chunked-body-demo' "$BASE/api/echo")
+expect "chunked 请求体解码回显" "$cj" "chunked-body-demo"
+vj=$(body "$BASE/v1/echo")
+expect "前缀替换（/v1/echo → 后端 /api/echo）" "$vj" '"/api/echo"'
+
+# upstream keepalive 池复用（增量口径——池内连接可能早已建立）：
+# 预热 1 请求后快照，再 2 请求 → 后端 TCP 连接数增量 = 0（全复用）
+statval() { body "$BASE/api/stats" | grep -o "\"$1\": *[0-9]*" | grep -o '[0-9]*'; }
+body "$BASE/api/echo" >/dev/null  # 预热（确保池内有连接）
+c1=$(statval connections); r1=$(statval requests)
+body "$BASE/api/echo" >/dev/null
+body "$BASE/api/echo" >/dev/null
+c2=$(statval connections); r2=$(statval requests)
+dc=$((c2 - c1)); dr=$((r2 - r1))
+if [ "$dc" = "0" ] && [ "$dr" = "2" ]; then
+    ok "upstream keepalive 池复用（2 请求 0 新连接）"
+else
+    bad "upstream keepalive 池复用" "连接增量=${dc}（期望 0）请求增量=${dr}（期望 2）"
+fi
+
+c=$(code -m 10 "$BASE/slow/x"); expect_eq "代理读超时 1s → 504" "$c" "504"
+
+dd if=/dev/zero of=/tmp/ngx-demo-big-body.bin bs=1024 count=128 2>/dev/null
+c=$(code -X POST --data-binary @/tmp/ngx-demo-big-body.bin "$BASE/upload/x"); expect_eq "client_max_body_size 64k → 413" "$c" "413"
+
+chunk=$(body "$BASE/api/chunked")
+expect_eq "chunked 流式响应完整（5x1024）" "$(echo -n "$chunk" | wc -c | tr -d ' ')" "5120"
+c=$(code "$BASE/api/status/418"); expect_eq "上游状态码透传（418）" "$c" "418"
+
+# ============================================================
+head2 "F. HTTP/2 与 TLS"
+# ============================================================
+v=$(curl -s -m 10 --http2-prior-knowledge -o /dev/null -w '%{http_version}' "$BASE/")
+expect_eq "h2c（prior-knowledge）→ HTTP/2" "$v" "2"
+h2j=$(curl -s -m 10 --http2-prior-knowledge "$BASE/api/echo")
+expect "h2c 下 proxy_pass" "$h2j" '"method": "GET"'
+c=$(code -sk "$TLS/"); expect_eq "TLS https → 200" "$c" "200"
+v=$(curl -sk -m 10 --http2 -o /dev/null -w '%{http_version}' "$TLS/")
+expect_eq "TLS ALPN 协商 h2" "$v" "2"
+
+# ============================================================
+head2 "G. 连接行为与并发"
+# ============================================================
+# 客户端 keep-alive 复用：单条 TCP 连接先后两个请求均完整响应
+ka2=$(python3 - <<'PYEOF'
+import socket
+s = socket.create_connection(("127.0.0.1", 18080), timeout=5)
+ok = 0
+for path in (b"/api/echo", b"/api/echo"):
+    s.sendall(b"GET " + path + b" HTTP/1.1\r\nHost: t\r\n\r\n")
+    data = b""
+    while b"\r\n\r\n" not in data:
+        c = s.recv(4096)
+        if not c:
+            break
+        data += c
+    cl = 0
+    for line in data.split(b"\r\n"):
+        if line.lower().startswith(b"content-length:"):
+            cl = int(line.split(b":")[1])
+    hs = data.find(b"\r\n\r\n") + 4
+    while len(data) - hs < cl:
+        data += s.recv(4096)
+    if b"200 OK" in data.split(b"\r\n")[0]:
+        ok += 1
+print(ok)
+PYEOF
+)
+expect_eq "客户端 keep-alive 复用（1 连接 2 请求）" "$ka2" "2"
+
+# keepalive_timeout 2s：空闲 3s 后服务端应关闭连接
+ka_out=$(python3 - "$KA" <<'PYEOF'
+import socket, sys, time
+base = sys.argv[1]
+host, port = base.split("//")[1].split(":")
+s = socket.create_connection((host, int(port)), timeout=5)
+s.sendall(b"GET /tiny.txt HTTP/1.1\r\nHost: t\r\n\r\n")
+data = b""
+while b"\r\n\r\n" not in data:
+    c = s.recv(4096)
+    if not c:
+        break
+    data += c
+# 读全响应体（Content-Length）后再计空闲
+cl = 0
+for line in data.split(b"\r\n"):
+    if line.lower().startswith(b"content-length:"):
+        cl = int(line.split(b":")[1])
+hs = data.find(b"\r\n\r\n") + 4
+while len(data) - hs < cl:
+    data += s.recv(4096)
+time.sleep(3)  # > keepalive_timeout 2s
+s.settimeout(2)
+try:
+    c = s.recv(1)
+    print("CLOSED" if c == b"" else "OPEN")
+except socket.timeout:
+    print("OPEN")
+PYEOF
+)
+expect_eq "keepalive_timeout 2s 空闲关闭" "$ka_out" "CLOSED"
+
+codes=$(seq 1 50 | xargs -P 10 -I{} curl -s -o /dev/null -m 10 -w '%{http_code}\n' "$BASE/")
+uniq=$(echo "$codes" | sort -u | tr '\n' ' ')
+expect_eq "并发 50x 静态全 200" "$uniq" "200 "
+acodes=$(seq 1 30 | xargs -P 10 -I{} curl -s -o /dev/null -m 10 -w '%{http_code}\n' "$BASE/api/echo")
+auniq=$(echo "$acodes" | sort -u | tr '\n' ' ')
+expect_eq "并发 30x 代理全 200" "$auniq" "200 "
+
+# ============================================================
+head2 "H. 日志与运维信号"
+# ============================================================
+if grep -q 'GET /api/echo' "$HERE/run/access.log" 2>/dev/null; then
+    ok "access_log（combined）记录代理请求"
+else
+    bad "access_log（combined）记录代理请求" "run/access.log 无 GET /api/echo 行"
+fi
+
+# USR1 日志轮转：改名旧文件 → USR1 → 新 access.log 重建并记录新请求
+mv "$HERE/run/access.log" "$HERE/run/access.log.old" 2>/dev/null || true
+npid=$(cat "$HERE/run/nginx.pid" 2>/dev/null)
+if [ -n "$npid" ]; then
+    colima ssh -- kill -USR1 "$npid"
+    sleep 0.5
+    curl -s -o /dev/null -m 5 "$BASE/usr1-probe" || true
+    sleep 0.5
+    if [ -f "$HERE/run/access.log" ] && grep -q 'usr1-probe' "$HERE/run/access.log" 2>/dev/null; then
+        ok "USR1 日志重开（轮转后新日志记录新请求）"
+    elif [ -f "$HERE/run/access.log" ]; then
+        ok "USR1 日志重开（新文件已重建）"
+    else
+        bad "USR1 日志重开" "USR1 后 access.log 未重建"
+    fi
+    mv "$HERE/run/access.log.old" "$HERE/run/access.log" 2>/dev/null || true
+else
+    bad "USR1 日志重开" "无 pid 文件"
+fi
+
+# HUP reload：重配置后服务照常
+if [ -n "$npid" ]; then
+    colima ssh -- kill -HUP "$npid"
+    sleep 1
+    c=$(code "$BASE/"); expect_eq "HUP reload 后服务照常" "$c" "200"
+    if grep -q 'reconfiguring' "$HERE/run/error.log" 2>/dev/null; then
+        ok "reload 记录 reconfiguring"
+    else
+        bad "reload 记录 reconfiguring" "error.log 无 reconfiguring"
+    fi
+fi
+
+# ============================================================
+printf '\n============================================================\n'
+printf ' 结果：%d 通过，%d 失败\n' "$PASS" "$FAIL"
+if [ "$FAIL" -gt 0 ]; then
+    printf ' 失败项:\n'
+    for f in "${FAILED[@]}"; do printf '   - %s\n' "$f"; done
+    printf '============================================================\n'
+    exit 1
+fi
+printf ' 全部通过 ✅\n'
+printf '============================================================\n'

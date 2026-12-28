@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="120" height="120" viewBox="0 0 120 120">
+  <circle cx="60" cy="60" r="56" fill="#79c0ff"/>
+  <circle cx="44" cy="48" r="8" fill="#fff"/>
+  <circle cx="76" cy="48" r="8" fill="#fff"/>
+  <path d="M40 76 Q60 92 80 76" stroke="#fff" stroke-width="5" fill="none"/>
+  <text x="60" y="115" text-anchor="middle" font-size="12" fill="#fff">avatar 2</text>
+</svg>

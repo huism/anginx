@@ -10,3 +10,7 @@
 *.swp
 .idea/
 .vscode/
+# 演示站运行时产物（deploy.sh 生成）
+/example/run/
+/example/certs/
+/example/www/downloads/large.bin
