@@ -253,6 +253,15 @@ impl CompiledRegex {
     pub fn as_str(&self) -> &str {
         self.0.as_str()
     }
+    /// 捕获组（$1..$n——对照 r->captures；组 0 不含，索引 N-1 ↔ $N）。
+    pub fn captures(&self, s: &str) -> Option<Vec<Option<String>>> {
+        let caps = self.0.captures(s)?;
+        let mut v = Vec::new();
+        for i in 1..caps.len() {
+            v.push(caps.get(i).map(|m| m.as_str().to_string()));
+        }
+        Some(v)
+    }
 }
 
 impl std::fmt::Debug for CompiledRegex {

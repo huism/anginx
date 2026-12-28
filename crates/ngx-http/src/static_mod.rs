@@ -146,6 +146,43 @@ pub fn map_alias_path(alias: &Path, uri_path: &[u8], prefix_len: usize) -> PathB
     alias.join(std::ffi::OsStr::from_bytes(rest))
 }
 
+/// 正则 location 的 alias 捕获展开（对照 ngx_http_sub_variables 的
+/// `$1..$9` 替换 + ngx_http_named_location 语义：regex location 下
+/// alias 整体为展开结果，无前缀剥离）。$N → 捕获组 N（未命中/缺失
+/// → 空串）。偏差：仅 $1..$9 单数字形式（`${name}` 多字符变量名
+/// 不支持）。
+pub fn expand_alias_captures(
+    alias: &Path,
+    regex: Option<&crate::config::CompiledRegex>,
+    uri_path: &[u8],
+) -> PathBuf {
+    let Some(re) = regex else {
+        // 防御：regex location 必有编译正则——缺失回退 alias 本体
+        return alias.to_path_buf();
+    };
+    let uri = String::from_utf8_lossy(uri_path).into_owned();
+    let caps = re.captures(&uri);
+    let src = alias.to_string_lossy().into_owned();
+    let mut out = String::with_capacity(src.len());
+    let bytes: Vec<char> = src.chars().collect();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == '$' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit() {
+            let n = (bytes[i + 1] as u8 - b'0') as usize; // 1..=9
+            if let Some(cs) = &caps {
+                if let Some(Some(m)) = cs.get(n - 1) {
+                    out.push_str(m);
+                }
+            }
+            i += 2;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    PathBuf::from(out)
+}
+
 /// 路径 → 响应主流程（root/alias 共用；对照 ngx_http_static_handler
 /// 映射之后的部分：目录分支 → 元数据 → 条件请求 → Range → 读文件）。
 pub fn serve_path(
@@ -974,6 +1011,33 @@ mod tests {
         let resp = serve(&dir, &["index.html".into()], b"/hello.html", &req);
         assert_eq!(resp.status, 405);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 正则 location alias 捕获展开（对照 ngx_http_sub_variables）。
+    #[test]
+    fn expand_alias_captures_unit() {
+        let re = crate::config::compile_regex(r"^/img/(.+)\.txt$", false).unwrap();
+        // $1 捕获替换
+        assert_eq!(
+            expand_alias_captures(Path::new("/pic/$1.txt"), Some(&re), b"/img/a.txt"),
+            PathBuf::from("/pic/a.txt")
+        );
+        // 多捕获组
+        let re2 = crate::config::compile_regex(r"^/u/(\d+)/(\w+)$", false).unwrap();
+        assert_eq!(
+            expand_alias_captures(Path::new("/d/$1/$2"), Some(&re2), b"/u/42/x"),
+            PathBuf::from("/d/42/x")
+        );
+        // 未命中 → 捕获空串
+        assert_eq!(
+            expand_alias_captures(Path::new("/d/$1"), Some(&re), b"/other"),
+            PathBuf::from("/d/")
+        );
+        // 无正则 → 防御回退 alias 本体
+        assert_eq!(
+            expand_alias_captures(Path::new("/d/"), None, b"/img/a"),
+            PathBuf::from("/d/")
+        );
     }
 
     #[test]

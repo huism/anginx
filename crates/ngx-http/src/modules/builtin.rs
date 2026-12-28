@@ -796,11 +796,17 @@ fn static_content_handler(ctx: &PhaseCtx<'_>) -> PhaseOutcome {
     let sreq = static_request_of(ctx, ctx.req.line.version);
     let resp = match ctx.loc {
         Some(l) if l.alias.is_some() => {
-            let fs = crate::static_mod::map_alias_path(
-                l.alias.as_ref().expect("已判 is_some"),
-                ctx.normalized,
-                l.prefix.len(),
-            );
+            let alias = l.alias.as_ref().expect("已判 is_some");
+            // 正则 location：$1..$9 捕获展开（对照 ngx_http_sub_
+            // variables）；前缀 location：前缀剥离拼接
+            let fs = if matches!(
+                l.kind,
+                LocationKind::Regex | LocationKind::RegexCaseInsensitive
+            ) {
+                crate::static_mod::expand_alias_captures(alias, l.regex.as_ref(), ctx.normalized)
+            } else {
+                crate::static_mod::map_alias_path(alias, ctx.normalized, l.prefix.len())
+            };
             crate::static_mod::serve_path(&fs, ctx.normalized, &ctx.index, &sreq)
         }
         _ => crate::static_mod::serve_file(&ctx.root, &ctx.index, ctx.normalized, &sreq),

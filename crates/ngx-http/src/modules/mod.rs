@@ -468,11 +468,17 @@ pub fn static_request_of<'a>(
 pub fn map_uri_path(loc: Option<&LocationConfig>, root: &Path, uri: &[u8]) -> Option<PathBuf> {
     if let Some(l) = loc {
         if let Some(alias) = &l.alias {
-            return Some(crate::static_mod::map_alias_path(
-                alias,
-                uri,
-                l.prefix.len(),
-            ));
+            // 正则 location：$1..$9 捕获展开（对照 static handler 同源）
+            return Some(
+                if matches!(
+                    l.kind,
+                    LocationKind::Regex | LocationKind::RegexCaseInsensitive
+                ) {
+                    crate::static_mod::expand_alias_captures(alias, l.regex.as_ref(), uri)
+                } else {
+                    crate::static_mod::map_alias_path(alias, uri, l.prefix.len())
+                },
+            );
         }
     }
     crate::static_mod::map_uri_to_path(root, uri)

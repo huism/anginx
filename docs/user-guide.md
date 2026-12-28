@@ -137,7 +137,8 @@ server 级（对照 nginx 合并语义；gzip/client_max_body_size/error_page
 命名 location（`@name`）已实现（对照 ngx_http_named_location：
 `error_page <code> @name` 与 `try_files ... @name` 内部重定向——保留
 原 URI 换 loc_conf 静态服务；偏差：无 uri_changes 环保护）。正则
-捕获变量（alias `$1` 等）不支持（§8）。修饰符支持空格与粘连两种形式（对照
+捕获变量已实现（`alias` 的 `$1..$9`——对照 ngx_http_sub_variables；
+正则 location 下 alias 整体为展开结果）。其余变量形式不支持（§8）。修饰符支持空格与粘连两种形式（对照
 ngx_http_core_location：`location = /x` 与 `location =/x` 等价；
 `~`/`~*`/`^~` 同）。块内指令：
 
@@ -224,7 +225,7 @@ PING 回显、WINDOW_UPDATE 消费回补、RST/GOAWAY 错误路径；
 | QUIT 排空 | 已实现 | h2 空闲连接不单独回收（对照 v2 stream 级 idle 判定） |
 | worker_connections | 已强制 | 缺省 1024（nginx 512/768/1024 随构建——偏差）；accept_mutex 不需要（共享 listen fd + 内核分发） |
 | pipelining | 已实现 | CL 与 chunked 终止块后的超出字节均留存重喂（对照 keepalive handler） |
-| location 匹配 | 精确/^~/正则/命名已实现 | 命名 location `@name`（error_page/try_files 内部重定向）已实现；正则捕获变量（alias `$1`）未实现 |
+| location 匹配 | 精确/^~/正则/命名已实现 | 命名 location `@name`（error_page/try_files 内部重定向）与正则捕获变量（alias `$1..$9`）已实现；偏差：捕获变量仅 alias（proxy_pass 正则 URI 本禁）；`${name}` 多字符变量名不支持 |
 | server_name 路由 | 已实现 | 精确/通配/正则/默认全语义（对照 ngx_hash_find_combined 序）；偏差：`default_server` 标志、TLS SNI 优先选 server、跨 server 正则全局声明序（本项目按 server 序展平） |
 | upstream weight | 已调度 | 加权轮询（rr_pick 忠实移植 ngx_http_upstream_get_round_robin_peer；等权 = 严格交替）；偏差：least_conn/hash 等其它算法未实现 |
 | DNS | 异步解析（后台线程） | 对照 ngx_resolver 简化：getaddrinfo 线程池 + 心跳轮询收集（通知延迟 ≤100ms——偏差）；首地址语义；无 resolver TTL/多地址轮询 |

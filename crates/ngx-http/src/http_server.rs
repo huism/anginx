@@ -6062,6 +6062,80 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    /// 正则 location + alias 捕获变量（对照 ngx_http_sub_variables：
+    /// `location ~ ^/img/(.+)$ { alias /picdir/$1; }`——$1 替换，
+    /// alias 整体为展开结果无前缀剥离）。
+    #[test]
+    fn regex_alias_capture_variable() {
+        let root = test_root("regrx_alias");
+        let picdir = root.join("picdir");
+        fs::create_dir_all(picdir.join("sub")).unwrap();
+        fs::write(picdir.join("sub").join("a.txt"), b"CAPTURED").unwrap();
+
+        let config = Arc::new(HttpConfig {
+            servers: vec![ServerConfig {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                server_name: vec![],
+                root: root.to_path_buf(),
+                index: vec!["index.html".into()],
+                locations: vec![LocationConfig {
+                    kind: LocationKind::Regex,
+                    regex: Some(crate::config::compile_regex(r"^/img/(.+)$", false).unwrap()),
+                    prefix: r"^/img/(.+)$".into(),
+                    root: None,
+                    index: None,
+                    etag: None,
+                    autoindex: None,
+                    error_pages: None,
+                    client_max_body_size: None,
+                    // $1 捕获变量（PathBuf 承载模板文本）
+                    alias: Some(PathBuf::from(format!("{}/$1", picdir.display()))),
+                    try_files: None,
+                    gzip: crate::config::GzipOverride::default(),
+                    proxy_pass: None,
+                    proxy_timeout: Default::default(),
+                }],
+                etag: false,
+                autoindex: false,
+                error_pages: None,
+                client_max_body_size: None,
+                gzip: crate::config::GzipOverride::default(),
+                proxy_pass: None,
+                proxy_timeout: Default::default(),
+                ssl: false,
+                ssl_certificate: None,
+                ssl_certificate_key: None,
+            }],
+            access_log: None,
+            error_pages: vec![],
+            client_max_body_size: crate::config::DEFAULT_CLIENT_MAX_BODY_SIZE,
+            gzip: crate::gzip::GzipConfig::default(),
+            upstreams: vec![],
+            module_kv: Vec::new(),
+        });
+        let (jh, handle, addr) = spawn_config(config);
+
+        // /img/sub/a.txt → $1 = "sub/a.txt" → picdir/sub/a.txt
+        let mut s = connect(addr);
+        s.write_all(b"GET /img/sub/a.txt HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut r = BufReader::new(s);
+        let resp = read_message(&mut r);
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body, b"CAPTURED");
+
+        // 未命中文件 → 404（捕获展开路径不存在）
+        let mut s2 = connect(addr);
+        s2.write_all(b"GET /img/nope.txt HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut r2 = BufReader::new(s2);
+        assert_eq!(read_message(&mut r2).status, 404);
+
+        handle.stop();
+        jh.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
     // ---- M9 location 正则/精确端到端（对照 find_location 选择算法） ----
 
     #[test]
