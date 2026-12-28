@@ -202,10 +202,63 @@ pub struct ServerConfig {
     pub ssl_certificate_key: Option<PathBuf>,
 }
 
+/// location 匹配类型（对照 nginx `location [=|~|~*|^~] pattern`
+/// 修饰符语法——ngx_http_core_module.c 的 LMT 类型子集；命名
+/// location `@name` 不支持）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocationKind {
+    /// `location /path`——前缀匹配（最长优先）
+    Prefix,
+    /// `location = /path`——精确匹配（即刻胜出，对照 NGX_OK 分支）
+    Exact,
+    /// `location ^~ /path`——前缀匹配且跳过正则（对照 noregex）
+    PreferPrefix,
+    /// `location ~ pattern`——正则（大小写敏感；声明序首个命中胜出）
+    Regex,
+    /// `location ~* pattern`——正则（大小写不敏感）
+    RegexCaseInsensitive,
+}
+
+/// 编译后正则包装（regex::Regex 本身不 impl PartialEq/Eq——手工
+/// 比较 pattern 源 as_str；Clone/Debug 委托）。
+#[derive(Clone)]
+pub struct CompiledRegex(regex::Regex);
+
+impl CompiledRegex {
+    pub fn is_match(&self, s: &str) -> bool {
+        self.0.is_match(s)
+    }
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+impl std::fmt::Debug for CompiledRegex {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Regex({:?})", self.0.as_str())
+    }
+}
+
+impl PartialEq for CompiledRegex {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.as_str() == other.0.as_str()
+    }
+}
+
+impl Eq for CompiledRegex {}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocationConfig {
-    /// location 前缀（如 "/"；M3 仅前缀匹配）
+    /// 匹配类型（M9 起支持 =/~/~*/^~ 修饰符；缺省 Prefix）
+    pub kind: LocationKind,
+    /// pattern 文本（前缀/精确/^~：URI 前缀——alias/proxy 前缀替换
+    /// 用 prefix.len()，对照 plcf->location.len；正则：pattern 源
+    /// ——正则 location 禁 proxy_pass URI 部分（对照 nginx EMERG），
+    /// 故替换分支对正则不可达）
     pub prefix: String,
+    /// 编译后正则（仅 Regex/RegexCaseInsensitive；解析期编译，失败
+    /// → ConfigError::LocationInvalid）
+    pub regex: Option<CompiledRegex>,
     /// 覆盖 server 级 root（None = 继承）
     pub root: Option<PathBuf>,
     /// 覆盖 server 级 index（None = 继承）
@@ -342,21 +395,52 @@ impl HttpConfig {
         self.upstreams.iter().position(|u| u.name == name)
     }
 
-    /// location 最长前缀匹配（对照 find_static_location 的最长优先语义，
-    /// M3：仅前缀；未配置任何 location 时返回 None → http 层用 server 默认）。
+    /// location 选择（对照 ngx_http_core_find_location +
+    /// find_static_location 语义）：
+    /// 精确（`=`）即刻胜出 > `^~` 最长前缀（跳过正则——对照
+    /// noregex）> 声明序首个正则命中 > 最长前缀。未配置任何
+    /// location 时返回 None → http 层用 server 默认。
     pub fn find_location<'a>(
         &self,
         server: &'a ServerConfig,
         uri_path: &str,
     ) -> Option<&'a LocationConfig> {
+        let mut exact: Option<&LocationConfig> = None;
         let mut best: Option<&LocationConfig> = None;
         for loc in &server.locations {
-            if uri_path.starts_with(loc.prefix.as_str()) {
-                best = match best {
-                    None => Some(loc),
-                    Some(b) if loc.prefix.len() > b.prefix.len() => Some(loc),
-                    Some(b) => Some(b),
-                };
+            match loc.kind {
+                LocationKind::Exact => {
+                    if uri_path == loc.prefix {
+                        exact = Some(loc);
+                    }
+                }
+                LocationKind::Prefix | LocationKind::PreferPrefix => {
+                    if uri_path.starts_with(loc.prefix.as_str()) {
+                        best = match best {
+                            None => Some(loc),
+                            Some(b) if loc.prefix.len() > b.prefix.len() => Some(loc),
+                            Some(b) => Some(b),
+                        };
+                    }
+                }
+                LocationKind::Regex | LocationKind::RegexCaseInsensitive => {
+                    // 正则延后评估（前缀/精确先行）
+                }
+            }
+        }
+        if exact.is_some() {
+            return exact;
+        }
+        if let Some(b) = best {
+            if b.kind == LocationKind::PreferPrefix {
+                return Some(b);
+            }
+        }
+        for loc in &server.locations {
+            if let Some(re) = loc.regex.as_ref() {
+                if re.is_match(uri_path) {
+                    return Some(loc);
+                }
             }
         }
         best
@@ -371,6 +455,7 @@ pub enum ConfigError {
     ListenInvalid(String),
     LocationNoPrefix,
     LocationNoBlockArg(String),
+    LocationInvalid(String),
     AccessLogNoPath,
     ErrorPageInvalid(String),
     SizeInvalid(String),
@@ -393,6 +478,7 @@ impl fmt::Display for ConfigError {
             ConfigError::LocationNoBlockArg(s) => {
                 write!(f, "invalid directive argument in location: {}", s)
             }
+            ConfigError::LocationInvalid(s) => write!(f, "invalid location: {}", s),
             ConfigError::AccessLogNoPath => write!(f, "access_log requires a path argument"),
             ConfigError::ErrorPageInvalid(s) => write!(f, "invalid error_page: {}", s),
             ConfigError::SizeInvalid(s) => write!(f, "invalid size '{}'", s),
@@ -860,7 +946,30 @@ fn parse_listen(d: &Directive) -> Result<(SocketAddr, bool), ConfigError> {
 }
 
 fn parse_location(d: &Directive) -> Result<LocationConfig, ConfigError> {
-    let prefix = first_arg(d, "location")?;
+    // 修饰符解析（对照 nginx `location [=|~|~*|^~] pattern`）：
+    // 首参为修饰符时 pattern 取第二参；否则整体为前缀（M3 语义）
+    if d.args.is_empty() {
+        return Err(ConfigError::LocationNoPrefix);
+    }
+    let (kind, prefix) = match d.args[0].as_str() {
+        "=" => (LocationKind::Exact, second_arg(d, "location")?.to_string()),
+        "^~" => (
+            LocationKind::PreferPrefix,
+            second_arg(d, "location")?.to_string(),
+        ),
+        "~" => (LocationKind::Regex, second_arg(d, "location")?.to_string()),
+        "~*" => (
+            LocationKind::RegexCaseInsensitive,
+            second_arg(d, "location")?.to_string(),
+        ),
+        _ => (LocationKind::Prefix, d.args[0].clone()),
+    };
+    // 正则编译（解析期——对照 ngx_http_core_regex 的编译失败 EMERG）
+    let compiled = match kind {
+        LocationKind::Regex => Some(compile_regex(&prefix, false)?),
+        LocationKind::RegexCaseInsensitive => Some(compile_regex(&prefix, true)?),
+        _ => None,
+    };
     let mut root = None;
     let mut index = None;
     let mut etag = None;
@@ -917,8 +1026,30 @@ fn parse_location(d: &Directive) -> Result<LocationConfig, ConfigError> {
             }
         }
     }
+    // nginx 对照校验（ngx_http_proxy_module.c 4427-4446）：正则
+    // location 禁 proxy_pass URI 部分（配置期 EMERG——无 URI 时
+    // loc_len=0 全 uri 透传，与本实现替换分支一致）；alias 依赖捕获
+    // 变量（nginx 正则 alias 需 $1 等）——不支持，报错（偏差记录）
+    if matches!(
+        kind,
+        LocationKind::Regex | LocationKind::RegexCaseInsensitive
+    ) {
+        if proxy_pass.as_ref().and_then(|pp| pp.uri.as_ref()).is_some() {
+            return Err(ConfigError::LocationInvalid(
+                "\"proxy_pass\" cannot have URI part in location given by regular expression"
+                    .into(),
+            ));
+        }
+        if alias.is_some() {
+            return Err(ConfigError::LocationInvalid(
+                "alias in regex location not supported (capture variables deferred)".into(),
+            ));
+        }
+    }
     Ok(LocationConfig {
+        kind,
         prefix,
+        regex: compiled,
         root,
         index,
         etag,
@@ -961,6 +1092,28 @@ fn first_arg(d: &Directive, what: &str) -> Result<String, ConfigError> {
         .first()
         .cloned()
         .ok_or_else(|| ConfigError::LocationNoBlockArg(what.to_string()))
+}
+
+/// 修饰符后的 pattern 参数（`location = /x` 等：args[1]）。
+fn second_arg(d: &Directive, modifier: &str) -> Result<String, ConfigError> {
+    d.args.get(1).cloned().ok_or_else(|| {
+        ConfigError::LocationInvalid(format!("modifier '{}' requires a pattern", modifier))
+    })
+}
+
+/// 正则编译（对照 ngx_http_core_regex 的配置期 PCRE 编译失败 EMERG；
+/// `~*` → case_insensitive）。pub(crate)：http_server 测试构造用。
+pub(crate) fn compile_regex(
+    pat: &str,
+    case_insensitive: bool,
+) -> Result<CompiledRegex, ConfigError> {
+    let mut b = regex::RegexBuilder::new(pat);
+    if case_insensitive {
+        b.case_insensitive(true);
+    }
+    b.build()
+        .map(CompiledRegex)
+        .map_err(|e| ConfigError::LocationInvalid(format!("invalid regex '{}': {}", pat, e)))
 }
 
 #[cfg(test)]
@@ -1721,5 +1874,137 @@ mod tests {
             parse_http(&block),
             Err(ConfigError::AddressInvalid(_))
         ));
+    }
+
+    /// location 修饰符语法解析（对照 `location [=|~|~*|^~] pattern`）
+    #[test]
+    fn location_modifier_kinds() {
+        let block = http_block(
+            r#"
+            server {
+                listen 8080;
+                location = /exact { }
+                location ^~ /pre/ { }
+                location ~ \.php$ { }
+                location ~* PNG$ { }
+                location /plain/ { }
+            }
+        "#,
+        );
+        let cfg = parse_http(&block).unwrap();
+        let s = &cfg.servers[0];
+        assert_eq!(s.locations.len(), 5);
+        assert_eq!(s.locations[0].kind, LocationKind::Exact);
+        assert_eq!(s.locations[0].prefix, "/exact");
+        assert!(s.locations[0].regex.is_none());
+        assert_eq!(s.locations[1].kind, LocationKind::PreferPrefix);
+        assert_eq!(s.locations[1].prefix, "/pre/");
+        assert_eq!(s.locations[2].kind, LocationKind::Regex);
+        assert_eq!(s.locations[2].prefix, r"\.php$");
+        assert!(s.locations[2].regex.is_some());
+        assert_eq!(s.locations[3].kind, LocationKind::RegexCaseInsensitive);
+        assert_eq!(s.locations[3].prefix, "PNG$");
+        assert_eq!(s.locations[4].kind, LocationKind::Prefix);
+        assert_eq!(s.locations[4].prefix, "/plain/");
+    }
+
+    /// location 选择算法（对照 ngx_http_core_find_location：精确 >
+    /// ^~ 前缀（跳过正则）> 声明序首个正则 > 最长前缀）
+    #[test]
+    fn find_location_selection() {
+        let block = http_block(
+            r#"
+            server {
+                listen 8080;
+                location / { }
+                location /dir/ { }
+                location = /exact { }
+                location ^~ /priv/ { }
+                location ~ \.php$ { }
+                location ~ img$ { }
+            }
+        "#,
+        );
+        let cfg = parse_http(&block).unwrap();
+        let find = |uri: &str| {
+            cfg.find_location(&cfg.servers[0], uri)
+                .map(|l| l.prefix.clone())
+        };
+        // 精确即刻胜出
+        assert_eq!(find("/exact").as_deref(), Some("/exact"));
+        // ^~ 最长前缀跳过正则（对照 noregex）
+        assert_eq!(find("/priv/a.php").as_deref(), Some("/priv/"));
+        // 声明序首个正则命中（\.php$ 先于 img$）
+        assert_eq!(find("/a.php").as_deref(), Some(r"\.php$"));
+        assert_eq!(find("/b.img").as_deref(), Some("img$"));
+        // 正则优先于普通前缀（无前缀 ^~ 时）
+        assert_eq!(find("/dir/x.php").as_deref(), Some(r"\.php$"));
+        // 无正则命中 → 最长前缀
+        assert_eq!(find("/dir/x").as_deref(), Some("/dir/"));
+        assert_eq!(find("/other").as_deref(), Some("/"));
+    }
+
+    /// ~* 大小写不敏感匹配
+    #[test]
+    fn find_location_case_insensitive() {
+        let block = http_block("server { listen 8080; location ~* PNG$ { } location / { } }");
+        let cfg = parse_http(&block).unwrap();
+        let find = |uri: &str| {
+            cfg.find_location(&cfg.servers[0], uri)
+                .map(|l| l.prefix.clone())
+        };
+        assert_eq!(find("/a.png").as_deref(), Some("PNG$"));
+        assert_eq!(find("/a.PNG").as_deref(), Some("PNG$"));
+        // 对照：~ 大小写敏感
+        let block = http_block("server { listen 8080; location ~ PNG$ { } location / { } }");
+        let cfg = parse_http(&block).unwrap();
+        let find = |uri: &str| {
+            cfg.find_location(&cfg.servers[0], uri)
+                .map(|l| l.prefix.clone())
+        };
+        assert_eq!(find("/a.png").as_deref(), Some("/"));
+        assert_eq!(find("/a.PNG").as_deref(), Some("PNG$"));
+    }
+
+    /// 正则 location 配置期校验（对照 nginx EMERG 语义）：
+    /// 非法正则 / proxy_pass URI 部分 / alias（捕获变量不支持）
+    #[test]
+    fn location_regex_errors() {
+        // 非法正则（"*" 非有效 pattern）
+        let block = http_block("server { listen 8080; location ~ * { } }");
+        assert!(matches!(
+            parse_http(&block),
+            Err(ConfigError::LocationInvalid(_))
+        ));
+        // regex + proxy_pass URI 部分（对照 ngx_http_proxy_module 4427-4446）
+        let block = http_block(
+            "server { listen 8080; location ~ /x$ { proxy_pass http://127.0.0.1:9/; } }",
+        );
+        let e = parse_http(&block).unwrap_err();
+        assert!(matches!(e, ConfigError::LocationInvalid(_)));
+        assert!(e.to_string().contains("cannot have URI part"));
+        // regex + alias（捕获变量留后续）
+        let block = http_block("server { listen 8080; location ~ /x$ { alias /tmp/x; } }");
+        let e = parse_http(&block).unwrap_err();
+        assert!(matches!(e, ConfigError::LocationInvalid(_)));
+        assert!(e.to_string().contains("alias in regex location"));
+        // 修饰符缺 pattern
+        let block = http_block("server { listen 8080; location = { } }");
+        assert!(matches!(
+            parse_http(&block),
+            Err(ConfigError::LocationInvalid(_))
+        ));
+    }
+
+    /// regex location 无 URI 部分 proxy_pass：全 uri 透传（对照
+    /// loc_len=0 语义——替换分支不可达，解析合法）
+    #[test]
+    fn regex_location_proxy_no_uri_ok() {
+        let block =
+            http_block("server { listen 8080; location ~ /x$ { proxy_pass http://127.0.0.1:9; } }");
+        let cfg = parse_http(&block).unwrap();
+        let loc = cfg.find_location(&cfg.servers[0], "/x").unwrap();
+        assert_eq!(loc.kind, LocationKind::Regex);
+        assert!(loc.proxy_pass.as_ref().unwrap().uri.is_none());
     }
 }

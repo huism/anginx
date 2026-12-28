@@ -125,8 +125,16 @@ server 级（对照 nginx 合并语义；gzip/client_max_body_size/error_page
 
 ### location 上下文
 
-匹配：**仅前缀匹配，最长优先**（对照 find_static 语义核心；正则/
-精确/命名 location 未实现——§8）。块内指令：
+匹配（对照 ngx_http_core_find_location 算法，M9 起）：
+
+1. **精确** `location = /uri`——即刻胜出
+2. **`^~` 最长前缀** `location ^~ /uri`——胜出且跳过正则（对照 noregex）
+3. **正则** `location ~ pattern`（敏感）/ `~* pattern`（不敏感）——
+   按声明序首个命中胜出
+4. **前缀** `location /uri`——最长优先兜底
+
+命名 location（`@name`）与正则捕获变量（alias `$1` 等）不支持
+（§8）。块内指令：
 
 | 指令 | 说明 |
 |---|---|
@@ -207,7 +215,7 @@ PING 回显、WINDOW_UPDATE 消费回补、RST/GOAWAY 错误路径。
 | QUIT 排空 | 未实现 | 在途连接随 worker 退出关闭 |
 | worker_connections | 不强制 | accept_mutex 不需要（共享 listen fd + 内核分发） |
 | pipelining | 未实现 | keep-alive 串行 |
-| location 匹配 | 仅前缀 | 正则/精确/命名 location 未实现 |
+| location 匹配 | 精确/^~/正则已实现（M9） | 命名 location `@name`、正则捕获变量（alias `$1`）未实现 |
 | server_name 路由 | 未实现 | 解析存储但不参与路由 |
 | upstream weight | 未调度 | 解析存储，轮询等权 |
 | DNS | 阻塞解析首地址 | 异步 resolve 留后续 |

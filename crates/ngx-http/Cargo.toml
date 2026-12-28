@@ -11,6 +11,9 @@ ngx-conf = { path = "../ngx-conf" }
 flate2 = "1"
 # HPACK（对照 ngx_http_v2 的头部压缩；M7 h2——纯逻辑跨平台）
 hpack = "0.3"
+# location 正则匹配（对照 ngx_http_core_module regex_locations；
+# nginx 用 PCRE——本项目用纯 Rust regex crate 等价语义）
+regex = "1"
 
 # 事件层仅 Linux 可编译（io_uring）；HTTP 纯逻辑模块（解析/响应/URI）
 # 跨平台，可在宿主机开发测试。http_server 集成模块用 cfg 门控。

@@ -2908,7 +2908,7 @@ fn set_nodelay(fd: RawFd) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{AccessLogConfig, LocationConfig};
+    use crate::config::{AccessLogConfig, LocationConfig, LocationKind};
     use std::fs;
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpStream;
@@ -3869,6 +3869,8 @@ mod tests {
                 root: root.to_path_buf(),
                 index: vec!["index.html".into()],
                 locations: vec![LocationConfig {
+                    kind: LocationKind::Prefix,
+                    regex: None,
                     prefix: "/images/".into(),
                     root: None,
                     index: None,
@@ -3933,6 +3935,211 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    // ---- M9 location 正则/精确端到端（对照 find_location 选择算法） ----
+
+    #[test]
+    fn regex_and_exact_location_end_to_end() {
+        let root = test_root("regrx");
+        let rroot = root.join("rroot");
+        let eroot = root.join("eroot");
+        fs::create_dir_all(&rroot).unwrap();
+        fs::create_dir_all(&eroot).unwrap();
+        // root 语义：文件 = root + 完整 uri（前缀剥离属 alias）——
+        // /r/hello.txt 经 regex location（root=rroot）→ rroot/r/hello.txt
+        fs::create_dir_all(rroot.join("r")).unwrap();
+        fs::write(rroot.join("r").join("hello.txt"), b"regex body").unwrap();
+        fs::write(eroot.join("exact.txt"), b"exact body").unwrap();
+
+        let mk_loc = |kind: LocationKind,
+                      prefix: &str,
+                      rx: Option<crate::config::CompiledRegex>,
+                      rt: Option<PathBuf>| {
+            LocationConfig {
+                kind,
+                regex: rx,
+                prefix: prefix.into(),
+                root: rt,
+                index: None,
+                etag: None,
+                autoindex: None,
+                error_pages: None,
+                client_max_body_size: None,
+                alias: None,
+                try_files: None,
+                gzip: crate::config::GzipOverride::default(),
+                proxy_pass: None,
+                proxy_timeout: Default::default(),
+            }
+        };
+        let config = Arc::new(HttpConfig {
+            servers: vec![ServerConfig {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                server_name: vec![],
+                root: root.to_path_buf(),
+                index: vec!["index.html".into()],
+                locations: vec![
+                    mk_loc(LocationKind::Prefix, "/", None, None),
+                    mk_loc(
+                        LocationKind::Regex,
+                        r"^/r/",
+                        Some(crate::config::compile_regex(r"^/r/", false).unwrap()),
+                        Some(rroot.clone()),
+                    ),
+                    mk_loc(LocationKind::Exact, "/exact.txt", None, Some(eroot.clone())),
+                ],
+                etag: false,
+                autoindex: false,
+                error_pages: None,
+                client_max_body_size: None,
+                gzip: crate::config::GzipOverride::default(),
+                proxy_pass: None,
+                proxy_timeout: Default::default(),
+                ssl: false,
+                ssl_certificate: None,
+                ssl_certificate_key: None,
+            }],
+            access_log: None,
+            error_pages: vec![],
+            client_max_body_size: crate::config::DEFAULT_CLIENT_MAX_BODY_SIZE,
+            gzip: crate::gzip::GzipConfig::default(),
+            upstreams: vec![],
+        });
+        let (jh, handle, addr) = spawn_config(config);
+
+        let get = |path: &str| {
+            let mut s = connect(addr);
+            s.write_all(
+                format!(
+                    "GET {} HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
+                    path
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+            let mut r = BufReader::new(s);
+            read_message(&mut r)
+        };
+
+        // 前缀 "/"（无更特异匹配）→ server root
+        let resp = get("/hello.txt");
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body, b"hello world");
+        // 正则 ^/r/ 胜过前缀 "/" → rroot
+        let resp = get("/r/hello.txt");
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body, b"regex body");
+        // 精确 = /exact.txt 即刻胜出 → eroot
+        let resp = get("/exact.txt");
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body, b"exact body");
+        // 正则命中但文件缺失 → 404（rroot 内）
+        let resp = get("/r/none.txt");
+        assert_eq!(resp.status, 404);
+
+        handle.stop();
+        jh.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn prefer_prefix_beats_regex_end_to_end() {
+        let root = test_root("privrx");
+        let rt = root.join("rt");
+        let pt = root.join("pt");
+        fs::create_dir_all(&rt).unwrap();
+        fs::create_dir_all(&pt).unwrap();
+        fs::write(rt.join("other.txt"), b"regex other").unwrap();
+        // root + 完整 uri：/priv/a.txt 经 ^~ location（root=pt）→ pt/priv/a.txt
+        fs::create_dir_all(pt.join("priv")).unwrap();
+        fs::write(pt.join("priv").join("a.txt"), b"prefer body").unwrap();
+
+        let config = Arc::new(HttpConfig {
+            servers: vec![ServerConfig {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                server_name: vec![],
+                root: root.to_path_buf(),
+                index: vec!["index.html".into()],
+                locations: vec![
+                    LocationConfig {
+                        kind: LocationKind::Regex,
+                        regex: Some(crate::config::compile_regex(r"\.txt$", false).unwrap()),
+                        prefix: r"\.txt$".into(),
+                        root: Some(rt.clone()),
+                        index: None,
+                        etag: None,
+                        autoindex: None,
+                        error_pages: None,
+                        client_max_body_size: None,
+                        alias: None,
+                        try_files: None,
+                        gzip: crate::config::GzipOverride::default(),
+                        proxy_pass: None,
+                        proxy_timeout: Default::default(),
+                    },
+                    LocationConfig {
+                        kind: LocationKind::PreferPrefix,
+                        regex: None,
+                        prefix: "/priv/".into(),
+                        root: Some(pt.clone()),
+                        index: None,
+                        etag: None,
+                        autoindex: None,
+                        error_pages: None,
+                        client_max_body_size: None,
+                        alias: None,
+                        try_files: None,
+                        gzip: crate::config::GzipOverride::default(),
+                        proxy_pass: None,
+                        proxy_timeout: Default::default(),
+                    },
+                ],
+                etag: false,
+                autoindex: false,
+                error_pages: None,
+                client_max_body_size: None,
+                gzip: crate::config::GzipOverride::default(),
+                proxy_pass: None,
+                proxy_timeout: Default::default(),
+                ssl: false,
+                ssl_certificate: None,
+                ssl_certificate_key: None,
+            }],
+            access_log: None,
+            error_pages: vec![],
+            client_max_body_size: crate::config::DEFAULT_CLIENT_MAX_BODY_SIZE,
+            gzip: crate::gzip::GzipConfig::default(),
+            upstreams: vec![],
+        });
+        let (jh, handle, addr) = spawn_config(config);
+
+        let get = |path: &str| {
+            let mut s = connect(addr);
+            s.write_all(
+                format!(
+                    "GET {} HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
+                    path
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+            let mut r = BufReader::new(s);
+            read_message(&mut r)
+        };
+
+        // ^~ /priv/ 跳过正则（对照 noregex）→ pt
+        let resp = get("/priv/a.txt");
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body, b"prefer body");
+        // 无 ^~ 前缀命中 → 正则 \.txt$ → rt
+        let resp = get("/other.txt");
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body, b"regex other");
+
+        handle.stop();
+        jh.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
     // ---- M4 try_files 端到端 ----
 
     fn try_files_config(root: &Path, tf: Vec<String>) -> Arc<HttpConfig> {
@@ -3943,6 +4150,8 @@ mod tests {
                 root: root.to_path_buf(),
                 index: vec!["index.html".into()],
                 locations: vec![LocationConfig {
+                    kind: LocationKind::Prefix,
+                    regex: None,
                     prefix: "/".into(),
                     root: None,
                     index: None,
@@ -4257,6 +4466,8 @@ mod tests {
                 locations: locs
                     .into_iter()
                     .map(|(prefix, pp)| LocationConfig {
+                        kind: LocationKind::Prefix,
+                        regex: None,
                         prefix,
                         root: None,
                         index: None,
