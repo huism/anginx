@@ -1,40 +1,54 @@
-//! master/worker 进程模型（对照 nginx `src/os/unix/ngx_process_cycle.c`
-//! 的 ngx_master_process_cycle / ngx_worker_process_cycle /
-//! ngx_start_worker_processes，及 `src/core/ngx_cycle.c` 的
-//! ngx_create_pidfile / ngx_signal_process / ngx_init_cycle reload 部分）。
+//! The master/worker process model (mirrors
+//! ngx_master_process_cycle / ngx_worker_process_cycle /
+//! ngx_start_worker_processes in nginx
+//! `src/os/unix/ngx_process_cycle.c`, plus ngx_create_pidfile /
+//! ngx_signal_process / the reload part of ngx_init_cycle in
+//! `src/core/ngx_cycle.c`).
 //!
-//! 分工：
-//! - **master**：配置加载、listen 绑定（fd fork 后由 worker 继承）、
-//!   pid 文件写入、worker fork、信号主循环（阻塞 signalfd 读——对照
-//!   sigsuspend 语义，master 无事件循环）、子进程收割、
-//!   reload/reopen/stop/quit 编排
-//! - **worker**：重置信号掩码 → 继承 listen fd 构造 HttpServer
-//!   （独立 io_uring——fork 后创建）→ 事件循环 → 退出
+//! Division of labor:
+//! - **master**: config loading, listen binding (fds inherited by
+//!   workers after fork), pid file writing, worker forking, the
+//!   signal main loop (blocking signalfd reads — mirroring
+//!   sigsuspend semantics; the master has no event loop), child
+//!   reaping, reload/reopen/stop/quit orchestration
+//! - **worker**: reset the signal mask → build an HttpServer from
+//!   inherited listen fds (its own io_uring — created after fork) →
+//!   event loop → exit
 //!
-//! M8 偏差记录：
-//! - daemon 模式 -d 已实现（对照 ngx_daemon；-g 全局指令留后续）
-//! - 多 listener 已实现（对照 ngx_open_listening_sockets 数组：
-//!   listen 地址去重、按 server 声明序；worker 继承全部 fd；
-//!   USR2 NGINX 环境携带全部 fd）
-//! - USR2 二进制升级：已实现（scoped——对照 ngx_exec_new_binary：
-//!   NGINX 环境继承 listen fd + execv；pid 文件 .oldbin 让位；偏差：
-//!   无 upgrade lock、argv[0] 直 execv（不解析 PATH））；
-//!   WINCH noaccept 已实现（master 广播 → worker 停止接受、在途照常服务）
-//! - terminate escalation 已实现（对照 ngx_master_process_cycle 的
-//!   delay 指数退避：50ms 起步 setitimer(ITIMER_REAL) → SIGALRM 唤醒，
-//!   delay *= 2 重发 TERM；delay > 1000 → SIGKILL 一次性兜底。偏差：
-//!   无 sigio 计数限额——每拍全量广播）
-//! - QUIT 优雅（worker 侧已实现排空：停止接受 + 关闭空闲
-//!   keepalive + 在途完成后退出）；h2 空闲连接不单独回收（偏差
-//!   记录于 docs/user-guide.md §8）
-//! - reload 重应用 error_log 指令（对照 ngx_init_cycle 重新解析：
-//!   路径变化切换 writer / 级别更新；USR1 master 自身 error_log
-//!   亦按路径重开——对照 ngx_reopen_logs）
-//! - accept_mutex 不需要（single-shot 链式 accept + 多 worker 共享
-//!   同一 listen fd，内核 io_uring 唤醒自然分发）；worker_connections
-//!   已强制（对照 ngx_get_connection 限额告警）
-//! - worker 非零退出/信号崩溃不 respawn（对照 NGX_PROCESS_RESPAWN 的
-//!   无条件重生——避免崩溃循环；仅干净退出且非停止期才重生）
+//! M8 deviation notes:
+//! - daemon mode `-d` implemented (mirrors ngx_daemon; `-g` global
+//!   directives deferred)
+//! - multiple listeners implemented (mirrors the
+//!   ngx_open_listening_sockets array: listen addresses
+//!   deduplicated, in server declaration order; workers inherit all
+//!   fds; the USR2 NGINX environment carries all fds)
+//! - USR2 binary upgrade: implemented (scoped — mirrors
+//!   ngx_exec_new_binary: NGINX environment inherits listen fds +
+//!   execv; the pid file yields to .oldbin; deviations: no upgrade
+//!   lock, argv[0] passed straight to execv (no PATH resolution));
+//!   WINCH noaccept implemented (master broadcasts → workers stop
+//!   accepting, in-flight requests served as usual)
+//! - terminate escalation implemented (mirrors the exponential delay
+//!   backoff of ngx_master_process_cycle: starting at 50ms,
+//!   setitimer(ITIMER_REAL) → SIGALRM wakes the loop, delay *= 2 and
+//!   re-send TERM; delay > 1000 → one-shot SIGKILL fallback.
+//!   Deviation: no sigio count cap — every tick broadcasts to all)
+//! - graceful QUIT (worker-side draining implemented: stop
+//!   accepting + close idle keepalives + exit after in-flight
+//!   requests finish); idle h2 connections are not reclaimed
+//!   separately (deviation recorded in docs/user-guide.md §8)
+//! - reload re-applies the error_log directive (mirrors ngx_init_cycle
+//!   re-parsing: path change switches the writer / level updates;
+//!   USR1 reopens the master's own error_log by path — mirrors
+//!   ngx_reopen_logs)
+//! - accept_mutex not needed (single-shot chained accept + multiple
+//!   workers sharing one listen fd — kernel io_uring wakeups
+//!   distribute naturally); worker_connections enforced (mirrors the
+//!   ngx_get_connection limit warning)
+//! - a worker exiting non-zero or crashing on a signal is not
+//!   respawned (mirroring NGX_PROCESS_RESPAWN's unconditional
+//!   respawn would risk crash loops; respawn only on clean exit
+//!   outside the stopping phase)
 
 use std::ffi::OsString;
 use std::io;
@@ -54,15 +68,18 @@ use ngx_http::http_server::{HttpServer, WORKER_SIGNAL_SET};
 use crate::config::{self, LoadedConfig};
 use crate::pid;
 
-/// 配置构建产物（http 块解释 + listen 地址列表——去重、按 server
-/// 声明序；对照 ngx_open_listening_sockets 的 listening 数组）。
+/// The configuration build product (interpreted http block + listen
+/// address list — deduplicated, in server declaration order; mirrors
+/// the listening array of ngx_open_listening_sockets).
 pub struct Built {
     pub config: Arc<HttpConfig>,
     pub listen_addrs: Vec<SocketAddr>,
 }
 
-/// 配置构建（对照 ngx_init_cycle 的 http 块解释部分：找 http 块 →
-/// parse_http → -p prefix 相对 root 校正）。初次启动与 reload 共用。
+/// Build the configuration (mirrors the http-block interpretation of
+/// ngx_init_cycle: find the http block → parse_http → correct
+/// relative roots against the `-p` prefix). Shared by first startup
+/// and reload.
 pub fn build_config(cfg: &LoadedConfig, prefix: Option<&str>) -> Result<Built, String> {
     let http_block: &[Directive] = cfg
         .directives
@@ -105,26 +122,29 @@ pub fn build_config(cfg: &LoadedConfig, prefix: Option<&str>) -> Result<Built, S
     })
 }
 
-/// master 启动参数。
+/// Master startup parameters.
 pub struct MasterParams {
-    /// 首代配置。
+    /// First-generation configuration.
     pub config: Arc<HttpConfig>,
-    /// 首代 listen 地址列表（去重、server 声明序）。
+    /// First-generation listen address list (deduplicated, in server
+    /// declaration order).
     pub listen_addrs: Vec<SocketAddr>,
-    /// pid 文件路径。
+    /// Pid file path.
     pub pid_path: PathBuf,
-    /// worker 数（worker_processes 指令）。
+    /// Worker count (the `worker_processes` directive).
     pub worker_processes: usize,
-    /// 每 worker 连接上限（worker_connections 指令；对照
-    /// ngx_cycle->connection_n）。
+    /// Per-worker connection limit (the `worker_connections`
+    /// directive; mirrors ngx_cycle->connection_n).
     pub worker_connections: usize,
-    /// 配置文件路径（reload 重读）。
+    /// Configuration file path (re-read on reload).
     pub conf_path: PathBuf,
-    /// -p prefix（reload 重读时用）。
+    /// The `-p` prefix (used when re-reading on reload).
     pub prefix: Option<String>,
-    /// -g 全局指令串（reload 重读用——对照 cycle->conf_param）。
+    /// The `-g` global directive string (re-read on reload — mirrors
+    /// cycle->conf_param).
     pub conf_param: Option<String>,
-    /// 完整 argv（含 argv[0]——USR2 execv 重执行用；对照 ngx_argv）。
+    /// Full argv (including argv[0] — for re-exec via USR2 execv;
+    /// mirrors ngx_argv).
     pub argv: Vec<OsString>,
 }
 
@@ -161,7 +181,8 @@ struct MasterState {
     term_delay: u32,
 }
 
-/// master 主进程（对照 ngx_master_process_cycle）。返回退出码。
+/// The master process (mirrors ngx_master_process_cycle). Returns
+/// the exit code.
 pub fn run(params: MasterParams) -> Result<i32, String> {
     // 1. 绑定 listen（master 持 fd，fork 后 worker 继承——对照
     //    ngx_open_listening_sockets 在 fork 前完成）。USR2 升级

@@ -1,48 +1,53 @@
-//! 命令行解析。
+//! Command-line parsing.
 //!
-//! 对照 nginx `src/core/nginx.c` 的 getopt 处理（选项串 "hv?Vtqe:c:p:sg:"）：
-//! M8 起支持 -s（发信号给 master：stop/quit/reopen/reload，对照
-//! ngx_os_signal_process 的 signals 表名）；-g 全局指令串
-//! （对照 ngx_conf_params → cycle->conf_param）。
-//! 决策：暂不支持 getopt 合并短选项（如 `-tc`），需要时再实现。
+//! Mirrors the getopt handling in nginx `src/core/nginx.c` (option
+//! string "hv?Vtqe:c:p:sg:"): since M8, -s (send a signal to the
+//! master: stop/quit/reopen/reload, mirroring the signals table of
+//! ngx_os_signal_process); -g global directive string (mirrors
+//! ngx_conf_params → cycle->conf_param).
+//! Decision: merged short options (getopt style, e.g. `-tc`) are
+//! not supported yet; implement on demand.
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Options {
-    /// -c：配置文件路径
+    /// `-c`: configuration file path
     pub config: Option<String>,
-    /// -p：prefix 路径
+    /// `-p`: prefix path
     pub prefix: Option<String>,
-    /// -e：错误日志文件路径
+    /// `-e`: error log file path
     pub error_log: Option<String>,
-    /// -t：测试配置
+    /// `-t`: test the configuration
     pub test: bool,
-    /// -q：测试时抑制非错误消息
+    /// `-q`: suppress non-error messages while testing
     pub quiet: bool,
-    /// -v：显示版本
+    /// `-v`: show version
     pub version: bool,
-    /// -V：显示版本与编译信息
+    /// `-V`: show version and build information
     pub version_full: bool,
-    /// -h / -?：帮助
+    /// `-h` / `-?`: help
     pub help: bool,
-    /// -s：向 master 进程发的信号名（stop/quit/reopen/reload）
+    /// `-s`: signal name for the master process
+    /// (stop/quit/reopen/reload)
     pub signal: Option<String>,
-    /// -d：daemon 模式（对照 ngx_daemon）
+    /// `-d`: daemon mode (mirrors ngx_daemon)
     pub daemon: bool,
-    /// -g：全局指令串（对照 ngx_conf_params → cycle->conf_param——
-    /// ngx_conf_param 以同一解析器处理内存串；支持 `-g"value"`
-    /// 与 `-g "value"` 两形）
+    /// `-g`: global directive string (mirrors ngx_conf_params →
+    /// cycle->conf_param — ngx_conf_param processes the in-memory
+    /// string with the same parser; both `-g"value"` and
+    /// `-g "value"` forms are supported)
     pub conf_param: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CliError {
-    /// 未知选项
+    /// Unknown option
     UnknownOption(String),
-    /// 选项缺少参数值
+    /// Option missing its argument value
     MissingArgument(String),
-    /// 位置参数（nginx 不接受）
+    /// Positional argument (nginx rejects these)
     UnexpectedArgument(String),
-    /// -s 信号名无效（对照 ngx_os_signal_process 无匹配 → 报错）
+    /// Invalid `-s` signal name (mirrors ngx_os_signal_process: no
+    /// match → error)
     InvalidSignal(String),
 }
 
@@ -59,7 +64,7 @@ impl std::fmt::Display for CliError {
 
 impl std::error::Error for CliError {}
 
-/// 解析命令行参数（不含 argv[0]）。
+/// Parse command-line arguments (excluding argv[0]).
 pub fn parse(args: &[String]) -> Result<Options, CliError> {
     let mut opts = Options::default();
     let mut i = 0;
@@ -111,7 +116,7 @@ pub fn parse(args: &[String]) -> Result<Options, CliError> {
     Ok(opts)
 }
 
-/// 帮助文本（对照 nginx -h 输出风格）。
+/// Help text (mirrors the nginx `-h` output style).
 pub fn help_text() -> String {
     concat!(
         "nginx: usage: iouring-nginx [-?hvVtqde] [-s signal] [-e file] [-c file] [-p prefix] [-g directives]\n",

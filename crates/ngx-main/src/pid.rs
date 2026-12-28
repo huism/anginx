@@ -1,17 +1,21 @@
-//! pid 文件（对照 nginx `src/core/ngx_cycle.c`：ngx_create_pidfile /
-//! ngx_delete_pidfile / ngx_signal_process 的 pid 读取部分）。
+//! The pid file (mirrors nginx `src/core/ngx_cycle.c`:
+//! ngx_create_pidfile / ngx_delete_pidfile / the pid-reading part of
+//! ngx_signal_process).
 //!
-//! 语义：master 启动写入（TRUNCATE + "%P%N" 即 pid+换行）；退出删除
-//! （容忍不存在）；`-s` 读取解析（去尾 CR/LF 后十进制）。
+//! Semantics: written at master startup (TRUNCATE + "%P%N", i.e.
+//! pid + newline); removed on exit (missing is tolerated); read and
+//! parsed for `-s` (trailing CR/LF stripped, then decimal).
 //!
-//! 偏差记录：nginx 在 ngx_create_paths 中创建 pid 目录——本实现
-//! create_dir_all 父目录等效。
+//! Deviation note: nginx creates the pid directory in
+//! ngx_create_paths — this implementation's create_dir_all on the
+//! parent is equivalent.
 
 use std::fs;
 use std::io;
 use std::path::Path;
 
-/// 写 pid 文件（对照 ngx_create_pidfile：TRUNCATE + pid + 换行）。
+/// Write the pid file (mirrors ngx_create_pidfile: TRUNCATE + pid +
+/// newline).
 pub fn write(path: &Path, pid: u32) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -21,8 +25,9 @@ pub fn write(path: &Path, pid: u32) -> io::Result<()> {
     fs::write(path, format!("{}\n", pid))
 }
 
-/// 读 pid（对照 ngx_signal_process：读文件、去尾 CR/LF、十进制解析；
-/// 无效内容报 "invalid PID number"）。
+/// Read the pid (mirrors ngx_signal_process: read the file, strip
+/// trailing CR/LF, parse as decimal; invalid content reports
+/// "invalid PID number").
 pub fn read(path: &Path) -> io::Result<i32> {
     let text = fs::read_to_string(path)?;
     let trimmed = text.trim_end_matches(['\r', '\n']);
@@ -38,7 +43,8 @@ pub fn read(path: &Path) -> io::Result<i32> {
     })
 }
 
-/// 删 pid 文件（对照 ngx_delete_pidfile：失败仅告警，不存在容忍）。
+/// Remove the pid file (mirrors ngx_delete_pidfile: failure only
+/// warns; a missing file is tolerated).
 pub fn remove(path: &Path) {
     let _ = fs::remove_file(path);
 }

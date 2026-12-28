@@ -1,8 +1,9 @@
-//! 配置文件加载。
+//! Configuration file loading.
 //!
-//! 对照 nginx `src/core/nginx.c` 的 `ngx_init_cycle`（读配置文件部分）：
-//! 文件读取 → 词法 → 语法 → Directive 树。
-//! 指令语义解释（worker_processes/events/http 等）由后续里程碑按指令名分派。
+//! Mirrors the config-reading part of `ngx_init_cycle` in nginx
+//! `src/core/nginx.c`: file read → lexing → parsing → Directive
+//! tree. Directive semantics (worker_processes/events/http, etc.)
+//! are dispatched by name in later milestones.
 
 use std::fmt;
 use std::fs;
@@ -12,11 +13,11 @@ use ngx_conf::{parse, tokenize, Directive, LexError, ParseError};
 
 #[derive(Debug)]
 pub enum ConfigError {
-    /// 文件读取失败（对照 nginx "open() ... failed"）
+    /// File read failure (mirrors nginx "open() ... failed")
     Io(std::io::Error),
-    /// 词法错误
+    /// Lexical error
     Lex(LexError),
-    /// 语法错误
+    /// Syntax error
     Parse(ParseError),
 }
 
@@ -38,16 +39,16 @@ impl From<std::io::Error> for ConfigError {
     }
 }
 
-/// 已加载的配置。
+/// A loaded configuration.
 #[derive(Debug)]
 pub struct LoadedConfig {
-    /// 来源文件路径（对照 nginx cycle->conf_file）
+    /// Source file path (mirrors nginx cycle->conf_file)
     pub path: PathBuf,
-    /// 指令树
+    /// Directive tree
     pub directives: Vec<Directive>,
 }
 
-/// 加载并解析配置文件。
+/// Load and parse a configuration file.
 pub fn load(path: &Path) -> Result<LoadedConfig, ConfigError> {
     let text = fs::read_to_string(path)?;
     let tokens = tokenize(&text).map_err(ConfigError::Lex)?;
@@ -58,14 +59,18 @@ pub fn load(path: &Path) -> Result<LoadedConfig, ConfigError> {
     })
 }
 
-/// 加载并解析配置文件 + `-g` 全局指令串（对照 ngx_init_cycle：
-/// ngx_conf_param 先行（内存串经同一 tokenizer/parser），随后
-/// ngx_conf_parse 配置文件）。
+/// Load and parse a configuration file plus the `-g` global
+/// directive string (mirrors ngx_init_cycle: ngx_conf_param runs
+/// first — the in-memory string goes through the same
+/// tokenizer/parser — then ngx_conf_parse reads the file).
 ///
-/// 合并语义（偏差记录）：-g 指令追加于文件指令之后——本项目指令
-/// 查找为首命中，同名标量指令文件值生效（对照 nginx 后解析覆盖：
-/// 文件后解析 → 文件胜，语义一致）；块指令重复（如双 http 块）
-/// nginx 报 "directive is duplicate"，此处 -g 块被忽略（首命中）。
+/// Merge semantics (deviation note): `-g` directives are appended
+/// after the file directives — this project's lookup takes the first
+/// hit, so for a same-named scalar directive the file value wins
+/// (mirroring nginx's later-parse-overrides rule: the file is parsed
+/// last → the file wins, same semantics); a duplicated block
+/// directive (e.g. two http blocks) makes nginx report "directive is
+/// duplicate", while here the `-g` block is ignored (first hit).
 pub fn load_with_param(path: &Path, param: Option<&str>) -> Result<LoadedConfig, ConfigError> {
     // -g 串先行解析（对照 ngx_conf_param 前置——语法错误先于文件
     // 错误浮现）
@@ -152,8 +157,8 @@ pub fn parse_error_log(directives: &[Directive]) -> Result<Option<(PathBuf, Opti
     Ok(Some((path, level)))
 }
 
-/// worker_connections 缺省（偏差记录：nginx 缺省随构建/平台 512/768/
-/// 1024——本项目定 1024）。
+/// Default `worker_connections` (deviation note: nginx defaults
+/// vary by build/platform 512/768/1024 — this project fixes 1024).
 pub const DEFAULT_WORKER_CONNECTIONS: usize = 1024;
 
 /// worker_connections 解析（对照 ngx_events_module 的 events 块：

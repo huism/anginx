@@ -1,10 +1,12 @@
-//! iouring-nginx 主程序。
+//! The iouring-nginx main program.
 //!
-//! 对照 nginx `src/core/nginx.c`：main 入口、命令行解析、
-//! master/worker 进程模型（M8）、信号分发（M8）。
+//! Mirrors nginx `src/core/nginx.c`: the main entry, command-line
+//! parsing, the master/worker process model (M8), signal dispatch
+//! (M8).
 //!
-//! M1 范围：命令行（-c/-p/-e/-t/-q/-v/-V/-h）、配置加载与测试模式、
-//! 日志初始化。Run 模式的事件循环/监听在 M2 接入。
+//! M1 scope: command line (-c/-p/-e/-t/-q/-v/-V/-h), config loading
+//! and test mode, logger initialization. The Run-mode event loop /
+//! listening arrived in M2.
 
 mod cli;
 mod config;
