@@ -1,24 +1,31 @@
-//! HTTP 配置解析：Directive 树 → 语义配置。
+//! HTTP configuration parsing: `Directive` tree → semantic config.
 //!
-//! 对照 nginx `src/http/ngx_http_core_module.c` 的 http/server/location/
-//! listen/root/index 指令处理。
+//! Mirrors the http/server/location/listen/root/index directive
+//! handling in nginx `src/http/ngx_http_core_module.c`.
 //!
-//! # M3 简化决策（记录于 docs/PROGRESS.md）
+//! # M3 simplification decisions (recorded in docs/PROGRESS.md)
 //!
-//! - `listen`：支持 `port` 与 `host:port`（unix socket / 默认端口继承等
-//!   对照 ngx_listen 的完整语义留后续里程碑）
-//! - `location`：仅前缀匹配（最长优先，对照 find_static_location 语义核心）；
-//!   精确/通配/正则与 radix tree 留 M4+
-//! - `server_name`：精确匹配优先，否则第一个 server 为默认（nginx 的
-//!   通配/正则/完整优先级树留后续）
-//! - 未知指令：**配置期报错**（对照 nginx EMERG "unknown directive"；
-//!   指令经模块注册表分派——模块增删后其指令即未知，见 modules/）
+//! - `listen`: supports `port` and `host:port` (full ngx_listen
+//!   semantics — unix sockets, default-port inheritance — deferred
+//!   to later milestones)
+//! - `location`: prefix matching only (longest match first, the core
+//!   of find_static_location semantics); exact/wildcard/regex and the
+//!   radix tree are deferred to M4+
+//! - `server_name`: exact match first, otherwise the first server is
+//!   the default (nginx's wildcard/regex/full priority tree deferred)
+//! - Unknown directives: **error at parse time** (mirrors nginx EMERG
+//!   "unknown directive"; directives are dispatched through the
+//!   module registry — removing a module makes its directives
+//!   unknown, see modules/)
 //!
-//! # 模块注册表分派（对照 ngx_conf_file + ngx_command_t 注册表）
+//! # Module registry dispatch (mirrors ngx_conf_file + the
+//! ngx_command_t registry)
 //!
-//! http/server/location 三层的指令循环均经 [`ModuleRegistry::find_command`]
-//! 分派到属主模块的 `apply_command`；结构块（server/location）由 core
-//! 模块递归解析。自定义注册表入口：[`parse_http_with`]。
+//! The directive loops at the http/server/location levels all dispatch
+//! through [`ModuleRegistry::find_command`] to the owning module's
+//! `apply_command`; structural blocks (server/location) are parsed
+//! recursively by the core module. Custom-registry entry point:
+//! [`parse_http_with`].
 
 use std::collections::HashMap;
 use std::fmt;
@@ -33,89 +40,106 @@ use crate::modules::{
     default_registry, CmdContext, HttpScope, LocationScope, ModuleRegistry, ScopeMut, ServerScope,
 };
 
-/// 对照 nginx 编译期默认（prefix/html、index.html、default_type）。
+/// Mirrors nginx's compile-time defaults (prefix/html, index.html,
+/// default_type).
 pub const DEFAULT_ROOT: &str = "html";
 pub const DEFAULT_INDEX: &str = "index.html";
-/// 对照 nginx `client_max_body_size` 缺省 1m。
+/// Mirrors nginx's `client_max_body_size` default of 1m.
 pub const DEFAULT_CLIENT_MAX_BODY_SIZE: u64 = 1024 * 1024;
 
-/// keepalive_timeout 缺省（对照 nginx NGX_HTTP_KEEPALIVE_TIMEOUT =
-/// 75s；空闲 keepalive 连接超时关闭）
+/// `keepalive_timeout` default (mirrors nginx
+/// NGX_HTTP_KEEPALIVE_TIMEOUT = 75s; idle keepalive connections are
+/// closed on timeout)
 pub const DEFAULT_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(75);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HttpConfig {
     pub servers: Vec<ServerConfig>,
-    /// access log（对照 ngx_http_log_module；M4：仅 http 级指令，
-    /// None = 关闭）。nginx 默认开启（logs/access.log combined）——
-    /// M4 简化为显式配置才开启，默认行为对齐留后续。
+    /// Access log (mirrors ngx_http_log_module; M4: http-level
+    /// directive only, `None` = disabled). nginx enables it by
+    /// default (logs/access.log, combined) — M4 simplified this to
+    /// opt-in; aligning the default behavior is deferred.
     pub access_log: Option<AccessLogConfig>,
-    /// http 级 error_page（对照 ngx_http_core_module error_page；
-    /// server/location 未配置时继承至此级）
+    /// http-level `error_page` (mirrors ngx_http_core_module's
+    /// error_page; server/location inherit this level when unset)
     pub error_pages: Vec<ErrorPageConfig>,
-    /// http 级 client_max_body_size（对照 ngx_http_core_module，
-    /// 缺省 1m；server/location 未配置时继承至此值）
+    /// http-level `client_max_body_size` (mirrors
+    /// ngx_http_core_module, default 1m; server/location inherit
+    /// this value when unset)
     pub client_max_body_size: u64,
-    /// http 级 gzip 配置（对照 ngx_http_gzip_module 缺省值；
-    /// server/location 级以 GzipOverride 部分覆盖）
+    /// http-level gzip config (mirrors ngx_http_gzip_module defaults;
+    /// server/location levels partially override via
+    /// `GzipOverride`)
     pub gzip: crate::gzip::GzipConfig,
-    /// upstream 组列表（对照 ngx_http_upstream_module；proxy_pass
-    /// host 命中组名时轮询选择目标）
+    /// Upstream group list (mirrors ngx_http_upstream_module; when a
+    /// `proxy_pass` host matches a group name, targets are picked
+    /// round-robin)
     pub upstreams: Vec<UpstreamConfig>,
-    /// 自定义模块扩展槽（键值对；http 级。对照 nginx `void*` conf 槽
-    /// 的过渡替代——内置模块用类型化字段，自定义模块经此传递配置；
-    /// 偏差记录于 docs/modules.md）
+    /// Extension slot for custom modules (key/value pairs; http
+    /// level). A stand-in for nginx's `void *` conf slot — built-in
+    /// modules use typed fields, custom modules pass config through
+    /// here; deviation recorded in docs/modules.md
     pub module_kv: Vec<(String, String)>,
-    /// http 级 keepalive_timeout（对照 ngx_http_core_module；None =
-    /// 未配置 → 缺省 75s 空闲强制——对照 nginx 缺省值）
+    /// http-level `keepalive_timeout` (mirrors
+    /// ngx_http_core_module; `None` = unset → default 75s idle
+    /// enforcement — nginx's default)
     pub keepalive_timeout: Option<Duration>,
-    /// http 级 sub_filter 覆盖（对照 ngx_http_sub_filter_module）
+    /// http-level sub_filter override (mirrors
+    /// ngx_http_sub_filter_module)
     pub sub_filter: SubFilterOverride,
 }
 
-/// sub_filter 指令组的层级部分覆盖（None = 继承上级；对照
-/// ngx_http_sub_filter_module 的 subs/types/once 三要素与
-/// ngx_conf_merge 合并语义）。
+/// Level-wise partial override of the sub_filter directive group
+/// (`None` = inherit from the parent level; mirrors
+/// ngx_http_sub_filter_module's subs/types/once trio and
+/// ngx_conf_merge semantics).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SubFilterOverride {
-    /// `sub_filter string replacement;`（声明序追加——对照 subs
-    /// 数组；覆盖语义：本级有声明则整体替换继承值）
+    /// `sub_filter string replacement;` (appended in declaration
+    /// order — mirrors the subs array; override semantics: if this
+    /// level declares any, the inherited value is replaced whole)
     pub subs: Option<Vec<(String, String)>>,
-    /// `sub_filter_types mime-type...`（None = 缺省 text/html——
-    /// 对照 sub_filter_types 指令；`*` = 全类型）
+    /// `sub_filter_types mime-type...` (`None` = default text/html —
+    /// mirrors the sub_filter_types directive; `*` = all types)
     pub types: Option<Vec<String>>,
-    /// `sub_filter_once on|off`（None = 缺省 on——仅首处替换）
+    /// `sub_filter_once on|off` (`None` = default on — replace only
+    /// the first occurrence)
     pub once: Option<bool>,
 }
 
-/// sub_filter 生效配置（effective_sub_filter 三级合并产物）。
+/// Effective sub_filter configuration (product of the three-level
+/// merge in effective_sub_filter).
 #[derive(Debug, Clone, PartialEq)]
 pub struct SubFilterEffective {
-    /// 替换对（声明序）
+    /// Replacement pairs (declaration order)
     pub subs: Vec<(String, String)>,
-    /// 类型列表（缺省 ["text/html"]）
+    /// Type list (default `["text/html"]`)
     pub types: Vec<String>,
-    /// 仅首处替换（对照 sub_filter_once 缺省 on）
+    /// Replace only the first occurrence (sub_filter_once defaults
+    /// to on)
     pub once: bool,
 }
 
-/// concat 指令组（对照 ngx_http_concat_module；仅 location 级——
-/// 偏差：nginx 的 concat_unique/concat_delimiter 允许 http/server
-/// 上下文，本项目收敛至 location）。
+/// The concat directive group (mirrors ngx_http_concat_module;
+/// location level only — deviation: nginx allows
+/// concat_unique/concat_delimiter in http/server contexts too, this
+/// projectrestricts them to location).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ConcatOverride {
-    /// `concat on|off`（缺省 off）
+    /// `concat on|off` (default off)
     pub enabled: Option<bool>,
-    /// `concat_files file...`（root 相对路径列表）
+    /// `concat_files file...` (list of root-relative paths)
     pub files: Option<Vec<String>>,
-    /// `concat_unique on|off`（缺省 on——重复文件仅合并一次）
+    /// `concat_unique on|off` (default on — duplicate files are
+    /// merged only once)
     pub unique: Option<bool>,
-    /// `concat_delimiter string`（缺省空）
+    /// `concat_delimiter string` (default empty)
     pub delimiter: Option<String>,
 }
 
-/// concat 生效配置（effective 解析产物；缺省 unique = true、
-/// delimiter 空——对照 ngx_http_concat_module 缺省）。
+/// Effective concat configuration (product of `effective`; defaults
+/// unique = true and empty delimiter — mirroring
+/// ngx_http_concat_module's defaults).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConcatEffective {
     pub enabled: bool,
@@ -125,7 +149,7 @@ pub struct ConcatEffective {
 }
 
 impl ConcatOverride {
-    /// 生效值解析（None → 缺省）。
+    /// Resolve the effective values (`None` → defaults).
     pub fn effective(&self) -> ConcatEffective {
         ConcatEffective {
             enabled: self.enabled.unwrap_or(false),
@@ -136,8 +160,9 @@ impl ConcatOverride {
     }
 }
 
-/// gzip 指令的层级部分覆盖（None = 继承上级；对照 ngx_conf_merge
-/// 的逐指令合并语义）。
+/// Level-wise partial override of the gzip directives (`None` =
+/// inherit from the parent level; mirrors ngx_conf_merge's
+/// per-directive merge semantics).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GzipOverride {
     /// `gzip on/off`
@@ -153,7 +178,7 @@ pub struct GzipOverride {
 }
 
 impl GzipOverride {
-    /// 应用到基础配置（逐级叠加）。
+    /// Apply onto a base config (layered on top).
     pub fn apply(&self, base: &mut crate::gzip::GzipConfig) {
         if let Some(v) = self.enabled {
             base.enabled = v;
@@ -173,39 +198,46 @@ impl GzipOverride {
     }
 }
 
-/// error_page 指令条目（对照 ngx_http_err_page_t）。
+/// An `error_page` directive entry (mirrors `ngx_http_err_page_t`).
 ///
-/// 语法：`error_page codes... [=CODE] target;`
-/// - target `/uri`：内部错误页（M4：仅一层，目标自身出错回退内置页，
-///   对照 recursive_error_pages off 缺省）
-/// - target `http(s)://...`：外部重定向（对照 send_error_page Location
-///   分支：overwrite 为 3xx 时用之，否则 302）
-/// - target `@name`：命名 location（M4 不支持，回退内置页）
+/// Syntax: `error_page codes... [=CODE] target;`
+/// - target `/uri`: internal error page (M4: one level only — if the
+///   target itself errors, fall back to the built-in page, mirroring
+///   the recursive_error_pages off default)
+/// - target `http(s)://...`: external redirect (mirrors the Location
+///   branch of send_error_page: used when overwrite is 3xx, else
+///   302)
+/// - target `@name`: named location (unsupported in M4; falls back
+///   to the built-in page)
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ErrorPageConfig {
     pub codes: Vec<u16>,
-    /// `=` 覆盖状态码（None = 无 `=`，保留原错误码；Some(200) =
-    /// `=` 或 `=200`；对照 err_page->overwrite）
+    /// The `=` status-code override (`None` = no `=`, keep the
+    /// original error code; `Some(200)` = `=` or `=200`; mirrors
+    /// err_page->overwrite)
     pub overwrite: Option<u16>,
     pub target: String,
 }
 
-/// access log 配置（对照 `access_log path [format];` / `off`）。
+/// Access-log configuration (mirrors
+/// `access_log path [format];` / `off`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccessLogConfig {
     pub path: PathBuf,
     pub format: crate::access_log::AccessLogFormat,
 }
 
-/// proxy_pass 配置（对照 `ngx_http_proxy_module.c` 的 URL 解析子集；
-/// M5.1：仅 `http://` scheme——`https://` 需 TLS，留 M6）。
+/// proxy_pass configuration (subset of the URL parsing in
+/// `ngx_http_proxy_module.c`; M5.1: `http://` scheme only —
+/// `https://` needs TLS, deferred to M6).
 ///
-/// 对照要点：
-/// - host[:port]（IPv6 `[..]` 支持，对照 ngx_inet_getport/ngx_parse_url
-///   子集）；缺省端口 80
-/// - URI 部分（首个 `/` 起）：location 前缀替换语义（对照
-///   ngx_http_proxy_create_request 中 plcf->location.len 替换 +
-///   uri 尾部拼接）；None = 透传原始 uri
+/// Key points:
+/// - host[:port] (IPv6 `[..]` supported, subset of
+///   ngx_inet_getport/ngx_parse_url); default port 80
+/// - the URI part (from the first `/`): location prefix-replacement
+///   semantics (mirrors the plcf->location.len replacement + uri
+///   tail concatenation in ngx_http_proxy_create_request); `None` =
+///   pass the original uri through
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProxyPassConfig {
     pub host: String,
@@ -213,9 +245,10 @@ pub struct ProxyPassConfig {
     pub uri: Option<String>,
 }
 
-/// upstream 组内单服务器（对照 `ngx_http_upstream_server_t` 子集）。
-/// weight：加权轮询调度权重（http_server `rr_pick`，对照
-/// ngx_http_upstream_round_robin_peer_t.weight；须 ≥ 1）。
+/// A single server in an upstream group (subset of
+/// `ngx_http_upstream_server_t`). `weight`: weighted round-robin
+/// scheduling weight (http_server's `rr_pick`, mirrors
+/// ngx_http_upstream_round_robin_peer_t.weight; must be >= 1).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpstreamServer {
     pub host: String,
@@ -223,29 +256,31 @@ pub struct UpstreamServer {
     pub weight: u32,
 }
 
-/// upstream 块（对照 `ngx_http_upstream_module.c` 指令组；
-/// server 列表 + 加权轮询；无容错摘除/一致性哈希）。
+/// An `upstream` block (mirrors the ngx_http_upstream_module.c
+/// directive group; server list + weighted round-robin; no
+/// failover eviction / consistent hashing).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpstreamConfig {
     pub name: String,
     pub servers: Vec<UpstreamServer>,
-    /// `keepalive connections;`（对照 ngx_http_upstream_keepalive_module
-    /// 指令；缺省 0 = 关闭——对照 nginx 须显式配置）
+    /// `keepalive connections;` (mirrors the
+    /// ngx_http_upstream_keepalive_module directive; default 0 =
+    /// off — nginx requires explicit configuration)
     pub keepalive: usize,
 }
 
-/// proxy 超时缺省值（对照 ngx_http_proxy_module 的 proxy_*_timeout
-/// 缺省 60s）。
+/// Proxy timeout defaults (mirrors ngx_http_proxy_module's
+/// proxy_*_timeout default of 60s).
 pub const DEFAULT_PROXY_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// 已解析的 proxy 超时三元组（server/location 合并后）。
+/// Resolved proxy timeout triple (after server/location merge).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ProxyTimeouts {
-    /// proxy_connect_timeout（对照 upstream 连接建立期）
+    /// `proxy_connect_timeout` (upstream connection setup phase)
     pub connect: Duration,
-    /// proxy_read_timeout（对照相邻两次读之间的上限）
+    /// `proxy_read_timeout` (max gap between consecutive reads)
     pub read: Duration,
-    /// proxy_send_timeout（对照相邻两次写之间的上限）
+    /// `proxy_send_timeout` (max gap between consecutive writes)
     pub send: Duration,
 }
 
@@ -259,8 +294,9 @@ impl Default for ProxyTimeouts {
     }
 }
 
-/// proxy 超时指令的层级部分覆盖（None = 继承上级；对照
-/// ngx_conf_merge 语义——逐指令独立继承）。
+/// Level-wise partial override of the proxy timeout directives
+/// (`None` = inherit from the parent level; ngx_conf_merge
+/// semantics — each directive inherits independently).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ProxyTimeoutOverride {
     pub connect: Option<Duration>,
@@ -275,55 +311,73 @@ pub struct ServerConfig {
     pub root: PathBuf,
     pub index: Vec<String>,
     pub locations: Vec<LocationConfig>,
-    /// `etag` 指令（对照 ngx_http_core_module etag，缺省 off）
+    /// The `etag` directive (mirrors ngx_http_core_module's etag,
+    /// default off)
     pub etag: bool,
-    /// `autoindex` 指令（对照 ngx_http_autoindex_module，缺省 off）
+    /// The `autoindex` directive (mirrors ngx_http_autoindex_module,
+    /// default off)
     pub autoindex: bool,
-    /// server 级 error_page（None = 继承 http 级；对照 merge 语义）
+    /// Server-level `error_page` (`None` = inherit from http level;
+    /// merge semantics)
     pub error_pages: Option<Vec<ErrorPageConfig>>,
-    /// server 级 client_max_body_size（None = 继承）
+    /// Server-level `client_max_body_size` (`None` = inherit)
     pub client_max_body_size: Option<u64>,
-    /// server 级 gzip 覆盖（对照 ngx_http_gzip_module 指令组）
+    /// Server-level gzip override (mirrors the
+    /// ngx_http_gzip_module directive group)
     pub gzip: GzipOverride,
-    /// server 级 proxy_pass（对照 ngx_http_proxy_module NGX_HTTP_SRV_CONF）
+    /// Server-level `proxy_pass` (mirrors ngx_http_proxy_module
+    /// NGX_HTTP_SRV_CONF)
     pub proxy_pass: Option<ProxyPassConfig>,
-    /// server 级 proxy 超时覆盖（对照 proxy_*_timeout NGX_HTTP_SRV_CONF）
+    /// Server-level proxy timeout override (proxy_*_timeout
+    /// NGX_HTTP_SRV_CONF)
     pub proxy_timeout: ProxyTimeoutOverride,
-    /// `listen ... ssl`（对照 ngx_http_ssl_module NGX_HTTP_SRV_CONF）
+    /// `listen ... ssl` (mirrors ngx_http_ssl_module
+    /// NGX_HTTP_SRV_CONF)
     pub ssl: bool,
-    /// ssl_certificate 路径（PEM；对照 ssl_certificate 指令）
+    /// ssl_certificate path (PEM; mirrors the ssl_certificate
+    /// directive)
     pub ssl_certificate: Option<PathBuf>,
-    /// ssl_certificate_key 路径（PEM；对照 ssl_certificate_key 指令）
+    /// ssl_certificate_key path (PEM; mirrors the
+    /// ssl_certificate_key directive)
     pub ssl_certificate_key: Option<PathBuf>,
-    /// server 级 keepalive_timeout（None = 继承 http 级）
+    /// Server-level `keepalive_timeout` (`None` = inherit from http
+    /// level)
     pub keepalive_timeout: Option<Duration>,
-    /// server 级 sub_filter 覆盖（对照 ngx_http_sub_filter_module）
+    /// Server-level sub_filter override (mirrors
+    /// ngx_http_sub_filter_module)
     pub sub_filter: SubFilterOverride,
 }
 
-/// location 匹配类型（对照 nginx `location [=|~|~*|^~] pattern`
-/// 修饰符语法——ngx_http_core_module.c 的 LMT 类型子集；命名
-/// location `@name` 不支持）。
+/// Location match kind (mirrors nginx's
+/// `location [=|~|~*|^~] pattern` modifier syntax — the LMT type
+/// subset from ngx_http_core_module.c; the named location `@name`
+/// is unsupported).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LocationKind {
-    /// `location /path`——前缀匹配（最长优先）
+    /// `location /path` — prefix match (longest wins)
     Prefix,
-    /// `location = /path`——精确匹配（即刻胜出，对照 NGX_OK 分支）
+    /// `location = /path` — exact match (wins immediately, mirrors
+    /// the NGX_OK branch)
     Exact,
-    /// `location ^~ /path`——前缀匹配且跳过正则（对照 noregex）
+    /// `location ^~ /path` — prefix match that skips regex
+    /// locations (mirrors noregex)
     PreferPrefix,
-    /// `location ~ pattern`——正则（大小写敏感；声明序首个命中胜出）
+    /// `location ~ pattern` — regex (case-sensitive; first hit in
+    /// declaration order wins)
     Regex,
-    /// `location ~* pattern`——正则（大小写不敏感）
+    /// `location ~* pattern` — regex (case-insensitive)
     RegexCaseInsensitive,
-    /// `location @name`——命名 location（对照 clcf->named：URI 永不
-    /// 匹配；仅内部重定向到达——error_page @name / try_files @name，
-    /// 对照 ngx_http_named_location：保留原 URI 换 loc_conf）
+    /// `location @name` — named location (mirrors clcf->named: never
+    /// matched by URI; only reached via internal redirect —
+    /// error_page @name / try_files @name, mirroring
+    /// ngx_http_named_location: keeps the original URI and swaps
+    /// loc_conf)
     Named,
 }
 
-/// 编译后正则包装（regex::Regex 本身不 impl PartialEq/Eq——手工
-/// 比较 pattern 源 as_str；Clone/Debug 委托）。
+/// A compiled-regex wrapper (regex::Regex does not implement
+/// PartialEq/Eq — compares the pattern source via as_str manually;
+/// Clone/Debug are delegated).
 #[derive(Clone)]
 pub struct CompiledRegex(regex::Regex);
 
@@ -347,7 +401,8 @@ impl CompiledRegex {
     pub fn as_str(&self) -> &str {
         self.0.as_str()
     }
-    /// 捕获组（$1..$n——对照 r->captures；组 0 不含，索引 N-1 ↔ $N）。
+    /// Capture groups ($1..$n — mirrors r->captures; group 0 is
+    /// excluded, index N-1 ↔ $N).
     pub fn captures(&self, s: &str) -> Option<Vec<Option<String>>> {
         let caps = self.0.captures(s)?;
         let mut v = Vec::new();
@@ -374,54 +429,64 @@ impl Eq for CompiledRegex {}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocationConfig {
-    /// 匹配类型（M9 起支持 =/~/~*/^~ 修饰符；缺省 Prefix）
+    /// Match kind (=/~/~*/^~ modifiers supported since M9; default
+    /// Prefix)
     pub kind: LocationKind,
-    /// pattern 文本（前缀/精确/^~：URI 前缀——alias/proxy 前缀替换
-    /// 用 prefix.len()，对照 plcf->location.len；正则：pattern 源
-    /// ——正则 location 禁 proxy_pass URI 部分（对照 nginx EMERG），
-    /// 故替换分支对正则不可达）
+    /// Pattern text (prefix/exact/^~: a URI prefix — alias/proxy
+    /// prefix replacement uses prefix.len(), mirroring
+    /// plcf->location.len; regex: the pattern source — regex
+    /// locations forbid a proxy_pass URI part (mirrors the nginx
+    /// EMERG), so the replacement branch is unreachable for regex)
     pub prefix: String,
-    /// 编译后正则（仅 Regex/RegexCaseInsensitive；解析期编译，失败
-    /// → ConfigError::LocationInvalid）
+    /// Compiled regex (only for Regex/RegexCaseInsensitive; compiled
+    /// at parse time, failure → ConfigError::LocationInvalid)
     pub regex: Option<CompiledRegex>,
-    /// 覆盖 server 级 root（None = 继承）
+    /// Override of the server-level root (`None` = inherit)
     pub root: Option<PathBuf>,
-    /// 覆盖 server 级 index（None = 继承）
+    /// Override of the server-level index (`None` = inherit)
     pub index: Option<Vec<String>>,
-    /// 覆盖 server 级 etag（None = 继承）
+    /// Override of the server-level etag (`None` = inherit)
     pub etag: Option<bool>,
-    /// 覆盖 server 级 autoindex（None = 继承）
+    /// Override of the server-level autoindex (`None` = inherit)
     pub autoindex: Option<bool>,
-    /// 覆盖 server 级 error_page（None = 继承；对照 merge：location
-    /// 未配置则整体继承上级，不逐项合并）
+    /// Override of the server-level error_page (`None` = inherit;
+    /// merge: if the location sets none, the parent level is
+    /// inherited whole — no per-item merge)
     pub error_pages: Option<Vec<ErrorPageConfig>>,
-    /// 覆盖 server 级 client_max_body_size（None = 继承）
+    /// Override of the server-level client_max_body_size
+    /// (`None` = inherit)
     pub client_max_body_size: Option<u64>,
-    /// `alias` 路径（对照 NGX_HTTP_LOC_CONF：仅 location 级；
-    /// 语义：uri 去掉 location 前缀长度后拼接此路径——对照
-    /// ngx_http_map_uri_to_path 的 uri[alias..] 替换）
+    /// The `alias` path (NGX_HTTP_LOC_CONF: location level only;
+    /// semantics: strip the location prefix length from the uri and
+    /// append this path — mirrors the uri[alias..] replacement in
+    /// ngx_http_map_uri_to_path)
     pub alias: Option<PathBuf>,
-    /// `try_files` 参数列表（对照 ngx_http_try_files phase，仅
-    /// location 级）。M4 支持形式：`$uri`、`$uri/`、`=CODE`、
-    /// `/uri`（末位内部重定向 fallback）；其余变量留后续。
+    /// The `try_files` argument list (mirrors the ngx_http_try_files
+    /// phase; location level only). M4 forms: `$uri`, `$uri/`,
+    /// `=CODE`, `/uri` (last position = internal-redirect
+    /// fallback); other variables deferred.
     pub try_files: Option<Vec<String>>,
-    /// location 级 gzip 覆盖
+    /// Location-level gzip override
     pub gzip: GzipOverride,
-    /// location 级 proxy_pass（对照 NGX_HTTP_LOC_CONF：覆盖 server 级）
+    /// Location-level `proxy_pass` (NGX_HTTP_LOC_CONF: overrides the
+    /// server level)
     pub proxy_pass: Option<ProxyPassConfig>,
-    /// location 级 proxy 超时覆盖（对照 NGX_HTTP_LOC_CONF）
+    /// Location-level proxy timeout override (NGX_HTTP_LOC_CONF)
     pub proxy_timeout: ProxyTimeoutOverride,
-    /// location 级 keepalive_timeout（None = 继承上级）
+    /// Location-level `keepalive_timeout` (`None` = inherit from the
+    /// parent level)
     pub keepalive_timeout: Option<Duration>,
-    /// location 级 sub_filter 覆盖（对照 ngx_http_sub_filter_module）
+    /// Location-level sub_filter override (mirrors
+    /// ngx_http_sub_filter_module)
     pub sub_filter: SubFilterOverride,
-    /// location 级 concat 指令组（对照 ngx_http_concat_module；仅
-    /// location 级——偏差见 ConcatOverride）
+    /// Location-level concat directive group (mirrors
+    /// ngx_http_concat_module; location level only — see
+    /// ConcatOverride for the deviation)
     pub concat: ConcatOverride,
 }
 
 impl ServerConfig {
-    /// 解析 location 继承后的有效 root/index。
+    /// Resolve the effective root after location inheritance.
     pub fn effective_root(&self, loc: Option<&LocationConfig>) -> PathBuf {
         loc.and_then(|l| l.root.clone())
             .unwrap_or_else(|| self.root.clone())
@@ -432,18 +497,19 @@ impl ServerConfig {
             .unwrap_or_else(|| self.index.clone())
     }
 
-    /// etag 指令继承（对照 ngx_conf_merge_uint_value 语义）。
+    /// `etag` directive inheritance (mirrors
+    /// ngx_conf_merge_uint_value semantics).
     pub fn effective_etag(&self, loc: Option<&LocationConfig>) -> bool {
         loc.and_then(|l| l.etag).unwrap_or(self.etag)
     }
 
-    /// autoindex 指令继承。
+    /// `autoindex` directive inheritance.
     pub fn effective_autoindex(&self, loc: Option<&LocationConfig>) -> bool {
         loc.and_then(|l| l.autoindex).unwrap_or(self.autoindex)
     }
 
-    /// proxy 超时继承（对照 ngx_conf_merge 逐指令：location 字段 →
-    /// server 字段 → 缺省 60s）。
+    /// Proxy timeout inheritance (per-directive ngx_conf_merge:
+    /// location field → server field → default 60s).
     pub fn effective_proxy_timeouts(&self, loc: Option<&LocationConfig>) -> ProxyTimeouts {
         let pick =
             |lf: Option<Duration>, sf: Option<Duration>| lf.or(sf).unwrap_or(DEFAULT_PROXY_TIMEOUT);
@@ -455,8 +521,8 @@ impl ServerConfig {
         }
     }
 
-    /// proxy_pass 继承（对照 NGX_HTTP_LOC_CONF merge：location 覆盖
-    /// server）。
+    /// `proxy_pass` inheritance (NGX_HTTP_LOC_CONF merge: location
+    /// overrides server).
     pub fn effective_proxy_pass<'a>(
         &'a self,
         loc: Option<&'a LocationConfig>,
@@ -465,7 +531,7 @@ impl ServerConfig {
             .or(self.proxy_pass.as_ref())
     }
 
-    /// client_max_body_size 继承。
+    /// `client_max_body_size` inheritance.
     pub fn effective_client_max_body_size(
         &self,
         loc: Option<&LocationConfig>,
@@ -478,8 +544,8 @@ impl ServerConfig {
 }
 
 impl HttpConfig {
-    /// error_page 三级解析（对照 ngx_conf_merge：location 未配置 →
-    /// server → http 级整体继承）。
+    /// Three-level `error_page` resolution (ngx_conf_merge: if the
+    /// location sets none → server → http level, inherited whole).
     pub fn effective_error_pages<'a>(
         &'a self,
         server: &'a ServerConfig,
@@ -490,8 +556,8 @@ impl HttpConfig {
             .unwrap_or(self.error_pages.as_slice())
     }
 
-    /// gzip 三级解析（对照 ngx_conf_merge 逐指令合并：http 基值 →
-    /// server 覆盖 → location 覆盖）。
+    /// Three-level gzip resolution (per-directive ngx_conf_merge:
+    /// http base → server override → location override).
     pub fn effective_gzip(
         &self,
         server: &ServerConfig,
@@ -505,9 +571,10 @@ impl HttpConfig {
         g
     }
 
-    /// sub_filter 三级解析（对照 ngx_conf_merge：http 基值 →
-    /// server 覆盖 → location 覆盖；缺省 types = ["text/html"]、
-    /// once = true——对照 ngx_http_sub_filter_module 缺省）。
+    /// Three-level sub_filter resolution (ngx_conf_merge: http base
+    /// → server override → location override; defaults types =
+    /// ["text/html"], once = true — mirroring
+    /// ngx_http_sub_filter_module's defaults).
     pub fn effective_sub_filter(
         &self,
         server: &ServerConfig,
@@ -540,9 +607,10 @@ impl HttpConfig {
         }
     }
 
-    /// keepalive_timeout 三级解析（对照 ngx_conf_merge：location →
-    /// server → http）。None（全级未配置）→ 缺省 **75s**（对照
-    /// nginx NGX_HTTP_KEEPALIVE_TIMEOUT 缺省）。
+    /// Three-level `keepalive_timeout` resolution (ngx_conf_merge:
+    /// location → server → http). `None` at every level → default
+    /// **75s** (mirrors nginx's NGX_HTTP_KEEPALIVE_TIMEOUT
+    /// default).
     pub fn effective_keepalive_timeout(
         &self,
         server: &ServerConfig,
@@ -556,18 +624,21 @@ impl HttpConfig {
 }
 
 impl HttpConfig {
-    /// server 选择（默认 server = servers[0]——单 listener 语义）。
+    /// Server selection (default server = servers[0] — single-listener
+    /// semantics).
     pub fn find_server(&self, host: Option<&str>) -> &ServerConfig {
         self.find_server_for(host, 0)
     }
 
-    /// server 选择（对照 ngx_http_find_virtual_server + ngx_hash_
-    /// find_combined + ngx_http_core_server_name）。优先级：精确
-    /// （大小写不敏感）→ 前导通配 `*.suffix`（suffix 本身与子域）→
-    /// 尾通配 `prefix.*`（至少一个子域标签）→ 正则 `~pat`（声明序）
-    /// → 默认 server（`default_idx`——多 listener 时为该地址首个
-    /// 声明 server，对照 nginx per-addr_conf 默认；nginx
-    /// default_server 标志未解析，偏差）。
+    /// Server selection (mirrors ngx_http_find_virtual_server +
+    /// ngx_hash_find_combined + ngx_http_core_server_name).
+    /// Priority: exact (case-insensitive) → leading wildcard
+    /// `*.suffix` (the suffix itself and subdomains) → trailing
+    /// wildcard `prefix.*` (at least one subdomain label) → regex
+    /// `~pat` (declaration order) → default server (`default_idx` —
+    /// for multiple listeners, the first server declared for that
+    /// address, mirroring nginx's per-addr_conf default; the nginx
+    /// default_server flag is not parsed, a deviation).
     pub fn find_server_for(&self, host: Option<&str>, default_idx: usize) -> &ServerConfig {
         let default_idx = default_idx.min(self.servers.len() - 1);
         let h = match host {
@@ -626,18 +697,20 @@ impl HttpConfig {
         &self.servers[default_idx]
     }
 
-    /// upstream 组查找（proxy_pass host 命中组名；对照
-    /// ngx_http_upstream_get_by_name——M5.2 大小写敏感精确匹配，
-    /// nginx 为大小写不敏感）。
+    /// Upstream group lookup (a proxy_pass host matching a group
+    /// name; mirrors ngx_http_upstream_get_by_name — M5.2 uses
+    /// case-sensitive exact matching, nginx is
+    /// case-insensitive).
     pub fn find_upstream(&self, name: &str) -> Option<usize> {
         self.upstreams.iter().position(|u| u.name == name)
     }
 
-    /// location 选择（对照 ngx_http_core_find_location +
-    /// find_static_location 语义）：
-    /// 精确（`=`）即刻胜出 > `^~` 最长前缀（跳过正则——对照
-    /// noregex）> 声明序首个正则命中 > 最长前缀。未配置任何
-    /// location 时返回 None → http 层用 server 默认。
+    /// Location selection (mirrors ngx_http_core_find_location +
+    /// find_static_location semantics):
+    /// exact (`=`) wins immediately > `^~` longest prefix (skips
+    /// regex — mirrors noregex) > first regex hit in declaration
+    /// order > longest prefix. Returns `None` when no location is
+    /// configured → the http layer uses the server default.
     pub fn find_location<'a>(
         &self,
         server: &'a ServerConfig,
@@ -707,11 +780,12 @@ pub enum ConfigError {
     UpstreamNoBlock,
     UpstreamInvalid(String),
     TimeInvalid(String),
-    /// 未知指令（对照 nginx EMERG "unknown directive \"%V\", in %V"——
-    /// 模块增删后其指令即成为未知指令：注册表分派的直接后果）
+    /// Unknown directive (mirrors nginx EMERG "unknown directive
+    /// \"%V\", in %V" — removing a module makes its directives
+    /// unknown: a direct consequence of registry dispatch)
     UnknownDirective(String),
-    /// 非法 server_name（对照 ngx_http_core_server_name EMERG
-    /// "server name \"%V\" is invalid"）
+    /// Invalid server_name (mirrors the ngx_http_core_server_name
+    /// EMERG "server name \"%V\" is invalid")
     ServerNameInvalid(String),
 }
 
@@ -746,14 +820,29 @@ impl fmt::Display for ConfigError {
 
 impl std::error::Error for ConfigError {}
 
-/// 解析 http 块内容（调用方负责从顶层树找到 `http` 指令并传入其块）。
-/// 使用默认模块注册表（组装入口——对照 ngx_modules[]）。
+/// Parse the http block contents (the caller finds the `http`
+/// directive in the top-level tree and passes its block). Uses the
+/// default module registry (assembly entry point — mirrors
+/// ngx_modules[]).
+///
+/// ```
+/// use ngx_conf::{parse, tokenize};
+/// use ngx_http::config::parse_http;
+///
+/// let conf = "http { server { listen 8080; } }";
+/// let top = parse(&tokenize(conf).unwrap()).unwrap();
+/// let http_block = top[0].block.as_deref().unwrap();
+/// let cfg = parse_http(http_block).unwrap();
+/// assert_eq!(cfg.servers[0].listen.port(), 8080);
+/// ```
 pub fn parse_http(block: &[Directive]) -> Result<HttpConfig, ConfigError> {
     parse_http_with(block, &default_registry())
 }
 
-/// 解析 http 块（自定义注册表：**模块组装**——增删模块即改变可用
-/// 指令与阶段行为；对照 nginx 构建期 auto/modules 选择）。
+/// Parse an http block with a custom registry (**module assembly** —
+/// adding/removing modules changes the available directives and
+/// phase behavior; mirrors nginx's build-time auto/modules
+/// selection).
 pub fn parse_http_with(
     block: &[Directive],
     reg: &ModuleRegistry,
