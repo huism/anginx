@@ -2,7 +2,7 @@
 //!
 //! Mirrors nginx `ngx_http_log_module` + `ngx_http_log_request.c`.
 //!
-//! # M4 simplification decisions
+//! # Simplification decisions
 //!
 //! - Only the built-in `combined` format (a custom `log_format`
 //!   directive is left for later)
@@ -30,7 +30,7 @@
 
 use ngx_core::log::civil_from_days;
 
-/// Log format (M4: combined only).
+/// Log format (combined only).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AccessLogFormat {
     /// `$remote_addr - $remote_user [$time_local] "$request"
@@ -64,7 +64,7 @@ const MONTHS: [&str; 12] = [
 ];
 
 /// `$time_local`: `27/Dec/2026:17:59:01 +0000` (mirrors the
-/// time_local script of nginx `ngx_http_log_script`; M4 uses UTC).
+/// time_local script of nginx `ngx_http_log_script`; uses UTC).
 ///
 /// ```
 /// use ngx_http::access_log::format_time_local;
@@ -112,7 +112,7 @@ mod tests {
 
     #[test]
     fn time_local_known() {
-        // 1_798_329_600 = 2026-12-27 00:00:00 UTC（Sunday，会话当天）；
+        // 1_798_329_600 = 2026-12-27 00:00:00 UTC（Sunday）；
         // +58800s = 16:20:00
         assert_eq!(
             format_time_local(1_798_329_600),

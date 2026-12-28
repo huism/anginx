@@ -2,7 +2,7 @@
 
 > 🌐 **English** (default): [user-guide](user-guide.zh.md) | 中文
 
-> 版本对应：仓库 main（M0–M9 与长期 backlog 已完成）。对照 nginx
+> 版本对应：仓库 main（全部开发里程碑与长期 backlog 已完成）。对照 nginx
 > 1.27.4 语义；偏差与限制见 [§8](#8-已知偏差与限制)。
 
 ## 1. 概述
@@ -133,7 +133,7 @@ server 级（对照 nginx 合并语义；gzip/client_max_body_size/error_page
 
 ### location 上下文
 
-匹配（对照 ngx_http_core_find_location 算法，M9 起）：
+匹配（对照 ngx_http_core_find_location 算法）：
 
 1. **精确** `location = /uri`——即刻胜出
 2. **`^~` 最长前缀** `location ^~ /uri`——胜出且跳过正则（对照 noregex）
@@ -164,7 +164,7 @@ ngx_http_core_location：`location = /x` 与 `location =/x` 等价；
 ### error_page 语义（对照 ngx_http_error_page）
 
 - `error_page 404 /404.html;` → 内部页（err_status 恒覆盖语义：响应
-  状态 = 配置的目标码……对照 M4 记录）
+  状态 = 配置的目标码）
 - `error_page 500 502 503 504 =503 /err.html;` → 状态覆盖
 - `error_page 403 https://err.example/403;` → 外部重定向（302）
 - `@name` 命名 location：已实现（对照 ngx_http_named_location——保留原 URI 换 loc_conf；目标自身出错回退内置页——递归防护）
@@ -173,7 +173,7 @@ ngx_http_core_location：`location = /x` 与 `location =/x` 等价；
 
 ## 6. 进程模型与运维
 
-对照 ngx_master_process_cycle / ngx_worker_process_cycle（M8）：
+对照 ngx_master_process_cycle / ngx_worker_process_cycle：
 
 - **master**：绑定 listen（fd 由 worker 继承）、写 pid 文件、fork
   `worker_processes` 个 worker、信号主循环（阻塞 signalfd）。

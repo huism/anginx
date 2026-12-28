@@ -9,23 +9,24 @@
 //!   section 3 of docs/research/nginx-http-parsing.md)
 //! - Keepalive decisions: `ngx_http_keepalive_handler` + the
 //!   force-close status-code set
-//! - Worker event-loop skeleton: the echo-server framework (M2)
+//! - Worker event-loop skeleton: the echo-server framework
 //!   extended into an HTTP pipeline
 //!
-//! # M3 simplification decisions (recorded in docs/PROGRESS.md)
+//! # Simplification decisions (deviations recorded in
+//! # docs/user-guide.md §8)
 //!
-//! - Single server / single listener (full multi-server matching
-//!   deferred to M4)
-//! - Request bodies unsupported: CL>0 → 400, chunked → 501 (body
-//!   discard deferred to M4/M5)
-//! - Pipelining unsupported: the client must wait for a response
-//!   before sending the next request (bytes of a second request in
-//!   the same read fragment are dropped; sequential keepalive
-//!   requests work)
-//! - Static files read synchronously (io_uring async reads in M4)
+//! - Pipelining: batched requests within one read segment are served,
+//!   but a request only after a completed response is fully parsed
+//!   (trailing bytes of the same segment are kept and re-fed)
+//! - Error pages are single-level (mirroring the
+//!   recursive_error_pages off default)
+//! - h2 multiplexed requests are serialized through a single active
+//!   stream; proxy_pass over TLS-h2 returns 501 (h2c only)
+//! - gzip-eligible static file responses fall back to synchronous
+//!   reads (streaming path is for non-gzip responses)
 //! - Signals: signalfd (SIGINT/SIGTERM/SIGQUIT → graceful stop,
 //!   mirroring ngx_signal_process semantics); the master/worker
-//!   process model is deferred to M8
+//!   process model lives in ngx-main
 
 use std::cell::UnsafeCell;
 use std::collections::{HashMap, VecDeque};
@@ -89,12 +90,11 @@ const PERSISTENT_TASKS_BASE: usize = 2;
 /// 的 ngx_add_timer(r->connection, ...) 空闲定时器。
 const KA_TIMEOUT_BIT: u64 = 1 << 63;
 
-/// The M3 stop-signal set (mirrors ngx_signal.c: single process
-/// acting in the worker role). The worker signal set (mirrors
-/// ngx_worker_process_init: QUIT graceful stop, TERM/INT immediate
-/// termination, USR1 log reopen, WINCH noaccept — ngx_noaccept;
-/// M8 master/worker model). master.rs resets the inherited mask to
-/// this set before forking children (ngx-event mask_only).
+/// The worker stop-signal set (mirrors ngx_signal.c). The worker
+/// signal set (mirrors ngx_worker_process_init: QUIT graceful stop,
+/// TERM/INT immediate termination, USR1 log reopen, WINCH noaccept —
+/// ngx_noaccept). master.rs resets the inherited mask to this set
+/// before forking children (ngx-event mask_only).
 pub const WORKER_SIGNAL_SET: [libc::c_int; 5] = [
     libc::SIGINT,
     libc::SIGTERM,
@@ -115,9 +115,8 @@ enum Task {
     Heartbeat,
     Signal(SignalTask),
     Conn(HttpConn),
-    /// h2 proxy 流任务（对照 ngx_http_v2 的 stream → upstream 绑定；
-    /// M7 501 偏差修复——独立 slab 任务承载按连接组织的上游状态机，
-    /// client fd 借用写入）
+    /// h2 proxy 流任务（对照 ngx_http_v2 的 stream → upstream 绑定——
+    /// 独立 slab 任务承载按连接组织的上游状态机，client fd 借用写入）
     H2Stream(Box<H2ProxyStream>),
 }
 
@@ -241,7 +240,7 @@ enum H2Op {
 }
 
 /// h2 proxy 流任务（对照 ngx_http_v2 stream → ngx_http_upstream 绑定；
-/// M7 偏差修复的 scoped 实现）。
+/// 偏差修复的 scoped 实现）。
 ///
 /// 偏差记录（docs/user-guide.md §8）：
 /// - 仅 h2c（明文）——TLS-h2 的 rustls writer 属 conn 任务，留后续
@@ -331,7 +330,7 @@ enum ProxyPhase {
     Receiving,
 }
 
-/// TLS 会话（对照 ngx_http_ssl_module 的 ssl connection 子集，M6）。
+/// TLS 会话（对照 ngx_http_ssl_module 的 ssl connection 子集）。
 ///
 /// 模型：rustls 同步内存状态机 + io_uring 非阻塞 fd 驱动。
 /// - `in_buf`：内核→rustls 未消费字节（CQE 数据 append；read_tls 消费）
@@ -408,7 +407,7 @@ impl TlsSession {
     }
 }
 
-/// 代理会话（对照 `ngx_http_upstream_t` 的最小子集，M5.1 缓冲转发）。
+/// 代理会话（对照 `ngx_http_upstream_t` 的最小子集）。
 ///
 /// fd 生命周期：start_proxy 创建；随会话 Drop 关闭（正常完成/错误/
 /// 服务器停止路径均经 Drop——对照 ngx_close_connection）。
@@ -481,7 +480,7 @@ struct ProxySession {
     /// 待发上游请求（对照 u->request_bufs）
     req_buf: Vec<u8>,
     req_off: usize,
-    /// 响应累积缓冲（M5.1 缓冲转发；流式留 M5.2）
+    /// 响应累积缓冲（缓冲转发路径；流式路径见 stream_framing）
     resp_buf: Vec<u8>,
     /// 响应头解析（状态行完成后启动；对照 u->headers_in）
     hdr_parser: HeadersParser,
@@ -509,7 +508,7 @@ struct ProxySession {
     /// 切换即重插入），dispatch 忽略之，后果无害（对照 read_buf
     /// 的 no-alias 纪律）。
     timeout_ts: UnsafeCell<Timespec>,
-    /// 流式转发状态（Some = CL framing 分块直送中；M5.2 流式
+    /// 流式转发状态（Some = CL framing 分块直送中；流式
     /// 回传——缓冲转发保留为回退路径）
     stream: Option<ProxyStreamState>,
     /// 对等重试元数据（对照 u->peer.tries/cached——死连接重试判定）
@@ -613,8 +612,8 @@ struct HttpConn {
     log_line: Option<String>,
     /// 请求体阶段（对照 ngx_http_discard_request_body 时机：header
     /// 完成后、响应发出前读尽 body）：Some = 已解析请求暂存于此，
-    /// 后续读字节全部计入 body（M4 discard 语义：计数不存储；
-    /// M5.1 proxy 场景存储转发——对照 proxy body 转发）。
+    /// 后续读字节全部计入 body（discard 语义：计数不存储；
+    /// proxy 场景存储转发——对照 proxy body 转发）。
     pending_request: Option<ParsedRequest>,
     /// body 剩余字节数（0 = 无 body 阶段或已完成）
     body_left: u64,
@@ -623,21 +622,21 @@ struct HttpConn {
     /// body 读尽时消费——proxy 计划或内容响应（二选一）
     pending_plan: Option<ProxyPlan>,
     pending_resp: Option<HttpResponse>,
-    /// proxy：body 存储转发标志（M5.1 缓冲转发；static 仍为丢弃）
+    /// proxy：body 存储转发标志（缓冲转发；static 仍为丢弃）
     proxy_body_store: bool,
     /// proxy：已收 body 字节（存储转发；对照 u->request_bufs 来源；
     /// chunked 模式：原始 chunked 字节累积，完成后解码）
     body_buf: Vec<u8>,
     /// chunked 请求体模式（TE: chunked；对照 ngx_http_request_body
-    /// 的 chunked 状态机——M5.x 全缓冲简化）
+    /// 的 chunked 状态机——全缓冲简化）
     chunked_body: bool,
     /// chunked body 累积上限（client_max_body_size；对照
-    /// ngx_http_validate_body_size——M5.x 按原始累积长度近似，
+    /// ngx_http_validate_body_size——按原始累积长度近似，
     /// 偏差记录：nginx 按解码后长度）
     body_limit: u64,
     /// pipelining 尾部字节（对照 ngx_http_keepalive_handler：同段
     /// 批量多请求时，请求完成后其尾字节留存——响应写完成 + keepalive
-    /// 转换后重喂解析管线。M9）
+    /// 转换后重喂解析管线）
     pipeline_buf: Vec<u8>,
     /// proxy 会话（Some = 处于 proxy 相位；对照 ngx_http_request_t 的
     /// upstream 字段）
@@ -1165,7 +1164,7 @@ impl HttpServer {
         // TLS server 配置（对照 ngx_http_ssl_module：SNI 多证书选择
         // 经 [`build_sni_tls_config`]——server_name 精确/通配匹配 +
         // default 回退。加载失败宽容：warn 并明文运行——对照 nginx
-        // 配置期报错，M6 简化保持）。按 listener 归组：该地址首个
+        // 配置期报错，简化保持）。按 listener 归组：该地址首个
         // 声明 server 的 ssl 标志决定（listener 索引 ↔ 去重 server
         // 声明序——bind/master 构造序一致）
         let sni_config = if config.servers.iter().any(|s| s.ssl) {
@@ -1690,7 +1689,7 @@ impl HttpServer {
             None => return,
         };
         if res < 0 {
-            // 对照 ngx_event_accept 错误分支。TODO(M9)：EMFILE 退避重试
+            // 对照 ngx_event_accept 错误分支。TODO：EMFILE 退避重试
             ngx_core::ngx_error!("accept failed: {}", res);
             return;
         }
@@ -1823,7 +1822,7 @@ impl HttpServer {
             ngx_core::ngx_notice!("signal received: {}", ngx_event::signal::signal_name(signo));
             // 对照 ngx_worker_process_cycle：QUIT → 优雅停止（停止接受 +
             // 退出循环）；TERM/INT → 立即终止（ngx_terminate）；USR1 →
-            // 重开日志（ngx_reopen，M8）
+            // 重开日志（ngx_reopen）
             match signo {
                 libc::SIGQUIT => {
                     // 优雅停止（对照 ngx_worker_process_cycle 的
@@ -2045,13 +2044,13 @@ impl HttpServer {
     /// 共用（对照 ngx_ssl_read 解密后走同一管线）。
     fn feed_read_data(&mut self, mut conn: HttpConn, data: &[u8]) {
         // body 阶段（对照 ngx_http_discard_request_body：header 完成
-        // 后、响应发出前读尽 body；M4 discard 语义：计数不存储）。
-        // 此阶段所有读入字节均属 body（M9 pipelining：超出 CL 的字节
+        // 后、响应发出前读尽 body；discard 语义：计数不存储）。
+        // 此阶段所有读入字节均属 body（pipelining：超出 CL 的字节
         // 与 chunked 终止块后的超出字节均留存 pipeline_buf 待重喂
         // ——对照 keepalive handler）。
         if conn.in_body_phase() {
             // chunked body（对照 ngx_http_request_body chunked 状态机
-            // ——M5.x 全缓冲：累积原始字节，完成解码）
+            // ——全缓冲：累积原始字节，完成解码）
             if conn.chunked_body {
                 conn.body_buf.extend_from_slice(data);
                 match self.advance_chunked(&mut conn) {
@@ -2065,8 +2064,8 @@ impl HttpServer {
                 }
                 return;
             }
-            // M5.1 proxy：body 存储转发（对照 proxy body 转发源）；
-            // static 仍为丢弃语义（M4）。
+            // proxy：body 存储转发（对照 proxy body 转发源）；
+            // static 仍为丢弃语义。
             let before = conn.body_left;
             if conn.proxy_body_store {
                 let take = (data.len() as u64).min(before) as usize;
@@ -2187,7 +2186,7 @@ impl HttpServer {
                             conn.pipeline_buf
                                 .extend_from_slice(&data[start + cl as usize..]);
                         }
-                        // proxy：存储转发；static：丢弃（M4 语义）
+                        // proxy：存储转发；static：丢弃（语义）
                         conn.proxy_body_store = is_proxy;
                         if conn.proxy_body_store {
                             let take = (rest as usize).min(cl as usize);
@@ -2205,7 +2204,7 @@ impl HttpServer {
                     }
                 }
                 // chunked body 阶段（对照 ngx_http_read_client_request_body
-                // 的 chunked 分支；M5.x 全缓冲：原始字节累积、完成解码）
+                // 的 chunked 分支；全缓冲：原始字节累积、完成解码）
                 let chunked_body = req
                     .header("transfer-encoding")
                     .map(|v| String::from_utf8_lossy(v).to_lowercase().trim() == "chunked")
@@ -2241,7 +2240,7 @@ impl HttpServer {
                 ngx_core::ngx_warn!("request parse error: {:?}", e);
                 let mut resp = self.parse_error_response(&e);
                 // error_page：解析失败时 location 未知 → 仅 http 级
-                // 配置生效，server 取默认（M4 简化，对照 nginx
+                // 配置生效，server 取默认（简化，对照 nginx
                 // 解析错误走默认 server 主 location 的近似）
                 if !self.config.error_pages.is_empty() {
                     let server = &self.config.servers[0];
@@ -2258,7 +2257,7 @@ impl HttpServer {
         }
     }
 
-    // ---- HTTP/2（对照 src/http/v2/ngx_http_v2.c 子集，M7） ----
+    // ---- HTTP/2（对照 src/http/v2/ngx_http_v2.c 子集） ----
 
     /// h2 帧数据分发：feed → 事件处理 → 响应帧构造 → 写出。
     ///
@@ -2297,8 +2296,8 @@ impl HttpServer {
     }
 
     /// h2 请求服务产物：完整响应（conn 任务写帧）或 proxy 计划
-    /// （流任务接管——M7 501 偏差修复）。
-    /// M7 语义：单连接多流串行处理（feed 批次内顺序完成）；GOAWAY/
+    /// （流任务接管——独立 slab 流任务承载上游状态机）。
+    /// 语义：单连接多流串行处理（feed 批次内顺序完成）；GOAWAY/
     /// 协议错误 → 帧刷出后关连接。
     fn feed_h2(&mut self, mut conn: HttpConn, data: &[u8]) {
         // 首 feed（SETTINGS 产出次）：流任务接管时 SETTINGS 必须
@@ -2334,7 +2333,7 @@ impl HttpServer {
                         &body,
                     ) {
                         H2ReqOutcome::Response(resp, req) => {
-                            // LOG 阶段（对照 NGX_HTTP_LOG_PHASE；M7 偏差：
+                            // LOG 阶段（对照 NGX_HTTP_LOG_PHASE；偏差：
                             // 响应构造即记录——对照 HTTP/1 路径写完成后记录）
                             let log_line = self.run_log_phase(&conn, &req, &resp);
                             if let Some(line) = log_line {
@@ -2378,7 +2377,7 @@ impl HttpServer {
                                 };
                                 frames.extend_from_slice(&f);
                             } else {
-                                // 流任务接管（M7 501 偏差修复）——
+                                // 流任务接管（独立 slab 流任务）——
                                 // spawn 延迟至帧处置后；优先级快照
                                 // （对照 ngx_http_v2_node_t 调度输入）
                                 let priority = conn
@@ -2462,7 +2461,7 @@ impl HttpServer {
     /// h2 请求服务（对照 ngx_http_v2 的 stream → request 处理：伪头
     /// 已分解为请求要素）。复用 HTTP/1 校验/静态管线。
     ///
-    /// M7 偏差：proxy_pass 命中 → 501（上游状态机按连接组织——与
+    /// 偏差：proxy_pass 命中 → 501（上游状态机按连接组织——与
     /// h2 多路复用冲突，留后续）；access log 即时记录。
     fn serve_h2_request(
         &self,
@@ -2539,7 +2538,7 @@ impl HttpServer {
             return H2ReqOutcome::Response(err_resp(resp.status), req);
         }
         // 阶段引擎（对照 HTTP/1 时序；proxy 计划 → 流任务接管
-        // ——M7 501 偏差修复）
+        // ——独立 slab 流任务承载）
         let keep_alive = decide_keep_alive(&req);
         let phase_ctx = PhaseCtx {
             req: &req,
@@ -2571,7 +2570,7 @@ impl HttpServer {
             PhaseOutcome::Next => error_page(version, 404, keep_alive),
         };
         // 后处理链（error_page → 过滤器 → HEAD；LOG 阶段由调用方执行
-        // ——h2 响应构造即记录，M7 偏差）
+        // ——h2 响应构造即记录，偏差）
         let resp = self.postprocess_response(&req, plan, self.default_idx_for(conn));
         // 流式文件 → 物化为全量 body（偏差记录：h2 流式发送留后续；
         // 帧构造需全量 body）
@@ -2698,7 +2697,7 @@ impl HttpServer {
             Ok((decoded, consumed)) => {
                 // pipelining：终止块后的超出字节 = 后续请求（留存
                 // pipeline_buf 待响应后重喂——对照
-                // ngx_http_keepalive_handler；M9 偏差已修复）
+                // ngx_http_keepalive_handler；偏差已修复）
                 if consumed < conn.body_buf.len() {
                     conn.pipeline_buf
                         .extend_from_slice(&conn.body_buf[consumed..]);
@@ -2896,7 +2895,7 @@ impl HttpServer {
         }
     }
 
-    // ---- h2 proxy 流任务（M7 501 偏差修复；scoped 设计偏差记录见
+    // ---- h2 proxy 流任务（独立 slab 流任务承载；scoped 设计偏差记录见
     // docs/user-guide.md §8） ----
 
     /// proxy 决议分派（feed_h2 调用）：busy → 队列；否则创建流任务。
@@ -3679,7 +3678,7 @@ impl HttpServer {
         };
         // 目标解析：命名 upstream → 加权轮询选择组内服务器（对照
         // ngx_http_upstream_get_round_robin_peer）；字面 host → DNS
-        // resolve（M5.1 偏差：阻塞、取首地址，异步 c-ares 留后续）。
+        // resolve（偏差：阻塞、取首地址，异步 c-ares 留后续）。
         let (target_host, target_port): (String, u16) = match self.config.find_upstream(&pp.host) {
             Some(idx) => {
                 let i = self.rr_pick(idx);
@@ -3775,7 +3774,7 @@ impl HttpServer {
     /// 目标解析分派（首发与死连接重试共用）：IP 字面量直连；主机名
     /// → DNS 缓存查询（对照 ngx_resolver 命中路径：TTL 内轮询取
     /// 地址直连）→ 未命中异步解析挂起（对照 ngx_resolver：解析不
-    /// 阻塞事件循环——M5.1 阻塞偏差修复）。
+    /// 阻塞事件循环）。
     fn proxy_begin(
         &mut self,
         conn: HttpConn,
@@ -4581,7 +4580,7 @@ impl HttpServer {
         let mut resp = HttpResponse::new(pc.version, pc.status);
         resp.headers = pc.headers;
         resp.body = pc.body;
-        // keepalive：客户端连接决策（对照 r->keepalive；M5.1 上游恒
+        // keepalive：客户端连接决策（对照 r->keepalive；上游恒
         // close，不影响客户端相位）
         resp.keep_alive = req.map(decide_keep_alive).unwrap_or(false);
         // error_page 后处理（对照 ngx_http_special_response；请求头
@@ -4729,7 +4728,7 @@ impl HttpServer {
 
     /// 响应后处理链（对照 core 的 handler 后处理 + 输出过滤链）：
     /// error_page → 响应过滤器（模块注册表：gzip 等）→ HEAD body 语义。
-    /// server/loc 重推导（M4 简化：请求周期上下文重算——与原
+    /// server/loc 重推导（简化：请求周期上下文重算——与原
     /// serve_response 同源；模块阶段决议产物已含内容响应）。
     fn postprocess_response(
         &self,
@@ -4752,7 +4751,7 @@ impl HttpServer {
         let loc = self.config.find_location(server, &path_str);
 
         // error_page 后处理（对照 ngx_http_special_response_handler：
-        // 状态码命中配置 → 内部错误页/外部重定向；M4：仅一层，
+        // 状态码命中配置 → 内部错误页/外部重定向；仅一层，
         // 目标自身出错回退内置页——对照 recursive_error_pages off）
         if resp.status >= 400 {
             let err_pages = self.config.effective_error_pages(server, loc);
@@ -4857,7 +4856,7 @@ impl HttpServer {
         let log_line = self.run_log_phase(&conn, req, &resp);
         let body_only = req.line.version.is_09();
         // 流式文件（对照 ngx_http output filter chain 文件源：
-        // io_uring 异步读分块发送——M4 同步读偏差修复）
+        // io_uring 异步读分块发送）
         if let Some(f) = resp.file.clone() {
             // HEAD / 空文件：仅头部（CL 显式 = len；body 不发）
             if req.line.method == Method::Head || f.len == 0 {
@@ -5025,7 +5024,7 @@ impl HttpServer {
                 None => return Err(err(400)),
                 Some(0) => {}
                 Some(n) => {
-                    // 对照 clcf->client_max_body_size（M4 简化：server/
+                    // 对照 clcf->client_max_body_size（简化：server/
                     // location 级生效；location 级经 loc 参数）
                     let max = server
                         .effective_client_max_body_size(loc, self.config.client_max_body_size);
@@ -5057,7 +5056,8 @@ impl HttpServer {
     /// - `/uri` 目标：内部错误页（强制 GET 语义、重匹配 location、
     ///   状态码 = overwrite 或原错误码——对照 err_status 恒覆盖）
     /// - `http(s)://` 目标：外部重定向（overwrite 为 3xx 用之，否则 302）
-    /// - `@name`（命名 location）：M4 不支持 → 内置页
+    /// - `@name`（命名 location）：内部重定向（按命名 location 的
+    ///   root/index 静态服务）；原 URI 未知或命名 location 缺失时回退内置页
     fn apply_error_page(
         &self,
         err_pages: &[ErrorPageConfig],
@@ -5133,7 +5133,7 @@ impl HttpServer {
                 method: Method::Get,
                 version,
                 keep_alive: resp.keep_alive,
-                // M4 简化：错误页不带条件请求/Range 语义
+                // 简化：错误页不带条件请求/Range 语义
                 etag_enabled: false,
                 autoindex: server.effective_autoindex(tloc),
                 args: None,
@@ -5167,11 +5167,8 @@ impl HttpServer {
             return r;
         }
 
-        // @name（命名 location）或其余形式：M4 不支持 → 内置页
-        ngx_core::ngx_debug!(
-            "error_page target '{}' unsupported (M4, named location deferred)",
-            ep.target
-        );
+        // 其余形式（非 /uri、外部重定向、@name）：不支持 → 内置页
+        ngx_core::ngx_debug!("error_page target '{}' unsupported", ep.target);
         error_page(version, final_status, resp.keep_alive)
     }
 
@@ -5293,7 +5290,7 @@ impl rustls::server::ResolvesServerCert for SniResolver {
 
 /// SNI 多证书 TLS 配置组装（对照 ngx_http_ssl_module：遍历 ssl server
 /// 的证书/密钥 + server_name 列表）。失败（读文件/私钥不匹配）→
-/// Err（调用方宽容降级明文——M6 偏差保持）。
+/// Err（调用方宽容降级明文——偏差保持）。
 fn build_sni_tls_config(servers: &[ServerConfig]) -> io::Result<Arc<rustls::ServerConfig>> {
     let mut entries: Vec<(Vec<String>, Arc<rustls::sign::CertifiedKey>)> = Vec::new();
     for s in servers {
@@ -5834,7 +5831,7 @@ mod tests {
         let root = test_root("clpos");
         let (jh, handle, addr) = spawn(&root);
 
-        // M4：CL>0 body discard 已支持；POST → 405（方法校验，对照
+        // CL>0 body discard 已支持；POST → 405（方法校验，对照
         // static module POST 拒绝；CL 校验先通过——语义码序）
         let mut s = connect(addr);
         s.write_all(b"POST /hello.txt HTTP/1.1\r\nHost: t\r\nContent-Length: 5\r\n\r\n")
@@ -5849,7 +5846,7 @@ mod tests {
 
     #[test]
     fn chunked_te_accepted_invalid_te_501() {
-        // M5.x：TE: chunked 已放行（body 阶段接收）；static + POST →
+        // TE: chunked 已放行（body 阶段接收）；static + POST →
         // 方法校验 405（对照语义校验先于 handler 分派）。非法 TE 仍 501。
         let root = test_root("chunked");
         let (jh, handle, addr) = spawn(&root);
@@ -5996,7 +5993,7 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    // ---- M4 静态增强端到端 ----
+    // ---- 静态增强端到端 ----
 
     #[test]
     fn dir_redirect_301_end_to_end() {
@@ -6201,7 +6198,7 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    // ---- M4 error_page 端到端 ----
+    // ---- error_page 端到端 ----
 
     fn server_config_with_error_pages(
         root: &Path,
@@ -6384,7 +6381,7 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    // ---- M4 请求体（discard）端到端 ----
+    // ---- 请求体（discard）端到端 ----
 
     fn body_config(root: &Path, max_body: Option<u64>) -> Arc<HttpConfig> {
         Arc::new(HttpConfig {
@@ -6502,7 +6499,7 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    // ---- M4 alias 端到端 ----
+    // ---- alias 端到端 ----
 
     #[test]
     fn alias_location_end_to_end() {
@@ -6674,7 +6671,7 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    // ---- M9 location 正则/精确端到端（对照 find_location 选择算法） ----
+    // ---- location 正则/精确端到端（对照 find_location 选择算法） ----
 
     #[test]
     fn regex_and_exact_location_end_to_end() {
@@ -6898,7 +6895,7 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    // ---- M9 HTTP/1.1 pipelining e2e（对照 ngx_http_keepalive_handler） ----
+    // ---- HTTP/1.1 pipelining e2e（对照 ngx_http_keepalive_handler） ----
 
     /// 同段批量两请求：请求 1 尾字节（请求 2）留存 → 响应写完成 +
     /// keepalive 转换重喂 → 顺序双响应。
@@ -6965,7 +6962,7 @@ mod tests {
     }
 
     /// chunked 请求体 + pipelining：终止块后的超出字节 = 请求 2，
-    /// 经重喂正常服务（对照 ngx_http_keepalive_handler；M9 偏差修复
+    /// 经重喂正常服务（对照 ngx_http_keepalive_handler；偏差修复
     /// 验证——原实现丢弃超出字节致请求 2 挂起）。
     #[test]
     fn pipelined_after_chunked_body() {
@@ -6989,7 +6986,7 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    // ---- M4 try_files 端到端 ----
+    // ---- try_files 端到端 ----
 
     fn try_files_config(root: &Path, tf: Vec<String>) -> Arc<HttpConfig> {
         Arc::new(HttpConfig {
@@ -7247,7 +7244,7 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    // ---- M4 gzip 端到端 ----
+    // ---- gzip 端到端 ----
 
     #[test]
     fn gzip_end_to_end() {
@@ -7694,7 +7691,7 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    // ---- M5.1 proxy_pass e2e ----
+    // ---- proxy_pass e2e ----
 
     /// 一次性上游后端：accept 一个连接 → 读请求（含 CL body）→
     /// 原始请求字节入 channel → 写 `resp` 产物 → 半关闭写端
@@ -7975,7 +7972,7 @@ mod tests {
             fwd
         );
         assert!(!fwd.contains("client.example"));
-        // 普通头转发（M5.1 小写 casing 偏差）
+        // 普通头转发（小写 casing 偏差）
         assert!(fwd.contains("x-custom: v\r\n"), "{}", fwd);
         // Connection：客户端的不透传，代理层重建 close
         assert!(fwd.contains("Connection: close\r\n"), "{}", fwd);
@@ -8117,7 +8114,7 @@ mod tests {
     }
 
     /// 主机名异步解析（对照 ngx_resolver：getaddrinfo 承载于后台
-    /// 线程，事件循环不阻塞；M5.1 阻塞偏差修复）：localhost →
+    /// 线程，事件循环不阻塞）：localhost →
     /// 127.0.0.1 代投成功。
     #[test]
     fn proxy_hostname_async_resolve() {
@@ -8142,7 +8139,7 @@ mod tests {
         jh.join().unwrap();
     }
 
-    /// 流式 proxy 回传（对照 ngx_http_upstream copy 送达；M5.2 流式
+    /// 流式 proxy 回传（对照 ngx_http_upstream copy 送达；流式
     /// 留后续偏差修复）：大响应（>单读缓冲）分块直送客户端，内容
     /// 完整；随后 keepalive 请求正常。
     #[test]
@@ -8434,7 +8431,7 @@ mod tests {
 
     /// server_name Host 路由 e2e（对照 ngx_http_find_virtual_server）：
     /// 精确命中 / 前导通配 / 默认 server（第一个）。单 listener 共享
-    /// （M3 决策——多 listener 另任务）。
+    /// （决策——多 listener 另任务）。
     #[test]
     fn server_name_host_routing() {
         let root_a = test_root("srv_exact");
@@ -8563,7 +8560,7 @@ mod tests {
         let _ = fs::remove_dir_all(&root_b);
     }
 
-    // ---- M5.x chunked 请求体 e2e ----
+    // ---- chunked 请求体 e2e ----
 
     #[test]
     fn chunked_request_static_discarded() {
@@ -8632,7 +8629,7 @@ mod tests {
 
     #[test]
     fn chunked_request_too_large_413() {
-        // client_max_body_size 超限（M5.x：按原始累积长度近似）
+        // client_max_body_size 超限（按原始累积长度近似）
         let config = Arc::new(HttpConfig {
             sub_filter: Default::default(),
             servers: vec![ServerConfig {
@@ -8892,7 +8889,7 @@ mod tests {
         jh.join().unwrap();
     }
 
-    // ---- M6 TLS e2e ----
+    // ---- TLS e2e ----
 
     /// 测试用证书验证器：接受任何证书（自签 e2e 专用——对照
     /// nginx ssl_verify_client off 语义的客户端侧镜像）。
@@ -9162,7 +9159,7 @@ mod tests {
         let _ = fs::remove_dir_all(std::env::temp_dir().join("ioring-http-test-tlscn"));
     }
 
-    // ---- M7 HTTP/2 e2e（curl --http2 驱动；Linux curl + nghttp2） ----
+    // ---- HTTP/2 e2e（curl --http2 驱动；Linux curl + nghttp2） ----
 
     fn curl_h2(args: &[&str], url: &str) -> String {
         let out = std::process::Command::new("curl")
@@ -9187,7 +9184,7 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    /// h2 proxy_pass（M7 501 偏差修复）：h2c 请求经流任务代投上游，
+    /// h2 proxy_pass：h2c 请求经流任务代投上游，
     /// HEADERS/DATA 帧回送。
     #[test]
     fn h2c_proxy_pass() {

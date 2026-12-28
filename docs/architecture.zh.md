@@ -15,7 +15,7 @@ nginx 的架构：master/worker 多进程，每个 worker 内是单线程 epoll 
 1. **Rust 所有权模型**代替 nginx 的内存池/引用计数手工管理（ngx_pool、ngx_connection 引用计数）
 2. **io_uring 全异步**：nginx 中"epoll 通知 + 非阻塞 read/write 重试"的模式，
    替换为 io_uring 的 SQE 提交/CQE 完成模式，减少系统调用与唤醒次数
-3. 单线程事件循环起步（对应 nginx 单 worker 模型），多进程模型（master/worker）在 M8 引入
+3. 单线程事件循环起步（对应 nginx 单 worker 模型），多进程模型（master/worker）已引入
 
 ## crate 分层
 
@@ -36,20 +36,20 @@ ngx-conf（独立）             配置解析，被 bin 与 ngx-http 使用
 | nginx | 本项目 | 说明 |
 |---|---|---|
 | `ngx_buf_t` | `ngx_core::buf::Buf` | 单段缓冲区（指针+长度+标志位） |
-| `ngx_chain_t` | `ngx_core::buf::Chain` | 缓冲链（侵入式链表 → Rust 用 `Vec`/链表结构，M1 定稿） |
+| `ngx_chain_t` | `ngx_core::buf::Chain` | 缓冲链（侵入式链表 → Rust 用 `Vec`/链表结构） |
 | `ngx_pool_t` | 暂不实现 | Rust 分配器替代；大对象用 `Bytes`/自管 arena（后续决策） |
 | `ngx_log.c` | `ngx_core::log` | 级别 DEBUG/NOTICE/WARN/ERR，对照 `ngx_log.h` |
 | `ngx_list_t` | `ngx_core::list` | 按需实现（header 列表等场景出现时） |
 
 ## ngx-event：io_uring 事件循环
 
-核心设计（M1 实现，细节随开发细化）：
+核心设计（细节随开发细化）：
 
 ```text
 EventLoop
 ├── Ring (io_uring fd)          # io_uring_setup，SQ/CQ mmap
 ├── 操作注册表                   # user_data → 回调/任务句柄
-├── 定时器                        # io_uring IORING_OP_TIMEOUT 或时间轮（M1 决策）
+├── 定时器                        # io_uring IORING_OP_TIMEOUT 或时间轮（决策：per-task TIMEOUT）
 └── 信号                          # signalfd 注册进 ring，对照 ngx_signal.c 信号集
 ```
 
@@ -64,7 +64,7 @@ EventLoop
 | epoll_wait 主循环 | `io_uring_submit_and_wait`（CQE 收割） |
 
 - `user_data` 用 `Arc<...>` 指针或索引表映射回任务对象
-- 事件循环单线程；worker 多进程模型（M8）每 worker 一个 Ring
+- 事件循环单线程；worker 多进程模型每 worker 一个 Ring
 - crate 选择：优先评估 `io-uring` crate（低层绑定）；若其维护状态不佳，
   则直接 `libc::syscall(SYS_io_uring_setup, ...)` 自写绑定（记录决策）
 
@@ -77,7 +77,7 @@ EventLoop
 - 输出：树状 `Conf` 结构，由上层（http/core）解释成语义对象
 - `include`、环境变量展开（`ngx_conf_file.c` 的 `$VAR`）按需实现
 
-## ngx-http：HTTP 层（M3 起）
+## ngx-http：HTTP 层
 
 对照 nginx `src/http/`：
 
@@ -92,7 +92,7 @@ EventLoop
   增删模块即增删功能：指令可用性（`parse_http_with` 注册表分派，未知
   指令报错）与阶段行为随注册表变化。详见 `docs/modules.md`
 
-## M2 设计：TCP 层（listen / accept / connection）
+## TCP 层设计（listen / accept / connection）
 
 对照 nginx `src/core/ngx_connection.c`、`src/event/ngx_event_accept.c`：
 
@@ -107,7 +107,7 @@ EventLoop
 ### accept（对照 `ngx_event_accept`）—— **决策变更：single-shot 链式**
 
 原计划 `IORING_OP_ACCEPT` multi-shot（内核 ≥ 5.19 常驻 SQE），
-**M2 实证后改为 single-shot + 完成后重注册（链式）**。
+**实证后改为 single-shot + 完成后重注册（链式）**。
 
 **坑记录（2026-12-27，kernel 6.8.0-117-generic 实证）**：
 内核 6.8 的 `io_accept_prep`（io_uring/net.c）改变了 SQE ABI——
@@ -118,7 +118,7 @@ multishot 标志从 `sqe->accept_flags` 移到 `sqe->ioprio`，
 命中 → **-EINVAL**（纯 liburing C 程序复现，排除 Rust 层因素）。
 
 single-shot 布局两代 ABI 一致、跨内核版本稳定；代价是每连接多一次
-SQE push（io_uring 批量提交摊薄系统调用）。M9 基准测试时评估
+SQE push（io_uring 批量提交摊薄系统调用）。基准测试时评估
 crate 适配 multishot 后切回。
 
 其余设计不变：
@@ -126,7 +126,7 @@ crate 适配 multishot 后切回。
   （规避共享 addr 缓冲的覆盖竞争，即使回到 multi-shot 也建议此法）
 - accept 后：`TCP_NODELAY`（对照 nginx `tcp_nodelay` 默认 on）→
   构造 Connection → 注册首个 Read SQE → 重注册下一个 accept SQE
-- accept 错误：记录并保持服务器运行（TODO M9：EMFILE 退避重试）
+- accept 错误：记录并保持服务器运行（TODO：EMFILE 退避重试）
 
 ### connection（对照 `ngx_connection_t`）
 
@@ -138,16 +138,16 @@ crate 适配 multishot 后切回。
 - **write 完成**：`res == len` → 完成；`res < len` → 部分写，余量重提交
   （对照 `ngx_writev_chain` 循环；io_uring 下无需 nginx 的 EV_WRITE 挂接状态机）
 - 生命周期：Rust 所有权管理（对照 nginx `ngx_free_connection`/`ngx_close_connection`
-  的引用计数与延迟关闭——M2 先直接关闭，deferred close 语义需要时再引入）
+  的引用计数与延迟关闭——当前直接关闭，deferred close 语义需要时再引入）
 
-### user_data cookie 方案（M2 关键设计）
+### user_data cookie 方案（关键设计）
 
 每个在途 SQE 需映射回任务对象。方案：**slab 分配器**
 （`Vec<Option<Arc<...>>>`，cookie = 索引），完成事件按 cookie 取回任务、
 回调后可归还或销毁。对照 nginx 用指针直存 epoll_data——Rust 用索引表替代
 原始指针（安全且可调试）。
 
-### M2 验证目标：echo server
+### 验证目标：echo server
 
 - bin 示例：解析 `listen` 指令 → Listener → accept → read → write 回显
 - 集成测试（Linux 内）：
@@ -160,7 +160,7 @@ crate 适配 multishot 后切回。
 
 - 单元测试：纯逻辑（buffer、conf 词法、HTTP 解析状态机）覆盖率优先
 - 集成测试：启动真实 server（随机端口），用 std::net / reqwest 客户端验证
-- 所有测试在 Linux 内直接运行；CI 阶段（M4 后）用 GitHub Actions runner
+- 所有测试在 Linux 内直接运行；CI workflow 用 GitHub Actions runner
 - 与 nginx 行为对齐测试：同一请求打 nginx 与本项目，比对状态行/关键 header
 
 ## 已定决策记录
@@ -176,17 +176,17 @@ crate 适配 multishot 后切回。
 | 2026-12-27 | read_buf 用 UnsafeCell + no-alias 纪律 | SQE 需要 *mut；状态机保证在途期间无人访问；单线程事件循环（与 nginx worker 同构） |
 | 2026-12-27 | Connection 手动 impl Send/Sync（thread confinement） | slab 中 Arc<Connection> 需 Send；对象移入事件循环线程后不再跨线程共享 |
 | 2026-12-27 | master 无事件循环（阻塞 signalfd 读，对照 sigsuspend）；worker 各自独立 io_uring（fork 后创建） | master 仅编排（bind/pid/fork/信号）无 I/O；io_uring fd 不跨 fork 共享（内核绑定创建进程） |
-| 2026-12-27 | accept_mutex 不需要；worker_connections ~~不强制~~ **已强制（会话 6 更新）** | single-shot 链式 accept + 多 worker 共享同一 listen fd（master fork 前绑定），内核 io_uring 唤醒自然分发、无惊群；限额已实现（缺省 1024，对照 ngx_get_connection） |
-| 2026-12-27 | ~~前台运行~~ **-d daemon 已实现（会话 6 更新）**；-g 留偏差 | 对照 ngx_daemon 双 fork/setsid/stdio 重定向；bind 错误在 daemon 内静默退出（偏差） |
+| 2026-12-27 | accept_mutex 不需要；worker_connections ~~不强制~~ **已强制** | single-shot 链式 accept + 多 worker 共享同一 listen fd（master fork 前绑定），内核 io_uring 唤醒自然分发、无惊群；限额已实现（缺省 1024，对照 ngx_get_connection） |
+| 2026-12-27 | ~~前台运行~~ **-d daemon 已实现**；-g 留偏差 | 对照 ngx_daemon 双 fork/setsid/stdio 重定向；bind 错误在 daemon 内静默退出（偏差） |
 | 2026-12-27 | worker 仅"非停止期干净退出"respawn（对照 NGX_PROCESS_RESPAWN 无条件重生——偏差） | 防崩溃循环；非零退出/信号崩溃记 error 不重生 |
-| 2026-12-28 | h2 proxy：独立 slab 流任务（Task::H2Stream）承载按流上游状态机（会话 7） | HttpConn 所有权墙（同一 fd 不能双 slab 条目变更）；H2Shared 单活跃流 + 排队串行；单写者纪律：lead_frames SETTINGS 先行通道（RFC 7540 §6.5）+ busy 期 pending_frames 代刷。偏差：仅 h2c、无池复用、同步 resolve |
-| 2026-12-28 | USR2：execv 经 std Command::exec + NGINX 环境继承 listen fd（会话 7） | 对照 ngx_exec_new_binary/ngx_add_inherited_sockets；不重绑（新旧代共享 open file description）；execv 手动构造 argv 曾致 EFAULT（OsStr::as_bytes 无 NUL 终止符） |
+| 2026-12-28 | h2 proxy：独立 slab 流任务（Task::H2Stream）承载按流上游状态机 | HttpConn 所有权墙（同一 fd 不能双 slab 条目变更）；H2Shared 单活跃流 + 排队串行；单写者纪律：lead_frames SETTINGS 先行通道（RFC 7540 §6.5）+ busy 期 pending_frames 代刷。偏差：仅 h2c、无池复用、同步 resolve |
+| 2026-12-28 | USR2：execv 经 std Command::exec + NGINX 环境继承 listen fd | 对照 ngx_exec_new_binary/ngx_add_inherited_sockets；不重绑（新旧代共享 open file description）；execv 手动构造 argv 曾致 EFAULT（OsStr::as_bytes 无 NUL 终止符） |
 
 ## 未决问题（随开发记录决策）
 
 | 问题 | 状态 | 决策 |
 |---|---|---|
-| 定时器：per-conn TIMEOUT op vs 时间轮 | **已决（M1）** | per-task IORING_OP_TIMEOUT + TimeoutRemove |
-| phase engine 是否复刻 | **已决（会话 6）** | PreAccess/Access/Content 三阶段 + 过滤器链 + LOG 链（docs/modules.md D4） |
-| 日志时间戳：UTC（手写 civil-from-days）vs 引入 chrono 对齐 nginx localtime | 未决 | M1 先 UTC（access log combined 时间戳为 UTC +0000） |
-| multishot accept 何时切回 | 未决 | 待 crate 适配 kernel 6.8+ ABI 或自构造 SQE（M9 基准未触发切回需求） |
+| 定时器：per-conn TIMEOUT op vs 时间轮 | **已决** | per-task IORING_OP_TIMEOUT + TimeoutRemove |
+| phase engine 是否复刻 | **已决** | PreAccess/Access/Content 三阶段 + 过滤器链 + LOG 链（docs/modules.md D4） |
+| 日志时间戳：UTC（手写 civil-from-days）vs 引入 chrono 对齐 nginx localtime | 未决 | 当前先 UTC（access log combined 时间戳为 UTC +0000） |
+| multishot accept 何时切回 | 未决 | 待 crate 适配 kernel 6.8+ ABI 或自构造 SQE（基准测试未触发切回需求） |

@@ -2,7 +2,7 @@
 //!
 //! Mirrors nginx `src/http/modules/ngx_http_gzip_module.c`.
 //!
-//! # M4 simplification decisions
+//! # Simplification decisions
 //!
 //! - `gzip_types` matching: exact MIME subset (nginx's `*.` wildcard
 //!   / full pattern matching left for later); the Content-Type media

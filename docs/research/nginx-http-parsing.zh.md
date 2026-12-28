@@ -1,9 +1,9 @@
-# nginx HTTP 层复刻设计要点（M3 参考）
+# nginx HTTP 层复刻设计要点
 
 > 🌐 **English** (default): [nginx-http-parsing](nginx-http-parsing.zh.md) | 中文
 
 > 来源：对 vendor/nginx-1.27.4/src/http/ 的源码调研（2026-12-27，Explore agent）。
-> M3 实现 HTTP 层时对照本文与 nginx 源码。
+> 实现 HTTP 层时对照本文与 nginx 源码。
 
 ## 1. 请求行解析
 

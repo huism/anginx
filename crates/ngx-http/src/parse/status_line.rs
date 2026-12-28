@@ -3,7 +3,7 @@
 //! Mirrors nginx `ngx_http_parse_status_line`
 //! (src/http/ngx_http_parse.c).
 //!
-//! M5 usage: proxy upstream response parsing (M5.1 buffered style:
+//! Usage: proxy upstream response parsing (buffered style:
 //! status line + headers buffered as a block, then parsed at once; a
 //! streaming state machine is left for later).
 //!
@@ -162,7 +162,7 @@ pub fn parse_status_line(data: &[u8]) -> Result<(ParsedStatusLine, usize), Statu
                 text_start = i;
             }
             b'.' => {
-                // IIS 403.1 形式：'.' 保留入文本（M5 偏差：nginx 将其
+                // IIS 403.1 形式：'.' 保留入文本（偏差：nginx 将其
                 // 作为过渡字符消耗；reason phrase 不参与响应重建——
                 // 状态行按状态码重新合成——本字段纯信息性）
                 text_start = i;

@@ -13,7 +13,7 @@
 //!   original slice is borrowed directly (mirrors nginx borrowing the
 //!   original buffer pointer when unmarked)
 //!
-//! M3 decisions: the `plus` marker does not affect URI normalization
+//! Design decision: the `plus` marker does not affect URI normalization
 //! (`+` → space is query semantics only; nginx keeps `+` as-is in the
 //! URI); merge_slashes is always on (per the default on; directive
 //! support left for later).

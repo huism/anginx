@@ -5,8 +5,8 @@
 An asynchronous web server that reimplements the full nginx feature set
 using **Rust + io_uring**.
 
-> **Current status**: milestones M0–M9 and the long-term backlog are
-> all complete (module plug-in architecture / streaming pipeline /
+> **Current status**: all development milestones and the long-term
+> backlog are complete (module plug-in architecture / streaming pipeline /
 > h2c proxy_pass / USR2 upgrade chain, etc.); all 480 tests pass on
 > Linux. See [docs/PROGRESS.md](docs/PROGRESS.md) and
 > [docs/user-guide.md](docs/user-guide.md) §8 for progress and
@@ -47,7 +47,7 @@ ioring_nginx/
 ├── CONTRIBUTING.md     # contribution guide (English default; 中文: CONTRIBUTING.zh.md)
 ├── CLAUDE.md           # development guide & session entry point (Chinese only, by design)
 ├── docs/
-│   ├── ROADMAP.md      # milestone plan (M0-M9)
+│   ├── ROADMAP.md      # development roadmap (milestones & candidate tasks)
 │   ├── PROGRESS.md     # development progress log (updated after each session)
 │   ├── architecture.md # architecture design (mapped against nginx source layout)
 │   ├── development.md  # dev environment, test system, daily workflow

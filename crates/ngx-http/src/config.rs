@@ -3,16 +3,15 @@
 //! Mirrors the http/server/location/listen/root/index directive
 //! handling in nginx `src/http/ngx_http_core_module.c`.
 //!
-//! # M3 simplification decisions (recorded in docs/PROGRESS.md)
+//! # Simplification decisions
 //!
 //! - `listen`: supports `port` and `host:port` (full ngx_listen
-//!   semantics — unix sockets, default-port inheritance — deferred
-//!   to later milestones)
-//! - `location`: prefix matching only (longest match first, the core
-//!   of find_static_location semantics); exact/wildcard/regex and the
-//!   radix tree are deferred to M4+
-//! - `server_name`: exact match first, otherwise the first server is
-//!   the default (nginx's wildcard/regex/full priority tree deferred)
+//!   semantics — unix sockets, default-port inheritance — not
+//!   implemented)
+//! - `server_name`: full match semantics implemented (exact > leading
+//!   wildcard > trailing wildcard > regex > default); the nginx
+//!   `default_server` flag is not parsed (the first server is the
+//!   default)
 //! - Unknown directives: **error at parse time** (mirrors nginx EMERG
 //!   "unknown directive"; directives are dispatched through the
 //!   module registry — removing a module makes its directives
@@ -55,10 +54,10 @@ pub const DEFAULT_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(75);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HttpConfig {
     pub servers: Vec<ServerConfig>,
-    /// Access log (mirrors ngx_http_log_module; M4: http-level
-    /// directive only, `None` = disabled). nginx enables it by
-    /// default (logs/access.log, combined) — M4 simplified this to
-    /// opt-in; aligning the default behavior is deferred.
+    /// Access log (mirrors ngx_http_log_module; http-level directive
+    /// only, `None` = disabled). nginx enables it by default
+    /// (logs/access.log, combined) — this project is opt-in;
+    /// aligning the default behavior is deferred.
     pub access_log: Option<AccessLogConfig>,
     /// http-level `error_page` (mirrors ngx_http_core_module's
     /// error_page; server/location inherit this level when unset)
@@ -201,13 +200,14 @@ impl GzipOverride {
 /// An `error_page` directive entry (mirrors `ngx_http_err_page_t`).
 ///
 /// Syntax: `error_page codes... [=CODE] target;`
-/// - target `/uri`: internal error page (M4: one level only — if the
+/// - target `/uri`: internal error page (one level only — if the
 ///   target itself errors, fall back to the built-in page, mirroring
 ///   the recursive_error_pages off default)
 /// - target `http(s)://...`: external redirect (mirrors the Location
 ///   branch of send_error_page: used when overwrite is 3xx, else
 ///   302)
-/// - target `@name`: named location (unsupported in M4; falls back
+/// - target `@name`: named location (internal redirect, mirrors
+///   ngx_http_named_location; if the target itself errors, falls back
 ///   to the built-in page)
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ErrorPageConfig {
@@ -228,8 +228,8 @@ pub struct AccessLogConfig {
 }
 
 /// proxy_pass configuration (subset of the URL parsing in
-/// `ngx_http_proxy_module.c`; M5.1: `http://` scheme only —
-/// `https://` needs TLS, deferred to M6).
+/// `ngx_http_proxy_module.c`; `http://` scheme only — `https://`
+/// upstream would require TLS client support, not implemented).
 ///
 /// Key points:
 /// - host[:port] (IPv6 `[..]` supported, subset of
@@ -429,8 +429,7 @@ impl Eq for CompiledRegex {}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocationConfig {
-    /// Match kind (=/~/~*/^~ modifiers supported since M9; default
-    /// Prefix)
+    /// Match kind (=/~/~*/^~ modifiers supported; default Prefix)
     pub kind: LocationKind,
     /// Pattern text (prefix/exact/^~: a URI prefix — alias/proxy
     /// prefix replacement uses prefix.len(), mirroring
@@ -462,8 +461,8 @@ pub struct LocationConfig {
     /// ngx_http_map_uri_to_path)
     pub alias: Option<PathBuf>,
     /// The `try_files` argument list (mirrors the ngx_http_try_files
-    /// phase; location level only). M4 forms: `$uri`, `$uri/`,
-    /// `=CODE`, `/uri` (last position = internal-redirect
+    /// phase; location level only). Supported forms: `$uri`,
+    /// `$uri/`, `=CODE`, `/uri` (last position = internal-redirect
     /// fallback); other variables deferred.
     pub try_files: Option<Vec<String>>,
     /// Location-level gzip override
@@ -698,9 +697,8 @@ impl HttpConfig {
     }
 
     /// Upstream group lookup (a proxy_pass host matching a group
-    /// name; mirrors ngx_http_upstream_get_by_name — M5.2 uses
-    /// case-sensitive exact matching, nginx is
-    /// case-insensitive).
+    /// name; mirrors ngx_http_upstream_get_by_name — deviation:
+    /// case-sensitive exact matching, nginx is case-insensitive).
     pub fn find_upstream(&self, name: &str) -> Option<usize> {
         self.upstreams.iter().position(|u| u.name == name)
     }
@@ -1051,7 +1049,7 @@ pub(crate) fn parse_error_page(d: &Directive) -> Result<ErrorPageConfig, ConfigE
 /// access_log 指令解析（对照 ngx_http_log_module）：
 /// - `access_log off;` → None
 /// - `access_log path;` → combined（缺省格式）
-/// - `access_log path combined;` → Combined（M4 仅此一格式；
+/// - `access_log path combined;` → Combined（仅此一格式；
 ///   未知格式名 warn 并回退 combined）
 pub(crate) fn parse_access_log(d: &Directive) -> Result<Option<AccessLogConfig>, ConfigError> {
     let first = d.args.first().map(String::as_str);
@@ -1063,7 +1061,7 @@ pub(crate) fn parse_access_log(d: &Directive) -> Result<Option<AccessLogConfig>,
                 None | Some("combined") => crate::access_log::AccessLogFormat::Combined,
                 Some(other) => {
                     ngx_core::ngx_warn!(
-                        "access_log: unknown format '{}' (M4 only supports 'combined')",
+                        "access_log: unknown format '{}' (only 'combined' is supported)",
                         other
                     );
                     crate::access_log::AccessLogFormat::Combined
@@ -1121,7 +1119,7 @@ pub(crate) fn parse_proxy_pass(d: &Directive) -> Result<ProxyPassConfig, ConfigE
         r
     } else if s.starts_with("https://") {
         return Err(ConfigError::ProxyPassInvalid(
-            "https scheme requires TLS (planned M6)".into(),
+            "https scheme requires TLS upstream support (not implemented)".into(),
         ));
     } else {
         return Err(ConfigError::ProxyPassInvalid(format!(
@@ -1144,7 +1142,7 @@ pub(crate) fn parse_proxy_pass(d: &Directive) -> Result<ProxyPassConfig, ConfigE
 /// upstream 块解析（对照 `ngx_http_upstream.c` 的 server 指令子集）：
 /// `server addr[:port] [weight=N] ...;`。
 ///
-/// M5.2 偏差记录：max_fails/fail_timeout/backups 等容错参数解析
+/// 偏差记录：max_fails/fail_timeout/backups 等容错参数解析
 /// 但不生效（无失败摘除机制）；weight 经加权轮询调度生效
 /// （http_server `rr_pick`）。
 pub(crate) fn parse_upstream(
@@ -1168,7 +1166,7 @@ pub(crate) fn parse_upstream(
                             return Err(ConfigError::UpstreamInvalid("weight must be >= 1".into()));
                         }
                     }
-                    // max_fails/fail_timeout/backups：M5.2 解析但不用
+                    // max_fails/fail_timeout/backups：解析但不用
                 }
                 servers.push(UpstreamServer { host, port, weight });
             }
@@ -1198,7 +1196,7 @@ pub(crate) fn parse_upstream(
 }
 
 /// 时间值解析（对照 ngx_parse_time 子集）：`Ns`/`Nm`/`Nh`/`Nms`/
-/// 裸数字（秒）。0 值合法（对照 nginx 0 = 禁用——M5.x 语义：0 即
+/// 裸数字（秒）。0 值合法（对照 nginx 0 = 禁用——当前语义：0 即
 /// 立即超时，禁用语义留后续）。
 pub(crate) fn parse_time_value(s: &str, what: &str) -> Result<Duration, ConfigError> {
     let (num, mult): (&str, Duration) = if let Some(v) = s.strip_suffix("ms") {
@@ -1431,8 +1429,7 @@ pub(crate) fn parse_location_with(
     // nginx 对照校验（ngx_http_proxy_module.c 4427-4446）：正则
     // location 禁 proxy_pass URI 部分（配置期 EMERG——无 URI 时
     // loc_len=0 全 uri 透传，与本实现替换分支一致）。正则 alias
-    // 已支持捕获变量展开（$1..$9——expand_alias_captures；M9 的
-    // "deferred" 拒绝已由远期 backlog 批次移除）
+    // 已支持捕获变量展开（$1..$9——expand_alias_captures）
     if matches!(
         kind,
         LocationKind::Regex | LocationKind::RegexCaseInsensitive
@@ -1464,7 +1461,7 @@ pub(crate) fn parse_location_with(
 }
 
 /// try_files 参数校验（对照 ngx_http_core_module try_files 的配置期
-/// 报错）：M4 支持 `$uri`、`$uri/`、`=CODE`、`/uri`；其余形式拒绝。
+/// 报错）：支持 `$uri`、`$uri/`、`=CODE`、`/uri`；其余形式拒绝。
 pub(crate) fn parse_try_files(d: &Directive) -> Result<Vec<String>, ConfigError> {
     if d.args.is_empty() {
         return Err(ConfigError::TryFilesInvalid("no arguments".into()));
@@ -1478,7 +1475,7 @@ pub(crate) fn parse_try_files(d: &Directive) -> Result<Vec<String>, ConfigError>
             || a.starts_with('/');
         if !ok {
             return Err(ConfigError::TryFilesInvalid(format!(
-                "unsupported form '{}' (M4 supports $uri, $uri/, =CODE, /uri)",
+                "unsupported form '{}' (supported: $uri, $uri/, =CODE, /uri)",
                 a
             )));
         }
@@ -2293,7 +2290,7 @@ mod tests {
 
     #[test]
     fn access_log_directive() {
-        // 缺省（无指令）→ None（M4 简化：显式配置才开启）
+        // 缺省（无指令）→ None（简化：显式配置才开启）
         let block = http_block("server { listen 80; }");
         assert_eq!(parse_http(&block).unwrap().access_log, None);
 
@@ -2327,7 +2324,7 @@ mod tests {
     }
 
     /// 未知指令 → 配置期报错（对照 nginx EMERG "unknown directive"——
-    /// 旧 M3 行为为 warn 忽略；模块注册表分派后指令归属即白名单）
+    /// 模块注册表分派后指令归属即白名单）
     #[test]
     fn unknown_directive_error() {
         let block = http_block(
@@ -2534,7 +2531,7 @@ mod tests {
 
     #[test]
     fn proxy_pass_invalid_forms() {
-        // https 留 M6（需 TLS）
+        // https 不支持（需 TLS 上游）
         let block = http_block("server { listen 80; location /a { proxy_pass https://b/; } }");
         assert!(matches!(
             parse_http(&block),

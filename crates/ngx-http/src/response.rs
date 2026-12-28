@@ -7,7 +7,8 @@
 //! - Built-in error page format: `src/http/ngx_http_special_response.c`
 //!
 //! Scope: status line + automatic common headers + built-in error
-//! pages + serialization. chunked / gzip / range came in M4+.
+//! pages + serialization; chunked / gzip / range framing lives in the
+//! dedicated modules.
 //!
 //! ```
 //! use ngx_http::parse::HttpVersion;
@@ -227,7 +228,7 @@ impl HttpResponse {
 /// Built-in error page (HTML format per ngx_http_special_response.c).
 ///
 /// Internal codes like 494/497 folded to 400 externally are handled
-/// by the http layer (M3 simplification: the external status code is
+/// by the http layer (simplification: the external status code is
 /// presented directly).
 ///
 /// ```
@@ -315,7 +316,7 @@ mod tests {
             format_http_date(1_704_067_200),
             "Mon, 01 Jan 2024 00:00:00 GMT"
         );
-        // 2026-12-27 = Sunday（会话当天）
+        // 2026-12-27 = Sunday
         assert!(format_http_date(1_798_329_600).starts_with("Sun, 27 Dec 2026"));
     }
 
@@ -371,7 +372,7 @@ mod tests {
     #[test]
     fn http09_version_serialization() {
         // HTTP/0.9 响应只有 body（对照 nginx：0.9 无头输出）——
-        // M3 简化：仍走完整序列化，由 http 层决定（0.9 请求不发送头）。
+        // 简化：仍走完整序列化，由 http 层决定（0.9 请求不发送头）。
         let resp = HttpResponse::new(HttpVersion::HTTP_0_9, 200).with_body(b"data".to_vec());
         assert_eq!(&resp.body[..], b"data");
     }

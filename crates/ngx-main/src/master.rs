@@ -15,7 +15,7 @@
 //!   inherited listen fds (its own io_uring — created after fork) →
 //!   event loop → exit
 //!
-//! M8 deviation notes:
+//! Deviation notes:
 //! - daemon mode `-d` implemented (mirrors ngx_daemon; `-g` global
 //!   directives deferred)
 //! - multiple listeners implemented (mirrors the

@@ -1,10 +1,10 @@
-# nginx HTTP layer replication design notes (M3 reference)
+# nginx HTTP layer replication design notes
 
 > 🌐 **English** (default) | [中文](nginx-http-parsing.zh.md)
 
 > Source: source-code survey of vendor/nginx-1.27.4/src/http/
-> (2026-12-27, Explore agent). When implementing the M3 HTTP layer,
-> consult this document alongside the nginx source.
+> (2026-12-27). When implementing the HTTP layer, consult this
+> document alongside the nginx source.
 
 ## 1. Request line parsing
 

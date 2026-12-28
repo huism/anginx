@@ -300,7 +300,7 @@ $body_bytes_sent "$http_referer" "$http_user_agent"`。
 
 ```nginx
 http {
-    # 内部页（状态码恒为配置目标——对照 M4 err_status 语义记录）
+    # 内部页（状态码恒为配置目标——err_status 覆盖语义）
     error_page 404 /404.html;
     # 状态覆盖：502/503/504 → 以 503 返回自定义页
     error_page 502 503 504 =503 /5x.html;

@@ -8,7 +8,7 @@
 //!
 //! Scope: ring lifecycle, SQE pushing, submit/wait, CQE dispatch. The
 //! task registry (cookie → handler slab) and connection integration
-//! came in M2 (see [`crate::listener`] and the http layer).
+//! backs the connection layer (see [`crate::listener`] and the http layer).
 //!
 //! ```no_run
 //! use ngx_event::ring::EventLoop;
@@ -61,7 +61,7 @@ impl EventLoop {
     /// sockaddrs, ...) must stay valid and unmodified by other code
     /// until the operation **completes** (the io_uring crate's push
     /// safety contract, cf. man io_uring_enter). Project convention
-    /// since M2: task objects (held as `Arc` in the slab) own the
+    /// contract: task objects (held as `Arc` in the slab) own the
     /// buffers referenced by SQEs, so task lifetime == operation
     /// lifetime.
     pub unsafe fn push(&mut self, entry: squeue::Entry) -> bool {

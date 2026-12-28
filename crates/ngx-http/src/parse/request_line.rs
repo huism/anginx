@@ -398,14 +398,14 @@ impl RequestLineParser {
                     self.state = State::Uri;
                     StepResult::Continue
                 } else {
-                    // M3：仅 path 形式；absolute-URI（sw_schema 系列）TODO
+                    // 仅 path 形式；absolute-URI（sw_schema 系列）TODO
                     StepResult::Err(ParseError::InvalidRequest)
                 }
             }
             State::Uri => {
                 // 标记语义对照 nginx（sw_after_slash_in_uri / sw_check_uri）：
                 // - 段首 `.`（/./ 模式）→ complex；段中 `.` 仅记 uri_ext
-                //   （M3 不记 uri_ext，静态模块按需重算扩展名）
+                //   （不记 uri_ext，静态模块按需重算扩展名）
                 // - 段首 `/`（// 双斜杠）→ complex
                 // - `%`/`#`/`+` 任意位置 → quoted/complex/plus
                 // - 控制字符（<0x20 或 0x7f）→ 400（对照 default 分支）
@@ -460,7 +460,7 @@ impl RequestLineParser {
                 StepResult::Continue
             }
             State::Args => {
-                // M3 简化：args 段不做标记（normalize 只处理 uri 段；
+                // 简化：args 段不做标记（normalize 只处理 uri 段；
                 // args 中 % 等不影响 uri 归一化快路径）。TODO: 对齐
                 // nginx args_start 后继续标记的全行语义（边缘场景）。
                 match ch {
@@ -795,7 +795,7 @@ mod tests {
 
     #[test]
     fn err_uri_not_slash() {
-        // M3：absolute-URI 不支持 → 400（TODO sw_schema）
+        // absolute-URI 不支持 → 400（TODO sw_schema）
         assert_eq!(
             parse_line("GET http://x/ HTTP/1.1\r\n"),
             Err(ParseError::InvalidRequest)

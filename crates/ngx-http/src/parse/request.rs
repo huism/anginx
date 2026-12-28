@@ -6,7 +6,7 @@
 //! straight to header parsing (handoff via
 //! [`RequestLineParser::feed_progress`]'s consumed-byte progress).
 //!
-//! M3 decisions:
+//! Design decisions:
 //! - invalid header filtering (`ignore_invalid_headers on` default
 //!   semantics: silently dropped, per the check before
 //!   process_request_header)
@@ -141,7 +141,7 @@ impl RequestParser {
     /// Same as [`feed`](Self::feed), but also returns the number of
     /// **consumed bytes**: on `Done` this is the end offset of the
     /// request line + empty line (subsequent bytes belong to the
-    /// request body — M4 body discard uses this offset to separate
+    /// request body — body discard uses this offset to separate
     /// headers from body; mirrors nginx advancing `b->pos` after a
     /// single parse call).
     pub fn feed_progress(&mut self, data: &[u8]) -> (RequestFeed, usize) {

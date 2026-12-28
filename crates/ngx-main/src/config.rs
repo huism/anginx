@@ -91,7 +91,7 @@ pub fn load_with_param(path: &Path, param: Option<&str>) -> Result<LoadedConfig,
 // 跨平台零警告（函数本身平台无关，测试跨平台有效）。
 
 /// 主上下文指令首个参数（对照 ngx_core_module 的 worker_processes/pid
-/// 条目——M8 进程模型指令）。
+/// 条目——进程模型指令）。
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn main_directive<'d>(directives: &'d [Directive], name: &str) -> Option<&'d str> {
     directives

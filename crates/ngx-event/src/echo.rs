@@ -1,4 +1,4 @@
-//! # M2: TCP echo server — validation target for the io_uring event
+//! # TCP echo server — validation target for the io_uring event
 //! # loop framework
 //!
 //! Mirrors the minimal closure of the nginx worker event loop
@@ -96,13 +96,13 @@ enum State {
 /// 连接对象，对照 `ngx_connection_t` 最小子集。
 struct Connection {
     fd: RawFd,
-    peer: SocketAddr, // M3 HTTP 层使用（日志/虚拟主机选择）
+    peer: SocketAddr, // HTTP 层使用（日志/虚拟主机选择）
     state: State,
     /// 读目标缓冲。no-alias 纪律：Read SQE 在途期间无人访问
     /// （状态机保证：Read CQE 处理后才离开 Reading 态）。
     /// Box 堆上：缩小 slab Task 变体体积（clippy large_enum_variant）。
     read_buf: Box<UnsafeCell<[u8; READ_BUF_CAP]>>,
-    /// 待写数据（M2 echo：从读缓冲拷贝；M3 优化为 chain 零拷贝）。
+    /// 待写数据（echo：从读缓冲拷贝，chain 零拷贝）。
     write_buf: Vec<u8>,
     write_off: usize,
 }
@@ -225,7 +225,7 @@ impl EchoServer {
     /// 写入 accept_flags → 内核校验 `accept_flags & ~(SOCK_CLOEXEC|SOCK_NONBLOCK)`
     /// 命中 → **-EINVAL**（已用纯 liburing C 程序在 kernel 6.8.0-117 实证）。
     /// single-shot 布局两代 ABI 一致，稳定可靠；代价是每连接多一次
-    /// SQE push（io_uring 批量提交可摊薄），M9 基准测试时再评估
+    /// SQE push（io_uring 批量提交可摊薄）；若基准显示压力再评估
     /// crate 适配 multishot 后切回。
     fn register_accept(&mut self) {
         // 字段级拆分借用：accept_ctx(可写) / listener(只读) / ring(可写)
@@ -332,7 +332,7 @@ impl EchoServer {
     fn on_accept(&mut self, res: i32) {
         if res < 0 {
             // accept 失败（对照 ngx_event_accept 错误分支）：
-            // 记录并保持服务器运行。TODO(M9)：EMFILE 等瞬态错误的
+            // 记录并保持服务器运行。TODO：EMFILE 等瞬态错误的
             // 退避重试策略，避免 fd 耗尽时忙轮询。
             ngx_core::ngx_error!("accept failed: {}", res);
             return;

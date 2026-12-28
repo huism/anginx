@@ -18,7 +18,7 @@
 //!   the literal name follows)
 //! - String: H bit (0x80) + 7-bit prefix length + bytes
 //!
-//! Encoder simplification (M7 record): no Huffman output (raw bytes
+//! Encoder simplification: no Huffman output (raw bytes
 //! are legal) and no dynamic-table insertion (everything is
 //! never-indexed / new-name form) — interoperable, slightly lower
 //! compression ratio.
@@ -291,7 +291,7 @@ fn decode_int(buf: &[u8], prefix: u8) -> Result<(usize, usize), HpackError> {
     }
 }
 
-// ---- 编码器（M7 简化：无 Huffman、无动态表插入） ----
+// ---- 编码器（简化：无 Huffman、无动态表插入） ----
 
 /// Encode a response header block: `:status` (common codes via
 /// indexed form) plus regular headers (static-table name index or

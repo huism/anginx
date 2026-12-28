@@ -1,5 +1,5 @@
 //! HTTP/2 connection state machine (subset of nginx
-//! `src/http/v2/ngx_http_v2.c` connection/stream handling, M7).
+//! `src/http/v2/ngx_http_v2.c` connection/stream handling).
 //!
 //! Design: a pure logic layer (testable on the host) — `feed` takes
 //! bytes and emits events plus outgoing frames; the caller
@@ -9,8 +9,7 @@
 //! Stream completion condition: `headers_done && end_stream_seen`
 //! (h2 request bodies are delimited by END_STREAM — RFC 7540 §8.1).
 //!
-//! M7 simplification decisions (recorded in docs/PROGRESS.md; flow
-//! control was implemented later):
+//! Simplification decisions (flow control is implemented):
 //! - Flow control: connection-level and stream-level windows in both
 //!   directions (mirrors ngx_http_v2's two-layer connection/stream
 //!   windows) — sent DATA is constrained by min(conn window, stream
@@ -490,7 +489,7 @@ impl H2Conn {
                     *w = (*w as i64 + delta).clamp(i32::MIN as i64, MAX_WINDOW as i64) as i32;
                 }
             }
-            // MAX_CONCURRENT_STREAMS/ENABLE_PUSH：M7 不生效（记录偏差）
+            // MAX_CONCURRENT_STREAMS/ENABLE_PUSH：不生效（记录偏差）
         }
         if frame.flags & flags::ACK == 0 && !self.settings_acked {
             write_frame(FrameType::Settings, flags::ACK, 0, &[], out);

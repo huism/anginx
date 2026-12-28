@@ -11,7 +11,7 @@
 //!   CQE from hitting a newly allocated object after index reuse
 //!   (the same class of problem nginx avoids via its event machinery)
 //!
-//! Since M2, ngx-event uses this slab to map in-flight operations
+//! ngx-event uses this slab to map in-flight operations
 //! (accept/read/write/timeout) to task objects.
 //!
 //! ```
@@ -161,7 +161,7 @@ impl<T> Slab<T> {
 
 // 世代回绕说明：u32 世代在 2^32 次槽位复用后回绕，理论上陈旧 cookie
 // 可能误命中。事件循环中 CQE 生命周期远短于 2^32 次分配，实际不可达；
-// M9 性能里程碑若引入多 ring/高频分配再评估。
+// 若未来引入多 ring/高频分配再评估。
 
 #[cfg(test)]
 mod tests {

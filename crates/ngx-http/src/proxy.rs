@@ -1,8 +1,8 @@
 //! # Proxy request/response header handling
 //!
 //! Mirrors the header-handling subset of nginx
-//! `ngx_http_proxy_module.c`; the pure-logic layer of M5.1
-//! buffered relay.
+//! `ngx_http_proxy_module.c`; the pure-logic layer of the relay
+//! (buffered and streaming framings).
 //!
 //! Reference points (verified against vendor source):
 //!
@@ -17,7 +17,7 @@
 //! - Response hidden headers: `ngx_http_proxy_hide_headers`
 //!   (Date/Server/X-Pad/X-Accel-*) + hop-by-hop/framing headers
 //!   (Connection/Keep-Alive/TE/Transfer-Encoding/Upgrade/Trailer —
-//!   M5.1 buffered relay re-frames by Content-Length; upstream TE is
+//!   the buffered relay re-frames by Content-Length; upstream TE is
 //!   not passed through)
 //!
 //! ```
@@ -64,7 +64,7 @@ fn is_hidden_response_header(name: &[u8]) -> bool {
             | b"x-accel-limit-rate"
             | b"x-accel-buffering"
             | b"x-accel-charset"
-            // hop-by-hop / 帧头（M5.1：缓冲转发按 Content-Length 重新帧化）
+            // hop-by-hop / 帧头（缓冲转发按 Content-Length 重新帧化）
             | b"connection"
             | b"keep-alive"
             | b"transfer-encoding"
@@ -87,17 +87,17 @@ pub fn proxy_host_header(host: &str, port: u16) -> String {
 
 /// Build the upstream request (mirrors `ngx_http_proxy_create_request`).
 ///
-/// - Request line: `{METHOD} {uri}[?args] HTTP/1.1` (M5.1 always 1.1,
+/// - Request line: `{METHOD} {uri}[?args] HTTP/1.1` (always 1.1,
 ///   per ngx_http_proxy_version_11)
 /// - Host: [`proxy_host_header`] (per the default header list's first
 ///   entry, `$proxy_host`)
 /// - Client header forwarding: excluding the excluded set (per the
-///   headers->hash filter); M5.1 deviation: header names are
+///   headers->hash filter); deviation: header names are
 ///   lowercase (the parser lowercases; nginx preserves the original
 ///   casing — HTTP header names are case-insensitive)
 /// - `Connection: keep-alive` when the upstream keepalive pool is
 ///   enabled, otherwise `Connection: close` (per the default list;
-///   M5.1 had no upstream keepalive)
+///   upstream keepalive pooling is handled by the transport layer)
 /// - Content-Length: only when the body is non-empty (per empty-value
 ///   header skipping)
 /// - TE/Keep-Alive/Expect/Upgrade: not sent (per empty-value skip)
@@ -296,7 +296,7 @@ mod tests {
         assert!(s.starts_with("GET /api/x?a=1 HTTP/1.1\r\n"), "{}", s);
         // Host 替换为 $proxy_host
         assert!(s.contains("Host: backend.internal\r\n"), "{}", s);
-        // 转发头保留（小写 casing——M5.1 偏差）
+        // 转发头保留（小写 casing——偏差）
         assert!(s.contains("user-agent: curl/8.0\r\n"), "{}", s);
         assert!(s.contains("accept: */*\r\n"), "{}", s);
         assert!(s.contains("x-custom: v\r\n"), "{}", s);

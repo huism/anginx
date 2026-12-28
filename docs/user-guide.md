@@ -2,8 +2,8 @@
 
 > 🌐 **English** (default) | [中文](user-guide.zh.md)
 
-> Version target: repository main (M0–M9 and the long-term backlog
-> complete). Semantics contrast nginx 1.27.4; see
+> Version target: repository main (all development milestones and
+> the long-term backlog complete). Semantics contrast nginx 1.27.4; see
 > [§8](#8-known-deviations-and-limitations) for deviations and
 > limitations.
 
@@ -138,8 +138,7 @@ support three-level merging).
 
 ### location context
 
-Matching (mirrors the ngx_http_core_find_location algorithm, since
-M9):
+Matching (mirrors the ngx_http_core_find_location algorithm):
 
 1. **Exact** `location = /uri` — wins immediately
 2. **`^~` longest prefix** `location ^~ /uri` — wins and skips regex
@@ -174,8 +173,7 @@ are equivalent; same for `~`/`~*`/`^~`). Directives inside the block:
 ### error_page semantics (mirrors ngx_http_error_page)
 
 - `error_page 404 /404.html;` → internal page (err_status always
-  overrides: response status = the configured target code… see the M4
-  record)
+  overrides: response status = the configured target code)
 - `error_page 500 502 503 504 =503 /err.html;` → status override
 - `error_page 403 https://err.example/403;` → external redirect (302)
 - `@name` named location: implemented (mirrors ngx_http_named_location
@@ -186,7 +184,7 @@ are equivalent; same for `~`/`~*`/`^~`). Directives inside the block:
 
 ## 6. Process model and operations
 
-Mirrors ngx_master_process_cycle / ngx_worker_process_cycle (M8):
+Mirrors ngx_master_process_cycle / ngx_worker_process_cycle:
 
 - **master**: binds listen (fds inherited by workers), writes the pid
   file, forks `worker_processes` workers, signal main loop (blocking

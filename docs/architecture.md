@@ -24,7 +24,7 @@ for I/O multiplexing, with the following modernization adjustments:
    counts
 3. Start with a single-threaded event loop (matching nginx's
    single-worker model); the multi-process model (master/worker)
-   arrived in M8
+   arrived with the master/worker model
 
 ## Crate layering
 
@@ -46,20 +46,20 @@ Mirrors nginx `src/core/`:
 | nginx | This project | Notes |
 |---|---|---|
 | `ngx_buf_t` | `ngx_core::buf::Buf` | single-segment buffer (pointer + length + flags) |
-| `ngx_chain_t` | `ngx_core::buf::Chain` | buffer chain (intrusive list → Rust uses `Vec`/list structures, settled in M1) |
+| `ngx_chain_t` | `ngx_core::buf::Chain` | buffer chain (intrusive list → Rust uses `Vec`/list structures) |
 | `ngx_pool_t` | not implemented | Rust allocator replaces it; large objects use `Bytes`/managed arenas (later decision) |
 | `ngx_log.c` | `ngx_core::log` | levels DEBUG/NOTICE/WARN/ERR, mirrors `ngx_log.h` |
 | `ngx_list_t` | `ngx_core::list` | implemented on demand (when header-list-like cases appear) |
 
 ## ngx-event: io_uring event loop
 
-Core design (implemented in M1, refined during development):
+Core design (refined during development):
 
 ```text
 EventLoop
 ├── Ring (io_uring fd)          # io_uring_setup, SQ/CQ mmap
 ├── operation registry          # user_data → callback/task handle
-├── timers                      # io_uring IORING_OP_TIMEOUT or timing wheel (M1 decision)
+├── timers                      # io_uring IORING_OP_TIMEOUT or timing wheel (decision: per-task TIMEOUT)
 └── signals                     # signalfd registered into the ring, mirrors the ngx_signal.c signal set
 ```
 
@@ -76,7 +76,7 @@ Key io_uring usage plan:
 - `user_data` maps back to the task object via `Arc<...>` pointers or
   an index table
 - The event loop is single-threaded; in the worker multi-process model
-  (M8) each worker has its own Ring
+  model gives each worker its own Ring
 - Crate choice: prefer evaluating the `io-uring` crate (low-level
   bindings); if its maintenance stalls, write bindings directly over
   `libc::syscall(SYS_io_uring_setup, ...)` (decision recorded)
@@ -94,7 +94,7 @@ Mirrors nginx `src/core/ngx_conf_file.c`, `ngx_conf_module.c`:
 - `include` and environment-variable expansion (`$VAR` in
   `ngx_conf_file.c`) implemented on demand
 
-## ngx-http: HTTP layer (since M3)
+## ngx-http: HTTP layer
 
 Mirrors nginx `src/http/`:
 
@@ -115,7 +115,7 @@ Mirrors nginx `src/http/`:
   dispatch, unknown directives error out) and phase behavior follow
   the registry. See `docs/modules.md`
 
-## M2 design: TCP layer (listen / accept / connection)
+## TCP layer design (listen / accept / connection)
 
 Mirrors nginx `src/core/ngx_connection.c`,
 `src/event/ngx_event_accept.c`:
@@ -132,7 +132,7 @@ Mirrors nginx `src/core/ngx_connection.c`,
 ### accept (mirrors `ngx_event_accept`) — **decision change: single-shot chained**
 
 Originally planned as `IORING_OP_ACCEPT` multi-shot (persistent SQE on
-kernel ≥ 5.19); **after M2 empirical testing we switched to
+kernel ≥ 5.19); **after empirical testing we switched to
 single-shot + re-register on completion (chained)**.
 
 **Pitfall record (2026-12-27, verified on kernel 6.8.0-117-generic)**:
@@ -149,7 +149,7 @@ factors).
 The single-shot layout is identical across both ABI generations and
 stable across kernel versions; the cost is one extra SQE push per
 connection (io_uring batch submission amortizes syscalls). Re-evaluate
-switching back once the crate adapts to multishot (M9 benchmark).
+switching back once the crate adapts to multishot.
 
 The rest of the design is unchanged:
 - CQE `res` = the new connection fd; the peer address is fetched per
@@ -158,7 +158,7 @@ The rest of the design is unchanged:
 - After accept: `TCP_NODELAY` (mirrors nginx `tcp_nodelay` default on)
   → build the Connection → register the first Read SQE → re-register
   the next accept SQE
-- accept errors: log and keep the server running (TODO M9: EMFILE
+- accept errors: log and keep the server running (TODO: EMFILE
   backoff retry)
 
 ### connection (mirrors `ngx_connection_t`)
@@ -174,10 +174,10 @@ The rest of the design is unchanged:
   under io_uring nginx's EV_WRITE hook state machine is unnecessary)
 - Lifecycle: Rust ownership management (contrast nginx
   `ngx_free_connection`/`ngx_close_connection` refcounting and
-  deferred close — M2 closes directly; deferred-close semantics can be
+  deferred close — we close directly; deferred-close semantics can be
   introduced when needed)
 
-### user_data cookie scheme (key M2 design)
+### user_data cookie scheme (key design)
 
 Every in-flight SQE must map back to its task object. Scheme: **slab
 allocator** (`Vec<Option<Arc<...>>>`, cookie = index); completion
@@ -185,7 +185,7 @@ events retrieve the task by cookie and return or destroy it after the
 callback. nginx stores raw pointers directly in epoll_data — Rust
 replaces raw pointers with an index table (safe and debuggable).
 
-### M2 validation target: echo server
+### Validation target: echo server
 
 - bin example: parse the `listen` directive → Listener → accept →
   read → write echo
@@ -202,7 +202,7 @@ replaces raw pointers with an index table (safe and debuggable).
   machines), coverage-first
 - Integration tests: launch a real server (random port), verify with
   std::net / reqwest clients
-- All tests run directly on Linux; the CI phase (after M4) uses GitHub
+- All tests run directly on Linux; the CI workflow uses GitHub
   Actions runners
 - nginx behavior-alignment tests: send the same request to nginx and
   this project, compare status line / key headers
@@ -219,17 +219,17 @@ replaces raw pointers with an index table (safe and debuggable).
 | 2026-12-27 | read_buf uses UnsafeCell + no-alias discipline | SQEs need *mut; the state machine guarantees no access while in flight; single-threaded event loop (isomorphic to an nginx worker) |
 | 2026-12-27 | Connection manually impls Send/Sync (thread confinement) | Arc<Connection> in the slab must be Send; objects never cross threads after moving into the event-loop thread |
 | 2026-12-27 | Master has no event loop (blocking signalfd reads, mirroring sigsuspend); each worker has its own io_uring (created after fork) | The master only orchestrates (bind/pid/fork/signals) with no I/O; io_uring fds are not shared across fork (the kernel binds them to the creating process) |
-| 2026-12-27 | accept_mutex not needed; worker_connections ~~not enforced~~ **enforced (session 6 update)** | single-shot chained accept + multiple workers sharing one listen fd (bound before master fork) — kernel io_uring wakeups distribute naturally with no thundering herd; the limit is implemented (default 1024, mirroring ngx_get_connection) |
-| 2026-12-27 | ~~Foreground-only~~ **-d daemon implemented (session 6 update)**; -g left as a deviation | Mirrors ngx_daemon's double fork/setsid/stdio redirection; bind errors exit silently inside the daemon (deviation) |
+| 2026-12-27 | accept_mutex not needed; worker_connections ~~not enforced~~ **enforced** | single-shot chained accept + multiple workers sharing one listen fd (bound before master fork) — kernel io_uring wakeups distribute naturally with no thundering herd; the limit is implemented (default 1024, mirroring ngx_get_connection) |
+| 2026-12-27 | ~~Foreground-only~~ **-d daemon implemented**; -g left as a deviation | Mirrors ngx_daemon's double fork/setsid/stdio redirection; bind errors exit silently inside the daemon (deviation) |
 | 2026-12-27 | Workers respawn only on "clean exit outside the stopping phase" (contrast NGX_PROCESS_RESPAWN's unconditional respawn — deviation) | Prevents crash loops; non-zero exits / signal crashes are logged but not respawned |
-| 2026-12-28 | h2 proxy: a dedicated slab stream task (Task::H2Stream) carries the per-stream upstream state machine (session 7) | The HttpConn ownership wall (one fd cannot back two slab entries); H2Shared single active stream + queued serialization; single-writer discipline: lead_frames SETTINGS lead channel (RFC 7540 §6.5) + pending_frames flush while busy. Deviations: h2c only, no pool reuse, synchronous resolve |
-| 2026-12-28 | USR2: execv via std Command::exec + NGINX environment inheriting listen fds (session 7) | Mirrors ngx_exec_new_binary/ngx_add_inherited_sockets; no rebind (old and new generations share the open file description); manually building argv for execv once caused EFAULT (OsStr::as_bytes has no NUL terminator) |
+| 2026-12-28 | h2 proxy: a dedicated slab stream task (Task::H2Stream) carries the per-stream upstream state machine | The HttpConn ownership wall (one fd cannot back two slab entries); H2Shared single active stream + queued serialization; single-writer discipline: lead_frames SETTINGS lead channel (RFC 7540 §6.5) + pending_frames flush while busy. Deviations: h2c only, no pool reuse, synchronous resolve |
+| 2026-12-28 | USR2: execv via std Command::exec + NGINX environment inheriting listen fds | Mirrors ngx_exec_new_binary/ngx_add_inherited_sockets; no rebind (old and new generations share the open file description); manually building argv for execv once caused EFAULT (OsStr::as_bytes has no NUL terminator) |
 
 ## Open questions (decisions recorded as development proceeds)
 
 | Question | Status | Decision |
 |---|---|---|
-| Timers: per-conn TIMEOUT op vs timing wheel | **Decided (M1)** | per-task IORING_OP_TIMEOUT + TimeoutRemove |
-| Replicate the phase engine? | **Decided (session 6)** | PreAccess/Access/Content three phases + filter chain + LOG chain (docs/modules.md D4) |
-| Log timestamps: UTC (hand-rolled civil-from-days) vs pulling in chrono to align with nginx localtime | Open | M1 starts with UTC (access-log combined timestamps are UTC +0000) |
-| When to switch back to multishot accept | Open | When the crate adapts to the kernel 6.8+ ABI or we hand-build SQEs (the M9 benchmark did not trigger a switch) |
+| Timers: per-conn TIMEOUT op vs timing wheel | **Decided** | per-task IORING_OP_TIMEOUT + TimeoutRemove |
+| Replicate the phase engine? | **Decided** | PreAccess/Access/Content three phases + filter chain + LOG chain (docs/modules.md D4) |
+| Log timestamps: UTC (hand-rolled civil-from-days) vs pulling in chrono to align with nginx localtime | Open | We start with UTC (access-log combined timestamps are UTC +0000) |
+| When to switch back to multishot accept | Open | When the crate adapts to the kernel 6.8+ ABI or we hand-build SQEs (benchmarks so far did not trigger a switch) |

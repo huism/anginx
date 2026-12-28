@@ -281,7 +281,7 @@ mod tests {
 
     #[test]
     fn accept_and_echo_libc_level() {
-        // libc 级 accept 验证（io_uring accept 集成在 M2 后续）
+        // libc 级 accept 验证（io_uring accept 集成于 http 层）
         let l = Listener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
         let mut stream = std::net::TcpStream::connect(l.addr).unwrap();
 

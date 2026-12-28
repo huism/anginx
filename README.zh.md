@@ -4,7 +4,7 @@
 
 使用 **Rust + io_uring** 复刻 nginx 全部功能的异步 Web 服务器。
 
-> **当前状态**：里程碑 M0–M9 与长期 backlog 全部完成
+> **当前状态**：全部开发里程碑与长期 backlog 完成
 > （模块插件化 / 流式架构 / h2c proxy_pass / USR2 升级链等）；
 > Linux 内 480 测试全过。进度与偏差详见
 > [docs/PROGRESS.md](docs/PROGRESS.zh.md) 与
@@ -42,7 +42,7 @@ ioring_nginx/
 ├── CONTRIBUTING.zh.md  # 贡献指南（英文默认版：CONTRIBUTING.md）
 ├── CLAUDE.md           # 开发指南与续作入口（AI/开发者必读；仅中文）
 ├── docs/
-│   ├── ROADMAP.md      # 里程碑规划（M0-M9）
+│   ├── ROADMAP.md      # 开发路线图（里程碑与候选任务池）
 │   ├── PROGRESS.md     # 开发进度日志（每次开发后更新）
 │   ├── architecture.md # 架构设计（与 nginx 源码结构对照）
 │   ├── development.md  # 开发环境、测试体系与日常工作流

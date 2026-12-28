@@ -1,12 +1,11 @@
 //! The anginx main program.
 //!
 //! Mirrors nginx `src/core/nginx.c`: the main entry, command-line
-//! parsing, the master/worker process model (M8), signal dispatch
-//! (M8).
+//! parsing, the master/worker process model, and signal dispatch.
 //!
-//! M1 scope: command line (-c/-p/-e/-t/-q/-v/-V/-h), config loading
-//! and test mode, logger initialization. The Run-mode event loop /
-//! listening arrived in M2.
+//! Scope: command line (-c/-p/-e/-t/-q/-v/-V/-h/-s/-d/-g), config
+//! loading and test mode, logger initialization, daemon mode, and
+//! the Run-mode HTTP server (event loop + listening).
 
 mod cli;
 mod config;
@@ -31,7 +30,7 @@ fn main() {
 }
 
 /// 默认配置文件路径（对照 nginx 编译期默认 NGX_CONF = prefix/conf/nginx.conf；
-/// M1 简化为相对当前目录）。
+/// 简化为相对当前目录）。
 const DEFAULT_CONFIG: &str = "conf/nginx.conf";
 
 fn run(args: &[String]) -> Result<i32, String> {
@@ -49,7 +48,7 @@ fn run(args: &[String]) -> Result<i32, String> {
     if opts.version_full {
         println!("anginx version: anginx/{}", env!("CARGO_PKG_VERSION"));
         println!("built with: rust (io_uring async nginx)");
-        // 对照 nginx -V 输出 configure arguments；M9 补充构建信息
+        // 对照 nginx -V 输出 configure arguments；补充构建信息
         return Ok(0);
     }
 
@@ -130,7 +129,7 @@ fn run_server(opts: &Options, cfg: &config::LoadedConfig) -> Result<i32, String>
     }
 }
 
-/// HTTP 服务器启动（对照 ngx_master_process_cycle：M8 master/worker
+/// HTTP 服务器启动（对照 ngx_master_process_cycle：master/worker
 /// fork 模型——master 绑定/pid/fork/信号编排，worker 独立事件循环）。
 #[cfg(target_os = "linux")]
 fn run_http(opts: &Options, cfg: &config::LoadedConfig) -> Result<i32, String> {
@@ -319,7 +318,7 @@ mod tests {
 
     #[test]
     fn run_mode_without_http_block() {
-        // M3：Run 模式解析 http 块；无 http 块 → 配置错误。
+        // Run 模式解析 http 块；无 http 块 → 配置错误。
         // 非 Linux：报告 io_uring 平台限制。
         let path = tmp_config("runmode", "worker_processes 1;\n");
         let r = run(&args(&["-c", path.to_str().unwrap()]));

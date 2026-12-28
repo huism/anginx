@@ -4,12 +4,12 @@
 //! semantics: nginx organizes timers with a red-black tree + heap and
 //! feeds the nearest expiry into `epoll_wait`'s timeout argument.
 //!
-//! M1 decision (open question in docs/architecture.md): use
+//! Design decision (recorded in docs/architecture.md): use
 //! **per-task `IORING_OP_TIMEOUT` SQEs** — every timed task gets one
 //! cancellable timeout operation (`TimeoutRemove` cancels it,
 //! mirroring `ngx_del_timer`), with expiry maintained by the kernel
 //! and no userspace time wheel. Performance comparison deferred to
-//! the M9 benchmarks.
+//! measured in the benchmarks.
 //!
 //! ```no_run
 //! use std::time::Duration;
@@ -49,7 +49,7 @@ pub fn timespec(d: Duration) -> Timespec {
 /// CQE semantics (kernel default): **expiry yields `res = -ETIME`**;
 /// cancellation via [`remove`] yields `res = -ECANCELED`. Add
 /// `types::TimeoutFlags::ETIME_SUCCESS` at construction if expiry
-/// should complete with 0 instead. M2 connection-timeout handling
+/// should complete with 0 instead. Connection-timeout handling
 /// distinguishes "timed out" from "cancelled" on this basis.
 ///
 /// # Lifetime discipline (important)

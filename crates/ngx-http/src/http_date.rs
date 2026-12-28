@@ -2,7 +2,7 @@
 //!
 //! Mirrors nginx `src/core/ngx_parse_time.c`'s `ngx_parse_http_time`.
 //!
-//! # M4 simplification decisions
+//! # Simplification decisions
 //!
 //! - Only IMF-fixdate is supported (RFC 7231, e.g.
 //!   `Sun, 27 Dec 2026 16:20:00 GMT`); nginx also accepts RFC 850 and
@@ -100,7 +100,7 @@ pub fn parse_http_time(s: &str) -> Option<u64> {
     let (ss, ni) = parse_u32_range(b, i, 0, 59)?;
     i = ni;
 
-    // 尾部容忍空白 + "GMT"/"Z"/空（M4：时区后缀不校验偏移）
+    // 尾部容忍空白 + "GMT"/"Z"/空（时区后缀不校验偏移）
     skip_spaces(b, &mut i);
     let _ = i;
 

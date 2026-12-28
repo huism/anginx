@@ -314,8 +314,7 @@ properties); `ngx-main/tests/master_e2e.rs::reopen_log_rotation` e2e.
 
 ```nginx
 http {
-    # internal page (status code stays as configured — see the M4
-    # err_status semantics note)
+    # internal page (status code stays as configured)
     error_page 404 /404.html;
     # status override: 502/503/504 → serve the custom page as 503
     error_page 502 503 504 =503 /5x.html;

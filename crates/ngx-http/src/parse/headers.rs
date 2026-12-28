@@ -22,7 +22,7 @@
 //!   TooLongLine (nginx internal 494, externally 400; the mapping
 //!   lives in the http layer)
 //! - Invalid lines: `ignore_invalid_headers on` (default) → silently
-//!   dropped (M3 fixes the on semantics: lines are still produced but
+//!   dropped (the on semantics: lines are still produced but
 //!   carry the invalid flag; the http layer decides to drop them)
 //!
 //! ```
@@ -156,7 +156,7 @@ impl HeadersParser {
     /// **consumed bytes** (same pattern as
     /// [`super::request_line::RequestLineParser::feed_progress`]):
     /// - `done=true` / error: trigger byte position + 1 (subsequent
-    ///   bytes belong to the request body / next request — M4 body
+    ///   bytes belong to the request body / next request — the body
     ///   discard needs this offset to separate headers from body)
     /// - `NeedMore` / incomplete line: `data.len()` (everything was
     ///   absorbed into the parse state)

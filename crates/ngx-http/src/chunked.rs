@@ -4,15 +4,15 @@
 //! proxy receives an upstream response with
 //! `Transfer-Encoding: chunked`, it decodes it into a plain body.
 //!
-//! # M5 scope
+//! # Scope
 //!
 //! - Decoding (upstream responses): this module; format
 //!   `chunk = size [chunk-ext] CRLF data CRLF`, terminated by
 //!   `0 CRLF` + trailer section (trailer content ignored) + final
 //!   CRLF (per the RFC 7230 chunked-body structure)
 //! - Encoding (chunked sending): served by the streaming response
-//!   path (M5 follow-up)
-//! - Fully-buffered decoding (M5.1) + streaming incremental decoding
+//!   path (follow-up)
+//! - Fully-buffered decoding  + streaming incremental decoding
 //!   ([`ChunkDecoder`] — the chunked upstream path of streamed proxy
 //!   relay)
 //! - Malformed chunked → the caller folds this into 502 (mirrors the
@@ -101,7 +101,7 @@ pub fn decode_chunked(data: &[u8]) -> Result<(Vec<u8>, usize), ChunkedError> {
                     i = after;
                     break;
                 }
-                // trailer 行：跳过（M5 不消费 trailer 头）
+                // trailer 行：跳过（不消费 trailer 头）
                 i = after;
             }
         }

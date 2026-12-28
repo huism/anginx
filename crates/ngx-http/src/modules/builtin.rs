@@ -773,7 +773,7 @@ fn try_files_handler(ctx: &PhaseCtx<'_>) -> PhaseOutcome {
 }
 
 /// try_files 末位 `/uri` fallback：内部重定向（对照
-/// ngx_http_internal_redirect；M4 简化：当前 root 直接服务、不重匹配
+/// ngx_http_internal_redirect；简化：当前 root 直接服务、不重匹配
 /// location、无 try_files 递归）。
 fn try_files_fallback(
     target: &str,
@@ -781,7 +781,7 @@ fn try_files_fallback(
     index: &[String],
     sreq: &crate::static_mod::StaticRequest<'_>,
 ) -> HttpResponse {
-    // ?args 分割（对照 split_args；M4：静态服务不消费 args）
+    // ?args 分割（对照 split_args；静态服务不消费 args）
     let path_part = target.split('?').next().unwrap_or(target);
     let flags = crate::parse::UriFlags {
         complex: path_part.contains('.') || path_part.contains('#'),

@@ -1,6 +1,6 @@
 //! # Static file serving
 //!
-//! (M4 extensions: conditional requests / Range / directory redirect
+//! (extensions: conditional requests / Range / directory redirect
 //! / autoindex.)
 //!
 //! Mirrors nginx:
@@ -17,10 +17,10 @@
 //!   206/416/Accept-Ranges)
 //! - URI → path: `ngx_http_map_uri_to_path`
 //!   (src/http/ngx_http_request.c)
-//! - autoindex: `ngx_http_autoindex_module.c` (M4 simplified list
+//! - autoindex: `ngx_http_autoindex_module.c` (simplified list
 //!   format)
 //!
-//! # M4 simplification decisions
+//! # Simplification decisions
 //!
 //! - **Synchronous file reads** (io_uring async reads came later for
 //!   the streaming path; blocking on large files in a single-threaded
@@ -182,7 +182,7 @@ pub fn read_range(path: &Path, offset: u64, len: u64) -> std::io::Result<Vec<u8>
 /// ngx_http_map_uri_to_path): strip the location prefix length from
 /// the uri, then append to the alias path.
 ///
-/// M4 convention: both the alias and the location prefix end with
+/// Convention: both the alias and the location prefix end with
 /// `/` (a lenient subset of the nginx config-time check).
 pub fn map_alias_path(alias: &Path, uri_path: &[u8], prefix_len: usize) -> PathBuf {
     let rest = uri_path.get(prefix_len..).unwrap_or(b"");
@@ -514,8 +514,8 @@ pub fn serve_path(
     }
 
     // 流式文件源（对照 ngx_http 输出过滤链文件源：Content-Length
-    // 显式 = size；http_server io_uring 异步读分块发送——M4 同步读
-    // 偏差修复；open 失败（权限等）由 http_server 发送侧 → 404）
+    // 显式 = size；http_server io_uring 异步读分块发送；
+    // open 失败（权限等）由 http_server 发送侧 → 404）
     resp.headers
         .push(("Content-Length".into(), size.to_string()));
     resp.file = Some(StreamedFile {
@@ -529,7 +529,7 @@ pub fn serve_path(
 // ---- 分支构造 ----
 
 /// 目录无尾斜杠 → 301 + Location: uri/（对照 static module 目录分支；
-/// M4：args 附于 Location，uri 转义留后续）。
+/// args 附于 Location，uri 转义留后续）。
 fn redirect_dir(req: &StaticRequest, uri_path: &[u8]) -> HttpResponse {
     let mut loc = Vec::with_capacity(uri_path.len() + 2);
     loc.extend_from_slice(uri_path);
@@ -561,7 +561,7 @@ fn not_modified(req: &StaticRequest, mtime: u64, etag: Option<&str>) -> HttpResp
     resp
 }
 
-/// autoindex 列表（对照 ngx_http_autoindex_module 的 M4 简化：
+/// autoindex 列表（对照 ngx_http_autoindex_module 的 简化：
 /// ul/li 结构，无 Mtime/Size 列）。
 fn autoindex_listing(req: &StaticRequest, uri_path: &[u8], dir: &Path) -> HttpResponse {
     let uri = String::from_utf8_lossy(uri_path).into_owned();
@@ -640,7 +640,7 @@ fn parse_http_time_lossy(v: &[u8]) -> u64 {
 /// - `*` 恒匹配（对照源码：先于 etag NULL 检查）
 /// - 资源无 etag（指令 off）→ 不匹配
 /// - 逗号分隔列表逐项比较；`weak`（INM 路径）剥列表项 `W/` 前缀
-///   （M4 简化：逐项 trim + 全串比较，对照 nginx 前缀 strncmp 循环）
+///   （简化：逐项 trim + 全串比较，对照 nginx 前缀 strncmp 循环）
 fn etag_matches(list: &[u8], etag: Option<&str>, weak: bool) -> bool {
     if list.trim_ascii() == b"*" {
         return true;

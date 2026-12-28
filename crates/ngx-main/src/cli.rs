@@ -1,7 +1,7 @@
 //! Command-line parsing.
 //!
 //! Mirrors the getopt handling in nginx `src/core/nginx.c` (option
-//! string "hv?Vtqe:c:p:sg:"): since M8, -s (send a signal to the
+//! string "hv?Vtqe:c:p:sg:"): -s (send a signal to the
 //! master: stop/quit/reopen/reload, mirroring the signals table of
 //! ngx_os_signal_process); -g global directive string (mirrors
 //! ngx_conf_params → cycle->conf_param).
