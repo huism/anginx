@@ -41,6 +41,9 @@ pub struct HttpConfig {
     /// http 级 gzip 配置（对照 ngx_http_gzip_module 缺省值；
     /// server/location 级以 GzipOverride 部分覆盖）
     pub gzip: crate::gzip::GzipConfig,
+    /// upstream 组列表（对照 ngx_http_upstream_module；proxy_pass
+    /// host 命中组名时轮询选择目标）
+    pub upstreams: Vec<UpstreamConfig>,
 }
 
 /// gzip 指令的层级部分覆盖（None = 继承上级；对照 ngx_conf_merge
@@ -113,6 +116,23 @@ pub struct ProxyPassConfig {
     pub host: String,
     pub port: u16,
     pub uri: Option<String>,
+}
+
+/// upstream 组内单服务器（对照 `ngx_http_upstream_server_t` 子集）。
+/// weight：M5.2 存储但调度为简单轮询（加权轮询留后续）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpstreamServer {
+    pub host: String,
+    pub port: u16,
+    pub weight: u32,
+}
+
+/// upstream 块（对照 `ngx_http_upstream_module.c` 指令组；M5.2：
+/// server 列表 + 轮询；无容错摘除/一致性哈希）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpstreamConfig {
+    pub name: String,
+    pub servers: Vec<UpstreamServer>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -254,6 +274,13 @@ impl HttpConfig {
         &self.servers[0]
     }
 
+    /// upstream 组查找（proxy_pass host 命中组名；对照
+    /// ngx_http_upstream_get_by_name——M5.2 大小写敏感精确匹配，
+    /// nginx 为大小写不敏感）。
+    pub fn find_upstream(&self, name: &str) -> Option<usize> {
+        self.upstreams.iter().position(|u| u.name == name)
+    }
+
     /// location 最长前缀匹配（对照 find_static_location 的最长优先语义，
     /// M3：仅前缀；未配置任何 location 时返回 None → http 层用 server 默认）。
     pub fn find_location<'a>(
@@ -288,6 +315,9 @@ pub enum ConfigError {
     SizeInvalid(String),
     TryFilesInvalid(String),
     ProxyPassInvalid(String),
+    AddressInvalid(String),
+    UpstreamNoBlock,
+    UpstreamInvalid(String),
 }
 
 impl fmt::Display for ConfigError {
@@ -306,6 +336,9 @@ impl fmt::Display for ConfigError {
             ConfigError::SizeInvalid(s) => write!(f, "invalid size '{}'", s),
             ConfigError::TryFilesInvalid(s) => write!(f, "invalid try_files: {}", s),
             ConfigError::ProxyPassInvalid(s) => write!(f, "invalid proxy_pass: {}", s),
+            ConfigError::AddressInvalid(s) => write!(f, "invalid address: {}", s),
+            ConfigError::UpstreamNoBlock => write!(f, "upstream directive requires a block"),
+            ConfigError::UpstreamInvalid(s) => write!(f, "invalid upstream: {}", s),
         }
     }
 }
@@ -319,6 +352,7 @@ pub fn parse_http(block: &[Directive]) -> Result<HttpConfig, ConfigError> {
     let mut error_pages = Vec::new();
     let mut client_max_body_size = DEFAULT_CLIENT_MAX_BODY_SIZE;
     let mut gzip_over = GzipOverride::default();
+    let mut upstreams = Vec::new();
     for d in block {
         match d.name.as_str() {
             "server" => {
@@ -341,6 +375,12 @@ pub fn parse_http(block: &[Directive]) -> Result<HttpConfig, ConfigError> {
             "gzip" | "gzip_types" | "gzip_min_length" | "gzip_comp_level" => {
                 apply_gzip_directive(d, &mut gzip_over)?;
             }
+            // 对照 ngx_http_upstream_module 的 upstream 块
+            "upstream" => {
+                let name = first_arg(d, "upstream")?;
+                let block = d.block.as_ref().ok_or(ConfigError::UpstreamNoBlock)?;
+                upstreams.push(parse_upstream(&name, block)?);
+            }
             _ => {
                 // M3：warn 并忽略（对照 nginx 未知指令报错）
                 ngx_core::ngx_warn!("http: ignoring unknown directive '{}'", d.name);
@@ -359,6 +399,7 @@ pub fn parse_http(block: &[Directive]) -> Result<HttpConfig, ConfigError> {
         error_pages,
         client_max_body_size,
         gzip,
+        upstreams,
     })
 }
 
@@ -479,6 +520,42 @@ fn parse_access_log(d: &Directive) -> Result<Option<AccessLogConfig>, ConfigErro
     }
 }
 
+/// host[:port] 切分（对照 ngx_parse_url 子集；IPv6 `[..]` 支持）。
+/// `ctx` 为报错上下文（完整指令串）。
+fn split_hostport(hostport: &str, ctx: &str) -> Result<(String, u16), ConfigError> {
+    let (host, port) = if hostport.starts_with('[') {
+        let end = hostport
+            .find(']')
+            .ok_or_else(|| ConfigError::AddressInvalid(format!("unterminated '[' in '{}'", ctx)))?;
+        let h = &hostport[1..end];
+        let after = &hostport[end + 1..];
+        let port = match after.strip_prefix(':') {
+            Some(p) => p.parse::<u16>().map_err(|_| {
+                ConfigError::AddressInvalid(format!("invalid port '{}' in '{}'", p, ctx))
+            })?,
+            None => 80,
+        };
+        (h, port)
+    } else {
+        match hostport.rsplit_once(':') {
+            Some((h, p)) => (
+                h,
+                p.parse::<u16>().map_err(|_| {
+                    ConfigError::AddressInvalid(format!("invalid port '{}' in '{}'", p, ctx))
+                })?,
+            ),
+            None => (hostport, 80),
+        }
+    };
+    if host.is_empty() {
+        return Err(ConfigError::AddressInvalid(format!(
+            "empty host in '{}'",
+            ctx
+        )));
+    }
+    Ok((host.to_string(), port))
+}
+
 /// proxy_pass 解析（对照 ngx_http_proxy_module 的 URL 子集）：
 /// `http://host[:port][/uri]`；IPv6 支持 `http://[::1]:8080/x`。
 fn parse_proxy_pass(d: &Directive) -> Result<ProxyPassConfig, ConfigError> {
@@ -503,38 +580,52 @@ fn parse_proxy_pass(d: &Directive) -> Result<ProxyPassConfig, ConfigError> {
     if hostport.is_empty() {
         return Err(ConfigError::ProxyPassInvalid(format!("no host in '{}'", s)));
     }
-    // host[:port]（IPv6 [..]）
-    let (host, port) = if hostport.starts_with('[') {
-        let end = hostport
-            .find(']')
-            .ok_or_else(|| ConfigError::ProxyPassInvalid(format!("unterminated '[' in '{}'", s)))?;
-        let h = &hostport[1..end];
-        let after = &hostport[end + 1..];
-        let port = match after.strip_prefix(':') {
-            Some(p) => p.parse::<u16>().map_err(|_| {
-                ConfigError::ProxyPassInvalid(format!("invalid port '{}' in '{}'", p, s))
-            })?,
-            None => 80,
-        };
-        (h.to_string(), port)
-    } else {
-        match hostport.rsplit_once(':') {
-            Some((h, p)) => (
-                h.to_string(),
-                p.parse::<u16>().map_err(|_| {
-                    ConfigError::ProxyPassInvalid(format!("invalid port '{}' in '{}'", p, s))
-                })?,
-            ),
-            None => (hostport.to_string(), 80),
+    let (host, port) = split_hostport(hostport, &s)?;
+    Ok(ProxyPassConfig { host, port, uri })
+}
+
+/// upstream 块解析（对照 `ngx_http_upstream.c` 的 server 指令子集）：
+/// `server addr[:port] [weight=N] ...;`。
+///
+/// M5.2 偏差记录：max_fails/fail_timeout/backups 等容错参数解析
+/// 但不生效（无失败摘除机制）；weight 存储但调度为简单轮询
+/// （加权轮询留后续）。
+fn parse_upstream(name: &str, block: &[Directive]) -> Result<UpstreamConfig, ConfigError> {
+    let mut servers = Vec::new();
+    for d in block {
+        match d.name.as_str() {
+            "server" => {
+                let arg = first_arg(d, "server")?;
+                let (host, port) = split_hostport(&arg, &format!("upstream {} {}", name, arg))?;
+                let mut weight = 1u32;
+                for a in &d.args[1..] {
+                    if let Some(w) = a.strip_prefix("weight=") {
+                        weight = w.parse::<u32>().map_err(|_| {
+                            ConfigError::UpstreamInvalid(format!("invalid weight '{}'", w))
+                        })?;
+                        if weight == 0 {
+                            return Err(ConfigError::UpstreamInvalid("weight must be >= 1".into()));
+                        }
+                    }
+                    // max_fails/fail_timeout/backups：M5.2 解析但不用
+                }
+                servers.push(UpstreamServer { host, port, weight });
+            }
+            _ => {
+                ngx_core::ngx_warn!("upstream {}: ignoring unknown directive '{}'", name, d.name);
+            }
         }
-    };
-    if host.is_empty() {
-        return Err(ConfigError::ProxyPassInvalid(format!(
-            "empty host in '{}'",
-            s
+    }
+    if servers.is_empty() {
+        return Err(ConfigError::UpstreamInvalid(format!(
+            "upstream '{}' has no server entries",
+            name
         )));
     }
-    Ok(ProxyPassConfig { host, port, uri })
+    Ok(UpstreamConfig {
+        name: name.to_string(),
+        servers,
+    })
 }
 
 fn parse_server(block: &[Directive]) -> Result<ServerConfig, ConfigError> {
@@ -1333,17 +1424,82 @@ mod tests {
             parse_http(&block),
             Err(ConfigError::ProxyPassInvalid(_))
         ));
-        // 非法端口
+        // 非法端口（split_hostport → AddressInvalid）
         let block = http_block("server { listen 80; location /a { proxy_pass http://b:xxx/; } }");
         assert!(matches!(
             parse_http(&block),
-            Err(ConfigError::ProxyPassInvalid(_))
+            Err(ConfigError::AddressInvalid(_))
         ));
-        // 空 host
+        // 空 host（hostport 空 → ProxyPassInvalid 前置检查）
         let block = http_block("server { listen 80; location /a { proxy_pass http:///x; } }");
         assert!(matches!(
             parse_http(&block),
             Err(ConfigError::ProxyPassInvalid(_))
+        ));
+    }
+
+    #[test]
+    fn upstream_block_parsing() {
+        let block = http_block(
+            r#"
+            upstream backend {
+                server 127.0.0.1:8080;
+                server 10.0.0.2:80 weight=3;
+                server [::1];
+            }
+            server {
+                listen 8080;
+                location /api { proxy_pass http://backend; }
+            }
+        "#,
+        );
+        let cfg = parse_http(&block).unwrap();
+        assert_eq!(cfg.upstreams.len(), 1);
+        let u = &cfg.upstreams[0];
+        assert_eq!(u.name, "backend");
+        assert_eq!(u.servers.len(), 3);
+        assert_eq!(u.servers[0].host, "127.0.0.1");
+        assert_eq!(u.servers[0].port, 8080);
+        assert_eq!(u.servers[0].weight, 1);
+        assert_eq!(u.servers[1].weight, 3);
+        assert_eq!(u.servers[2].host, "::1");
+        assert_eq!(u.servers[2].port, 80);
+        // 组名查找
+        assert_eq!(cfg.find_upstream("backend"), Some(0));
+        assert_eq!(cfg.find_upstream("other"), None);
+    }
+
+    #[test]
+    fn upstream_invalid_forms() {
+        // 无块
+        let block = http_block("upstream x; server { listen 80; }");
+        assert!(matches!(
+            parse_http(&block),
+            Err(ConfigError::UpstreamNoBlock)
+        ));
+        // 空组（无 server）
+        let block = http_block("upstream x { } server { listen 80; }");
+        assert!(matches!(
+            parse_http(&block),
+            Err(ConfigError::UpstreamInvalid(_))
+        ));
+        // weight=0 / 非法
+        let block = http_block("upstream x { server 1.2.3.4:80 weight=0; } server { listen 80; }");
+        assert!(matches!(
+            parse_http(&block),
+            Err(ConfigError::UpstreamInvalid(_))
+        ));
+        let block =
+            http_block("upstream x { server 1.2.3.4:80 weight=abc; } server { listen 80; }");
+        assert!(matches!(
+            parse_http(&block),
+            Err(ConfigError::UpstreamInvalid(_))
+        ));
+        // 非法地址端口
+        let block = http_block("upstream x { server 1.2.3.4:xxx; } server { listen 80; }");
+        assert!(matches!(
+            parse_http(&block),
+            Err(ConfigError::AddressInvalid(_))
         ));
     }
 }

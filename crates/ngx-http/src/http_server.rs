@@ -25,7 +25,7 @@ use std::mem;
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::os::unix::io::RawFd;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -293,6 +293,9 @@ pub struct HttpServer {
     log_file: Option<std::fs::File>,
     /// 日志缓冲（对照 nginx buffer=4k/64k：满即写；心跳兜底 flush）。
     log_buf: Vec<u8>,
+    /// upstream 轮询计数（索引 = config.upstreams 下标；对照
+    /// ngx_http_upstream_round_robin_t 的调度状态）
+    rr_counters: Vec<AtomicUsize>,
 }
 
 /// access log 缓冲阈值（对照 ngx_http_log_module 缺省 buffer 4k/64k
@@ -343,6 +346,13 @@ impl HttpServer {
             None => None,
         };
 
+        // upstream 轮询计数器（每上游组一个；对照
+        // ngx_http_upstream_round_robin 的 current 指针——M5.2 简化
+        // 为全局取模轮询，加权调度留后续）
+        let rr_counters: Vec<AtomicUsize> = (0..config.upstreams.len())
+            .map(|_| AtomicUsize::new(0))
+            .collect();
+
         let mut srv = HttpServer {
             ring,
             slab,
@@ -360,6 +370,7 @@ impl HttpServer {
             signal_cookie,
             log_file,
             log_buf: Vec::new(),
+            rr_counters,
         };
 
         srv.register_accept();
@@ -917,6 +928,13 @@ impl HttpServer {
                     // keepalive 下一请求：重置解析管线
                     // （对照 ngx_http_set_keepalive：请求周期重建）
                     conn.parser = RequestParser::new();
+                    // 请求周期残留清理（对照 r 重建：pending body/proxy
+                    // 状态不得跨请求——proxy 无 body 路径会留
+                    // pending_request）
+                    conn.pending_request = None;
+                    conn.proxy_body_store = false;
+                    conn.body_buf.clear();
+                    conn.body_left = 0;
                     let nc = self.slab.insert(Task::Conn(conn));
                     self.register_read(nc);
                 }
@@ -947,8 +965,16 @@ impl HttpServer {
         } else {
             Vec::new()
         };
-        // $proxy_host（对照 ngx_http_proxy_set_vars）+ 请求构造
-        let host = proxy::proxy_host_header(&pp.host, pp.port);
+        // $proxy_host（对照 ngx_http_proxy_set_vars：URL host 原样——
+        // 命名 upstream 时即组名，对照 ngx_http_proxy_eval 1141 行
+        // set_vars(&url)）+ 请求构造
+        let host = if self.config.find_upstream(&pp.host).is_some() {
+            // 命名 upstream：Host = 组名（无端口后缀——URL 无端口时
+            // no_port 语义）
+            pp.host.clone()
+        } else {
+            proxy::proxy_host_header(&pp.host, pp.port)
+        };
         let req_buf = proxy::build_proxy_request(
             req.line.method,
             &upstream_uri,
@@ -957,19 +983,39 @@ impl HttpServer {
             &host,
             &body,
         );
-        // resolve（M5.1：取首个地址；多 A/轮询 → M5.2 upstream）。
-        // 阻塞 resolve 为 M5.1 已记录偏差（对照异步 c-ares 留后续）。
-        let target = match (pp.host.as_str(), pp.port).to_socket_addrs() {
+        // 目标解析：命名 upstream → 轮询选择组内服务器（对照
+        // ngx_http_upstream_get_round_robin_peer；M5.2 简化取模轮询）；
+        // 字面 host → DNS resolve（M5.1 偏差：阻塞、取首地址，
+        // 异步 c-ares 留后续）。
+        let (target_host, target_port) = match self.config.find_upstream(&pp.host) {
+            Some(idx) => {
+                let u = &self.config.upstreams[idx];
+                let c = self.rr_counters[idx].fetch_add(1, Ordering::Relaxed);
+                let srv = &u.servers[c % u.servers.len()];
+                (srv.host.as_str(), srv.port)
+            }
+            None => (pp.host.as_str(), pp.port),
+        };
+        let target = match (target_host, target_port).to_socket_addrs() {
             Ok(mut addrs) => match addrs.next() {
                 Some(t) => t,
                 None => {
-                    ngx_core::ngx_warn!("proxy target '{}' resolved to no address", pp.host);
+                    ngx_core::ngx_warn!(
+                        "proxy target '{}:{}' resolved to no address",
+                        target_host,
+                        target_port
+                    );
                     self.proxy_bad_gateway(conn);
                     return;
                 }
             },
             Err(e) => {
-                ngx_core::ngx_warn!("proxy resolve '{}' failed: {}", pp.host, e);
+                ngx_core::ngx_warn!(
+                    "proxy resolve '{}:{}' failed: {}",
+                    target_host,
+                    target_port,
+                    e
+                );
                 self.proxy_bad_gateway(conn);
                 return;
             }
@@ -1919,6 +1965,7 @@ mod tests {
             error_pages: vec![],
             client_max_body_size: crate::config::DEFAULT_CLIENT_MAX_BODY_SIZE,
             gzip: crate::gzip::GzipConfig::default(),
+            upstreams: vec![],
         })
     }
 
@@ -2535,6 +2582,7 @@ mod tests {
             error_pages: http_level,
             client_max_body_size: crate::config::DEFAULT_CLIENT_MAX_BODY_SIZE,
             gzip: crate::gzip::GzipConfig::default(),
+            upstreams: vec![],
         })
     }
 
@@ -2704,6 +2752,7 @@ mod tests {
             error_pages: vec![],
             client_max_body_size: max_body.unwrap_or(crate::config::DEFAULT_CLIENT_MAX_BODY_SIZE),
             gzip: crate::gzip::GzipConfig::default(),
+            upstreams: vec![],
         })
     }
 
@@ -2831,6 +2880,7 @@ mod tests {
             error_pages: vec![],
             client_max_body_size: crate::config::DEFAULT_CLIENT_MAX_BODY_SIZE,
             gzip: crate::gzip::GzipConfig::default(),
+            upstreams: vec![],
         });
         let (jh, handle, addr) = spawn_config(config);
 
@@ -2899,6 +2949,7 @@ mod tests {
             error_pages: vec![],
             client_max_body_size: crate::config::DEFAULT_CLIENT_MAX_BODY_SIZE,
             gzip: crate::gzip::GzipConfig::default(),
+            upstreams: vec![],
         })
     }
 
@@ -3002,6 +3053,7 @@ mod tests {
             error_pages: vec![],
             client_max_body_size: crate::config::DEFAULT_CLIENT_MAX_BODY_SIZE,
             gzip: crate::gzip::GzipConfig::default(),
+            upstreams: vec![],
         });
         let (jh, handle, addr) = spawn_config(config);
 
@@ -3115,6 +3167,14 @@ mod tests {
         server_pp: Option<crate::config::ProxyPassConfig>,
         locs: Vec<(String, Option<crate::config::ProxyPassConfig>)>,
     ) -> Arc<HttpConfig> {
+        proxy_config_up(Vec::new(), server_pp, locs)
+    }
+
+    fn proxy_config_up(
+        upstreams: Vec<crate::config::UpstreamConfig>,
+        server_pp: Option<crate::config::ProxyPassConfig>,
+        locs: Vec<(String, Option<crate::config::ProxyPassConfig>)>,
+    ) -> Arc<HttpConfig> {
         Arc::new(HttpConfig {
             servers: vec![ServerConfig {
                 listen: "127.0.0.1:0".parse().unwrap(),
@@ -3148,6 +3208,7 @@ mod tests {
             error_pages: vec![],
             client_max_body_size: crate::config::DEFAULT_CLIENT_MAX_BODY_SIZE,
             gzip: crate::gzip::GzipConfig::default(),
+            upstreams,
         })
     }
 
@@ -3380,6 +3441,56 @@ mod tests {
         let resp = read_message(&mut r);
         assert_eq!(resp.status, 200);
         assert_eq!(resp.body, b"S");
+        handle.stop();
+        jh.join().unwrap();
+    }
+
+    #[test]
+    fn proxy_upstream_round_robin() {
+        // 两后端组：请求 1 → A，请求 2 → B（取模轮询）；同连接
+        // keepalive 复用验证
+        let (addr_a, rx_a) =
+            spawn_backend(|_| b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nA".to_vec());
+        let (addr_b, rx_b) =
+            spawn_backend(|_| b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nB".to_vec());
+        let cfg = proxy_config_up(
+            vec![crate::config::UpstreamConfig {
+                name: "grp".into(),
+                servers: vec![
+                    crate::config::UpstreamServer {
+                        host: "127.0.0.1".into(),
+                        port: addr_a.port(),
+                        weight: 1,
+                    },
+                    crate::config::UpstreamServer {
+                        host: "127.0.0.1".into(),
+                        port: addr_b.port(),
+                        weight: 1,
+                    },
+                ],
+            }],
+            Some(pp("grp", 80, None)),
+            vec![],
+        );
+        let (jh, handle, addr) = spawn_config(cfg);
+        let mut s = connect(addr);
+        let mut r = BufReader::new(s.try_clone().unwrap());
+
+        // 请求 1 → servers[0]（A）
+        s.write_all(b"GET /x HTTP/1.1\r\nHost: t\r\n\r\n").unwrap();
+        let resp1 = read_message(&mut r);
+        assert_eq!(resp1.status, 200);
+        assert_eq!(resp1.body, b"A");
+        // 请求 2 → servers[1]（B）——同连接 keepalive
+        s.write_all(b"GET /x HTTP/1.1\r\nHost: t\r\n\r\n").unwrap();
+        let resp2 = read_message(&mut r);
+        assert_eq!(resp2.body, b"B");
+
+        // Host 头 = upstream 组名（对照 set_vars(&url)：URL host 原样）
+        let fwd_a = String::from_utf8_lossy(&rx_a.recv().unwrap()).into_owned();
+        assert!(fwd_a.contains("Host: grp\r\n"), "期望组名 Host: {}", fwd_a);
+        let _ = rx_b.recv().unwrap();
+
         handle.stop();
         jh.join().unwrap();
     }
