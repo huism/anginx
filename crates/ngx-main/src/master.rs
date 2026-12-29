@@ -134,11 +134,16 @@ pub fn build_config(cfg: &LoadedConfig, prefix: Option<&str>) -> Result<Built, S
 pub struct MasterParams {
     /// First-generation configuration.
     pub config: Arc<HttpConfig>,
-    /// First-generation listen address list (deduplicated, in server
-    /// declaration order).
-    pub listen_addrs: Vec<SocketAddr>,
-    /// Per-address SO_REUSEPORT flag (parallel to listen_addrs).
+    /// Per-address SO_REUSEPORT flag (parallel to the bound listeners —
+    /// kept for reload rebind comparison, cf. ngx_init_cycle's listen
+    /// re-evaluation).
     pub listen_reuseport: Vec<bool>,
+    /// Pre-bound listen sockets — initialized by `init_listeners`
+    /// before daemonize (cf. ngx_open_listening_sockets completing
+    /// before ngx_daemon; bind errors surface in the foreground).
+    /// MasterState derives the reload-rebind address list from them;
+    /// the reuseport flags above remain for the rebind comparison.
+    pub listeners: Vec<Listener>,
     /// Pid file path.
     pub pid_path: PathBuf,
     /// Worker count (the `worker_processes` directive).
@@ -200,12 +205,19 @@ struct MasterState {
 
 /// The master process (mirrors ngx_master_process_cycle). Returns
 /// the exit code.
-pub fn run(params: MasterParams) -> Result<i32, String> {
-    // 1. bind listen (the master holds the fd; workers inherit it after fork — cf.
-    //    ngx_open_listening_sockets completing before fork). USR2 upgrade
-    //    scenario: inherit the old generation's listen fd list in the NGINX
-    //    environment (cf. ngx_add_inherited_sockets — no rebind; old and new
-    //    generations share one open file description; the kernel distributes accepts)
+/// Initialize the listen sockets (mirrors ngx_open_listening_sockets —
+/// called before daemonize so bind errors surface in the foreground:
+/// ngx_error to the log + the Err message for the caller's stderr
+/// report).
+///
+/// USR2 upgrade path: inherits the old generation's listen fd list
+/// from the NGINX environment (cf. ngx_add_inherited_sockets — no
+/// rebind; old and new generations share one open file description;
+/// the kernel distributes accepts).
+pub fn init_listeners(
+    listen_addrs: &[SocketAddr],
+    listen_reuseport: &[bool],
+) -> Result<Vec<Listener>, String> {
     let listeners: Vec<Listener> = match std::env::var("NGINX") {
         Ok(v) => {
             ngx_core::ngx_notice!("using inherited sockets from \"{}\"", v);
@@ -215,27 +227,37 @@ pub fn run(params: MasterParams) -> Result<i32, String> {
                 .map(|s| s.parse().ok())
                 .collect::<Option<Vec<_>>>()
                 .ok_or_else(|| format!("invalid NGINX env: {}", v))?;
-            if fds.len() != params.listen_addrs.len() {
+            if fds.len() != listen_addrs.len() {
                 return Err(format!(
                     "NGINX env fd count {} != listen count {}",
                     fds.len(),
-                    params.listen_addrs.len()
+                    listen_addrs.len()
                 ));
             }
             fds.iter()
-                .zip(&params.listen_addrs)
+                .zip(listen_addrs)
                 .map(|(&fd, &addr)| Listener::from_raw_fd(fd, addr))
                 .collect()
         }
         Err(_) => {
-            let mut v = Vec::with_capacity(params.listen_addrs.len());
-            for (i, a) in params.listen_addrs.iter().enumerate() {
-                let l = if params.listen_reuseport.get(i).copied().unwrap_or(false) {
+            let mut v = Vec::with_capacity(listen_addrs.len());
+            for (i, a) in listen_addrs.iter().enumerate() {
+                let l = if listen_reuseport.get(i).copied().unwrap_or(false) {
                     Listener::bind_reuseport(*a)
                 } else {
                     Listener::bind(*a)
                 };
-                v.push(l.map_err(|e| format!("listen error: {}", e))?);
+                match l {
+                    Ok(l) => v.push(l),
+                    Err(e) => {
+                        // cf. the nginx bind-failure report (ngx_log_error
+                        // EMERG + stderr): log it, then surface to the
+                        // caller for the foreground stderr report
+                        let msg = format!("listen error: {}", e);
+                        ngx_core::ngx_error!("{}", msg);
+                        return Err(msg);
+                    }
+                }
             }
             v
         }
@@ -243,6 +265,15 @@ pub fn run(params: MasterParams) -> Result<i32, String> {
     for l in &listeners {
         ngx_core::ngx_notice!("listening on {}", l.addr);
     }
+    Ok(listeners)
+}
+
+pub fn run(params: MasterParams) -> Result<i32, String> {
+    // 1. listen sockets: pre-bound by init_listeners before daemonize
+    //    (cf. ngx_open_listening_sockets completing before ngx_daemon/
+    //    fork — bind errors surface in the foreground; the USR2
+    //    NGINX-env fd inheritance lives in init_listeners)
+    let listeners = params.listeners;
 
     // 2. pid file (cf. ngx_create_pidfile)
     pid::write(&params.pid_path, std::process::id())
@@ -806,10 +837,12 @@ mod tests {
         let built = build_config(&cfg, None).unwrap();
         let pid_path =
             std::env::temp_dir().join(format!("anginx-master-unit-{}.pid", std::process::id()));
+        // pre-bind as run_http does before daemonize (port 0 → ephemeral)
+        let listeners = init_listeners(&built.listen_addrs, &built.listen_reuseport).unwrap();
         let r = run(MasterParams {
             config: built.config,
-            listen_addrs: built.listen_addrs,
             listen_reuseport: built.listen_reuseport,
+            listeners,
             pid_path: pid_path.clone(),
             worker_processes: 0,
             worker_connections: config::DEFAULT_WORKER_CONNECTIONS,
@@ -832,10 +865,12 @@ mod tests {
         let path = tmp_conf("pidfail", "http { server { listen 127.0.0.1:0; } }");
         let cfg = loaded(&path);
         let built = build_config(&cfg, None).unwrap();
+        // pre-bind as run_http does before daemonize (port 0 → ephemeral)
+        let listeners = init_listeners(&built.listen_addrs, &built.listen_reuseport).unwrap();
         let r = run(MasterParams {
             config: built.config,
-            listen_addrs: built.listen_addrs,
             listen_reuseport: built.listen_reuseport,
+            listeners,
             pid_path: PathBuf::from("/proc/anginx-unit-test/x.pid"),
             worker_processes: 1,
             worker_connections: config::DEFAULT_WORKER_CONNECTIONS,
