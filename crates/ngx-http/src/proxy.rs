@@ -138,7 +138,10 @@ pub fn build_proxy_request(
     out.push(b' ');
     out.extend_from_slice(upstream_uri);
     // cf. the documented proxy_pass semantics: when the URI carries a ? (including
-    // variable-expansion products) the original request args are not passed through
+    // variable-expansion products) the original request args are not passed through.
+    // Deviation (intentional): a variables template without ? — nginx's
+    // variables branch (ngx_http_proxy_create_request) uses the evaluated URI
+    // verbatim and drops the original args; anginx keeps passing them through
     if let Some(args) = args {
         if !args.is_empty() && !upstream_uri.contains(&b'?') {
             out.push(b'?');

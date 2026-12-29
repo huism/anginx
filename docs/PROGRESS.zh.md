@@ -11,7 +11,34 @@
   匹配、HTTP/1.1 pipelining）。架构性遗留项（流式三件套、h2
   proxy_pass 等）移入长期 backlog——依据见基准报告（缓冲架构无
   功能缺口，吞吐达 nginx 84%–98%）
-- **最后更新**：2026-12-29（会话 17：**example demo 检视——三处
+- **最后更新**：2026-12-29（会话 21：**http_429 类缺口修复——
+  FT_HTTP_429（0x400，nginx 值）+ 解析 token + 状态臂；`updating`
+  token 有意不接纳（cache 专属——无 proxy_cache 时空转，常量处
+  注记）；directive-group 测试扩展 + 429 重试集成测试。ISSUES
+  开放区现空**。workspace 660→661 测试全过。会话 20：**上游健康计数修复（用户
+  确认继续）——状态码类重试按类标记（5xx 计入 max_fails；403/404
+  不计）、连接级失败无重试 follow 时也计数、送达复位条件化（仅
+  重探测）；Complete 路径状态重试死代码发现并修复（parse 将状态
+  行 take 进产品）；新开放问题入账：http_429 类缺失（指令面扩大
+  ——待用户决策）**。workspace 656→660 测试全过。会话 19：**四项
+  整理问题全部修复
+  （`fix/issues-roadmap-followup`）——流式路径状态码类重试
+  （决策移至流式启动处、体达客户端前；>8KB 流式 502 回归
+  测试）；cached 重试 bump 门控于单服务器组（多服务器预算
+  保持 N——tried 掩码等价）；proxy_pass 变量 args 透传按用户
+  决策保留为有意偏差（代码注释 + user-guide §8 成文）；
+  user-guide §8 priority_limit 行修正（中英）+ 新增 proxy_pass
+  URI 偏差行；流式部分写会话丢失修复（worker panic 易感根因——
+  附回归测试）。新开放问题入账：5xx 健康计数（nginx 将 5xx 计入
+  max_fails；anginx 清零 fails）**；workspace 653→656 测试全过。
+  会话 18：**ROADMAP/ISSUES 整理——
+  梳理两份文档的当前开放问题与后续任务；记录一项新开放文档准确性
+  bug（user-guide §8 称 priority_limit 未实现——实已实现，经代码+
+  测试证实），对照 vendor 澄清 ROADMAP h2 PRIORITY 任务池与
+  backlog 矛盾（priority_limit + 串行等待队列权重排序已落地；nginx
+  对输出帧队列与等待队列均按 rel_weight 排序）；CI remote 解锁
+  （SSH remote + ci.yml + PR #1–#4）。代码修复待用户确认**。
+  会话 17：**example demo 检视——三处
   修复（带回归覆盖）：deploy.sh 相对路径致证书/演示大文件写出
   example/ 外；proxy_pass 变量模板泄漏 location 尾部进末位查询
   参数（nginx 原样使用求值后 URI）；upstream 重试 cached 连接
@@ -36,8 +63,8 @@
   统一程序名 **`anginx`**（2026-12-28 用户定名；版本横幅 /
   Server 头 / 文档一致；仓库目录名不变。沿革：`ioring-nginx` →
   `iouring-nginx`（12-27）→ `anginx`（12-28））
-- **测试基线**：Linux 内 **653 测试全过**（workspace 单元 + 集成 +
-  doctest，会话 17 计数，含两项 demo 检视回归测试）；宿主机纯逻辑子集跨平台；clippy
+- **测试基线**：Linux 内 **661 测试全过**（workspace 单元 + 集成 +
+  doctest，会话 21 计数，含 429 重试集成测试）；宿主机纯逻辑子集跨平台；clippy
   --all-targets 零警告；cargo fmt 通过；**区域覆盖率 91.71% /
   行 92.31%（会话 14 复测；master.rs 经 fork/收割故障注入强化至
   83.61% 区域——会话 10 基线行 92.34%）**
@@ -46,9 +73,11 @@
 
 > **候选开发任务池已全部完成（会话 14）：P0 #1–#6、P1 #7–#11、
 > P2 #12–#16、P3 #17–#18 全数落地**——见 ROADMAP.zh.md 任务池表
-> 与下方会话 14 记录。余项仅剩外部依赖项：CI remote 化（待 git
-> remote 配置）与 wrk/wrk2 基准（外部仓库构建受限）。HTTP/3 待
-> 重评估；动态模块/kqueue 不做；PQ 已排除。
+> 与下方会话 14 记录。余项仅剩外部依赖项：CI remote 验证（remote
+> 已经 SSH 配置——确认 Actions 启用 + ci.yml 运行）与 wrk/wrk2
+> 基准（外部仓库构建受限）；开放代码/文档问题跟踪于 ISSUES.zh.md
+> （截至会话 21 无开放）。HTTP/3 待重评估；动态模块/kqueue
+> 不做；PQ 已排除。
 
 以下为历史"下一步"记录（均已完成/了结）：
 
@@ -211,6 +240,198 @@
     ngx_http_keepalive_handler）；e2e x2（同段双 GET、POST(CL)+GET
     上游 body 纯净断言）；偏差：chunked 终止块后超出字节仍丢弃
 - 测试增长：Linux 326 → 336（http 230 → 240）；宿主机纯逻辑 179
+
+## 会话 21 记录（2026-12-29：http_429 类缺口修复——ISSUES 开放区清空）
+
+分支：`fix/issues-roadmap-followup`（本地，**未推送**）——修复
+commit 落在会话 20 commit 之上。
+
+按用户确认（"继续修复开放问题，若有新发现问题可直接修复"），修复
+台账最后一条开放问题：
+
+- **http_429 类**：`FT_HTTP_429 = 0x400`（nginx 值——anginx 位空间
+  空闲）+ `http_429` 解析 token + `proxy_status_retry_ok` 状态臂；
+  会话 20 的按类标记已经非 403/404 失败臂覆盖 429（对照 free 状态
+  NGX_PEER_FAILED）
+- **token 表对照 vendor**（`ngx_http_proxy_next_upstream_masks`）：
+  anginx 现与 nginx 一致，唯独 `updating`——有意不接纳：其服务
+  proxy_cache stale 路径（cache_use_stale & FT_UPDATING），无 cache
+  模块时为空转（常量处注记）
+- 测试：directive-group 测试扩展（http_429 累积）；集成测试
+  `proxy_status_retry_429_counts_toward_max_fails`（429 重试 →
+  下一请求剔除窗口跳过 A；无状态臂时客户端收到上游 429）
+
+文档同 commit 双语同步：ISSUES.md/.zh（开放→已修复；开放区现
+空）、ROADMAP.md/.zh（backlog intro）、本文件（会话 21 记录 +
+状态 bullet）。user-guide 无需改动（§8 指令组行仍准确）。
+
+验证：workspace **661 测试**全过（660→661：一项新集成测试），
+clippy --all-targets 零警告，cargo fmt 通过，注释语言自查 0/0。
+
+## 会话 20 记录（2026-12-29：上游健康计数——按类状态标记、无条件失败计数、条件化送达复位、Complete 路径死代码修复）
+
+分支：`fix/issues-roadmap-followup`（本地，**未推送**）——修复
+commit 落在会话 19 commit 之上。
+
+按用户确认（"继续处理新开放问题"），对 nginx free 状态机做完整
+vendor 核对后修复会话 19 入账的开放问题（5xx 健康计数）：
+
+- **vendor 核对**（`ngx_http_upstream.c` +
+  `ngx_http_upstream_round_robin.c`）：`peer.free` 恰有两个调用点
+  ——`next()`（重试路径：403/404 → NGX_PEER_NEXT → else 分支，其余
+  所有类 → NGX_PEER_FAILED → fails++）与 `finalize_request`（送达
+  路径：state 0 → else 分支——送达永加计，复位仅当
+  `accessed < checked`，即失败窗口过期后再选择）。`next()` 的
+  free(FAILED) 先于预算/标志检查执行，且所有连接失败调用点
+  **无条件**调用它——连接级失败无重试 follow 时也计数。头完整后
+  的体段截断 → copy loop finalize(502) 分支——不重试、不计（anginx
+  的 status-is-none 门已挡其重试）；流中失败 → 不计（anginx 未
+  标记 ✓）
+- **状态码类重试按类标记**（两条重试路径）：5xx →
+  `proxy_mark_failure`（fails++），403/404 → `proxy_mark_success`
+  （不计——对照 free 状态）
+- **连接级失败无条件计数**：七个失败站点（connect 超时/失败、send
+  超时/错误、read 超时/错误、premature close、invalid header）现于
+  重试门**前**标记（对照 next() 的 free-before-checks 序）；
+  premature close 块改自含（finalize 502——eof 不再落穿
+  INVALID_HEADER 重试，对照 next(FT_ERROR)）
+- **送达复位条件化**（`proxy_mark_success`）：fails 清零仅于窗口
+  过期后再选择（重探测）时生效；窗口内成功（因 fails < max_fails
+  可选）保持累计 fails——以复位时失败龄近似 nginx 的
+  `accessed < checked`（顺序流等价；余留：nginx 于选择时刷新
+  `checked`——并发探测排他性）
+- **BadGateway 站点**：仅 `!hdr_done`（头解析失败——对照
+  next(INVALID_HEADER)）时标记；体段截断保持不计（copy loop
+  finalize 语义）
+- **Complete 路径死代码发现 + 修复**：缓冲路径的状态重试检查从未
+  触发——`proxy_parse` 将状态行 take 进 Complete 产品（match 臂处
+  `sess.status` 为 None），状态类重试端到端失效（会话 17/18 分析
+  曾以为 Complete 路径检查存活；会话 19 的流式路径修复生效因为
+  NeedMore 不 take 状态）。由新测试暴露（客户端收到上游 502/404
+  而非重试）；检查改读 `pc.status`
+- **新开放问题入账**：`proxy_next_upstream` 缺 http_429 类（nginx
+  FT_HTTP_429 = 0x400 + 表条目；anginx 止于 404）——修复量小但扩大
+  指令面，待用户决策
+
+回归测试（4）：`proxy_status_retry_5xx_counts_toward_max_fails`
+（5xx 重试 → 下一请求剔除窗口跳过 A）、
+`proxy_status_retry_403_404_not_counted`（404 重试不剔除 A——轮询
+再次到达）、`proxy_mark_success_conditional_reset`（窗口内成功保持
+fails；过期后成功清零）、`proxy_connect_failure_counts_with_retry_off`
+（`proxy_next_upstream off`——connect 失败仍计数；第三请求跳过死
+服务器）。负向已验证：两个集成测试确认修复前失败（死代码直通上游
+状态）；reset/off 测试确认对修复前标记行为失败。
+
+文档同 commit 双语同步：ISSUES.md/.zh（健康计数开放→已修复；死
+代码修复行；http_429 开放行）、ROADMAP.md/.zh（backlog intro）、
+本文件（会话 20 记录 + 状态 bullet）。user-guide §8 无需改动
+（健康标记行"对照 nginx"现严格成立）。
+
+验证：workspace **660 测试**全过（656→660：四项新回归测试），
+clippy --all-targets 零警告，cargo fmt 通过，注释语言自查 0/0。
+
+## 会话 19 记录（2026-12-29：四项整理问题修复——流式状态重试、bump 门控、args 偏差、user-guide §8）
+
+分支：`fix/issues-roadmap-followup`（本地，**未推送**）——修复
+commit 落在会话 18 文档整理 commit 之上（按 commit 卫生纪律，
+本改动合为一个 commit）。
+
+按用户确认（"修复所有问题。问题2保留透传记录偏差。"）修复会话
+18 整理出的全部四项问题：
+
+- **流式路径状态码类重试**（问题 1）：重试决策现在在响应开始
+  流式转发处（`NeedMore`/eligible 分支——体达客户端前）同样
+  执行，对照 nginx 头解析完成时的决策
+  （`ngx_http_upstream_process_header`：status ≥ 300 →
+  `test_next` → `next`，体转发前）。此前仅缓冲 `Complete` 路径
+  决策；流式 ≥300 响应（头/体分次到达——常见情形）直接送客户
+  端。回归测试 `proxy_streamed_status_retry`：组 [A：16KB 体
+  502（> READ_BUF_CAP 8192 → 确定性流式）、B：小 200] +
+  `http_502` 类 → 客户端得 B 的 200；已验证禁用修复后该测试
+  失败（确走流式路径，非虚过）
+- **cached 重试 bump 门控于单服务器组**（问题 3）：vendor 复核
+  ——`ngx_http_upstream_next` 仅在 `cached && FT_ERROR` 时
+  `u->peer.tries++`；round-robin free 分支对单服务器组清零
+  `pc->tries`（bump = 陈旧重连许可），多服务器组靠 tried 掩码
+  （每对等每请求至多一次）。bump 现在额外要求 `peer_tries ==
+  1`（新增 `proxy_cached_bump` helper——预算检查与重试结转两处
+  共用）：多服务器预算保持 N（轮询 ≈ tried 掩码——N 次尝试 N
+  个不同服务器），不再 N+1（多出一轮回绕已试对等）。会话 17
+  测试断言全部保留；新增回归测试
+  `proxy_retry_cached_bump_multi_server_never`
+- **proxy_pass 变量 args 透传**（问题 2）：按用户决策保留并记录
+  为有意偏差——nginx 变量分支
+  （`ngx_http_proxy_create_request`：求值 URI 原样使用、原始
+  args 无条件丢弃）vs anginx 透传。成文于 `proxy.rs`
+  build_proxy_request 注释 + `proxy_pass_variable_uri_args_passthrough`
+  测试注释 + user-guide §8 新行（中英）。无行为变化
+- **user-guide §8 priority_limit 行**（问题 4）：删除错误的"无
+  priority_limit 限速" / "no priority_limit throttling" 表述
+  （中英）——该行改为：priority_limit 已实现（§7）；PRIORITY
+  偏差重述为输出帧队列排序余留（nginx 另按 rank/rel_weight
+  排序输出帧队列——ngx_http_v2.h queue_frame；anginx 串行 h2
+  仅等待队列排序；两侧均无字节级带宽分配）
+- **流式部分写会话丢失修复**（套件验证时发现——
+  `proxy_streamed_large_response` 在当前宿主机负载下 ~50% 易感；
+  带/不带本分支改动各 10 跑 A/B——两边均 ~5/10，先于本分支存在；
+  会话 17 注记曾记录单次发生）：流式回传写 CQE 处理器的部分写
+  分支重提交剩余字节时**未恢复已 take 的 `ProxySession`**——会话
+  被 drop，上游 fd 流中被关，下一次写 CQE 在会话 expect 处 panic
+  （worker 线程死亡 → 客户端见 EOF）。一行修复（重提交前恢复
+  `conn.proxy`——对照 ngx_writev_chain 拷贝循环跨短写保持上游
+  状态）；回归测试 `proxy_stream_write_partial_keeps_session`
+  （修复前失败、修复后通过）；易感测试随后 8/8 全绿。
+- **新开放问题入账**（问题 1 vendor 核对时发现）：nginx 对除
+  403/404 外的所有状态码类以 `NGX_PEER_FAILED` 释放对等（→
+  round-robin `fails++`——5xx 计入 `max_fails`），anginx 状态类
+  重试路径对所有状态码类均 mark success（fails 清零）。暂缓
+  （ISSUES.zh.md 未修复）：完整保真需两条重试路径按类健康标记
+  + 审查送达路径计数对照 nginx finalize/keepalive 释放语义；仅
+  多服务器 + 状态码标志 + `max_fails` 配置下可观测
+
+文档同 commit 双语同步：ISSUES.md/.zh（四项整理问题已修复 +
+部分写修复入账；新增一开放行）、ROADMAP.md/.zh（backlog intro
+刷新）、本文件（会话 19 记录 + 状态 bullet）、user-guide.md/.zh
+（§8 修正 + 新增 proxy_pass URI 行）。
+
+验证：workspace **656 测试**全过（653→656：三项新回归测试），
+clippy --all-targets 零警告，cargo fmt 通过，注释语言自查 0/0。
+
+## 会话 18 记录（2026-12-29：ROADMAP/ISSUES 整理——开放问题与后续任务）
+
+分支状态（本地，**未推送**）：`fix/issues-roadmap-followup`
+（基于 main）——文档整理 commit 落于此；**代码修复待用户确认**
+（完成后补记）。
+
+按用户要求分析 ROADMAP 与 ISSUES 两份文档，将当前开放问题与后续
+任务整理进对应文档（双语）。发现与改动：
+
+- **会话 17 的三项代理保真项仍开放**（流式路径上的状态码类重试；
+  proxy_pass 变量 args 透传；多服务器 tried 掩码 N+1）——不变，
+  仍属多服务器范畴 / 待语义决策
+- **新开放问题（文档准确性）**：user-guide §8 偏差表（中英）称
+  "无 priority_limit 限速 / no priority_limit throttling"，但
+  priority_limit DoS 限速**已实现**——§7 正文、代码
+  （`priority_budget` 初始化/递减/补充对照 ngx_http_v2.c:250/1990/3099）
+  与测试 `priority_limit_dos_throttle` 均证实。已记入问题台账
+  （开放）；user-guide 不在本次两份指定文档内，修复待确认排队
+- **对照 vendor 澄清 ROADMAP h2 PRIORITY 矛盾**：任务池 P2 #15 标
+  "bandwidth allocation + priority_limit"已落地，远期 backlog 又称
+  "优先级树带宽分配余留"。vendor 核对（ngx_http_v2.h
+  `ngx_http_v2_queue_frame` + ngx_http_v2_filter_module.c
+  `ngx_http_v2_waiting_queue`）：nginx 对输出帧队列与等待队列均按
+  rank/rel_weight 排序（无字节级带宽分配——rel_weight 仅键控队列
+  顺序）。anginx 实现 priority_limit + 串行等待队列权重排序；并发
+  帧权重调度未复刻（串行 h2 代理，§8 h2×代理偏差）。ROADMAP
+  backlog 条目已改写；记入问题台账（已修复）
+- **CI remote 解锁**：ROADMAP 外部依赖项更新——git remote 经 SSH
+  配置、`.github/workflows/ci.yml` 在位、PR #1–#4 已合并；剩余
+  步骤 = 确认 Actions 启用 + ci.yml 在 PR/push 运行（原"待配置
+  git remote"）
+
+后续任务已整合进 ROADMAP backlog（开放问题 → 问题台账；`${name}`
+字母命名变量余留；CI remote 验证；wrk 受限；HTTP/3 / 动态模块 /
+kqueue 延后）。**本会话未改代码**——修复以用户确认为门槛。
 
 ## 会话 17 记录（2026-12-29：example demo 检视——部署路径、proxy 变量 URI 尾部、重试 bump 类门控）
 

@@ -15,7 +15,44 @@
   to the long-term backlog — rationale in the benchmark report
   (no functional gap under the buffered architecture, throughput
   reaches 84%–98% of nginx)
-- **Last updated**: 2026-12-29 (session 17: **example demo
+- **Last updated**: 2026-12-29 (session 21: **http_429 class gap
+  fixed — FT_HTTP_429 (0x400, the nginx value) + parse token +
+  status arm; the `updating` token deliberately not accepted
+  (cache-only — inert without proxy_cache, noted at the constants);
+  directive-group test extended + 429-retry integration test.
+  ISSUES open section now empty**. Workspace 660 → 661 tests, all
+  pass. Session 20: **upstream health
+  accounting fixed per user go-ahead — class-dependent status-retry
+  marking (5xx counts toward max_fails; 403/404 don't), connection
+  failures count even when no retry follows, delivery reset made
+  conditional (re-probe only); discovered + fixed the Complete-path
+  status-retry dead-check (parse takes the status line into the
+  product); new open issue logged: http_429 class gap (directive
+  surface — queued for decision)**. Workspace 656 → 660 tests, all
+  pass. Session 19: **all four organized
+  issues fixed on `fix/issues-roadmap-followup` — streaming-path
+  status-class retry (the decision now runs at streaming start,
+  before the body reaches the client; >8KB streamed-502 regression
+  test); cached-retry bump gated to single-server groups
+  (multi-server budget stays N — the tried-mask equivalent);
+  proxy_pass variable-args passthrough kept as an intentional
+  deviation per user decision (documented in code + user-guide
+  §8); user-guide §8 priority_limit row corrected (EN + ZH) + a
+  proxy_pass URI deviation row added; streaming partial-write
+  session drop fixed (worker-panic flake root cause — regression
+  test added). New open issue logged: 5xx health counting (nginx
+  counts 5xx toward max_fails; anginx resets fails)**; workspace
+  653 → 656 tests, all pass. Session
+  18: **ROADMAP/ISSUES
+  organization pass — organized the current open issues + follow-up
+  tasks across both docs; logged a new open doc-accuracy bug
+  (user-guide §8 claims priority_limit unimplemented — it is,
+  verified against code + test) and clarified the ROADMAP h2 PRIORITY
+  pool-vs-backlog contradiction against vendor (priority_limit +
+  serialized-waiting-queue weight ordering landed; nginx orders
+  output-frame AND waiting queues by rel_weight); CI remote unblocked
+  (SSH remote + ci.yml + PRs #1–#4). Code fixes await user
+  confirmation**. Session 17: **example demo
   inspection — three fixes with regression coverage: deploy.sh
   wrote certs/large file outside example/ (relative paths vs the
   repo-root CWD); proxy_pass variable-URI templates leaked the
@@ -52,9 +89,9 @@
   name **`anginx`** (user-decided 2026-12-28; version banner / Server
   header / docs consistent; repo directory name unchanged. History:
   `ioring-nginx` → `iouring-nginx` (12-27) → `anginx` (12-28))
-- **Test baseline**: all **653 tests pass** on Linux (workspace
-  unit + integration + doctests, session-17 count incl. the two
-  demo-inspection regression tests); host-side
+- **Test baseline**: all **661 tests pass** on Linux (workspace
+  unit + integration + doctests, session-21 count incl. the
+  429-retry integration test); host-side
   pure-logic subset cross-platform; clippy --all-targets zero
   warnings; cargo fmt passes; **region coverage 91.71% / line
   92.31% (session-14 re-measure; master.rs reinforced to 83.61%
@@ -67,9 +104,12 @@
 > (session 14): P0 #1–#6, P1 #7–#11, P2 #12–#16, P3 #17–#18 all
 > landed** — see the ROADMAP.md pool table and the session-14 record
 > below. Remaining items are external-dependency only: CI remote
-> activation (awaits git remote configuration) and wrk/wrk2
-> benchmarking (external repo builds restricted). HTTP/3 awaits
-> re-evaluation; dynamic modules/kqueue declined; PQ excluded.
+> verification (remote configured via SSH — confirm Actions
+> enabled + ci.yml runs on PR/push) and wrk/wrk2 benchmarking
+> (external repo builds restricted); open code/doc issues are
+> tracked in ISSUES.md (none open as of session 21).
+> HTTP/3 awaits re-evaluation; dynamic modules/kqueue declined;
+> PQ excluded.
 
 Below are historical "next steps" records (all completed/closed):
 
@@ -281,6 +321,251 @@ Below are historical "next steps" records (all completed/closed):
     still dropped
 - Test growth: Linux 326 → 336 (http 230 → 240); host-side pure
   logic 179
+
+## Session 21 record (2026-12-29: the http_429 class gap fixed — ISSUES open section empty)
+
+Branch: `fix/issues-roadmap-followup` (local, **not pushed**) — the
+fix commit lands here on top of the session-20 commit.
+
+Per user go-ahead ("继续修复开放问题，若有新发现问题可直接修复"),
+the last open ledger issue was fixed:
+
+- **http_429 class**: `FT_HTTP_429 = 0x400` (the nginx value — the
+  bit was free in anginx's space) + the `http_429` parse token +
+  the status arm in `proxy_status_retry_ok`; the session-20
+  class-dependent marking already covers 429 via the non-403/404
+  failure branch (cf. the free state NGX_PEER_FAILED)
+- **Token-table comparison vs vendor**
+  (`ngx_http_proxy_next_upstream_masks`): anginx now matches nginx
+  except `updating` — deliberately not accepted: it serves the
+  proxy_cache stale paths (cache_use_stale & FT_UPDATING) and
+  would be inert without a cache module (noted at the constants)
+- Tests: the directive-group test extended (http_429 accumulation);
+  integration test `proxy_status_retry_429_counts_toward_max_fails`
+  (retried 429 → the exclusion window skips A on the follow-up;
+  without the status arm the client receives the upstream 429)
+
+Docs synced bilingually in the same commit: ISSUES.md/.zh (open →
+fixed; the open section is now empty), ROADMAP.md/.zh (backlog
+intro), this file (session-21 record + status bullets). user-guide
+needs no change (§8's directive-group row stays accurate).
+
+Verification: workspace **661 tests** all pass (660 → 661: the one
+new integration test), clippy --all-targets zero warnings, cargo
+fmt clean, comment-language greps 0/0.
+
+## Session 20 record (2026-12-29: upstream health accounting — class-dependent status marking, unconditional failure counting, conditional delivery reset, Complete-path dead-check fix)
+
+Branch: `fix/issues-roadmap-followup` (local, **not pushed**) — the
+fix commit lands here on top of the session-19 commit.
+
+Per user go-ahead ("继续处理新开放问题"), the session-19 open
+issue (5xx health counting) was fixed after a complete vendor
+verification of nginx's free-state machine:
+
+- **Vendor verification** (`ngx_http_upstream.c` +
+  `ngx_http_upstream_round_robin.c`): `peer.free` has exactly two
+  call sites — `next()` (the retry path: 403/404 → NGX_PEER_NEXT →
+  else branch, every other class → NGX_PEER_FAILED → fails++) and
+  `finalize_request` (the delivery path: state 0 → else branch —
+  delivery never increments; the reset applies only when
+  `accessed < checked`, i.e. a re-selection after the failure window
+  expired). `next()` runs free(FAILED) **before** the budget/flag
+  checks, and every connection-failure site calls it
+  unconditionally — connection failures count even when no retry
+  follows. Body truncation after complete headers → the copy loop's
+  finalize(502) branch — no retry, no count (anginx's
+  status-is-none gate already prevents that retry); mid-stream
+  failures → no count (anginx marks nothing ✓)
+- **Class-dependent status-retry marking** (both retry paths):
+  5xx → `proxy_mark_failure` (fails++), 403/404 →
+  `proxy_mark_success` (no count — cf. the free state)
+- **Unconditional connection-failure counting**: the seven failure
+  sites (connect timeout/failure, send timeout/error, read timeout/
+  error, premature close, invalid header) now mark before the retry
+  gate (cf. next()'s free-before-checks ordering); the
+  premature-close block became self-contained (finalize 502 — an eof
+  no longer falls through to the INVALID_HEADER retry, matching
+  next(FT_ERROR))
+- **Conditional delivery reset** (`proxy_mark_success`): the fails
+  reset applies on a post-expiry re-selection (re-probe); a
+  within-window success (selectable because fails < max_fails)
+  keeps the accumulated fails — approximating nginx's
+  `accessed < checked` by the failure age at reset time
+  (sequential-flow equivalent; residual: nginx refreshes `checked`
+  at selection — concurrent-probe exclusivity)
+- **BadGateway site**: marks only when `!hdr_done` (header-parse
+  failure — cf. next(INVALID_HEADER)); body truncation stays
+  uncounted (copy-loop finalize semantics)
+- **Complete-path dead-check discovered + fixed**: the buffered
+  path's status-retry check never fired — `proxy_parse` takes the
+  status line into the Complete product (`sess.status` is None at
+  the match arm), so status-class retry was inoperative end-to-end
+  (the session-17/18 analysis had assumed the Complete-path check
+  live; session 19's streaming-path fix works because NeedMore
+  leaves the status in place). The new tests surfaced it (the
+  client received the upstream 502/404 despite the flag); the
+  check now reads `pc.status`
+- **New open issue logged**: `proxy_next_upstream` lacks the
+  http_429 class (nginx FT_HTTP_429 = 0x400 + table entry; anginx
+  stops at 404) — small fix, but a directive-surface expansion,
+  queued for user decision
+
+Regression tests (4): `proxy_status_retry_5xx_counts_toward_max_fails`
+(retried 5xx → the exclusion window skips A on the follow-up),
+`proxy_status_retry_403_404_not_counted` (404 retry keeps A
+selectable — strict alternation reaches it again),
+`proxy_mark_success_conditional_reset` (within-window success keeps
+fails; post-expiry success resets),
+`proxy_connect_failure_counts_with_retry_off` (`proxy_next_upstream
+off` — the connect failure still marks; the third request skips the
+dead server). Negative-verified: the two integration tests were
+observed failing pre-fix (the dead check passed the upstream status
+through); the reset/off tests were verified failing against the
+pre-fix marking behavior.
+
+Docs synced bilingually in the same commit: ISSUES.md/.zh (health
+open → fixed; dead-check fixed row; http_429 open row), ROADMAP.md/.zh
+(backlog intro), this file (session-20 record + status bullets).
+user-guide §8 needs no change (the health-marking row's "mirrors
+nginx" now holds strictly).
+
+Verification: workspace **660 tests** all pass (656 → 660: the four
+new regression tests), clippy --all-targets zero warnings, cargo fmt
+clean, comment-language greps 0/0.
+
+## Session 19 record (2026-12-29: the four organized issues fixed — streaming status retry, cached-bump gate, args deviation, user-guide §8)
+
+Branch: `fix/issues-roadmap-followup` (local, **not pushed**) — the
+fix commit lands here on top of the session-18 doc-organization
+commit (one commit for the whole change per the commit-hygiene
+rule).
+
+All four issues organized in session 18 fixed per user confirmation
+("fix all issues; keep issue 2's passthrough and record the
+deviation"):
+
+- **Streaming-path status-class retry** (issue 1): the retry
+  decision now also runs where a response starts streaming (the
+  `NeedMore`/eligible branch — before the body reaches the
+  client), mirroring nginx's header-parse-completion decision
+  (`ngx_http_upstream_process_header`: status ≥ 300 → `test_next`
+  → `next`, before body relay). Previously only the buffered
+  `Complete` path decided; streamed ≥300 responses (headers +
+  body split across reads — the common case) went straight to the
+  client. Regression test `proxy_streamed_status_retry`: group
+  [A: 502 with a 16KB body (> READ_BUF_CAP 8192 → deterministic
+  streaming), B: small 200] + the `http_502` class → the client
+  gets B's 200; verified to fail with the fix disabled (the test
+  genuinely exercises the streaming path, not a vacuous pass)
+- **Cached-retry bump gated to single-server groups** (issue 3):
+  vendor re-verification — `ngx_http_upstream_next` bumps
+  `u->peer.tries` on `cached && FT_ERROR` only; the round-robin
+  free branch zeroes `pc->tries` for single-server groups (the
+  bump = the stale-reconnect allowance), while multi-server
+  groups rely on the tried mask (each peer ≤ one try per
+  request). The bump now additionally requires `peer_tries == 1`
+  (new `proxy_cached_bump` helper — used by both the budget check
+  and the retry carry-over): multi-server budgets stay N
+  (rotation ≈ tried mask — N distinct servers for N attempts)
+  instead of N+1 (the extra attempt wrapped onto a tried peer).
+  The session-17 test assertions are all preserved; new
+  regression test `proxy_retry_cached_bump_multi_server_never`
+- **proxy_pass variable-args passthrough** (issue 2): kept per
+  user decision and recorded as an intentional deviation — nginx's
+  variables branch (`ngx_http_proxy_create_request`: the evaluated
+  URI is used verbatim, the original args dropped unconditionally)
+  vs anginx's passthrough. Documented in the `proxy.rs`
+  build_proxy_request comment + the
+  `proxy_pass_variable_uri_args_passthrough` test comment + a new
+  user-guide §8 row (EN + ZH). No behavior change
+- **user-guide §8 priority_limit row** (issue 4): the wrong "no
+  priority_limit throttling" / "无 priority_limit 限速" claims
+  removed (EN + ZH) — the row now states priority_limit is
+  implemented (§7) and restates the PRIORITY deviation as the
+  output-frame-queue-ordering residual (nginx orders the
+  output-frame queue by rank/rel_weight too — ngx_http_v2.h
+  queue_frame; anginx's serialized h2 keys the waiting queue
+  only; no byte-level bandwidth allocation on either side)
+- **Streaming partial-write session drop fixed** (discovered while
+  validating the suite — `proxy_streamed_large_response` flaked
+  ~50% under the current host load; A/B-ran it 10× with and 10×
+  without this branch's code changes — ~5/10 both ways, so
+  pre-existing; the session-17 note had logged a single
+  occurrence): the streaming-relay write-CQE handler's
+  partial-write branch resubmitted the remainder **without
+  restoring the taken `ProxySession`** — the session dropped,
+  closing the upstream fd mid-stream, and the next write CQE
+  panicked on the session expect (worker thread death → the
+  client saw EOF). One-line fix (restore `conn.proxy` before
+  resubmitting — cf. the ngx_writev_chain copy loop keeping the
+  upstream state across short writes); regression test
+  `proxy_stream_write_partial_keeps_session` (fails pre-fix,
+  passes post-fix); the flaky test then ran 8/8 green.
+- **New open issue logged** (discovered during the vendor
+  verification for issue 1): nginx frees the peer with
+  `NGX_PEER_FAILED` for every status class except 403/404 (→
+  round-robin `fails++` — 5xx counts toward `max_fails`), while
+  anginx's status-retry paths mark success (fails reset) for
+  every status class. Deferred (ISSUES.md open): full fidelity
+  needs class-dependent health marking on both retry paths + a
+  review of the delivery-path accounting against nginx's
+  finalize/keepalive free semantics; observable only with
+  multi-server + status flag + `max_fails` configs
+
+Docs synced bilingually in the same commit: ISSUES.md/.zh (the four
+organized issues fixed + the partial-write fix logged; one new open
+row), ROADMAP.md/.zh (backlog intro refreshed), this file
+(session-19 record + status bullets), user-guide.md/.zh (§8
+corrections + new proxy_pass URI row).
+
+Verification: workspace **656 tests** all pass (653 → 656: the three
+new regression tests), clippy --all-targets zero warnings, cargo
+fmt clean, comment-language greps 0/0.
+
+## Session 18 record (2026-12-29: ROADMAP/ISSUES organization — open issues + follow-up tasks)
+
+Branch state (local, **not pushed**): `fix/issues-roadmap-followup`
+(off main) — the doc-organization commit lands here; **code fixes
+await user confirmation** (recorded when done).
+
+Analyzed `docs/ROADMAP.md` + `docs/ISSUES.md` per user request and
+organized the current open issues and follow-up tasks into both
+documents (bilingual). Findings and changes:
+
+- **Session 17's three proxy-fidelity items remain open** (status-class
+  retry on the streaming path; proxy_pass variable-args passthrough;
+  multi-server tried-mask N+1) — unchanged, still multi-server scope /
+  pending a semantics decision
+- **New open issue (doc accuracy)**: the user-guide §8 deviations
+  table (EN + ZH) states "no priority_limit throttling" / "无
+  priority_limit 限速", but the priority_limit DoS throttle **is
+  implemented** — §7 body text, code (`priority_budget`
+  init/decrement/replenish mirroring ngx_http_v2.c:250/1990/3099) and
+  test `priority_limit_dos_throttle` all confirm it. Logged in
+  ISSUES.md (open); user-guide is outside this pass's two named docs,
+  so the fix is queued for confirmation
+- **ROADMAP h2 PRIORITY contradiction clarified against vendor**: task
+  pool P2 #15 labeled "bandwidth allocation + priority_limit" landed
+  while the long-term backlog said "priority-tree bandwidth allocation
+  remains". Vendor check (`ngx_http_v2_queue_frame` in ngx_http_v2.h +
+  `ngx_http_v2_waiting_queue` in ngx_http_v2_filter_module.c): nginx
+  orders BOTH the output-frame and waiting queues by rank/rel_weight
+  (no byte-level bandwidth allocation — rel_weight keys queue order
+  only). anginx implements priority_limit + serialized-waiting-queue
+  weight ordering; concurrent-frame weight scheduling is not
+  replicated (serialized h2 proxy, §8 h2×proxy deviation). ROADMAP
+  backlog item reworded; logged in ISSUES.md (fixed)
+- **CI remote unblocked**: the ROADMAP external-dependency item is
+  updated — git remote configured via SSH, `.github/workflows/ci.yml`
+  present, PRs #1–#4 merged; remaining step = confirm Actions enabled
+  + ci.yml runs on PR/push (was "awaiting git remote configuration")
+
+Follow-up tasks consolidated in the ROADMAP.md backlog (open issues →
+ISSUES.md; `${name}` letter-named variables remain; CI remote
+verification; wrk restricted; HTTP/3 / dynamic modules / kqueue
+deferred). **No code changed this session** — fixes gated on user
+confirmation.
 
 ## Session 17 record (2026-12-29: example demo inspection — deploy paths, proxy variable-URI tail, retry bump class gate)
 

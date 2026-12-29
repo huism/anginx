@@ -232,15 +232,22 @@ Against `src/os/unix/ngx_process_cycle.c`, `src/core/nginx.c`:
 ## Long-term backlog (no committed timeline)
 
 Completed items are not listed (status: milestone notes above and
-docs/PROGRESS.md). Remaining:
+docs/PROGRESS.md). Open code/doc issues are tracked in
+[`ISSUES.md`](ISSUES.md) (session 21: none open — the http_429
+class gap is fixed). Remaining backlog:
 
-- **External dependencies**: CI remote-ization (GitHub Actions
-  activation — awaiting git remote configuration); switching
-  benchmarks to wrk/wrk2 (external repo builds restricted by the
-  security policy, ab retained)
+- **External dependencies**: CI remote-ization — **unblocked** (git
+  remote configured via SSH; `.github/workflows/ci.yml` present;
+  PRs #1–#4 merged); remaining step: confirm GitHub Actions is
+  enabled and ci.yml runs on PR/push. Switching benchmarks to
+  wrk/wrk2 (external repo builds restricted by the security
+  policy, ab retained)
 - ~~h2 PRIORITY scheduling~~ (**scoped completed — long-term backlog
-  batch**: serial queue dependency satisfaction + weight preference;
-  priority-tree bandwidth allocation remains); ~~h2 stream-level
+  batch**: serial queue dependency satisfaction + weight preference +
+  `priority_limit` DoS throttle; residual = concurrent-frame weight
+  scheduling — nginx orders output-frame AND waiting queues by
+  rank/rel_weight, anginx's serialized h2 keys the waiting queue
+  only, §8 h2×proxy deviation); ~~h2 stream-level
   windows~~ (**completed — long-term backlog batch**: connection/
   stream dual-layer windows + INITIAL_WINDOW_SIZE taking effect)
 - ~~regex capture variables~~ (alias `$1..$9` **completed —
