@@ -54,14 +54,19 @@ bash scripts/bench-m9.sh           # 基准压测（需 nginx vendor 构建 + ab
    纪律：英文文档只链英文同级；中文文档链 `.zh.md` 目标（横幅
    除外）。例外：`CLAUDE.md` 按设计仅中文；`CLAUDE.local.md` /
    `docs/development-local.md` 不入库且不双语。
-2. **rustdoc**（`///` 与 `//!` 文档注释，用户定，2026-12-28）：
-   **必须英文**，且**不涉及任务说明**——禁止任务池编号 / 会话号 /
-   里程碑 / "separate task" 等项目管理措辞；只注释**功能特性、
-   注意事项（偏差/局限）与示例**；nginx 源文件对照（mirrors
-   ngx_xxx）属功能性信息，保留。普通 `//` 代码注释不受此限
-   （"对照 nginx"惯例照旧，可中文）。注意行首 `+` / 数字列表
-   续行（clippy doc_lazy_continuation）。自查：
-   `grep -rnP "^\s*(///|//!).*[一-鿿]" crates/` 应为空。
+2. **代码注释**（用户定，2026-12-28）：仓库内**所有代码注释
+   一律英文**——Rust 文档注释（`///` / `//!`）、普通 `//` 注释
+   （含"对照 nginx"惯例，以英文 `cf.` 形式注明），以及
+   `scripts/` / `example/` 的 `#` 注释。Rust 文档注释另须
+   **不涉及任务说明**——禁止任务池编号 / 会话号 / 里程碑 /
+   "separate task" 等项目管理措辞；只注释**功能特性、注意事项
+   （偏差/局限）与示例**；nginx 源文件对照（mirrors ngx_xxx）
+   属功能性信息，保留。注意行首 `+` / 数字列表续行（clippy
+   doc_lazy_continuation）。字符串 / 日志文案 / 断言消息不属
+   注释，保持中文。自查（均应为空）：
+   `grep -rnP "(//|///|//!).*[一-鿿]" crates/` 与
+   `grep -rnP "#.*[一-鿿]" scripts/ example/ --include='*.sh'
+   --include='*.py' --include='*.conf'`。
 
 ## 平台限制（重要）
 

@@ -67,15 +67,19 @@
      不设双语版
 5. **代码风格**：`cargo fmt`；尽量 `cargo clippy` 无警告。
 6. **对照 nginx**：复刻某 nginx 模块/行为时，在代码注释中注明对应的 nginx 源文件
-   （如 `// 对照: nginx src/http/ngx_http_request.c ngx_http_process_request_line`）。
-7. **rustdoc 纪律**（用户定，2026-12-28）：Rust 文档注释（`///`
-   与 `//!`）**必须英文**，且**不涉及任务说明**（禁止任务池编号 /
-   会话号 / 里程碑 / "separate task" 等项目管理措辞），只注释
-   **功能特性、注意事项和示例**——nginx 源文件对照（mirrors
-   ngx_xxx）属功能性信息，保留。普通 `//` 代码注释不受此限
-   （第 6 条"对照 nginx"惯例照旧，可中文）。注意行首避免 `+` /
-   数字列表续行（clippy doc_lazy_continuation）。
-   自查：`grep -rnP "^\s*(///|//!).*[一-鿿]" crates/` 应为 0。
+   （如 `// cf. nginx src/http/ngx_http_request.c ngx_http_process_request_line`）。
+7. **注释语言纪律**（用户定，2026-12-28）：仓库内**所有代码注释
+   一律英文**——Rust 文档注释（`///` / `//!`）、普通 `//` 代码注释
+   （含第 6 条"对照 nginx"，以 `cf.` 英文形式注明），以及脚本 /
+   配置 / 示例（`scripts/`、`example/` 的 `#` 注释）均同。且 Rust
+   文档注释**不涉及任务说明**（禁止任务池编号 / 会话号 / 里程碑 /
+   "separate task" 等项目管理措辞），只注释**功能特性、注意事项和
+   示例**——nginx 源文件对照（mirrors ngx_xxx）属功能性信息，保留。
+   注意行首避免 `+` / 数字列表续行（clippy doc_lazy_continuation）。
+   范围划分：字符串 / 日志文案 / 断言消息不属注释，保持中文。
+   自查：`grep -rnP "(//|///|//!).*[一-鿿]" crates/` 与
+   `grep -rnP "#.*[一-鿿]" scripts/ example/ --include='*.sh'
+   --include='*.py' --include='*.conf'` 均应为 0。
 
 ## 构建与测试（Linux 直接运行）
 

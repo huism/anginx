@@ -15,22 +15,28 @@
   to the long-term backlog — rationale in the benchmark report
   (no functional gap under the buffered architecture, throughput
   reaches 84%–98% of nginx)
-- **Last updated**: 2026-12-28 (session 14: **candidate task pool
-  fully completed — P0 #1–#6, P1 #7–#11, P2 #12–#16, P3 #17–#18
-  all landed**, one commit per item; session 13: bilingual
-  documentation, English default. Session 12: program unified under
-  the name `anginx`. Session 11: rustdoc fully in English. Session
-  10: test hardening + benchmarking + environment deconstruction —
-  coverage 91.64%→92.34%; **scripts/tests/benchmarks now run
-  directly on Linux, local helpers untracked**)
+- **Last updated**: 2026-12-28 (session 15: **example site updated
+  to the current feature set; rust code review on the h2 failover
+  diff — P2 fd double-close + three P3s fixed with regression
+  tests; ALL code comments translated to English (~2450 lines
+  repo-wide); comment-language rule broadened to every code
+  comment**. Session 14: candidate task pool fully completed — P0
+  #1–#6, P1 #7–#11, P2 #12–#16, P3 #17–#18 all landed, one commit
+  per item. Session 13: bilingual documentation, English default.
+  Session 12: program unified under the name `anginx`. Session 11:
+  rustdoc fully in English. Session 10: test hardening +
+  benchmarking + environment deconstruction — coverage
+  91.64%→92.34%; scripts/tests/benchmarks now run directly on
+  Linux, local helpers untracked)
 - **Crate naming**: internal crates use uniform `ngx-*` functional
   domain names — the former `crates/ioring-nginx` was renamed
   `crates/ngx-main`; the built binary name is the unified program
   name **`anginx`** (user-decided 2026-12-28; version banner / Server
   header / docs consistent; repo directory name unchanged. History:
   `ioring-nginx` → `iouring-nginx` (12-27) → `anginx` (12-28))
-- **Test baseline**: all **639 tests pass** on Linux (workspace
-  unit + integration + doctests, session-14 count); host-side
+- **Test baseline**: all **649 tests pass** on Linux (workspace
+  unit + integration + doctests, session-15 count incl. the four
+  review regression tests); host-side
   pure-logic subset cross-platform; clippy --all-targets zero
   warnings; cargo fmt passes; **region coverage 91.71% / line
   92.31% (session-14 re-measure; master.rs reinforced to 83.61%
@@ -257,6 +263,52 @@ Below are historical "next steps" records (all completed/closed):
     still dropped
 - Test growth: Linux 326 → 336 (http 230 → 240); host-side pure
   logic 179
+
+## Session 15 record (2026-12-28: example refresh, code review fixes, full comment translation)
+
+Branch state: `main` carries the example refresh (a9d8569 lexer
+fix + 23cd235 example update); branch
+`review/h2-failover-fd-double-close` (off main) carries the review
+fixes and the comment translation — squashed from 15 granular
+commits into **3 commits** (fix / refactor / docs) and **pushed to
+origin**; merge into `main` awaits the user.
+
+1. **Example site refresh** (main): lexer quoted-string rules
+   aligned with nginx `ngx_conf_read_token` (a9d8569), then
+   `example/` updated to the current feature set — upstream health
+   marking / scheduling, max_ranges, sub_filter, concat, retry
+   policy, keepalive pool stats, TLS-h2 proxy demo; `example/test.sh`
+   smoke suite extended (23cd235)
+2. **Code review of the h2 failover diff** (`/rust-code-review`,
+   squashed into the fix commit 0e61800):
+   - **P2 fixed**: h2 DNS address-level failover closed
+     the upstream fd twice — `ProxySession::close_fd()` now closes
+     + resets to -1 (idempotent), Drop routes through it; regression
+     tests `proxy_session_close_fd_idempotent_no_double_close` /
+     `proxy_session_drop_closes_fd_once`
+   - **P3 fixed**: DNS failover now respects the
+     `proxy_next_upstream` policy gate (`h2_failover_error_allowed`);
+     all three upstream socket-creation sites unified on
+     `make_upstream_socket` so an fcntl failure never leaks a
+     blocking fd; `ci.sh` fmt-parallel diagnostics
+     reachable on failure; user-guide h2 failover policy
+     clause bilingual-synced
+3. **Comment language sweep** (squashed into the refactor commit
+   cd66ade): every code comment in the repo
+   translated to English — ~2450 lines across `crates/` (all five
+   crates), `scripts/`, `example/` (shell, python, conf), with
+   necessity/accuracy review per line; strings / log messages /
+   assertion messages deliberately left Chinese (scope boundary).
+   Verification after each crate: tests + clippy + fmt; final
+   workspace test run 649/649, clippy `-D warnings` clean, fmt
+   clean, example deploy + smoke 64/64
+4. **Rule updates**: `CLAUDE.md` rule 6 example switched to the
+   English `cf.` form; rule 7 broadened from rustdoc-only to
+   **all code comments English** (self-check greps widened);
+   `docs/development.md` / `.zh.md` synced in the same commit
+5. **Pending / next**: review branch pushed to origin (merge into
+   `main` awaits the user); external-dependency items unchanged
+   (CI remote activation, wrk benchmarking)
 
 ## Session 14 record (2026-12-28: candidate task pool fully completed)
 
