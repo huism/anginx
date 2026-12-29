@@ -3,8 +3,9 @@
 //! Mirrors nginx `src/core/ngx_connection.c`'s `ngx_create_listen` /
 //! `ngx_open_listen`:
 //!
-//! - `socket` + `SO_REUSEADDR` (always set by nginx; the
-//!   `SO_REUSEPORT`/`reuseport` directive is left for later)
+//! - `socket` + `SO_REUSEADDR` (always set by nginx; `SO_REUSEPORT`
+//!   is set on top when the `reuseport` listen parameter is given —
+//!   [`Listener::bind_reuseport`])
 //! - `bind` + `listen(backlog)` with backlog mirroring
 //!   `NGX_LISTEN_BACKLOG = 511`
 //! - non-blocking mode (mirrors `ngx_nonblocking`; not strictly

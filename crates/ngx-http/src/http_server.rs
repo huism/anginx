@@ -37,7 +37,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use io_uring::opcode;
 use io_uring::types::{Fd, Timespec};
@@ -50,7 +50,6 @@ use ngx_core::slab::{Cookie, Slab};
 use ngx_event::listener::{from_sockaddr, to_sockaddr, Listener};
 use ngx_event::ring::EventLoop;
 use ngx_event::signal::SignalWatcher;
-use ngx_event::timer::{one_shot, timespec};
 
 use crate::chunked::{decode_chunked, ChunkDecoder, ChunkedError};
 use crate::config;
@@ -118,12 +117,102 @@ const HEARTBEAT_MS: u64 = 100;
 /// listener, see active_connections)
 const PERSISTENT_TASKS_BASE: usize = 2;
 
-/// user_data marker bit (bit 63) of the keepalive idle-timeout SQE.
-/// Cookie = generation<<32 | index — bit 63 is free while the
-/// generation < 2^31 (a slab slot would need 2^31 reuses to overflow,
-/// unreachable in practice). Mirrors ngx_http_keepalive's
-/// ngx_add_timer(r->connection, ...) idle timer.
-const KA_TIMEOUT_BIT: u64 = 1 << 63;
+/// Deadline kind tracked by the heartbeat scan (replaces the former
+/// per-request one-shot Timeout SQEs: each arm used to push a kernel
+/// timer object that stayed pending until its window elapsed even
+/// when the operation completed early — under sustained load the
+/// pending count grew with request rate × timeout window. The
+/// heartbeat-driven table below keeps at most one entry per live
+/// task, purged on task removal — cf. the ngx_add_timer/ngx_del_timer
+/// semantics of ngx_http_keepalive's idle timer and the proxy phase
+/// timers).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum DeadlineKind {
+    /// keepalive idle wait (mirrors ngx_http_keepalive's ngx_add_timer)
+    KaIdle,
+    /// upstream connect phase (proxy_connect_timeout)
+    ProxyConnect,
+    /// upstream request-send phase (proxy_send_timeout)
+    ProxySend,
+    /// upstream response-read phase (proxy_read_timeout)
+    ProxyRead,
+    /// h2 stream upstream connect phase
+    H2Connect,
+    /// h2 stream upstream send phase
+    H2Send,
+    /// h2 stream upstream read phase
+    H2Read,
+}
+
+/// One tracked deadline: expiry instant + the kind validated at fire
+/// time against the live task state.
+#[derive(Clone, Copy)]
+struct DeadlineEntry {
+    deadline: Instant,
+    kind: DeadlineKind,
+}
+
+/// Heartbeat-driven deadline table (see [`DeadlineKind`]). At most one
+/// entry per cookie: every arm point re-arms right after a fresh slab
+/// insert (the cookie changes on each phase transition), so a re-arm
+/// simply replaces the entry. Expiry is scanned once per heartbeat —
+/// dispatch latency ≤ the heartbeat period (a documented deviation in
+/// the same class as the DNS-polling and stop-signal paths).
+#[derive(Default)]
+struct DeadlineTable {
+    entries: std::collections::HashMap<Cookie, DeadlineEntry>,
+}
+
+impl DeadlineTable {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    /// Arm (or re-arm) the deadline for `cookie` — cf. ngx_add_timer:
+    /// called at every operation registration; a previous entry for
+    /// the same cookie is replaced.
+    fn arm(&mut self, cookie: Cookie, d: Duration, kind: DeadlineKind) {
+        self.entries.insert(
+            cookie,
+            DeadlineEntry {
+                deadline: Instant::now() + d,
+                kind,
+            },
+        );
+    }
+
+    /// Drop the entry of a task leaving the slab — cf. ngx_del_timer
+    /// at task teardown (a removed task's deadline can never fire
+    /// meaningfully again).
+    fn purge(&mut self, cookie: Cookie) {
+        self.entries.remove(&cookie);
+    }
+
+    /// Remove and return all entries expired at `now`.
+    fn take_expired(&mut self, now: Instant) -> Vec<(Cookie, DeadlineKind)> {
+        let expired: Vec<(Cookie, DeadlineKind)> = self
+            .entries
+            .iter()
+            .filter(|(_, e)| e.deadline <= now)
+            .map(|(&c, e)| (c, e.kind))
+            .collect();
+        for &(c, _) in &expired {
+            self.entries.remove(&c);
+        }
+        expired
+    }
+
+    /// Drop every entry whose cookie is no longer live (bulk-removal
+    /// path — cf. close_idle_connections' remove_if, which does not go
+    /// through the per-task purge).
+    fn sweep_dead(&mut self, live: impl Fn(Cookie) -> bool) {
+        self.entries.retain(|&c, _| live(c));
+    }
+
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
 
 /// The worker stop-signal set (mirrors ngx_signal.c). The worker
 /// signal set (mirrors ngx_worker_process_init: QUIT graceful stop,
@@ -315,8 +404,8 @@ struct H2ProxyStream {
     shared: Arc<Mutex<H2Shared>>,
     stream_id: u32,
     req: ParsedRequest,
-    /// Upstream state machine (**Box**: stable address of timeout_ts —
-    /// SQE reference discipline)
+    /// Upstream state machine (**Box**: heap-stable addresses for the
+    /// in-flight SQE references — sockaddr / req_buf / read_buf)
     upstream: Box<ProxySession>,
     /// Remaining resolved addresses for connect-level failover (cf.
     /// round_robin's naddrs peer budget — multi-address = multi-peer;
@@ -673,17 +762,10 @@ struct ProxySession {
     /// ngx_http_upstream_keepalive_module's pool membership)
     pool_key: Option<(String, u16, usize)>,
     /// Timeout triple (mirrors proxy_connect/read/send_timeout;
-    /// re-armed per phase at each operation registration — cf. the cap
-    /// semantics between two adjacent operations)
+    /// armed per phase at each operation registration into the
+    /// heartbeat deadline table — cf. the cap semantics between two
+    /// adjacent operations)
     timeouts: ProxyTimeouts,
-    /// Timespec for the Timeout SQE (**on the heap**: the SQE
-    /// references its address and the kernel reads it while
-    /// processing). UnsafeCell discipline: rewriting across phases may
-    /// race with the old SQE's kernel read — the old SQE's CQE
-    /// user_data is already generation-invalidated (a phase switch
-    /// re-inserts immediately), dispatch ignores it, and the
-    /// consequence is harmless (cf. read_buf's no-alias discipline).
-    timeout_ts: UnsafeCell<Timespec>,
     /// Streaming forwarding state (Some = CL-framing chunked direct
     /// delivery in progress; buffered forwarding kept as the fallback
     /// path)
@@ -800,10 +882,6 @@ struct HttpConn {
     /// semantics: set only during the idle-wait period — cleared as
     /// soon as request activity occurs)
     ka_idle: bool,
-    /// Idle timeout timespec (**stable Box heap** — SQE reference
-    /// discipline; the kernel copies the content at submission, see
-    /// the timer.rs comment)
-    ka_ts: Option<Box<Timespec>>,
     /// Idle timeout duration (taken at accept time from the listener's
     /// default server effective_keepalive_timeout — deviation:
     /// Host-routed server/location-level overrides do not participate;
@@ -900,7 +978,6 @@ impl HttpConn {
             peer,
             listener_idx: 0,
             ka_idle: false,
-            ka_ts: None,
             ka_timeout: crate::config::DEFAULT_KEEPALIVE_TIMEOUT,
             state: ConnState::Reading,
             read_buf: Box::new(UnsafeCell::new([0u8; READ_BUF_CAP])),
@@ -1266,7 +1343,6 @@ impl ProxySession {
             method: Method::Get,
             pool_key: None,
             timeouts: ProxyTimeouts::default(),
-            timeout_ts: UnsafeCell::new(unsafe { mem::zeroed() }),
             stream: None,
             meta: PeerMeta {
                 upstream_idx: None,
@@ -1424,6 +1500,11 @@ pub struct HttpServer {
     /// queue — stream-task version)
     h2_dns_waiters: HashMap<u64, H2DnsWait>,
     accept_cookies: Vec<Cookie>,
+    /// Heartbeat-driven timeout deadlines (replaces the former
+    /// per-request one-shot Timeout SQEs — see [`DeadlineKind`]):
+    /// keepalive idle + proxy/h2 upstream phase deadlines, scanned
+    /// once per heartbeat
+    deadlines: DeadlineTable,
     heartbeat_cookie: Cookie,
     signal_cookie: Cookie,
     /// access log file (mirrors ngx_http_log_module's opened log;
@@ -1722,6 +1803,7 @@ impl HttpServer {
             dns_waiters: HashMap::new(),
             h2_dns_waiters: HashMap::new(),
             accept_cookies,
+            deadlines: DeadlineTable::new(),
             heartbeat_cookie,
             signal_cookie,
             log_file,
@@ -1996,9 +2078,9 @@ impl HttpServer {
         unsafe {
             self.ring.push(sqe);
         };
-        // connect timeout arm (cf. proxy_connect_timeout)
+        // connect deadline arm (cf. proxy_connect_timeout)
         if let Some(d) = timeout {
-            self.push_proxy_timeout(cookie, d);
+            self.arm_deadline(cookie, d, DeadlineKind::ProxyConnect);
         }
     }
 
@@ -2032,9 +2114,9 @@ impl HttpServer {
         unsafe {
             self.ring.push(sqe);
         };
-        // write timeout arm (cf. proxy_send_timeout: the cap between two adjacent write ops)
+        // send deadline arm (cf. proxy_send_timeout: the cap between two adjacent write ops)
         if let Some(d) = timeout {
-            self.push_proxy_timeout(cookie, d);
+            self.arm_deadline(cookie, d, DeadlineKind::ProxySend);
         }
     }
 
@@ -2066,49 +2148,96 @@ impl HttpServer {
         unsafe {
             self.ring.push(sqe);
         };
-        // read timeout arm (cf. proxy_read_timeout: the cap between two adjacent reads)
+        // read deadline arm (cf. proxy_read_timeout: the cap between two adjacent reads)
         if let Some(d) = timeout {
-            self.push_proxy_timeout(cookie, d);
+            self.arm_deadline(cookie, d, DeadlineKind::ProxyRead);
         }
     }
 
-    /// Timeout SQE arm for proxy phases (mirrors ngx_add_timer
-    /// semantics: re-armed at every operation registration — on
-    /// expiry res=-ETIME is dispatched to on_proxy_* per the current
-    /// state into the 504 branch; if the operation completes first,
-    /// this CQE's ud is generation-invalidated and ignored, no explicit
-    /// cancel needed — cf. why ngx_del_timer can be omitted).
-    fn push_proxy_timeout(&mut self, cookie: Cookie, d: Duration) {
-        let ts = match self.slab.get(cookie) {
-            Some(t) => match &*t {
-                Task::Conn(c) => c.proxy.as_ref().map(|s| s.timeout_ts.get()),
-                _ => None,
+    // ---- heartbeat-driven deadline machinery (replaces the former
+    // per-request one-shot Timeout SQEs — cf. the DeadlineKind comment) ----
+
+    /// Arm a deadline for the task at `cookie` (mirrors ngx_add_timer:
+    /// re-armed at every operation registration; the previous entry —
+    /// if any — is replaced).
+    fn arm_deadline(&mut self, cookie: Cookie, d: Duration, kind: DeadlineKind) {
+        self.deadlines.arm(cookie, d, kind);
+    }
+
+    /// Slab remove + deadline purge (mirrors ngx_del_timer at task
+    /// teardown: every handler re-inserts under a fresh cookie after
+    /// the remove, so purging here keeps the table bounded by live
+    /// tasks instead of accumulating per-request entries).
+    fn remove_task(&mut self, cookie: Cookie) -> Option<Arc<Task>> {
+        self.deadlines.purge(cookie);
+        self.slab.remove(cookie)
+    }
+
+    /// Heartbeat deadline scan (mirrors the ngx timer-wheel expiry
+    /// pass — heartbeat-driven simplification: dispatch latency ≤ the
+    /// heartbeat period, the same deviation class as the DNS-polling
+    /// and stop-signal paths). Expired entries are validated against
+    /// the live task and dispatched as ETIME into the existing timeout
+    /// handlers (the 504/retry branches unchanged).
+    fn check_timeouts(&mut self) {
+        if self.deadlines.is_empty() {
+            return;
+        }
+        let expired = self.deadlines.take_expired(Instant::now());
+        for (cookie, kind) in expired {
+            self.fire_deadline(cookie, kind);
+        }
+    }
+
+    /// Dispatch one expired deadline. Validation: the cookie must
+    /// still resolve to a task whose state matches the armed kind —
+    /// stale entries (task gone / phase moved on) drop silently, the
+    /// counterpart of the old scheme's generation invalidation.
+    fn fire_deadline(&mut self, cookie: Cookie, kind: DeadlineKind) {
+        let valid = match self.slab.get(cookie) {
+            Some(t) => match kind {
+                DeadlineKind::KaIdle => {
+                    matches!(&*t, Task::Conn(c) if c.ka_idle)
+                }
+                DeadlineKind::ProxyConnect => {
+                    matches!(&*t, Task::Conn(c) if c.state == ConnState::ProxyConnecting)
+                }
+                DeadlineKind::ProxySend => {
+                    matches!(&*t, Task::Conn(c) if c.state == ConnState::ProxySending)
+                }
+                DeadlineKind::ProxyRead => {
+                    matches!(&*t, Task::Conn(c) if c.state == ConnState::ProxyReceiving)
+                }
+                DeadlineKind::H2Connect => {
+                    matches!(&*t, Task::H2Stream(b) if b.op == H2Op::Connect)
+                }
+                DeadlineKind::H2Send => {
+                    matches!(&*t, Task::H2Stream(b) if b.op == H2Op::UpstreamWrite)
+                }
+                DeadlineKind::H2Read => {
+                    matches!(&*t, Task::H2Stream(b) if b.op == H2Op::UpstreamRead)
+                }
             },
-            None => None,
+            None => false,
         };
-        let ts = match ts {
-            Some(p) => p,
-            None => return,
-        };
-        // SAFETY: timeout_ts lives on the Box<ProxySession> heap (phase switches go
-        // through take-out-reinsert which does not move the Box target — stable address);
-        // the re-arm write racing the old SQE's kernel read is harmless (see the field comment).
-        unsafe {
-            *ts = timespec(d);
-            self.ring.push(one_shot(&*ts, cookie));
-        };
+        if !valid {
+            return;
+        }
+        // drop the slab Arc before the handler re-borrows self mutably
+        match kind {
+            DeadlineKind::KaIdle => self.on_keepalive_timeout(-libc::ETIME, cookie),
+            DeadlineKind::ProxyConnect => self.on_proxy_connect(-libc::ETIME, cookie),
+            DeadlineKind::ProxySend => self.on_proxy_write(-libc::ETIME, cookie),
+            DeadlineKind::ProxyRead => self.on_proxy_read(-libc::ETIME, cookie),
+            DeadlineKind::H2Connect | DeadlineKind::H2Send | DeadlineKind::H2Read => {
+                self.on_h2_stream(-libc::ETIME, cookie)
+            }
+        }
     }
 
     // ---- CQE dispatch ----
 
     fn dispatch(&mut self, res: i32, ud: u64) {
-        // keepalive idle-timeout CQE (bit-63 marker — isolated from conn/proxy CQEs;
-        // cf. the ngx_del_timer semantics of ngx_http_keepalive: stale SQEs are
-        // ignored via generation invalidation, no explicit cancel needed)
-        if ud & KA_TIMEOUT_BIT != 0 {
-            self.on_keepalive_timeout(res, ud & !KA_TIMEOUT_BIT);
-            return;
-        }
         // check the type first (immutable borrow), then call the &mut self method (NLL ends the borrow)
         #[derive(PartialEq, Eq)]
         enum Action {
@@ -2170,11 +2299,12 @@ impl HttpServer {
         }
     }
 
-    /// keepalive idle-timeout CQE (mirrors ngx_http_keepalive's idle
-    /// timer expiry → ngx_close_connection): close only if the target
-    /// conn is still in the slab and idle-waiting (ka_idle); stale
-    /// SQEs (request already started / connection generation changed)
-    /// are ignored via generation invalidation or the ka_idle flag.
+    /// keepalive idle-deadline expiry (mirrors ngx_http_keepalive's
+    /// idle timer expiry → ngx_close_connection): close only if the
+    /// target conn is still in the slab and idle-waiting (ka_idle);
+    /// stale deadlines (request already started / connection
+    /// generation changed) are dropped by fire_deadline's validation
+    /// or re-checked here.
     fn on_keepalive_timeout(&mut self, res: i32, conn_cookie: Cookie) {
         if res != -libc::ETIME {
             return; // defensive: cancel/anomaly ignored uniformly
@@ -2197,7 +2327,7 @@ impl HttpServer {
         unsafe {
             libc::shutdown(fd, libc::SHUT_RDWR);
         }
-        self.slab.remove(conn_cookie); // drop → close fd (the kernel releases the file when the armed read completes)
+        self.remove_task(conn_cookie); // drop → close fd (the kernel releases the file when the armed read completes)
     }
 
     fn on_accept(&mut self, res: i32, ud: Cookie) {
@@ -2307,6 +2437,10 @@ impl HttpServer {
         if n > 0 {
             ngx_core::ngx_notice!("closed {} idle connections", n);
         }
+        // purge the deadline entries of the bulk-removed idle conns
+        // (cf. ngx_del_timer — remove_if does not go through remove_task)
+        let slab = &self.slab;
+        self.deadlines.sweep_dead(|c| slab.get(c).is_some());
     }
 
     fn on_heartbeat(&mut self, res: i32) {
@@ -2317,6 +2451,10 @@ impl HttpServer {
         self.flush_log();
         // DNS result collection (cf. the ngx_resolver completion notification — heartbeat-polling simplification)
         self.drain_dns();
+        // deadline scan (cf. the ngx timer-wheel expiry pass — heartbeat-driven
+        // simplification; runs before the drain check so timeout-closed idle
+        // conns are reflected in active_connections)
+        self.check_timeouts();
         if self.stop.load(Ordering::Relaxed) {
             self.running = false;
         } else if self.draining {
@@ -2330,7 +2468,7 @@ impl HttpServer {
     }
 
     fn on_signal(&mut self, res: i32, cookie: Cookie) {
-        let task = match self.slab.remove(cookie) {
+        let task = match self.remove_task(cookie) {
             Some(t) => t,
             None => return,
         };
@@ -2385,7 +2523,7 @@ impl HttpServer {
     /// machine; read/write SQEs share user_data — disambiguated by
     /// expecting_write).
     fn on_tls_handshake(&mut self, res: i32, cookie: Cookie) {
-        let task = match self.slab.remove(cookie) {
+        let task = match self.remove_task(cookie) {
             Some(t) => t,
             None => return,
         };
@@ -2509,7 +2647,7 @@ impl HttpServer {
 
     fn on_read(&mut self, res: i32, cookie: Cookie) {
         // take-out-modify-reinsert: the old cookie's generation is +1, invalidating it
-        let task = match self.slab.remove(cookie) {
+        let task = match self.remove_task(cookie) {
             Some(t) => t,
             None => return,
         };
@@ -2519,8 +2657,9 @@ impl HttpServer {
         };
 
         if res > 0 {
-            // request activity → idle wait ends (cf. ngx_http_keepalive: stale
-            // idle SQEs ignored via generation invalidation / the ka_idle flag)
+            // request activity → idle wait ends (cf. ngx_http_keepalive: the
+            // idle deadline was purged with the old cookie by remove_task
+            // above; the ka_idle flag guards any in-flight expiry)
             conn.ka_idle = false;
             let n = res as usize;
             // SAFETY: Read completed — the kernel no longer writes read_buf; n <= READ_BUF_CAP
@@ -3180,7 +3319,7 @@ impl HttpServer {
     }
 
     fn on_write(&mut self, res: i32, cookie: Cookie) {
-        let task = match self.slab.remove(cookie) {
+        let task = match self.remove_task(cookie) {
             Some(t) => t,
             None => return,
         };
@@ -3372,32 +3511,14 @@ impl HttpServer {
                 self.feed_read_data(conn, &buf);
                 return;
             }
-            // idle wait → timer start (cf. the ngx_add_timer of ngx_http_keepalive:
-            // timeout closes the idle connection). The timespec goes on the Box heap
-            // (SQE reference discipline; the kernel copies the content at submission)
+            // idle wait → deadline arm (cf. the ngx_add_timer of
+            // ngx_http_keepalive: timeout closes the idle connection —
+            // heartbeat-driven scan, no per-arm kernel timer SQE)
             conn.ka_idle = true;
-            match conn.ka_ts.as_mut() {
-                Some(ts) => **ts = timespec(conn.ka_timeout),
-                None => conn.ka_ts = Some(Box::new(timespec(conn.ka_timeout))),
-            }
+            let ka_timeout = conn.ka_timeout;
             let nc = self.slab.insert(Task::Conn(conn));
             self.register_read(nc);
-            // idle-timeout SQE (bit-63 marker — dispatch isolation routing)
-            let ts_ptr = match self.slab.get(nc) {
-                Some(t) => match &*t {
-                    Task::Conn(c) => c.ka_ts.as_ref().map(|b| &**b as *const Timespec),
-                    _ => None,
-                },
-                None => None,
-            };
-            if let Some(ts) = ts_ptr {
-                let sqe = one_shot(unsafe { &*ts }, nc | KA_TIMEOUT_BIT);
-                // SAFETY: ka_ts lives in the slab Arc heap (alive during conn idle until
-                // request arrival/timeout — the kernel copied the timespec at submission)
-                unsafe {
-                    self.ring.push(sqe);
-                };
-            }
+            self.arm_deadline(nc, ka_timeout, DeadlineKind::KaIdle);
         }
         // else: close (conn drop closes the fd)
     }
@@ -3406,7 +3527,7 @@ impl HttpServer {
     /// chain's read loop): res > 0 → chunk into the write pipeline;
     /// res == 0 (EOF) → finalize; < 0 → warn and close.
     fn on_file_read(&mut self, res: i32, cookie: Cookie) {
-        let task = match self.slab.remove(cookie) {
+        let task = match self.remove_task(cookie) {
             Some(t) => t,
             None => return,
         };
@@ -3477,7 +3598,7 @@ impl HttpServer {
     /// client stage; res == 0 (file exhausted) → finalize; < 0 →
     /// warn and close.
     fn on_splice_file(&mut self, res: i32, cookie: Cookie) {
-        let task = match self.slab.remove(cookie) {
+        let task = match self.remove_task(cookie) {
             Some(t) => t,
             None => return,
         };
@@ -3514,7 +3635,7 @@ impl HttpServer {
     /// (exhausted → finalize); -EAGAIN → wait for POLLOUT; other
     /// negative values → warn and close.
     fn on_splice_sock(&mut self, res: i32, cookie: Cookie) {
-        let task = match self.slab.remove(cookie) {
+        let task = match self.remove_task(cookie) {
             Some(t) => t,
             None => return,
         };
@@ -3561,7 +3682,7 @@ impl HttpServer {
         if res <= 0 {
             return; // anomaly/close → state kept (later cleanup via drop)
         }
-        let task = match self.slab.remove(cookie) {
+        let task = match self.remove_task(cookie) {
             Some(t) => t,
             None => return,
         };
@@ -3923,7 +4044,6 @@ impl HttpServer {
                                 method,
                                 pool_key: pool_key.clone(),
                                 timeouts,
-                                timeout_ts: UnsafeCell::new(unsafe { mem::zeroed() }),
                                 stream: None,
                                 meta: PeerMeta {
                                     upstream_idx: None,
@@ -3982,7 +4102,6 @@ impl HttpServer {
                                 method: req.line.method,
                                 pool_key: pool_key.clone(),
                                 timeouts,
-                                timeout_ts: UnsafeCell::new(unsafe { mem::zeroed() }),
                                 stream: None,
                                 meta: PeerMeta {
                                     upstream_idx: None,
@@ -4321,7 +4440,7 @@ impl HttpServer {
     /// h2 stream-task CQE dispatch (mirrors ngx_http_v2 stream
     /// event handling).
     fn on_h2_stream(&mut self, res: i32, cookie: Cookie) {
-        let task = match self.slab.remove(cookie) {
+        let task = match self.remove_task(cookie) {
             Some(t) => t,
             None => return,
         };
@@ -4580,7 +4699,7 @@ impl HttpServer {
     }
 
     // ---- h2 stream-task SQE registration (cf. the same-shape register_proxy_*;
-    // sockaddr/read_buf/timeout_ts are all stable Box-heap addresses) ----
+    // sockaddr/read_buf are all stable Box-heap addresses) ----
 
     fn register_h2_connect(&mut self, cookie: Cookie) {
         let task = match self.slab.get(cookie) {
@@ -4604,7 +4723,7 @@ impl HttpServer {
         unsafe {
             self.ring.push(sqe);
         };
-        self.push_h2_timeout(cookie, timeout);
+        self.arm_deadline(cookie, timeout, DeadlineKind::H2Connect);
     }
 
     fn register_h2_upstream_write(&mut self, cookie: Cookie) {
@@ -4632,7 +4751,7 @@ impl HttpServer {
         unsafe {
             self.ring.push(sqe);
         };
-        self.push_h2_timeout(cookie, timeout);
+        self.arm_deadline(cookie, timeout, DeadlineKind::H2Send);
     }
 
     fn register_h2_upstream_read(&mut self, cookie: Cookie) {
@@ -4656,7 +4775,7 @@ impl HttpServer {
         unsafe {
             self.ring.push(sqe);
         };
-        self.push_h2_timeout(cookie, timeout);
+        self.arm_deadline(cookie, timeout, DeadlineKind::H2Read);
     }
 
     fn register_h2_client_write(&mut self, cookie: Cookie) {
@@ -4682,7 +4801,7 @@ impl HttpServer {
             }
         };
         let cookie = if need_tls {
-            let task = match self.slab.remove(cookie) {
+            let task = match self.remove_task(cookie) {
                 Some(t) => t,
                 None => return,
             };
@@ -4756,28 +4875,7 @@ impl HttpServer {
         self.register_h2_client_write(nc);
     }
 
-    /// h2 stream-task Timeout SQE arm (same shape as
-    /// push_proxy_timeout; the timespec lives on the Box<ProxySession>
-    /// heap — stable address).
-    fn push_h2_timeout(&mut self, cookie: Cookie, d: Duration) {
-        let ts = match self.slab.get(cookie) {
-            Some(t) => match &*t {
-                Task::H2Stream(b) => Some(b.upstream.timeout_ts.get()),
-                _ => None,
-            },
-            None => None,
-        };
-        let ts = match ts {
-            Some(p) => p,
-            None => return,
-        };
-        // SAFETY: the re-arm write racing the old SQE's kernel read is harmless (generation
-        // invalidation intercepts old CQEs — cf. the push_proxy_timeout comment).
-        unsafe {
-            *ts = timespec(d);
-            self.ring.push(one_shot(&*ts, cookie));
-        };
-    } // ---- proxy state machine (cf. the ngx_http_upstream.c phase subset) ----
+    // ---- proxy state machine (cf. the ngx_http_upstream.c phase subset) ----
 
     /// proxy start (mirrors ngx_http_proxy_handler →
     /// proxy_create_request → the connect phase): resolve → socket →
@@ -4907,7 +5005,6 @@ impl HttpServer {
                 method: req.line.method,
                 pool_key,
                 timeouts,
-                timeout_ts: UnsafeCell::new(unsafe { mem::zeroed() }),
                 stream: None,
                 meta,
                 reused: true,
@@ -5173,7 +5270,6 @@ impl HttpServer {
             method,
             pool_key,
             timeouts,
-            timeout_ts: UnsafeCell::new(unsafe { mem::zeroed() }),
             stream: None,
             meta,
             reused,
@@ -5404,7 +5500,7 @@ impl HttpServer {
 
     /// Connect CQE (mirrors the ngx_event_connect_peer callback).
     fn on_proxy_connect(&mut self, res: i32, cookie: Cookie) {
-        let task = match self.slab.remove(cookie) {
+        let task = match self.remove_task(cookie) {
             Some(t) => t,
             None => return,
         };
@@ -5488,7 +5584,7 @@ impl HttpServer {
     /// Upstream-write CQE (partial-write remainder resubmission,
     /// mirrors the ngx_writev_chain loop).
     fn on_proxy_write(&mut self, res: i32, cookie: Cookie) {
-        let task = match self.slab.remove(cookie) {
+        let task = match self.remove_task(cookie) {
             Some(t) => t,
             None => return,
         };
@@ -5593,7 +5689,7 @@ impl HttpServer {
     }
 
     fn on_proxy_read(&mut self, res: i32, cookie: Cookie) {
-        let task = match self.slab.remove(cookie) {
+        let task = match self.remove_task(cookie) {
             Some(t) => t,
             None => return,
         };
@@ -5908,7 +6004,7 @@ impl HttpServer {
     /// chunk fully sent → continue reading upstream; total sent →
     /// finalize (upstream fd into the pool + LOG + keepalive/close).
     fn on_proxy_stream_write(&mut self, res: i32, cookie: Cookie) {
-        let task = match self.slab.remove(cookie) {
+        let task = match self.remove_task(cookie) {
             Some(t) => t,
             None => return,
         };
@@ -7401,6 +7497,7 @@ fn make_upstream_socket(domain: libc::c_int) -> libc::c_int {
 mod tests {
     use super::*;
     use crate::config::{AccessLogConfig, LocationConfig, LocationKind};
+    use ngx_event::timer::{one_shot, timespec};
     use std::fs;
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpStream;
@@ -8124,6 +8221,65 @@ mod tests {
         handle.stop();
         jh.join().unwrap();
         let _ = fs::remove_dir_all(&root);
+    }
+
+    // ---- DeadlineTable unit tests (heartbeat-driven timeout machinery —
+    // the pure-logic core behind the keepalive/proxy deadline arms) ----
+
+    #[test]
+    fn deadline_table_arm_then_expire() {
+        let mut t = DeadlineTable::new();
+        assert!(t.is_empty());
+        // zero duration → expired at any subsequent now
+        t.arm(7, Duration::ZERO, DeadlineKind::KaIdle);
+        assert!(!t.is_empty());
+        let expired = t.take_expired(Instant::now());
+        assert_eq!(expired, vec![(7, DeadlineKind::KaIdle)]);
+        assert!(t.is_empty());
+        // a far-future deadline does not expire yet
+        t.arm(8, Duration::from_secs(60), DeadlineKind::ProxyRead);
+        assert!(t.take_expired(Instant::now()).is_empty());
+    }
+
+    #[test]
+    fn deadline_table_rearm_replaces_entry() {
+        let mut t = DeadlineTable::new();
+        // cf. ngx_add_timer re-arm semantics: the previous entry is replaced,
+        // not accumulated (the bounded-table invariant)
+        t.arm(3, Duration::ZERO, DeadlineKind::KaIdle);
+        t.arm(3, Duration::from_secs(60), DeadlineKind::ProxySend);
+        // past both windows only the re-armed deadline exists — an
+        // accumulating scheme would also surface the zero-duration one
+        assert_eq!(
+            t.take_expired(Instant::now() + Duration::from_secs(120)),
+            vec![(3, DeadlineKind::ProxySend)]
+        );
+        assert!(t.is_empty());
+    }
+
+    #[test]
+    fn deadline_table_purge_drops_entry() {
+        let mut t = DeadlineTable::new();
+        t.arm(5, Duration::ZERO, DeadlineKind::ProxyConnect);
+        // cf. ngx_del_timer at task teardown: a purged cookie never fires
+        t.purge(5);
+        assert!(t.take_expired(Instant::now()).is_empty());
+        assert!(t.is_empty());
+    }
+
+    #[test]
+    fn deadline_table_sweep_dead_drops_gone_cookies() {
+        let mut t = DeadlineTable::new();
+        t.arm(1, Duration::from_secs(60), DeadlineKind::KaIdle);
+        t.arm(2, Duration::from_secs(60), DeadlineKind::H2Read);
+        // bulk-removal path (close_idle_connections): keep only cookie 1
+        t.sweep_dead(|c| c == 1);
+        // past both windows: only the kept cookie expires (cookie 2 was swept)
+        assert_eq!(
+            t.take_expired(Instant::now() + Duration::from_secs(120)),
+            vec![(1, DeadlineKind::KaIdle)]
+        );
+        assert!(t.is_empty());
     }
 
     #[test]

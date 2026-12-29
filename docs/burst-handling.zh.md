@@ -97,7 +97,20 @@ assert。
 **验收**：故障注入测试（不可用 ring → `push_sqe` 返回 `Err` → worker
 干净退出 → master 重启 → 服务恢复）；c=1000 复跑不回归。
 
-### P1 — timeout SQE 消除：迁用心跳 deadline 扫描（≈1–2 天；突发期最大 ring 杂源）
+### P1 — timeout SQE 消除：迁用心跳 deadline 扫描（≈1–2 天；突发期最大 ring 杂源）——**已落地（会话 24，分支 `perf/timeout-sqe-heartbeat`）**
+
+> **落地形态（与下文草案略异，语义一致）**：未在连接/请求结构上放
+> deadline *字段*，而是服务器级 `DeadlineTable`（HashMap
+> cookie → (Instant, kind)）承载至多一条目/存活任务——每次操作注册
+> 即武装（对照 ngx_add_timer 替换语义），任务移除经新 `remove_task`
+> 包装即清除（对照 ngx_del_timer），批量空闲关闭路径清扫，由既有
+> 100ms 心跳触发、按存活任务 state/kind 校验。表规模以*存活*任务为
+> 界（而非请求速率）——字段式草案自身不保证这一点（过期字段同样需要
+> 移除钩子）。keep-alive 重挂、代理阶段注册与 h2 流阶段全部迁移；
+> `KA_TIMEOUT_BIT`、`ka_ts` / `timeout_ts` timespec 字段与两个
+> `push_*_timeout` unsafe SQE 臂均已移除。验收状态：超时行为测试全过
+> （workspace 664 → 668）；B 类 RSS / 基准回归项随排队的 B/D
+> 微优化专项 A/B 协议一并执行。
 
 ISSUES 开放条目 #1（其暂缓范畴即本项）：每 keep-alive 重挂 + 每代理
 阶段各 push 一个**永不取消**的 `Timeout` SQE → 持续突发下 ① SQ 环
@@ -145,9 +158,9 @@ socket（nginx 式：各 worker 自绑 SO_REUSEPORT socket → 独立 accept
 - **CQ 溢出旗标检查**：当前深度下结构性不可能；在 `ring.rs` 注释写明
   不变量（SQ ≤ CQ）。若未来深度可配置：`submit_and_wait` 后检查
   `IORING_SQ_CQ_OVERFLOW`、先收割再提交；保持 CQ ≥ 2×SQ。
-- **`listener.rs:6-7` 过时注释同步**（新记 ISSUES 开放条目）：模块头
-  注释仍称 reuseport 指令"留待 later"，实际会话 14 已落地——一行
-  注释修复。
+- ~~**`listener.rs:6-7` 过时注释同步**~~ **已完成（会话 24，按 ISSUES
+  备注并入 `perf/timeout-sqe-heartbeat`）**：模块头注释已改为经
+  `Listener::bind_reuseport` 记录 `SO_REUSEPORT`。
 - **limit_req / limit_conn 缺失**：功能对齐缺口（nginx 的 503 整形），
   **非突发正确性项**——backlog 重传 + 池拒绝已覆盖极限降级；如需
   对齐另立里程碑。
@@ -182,3 +195,8 @@ socket（nginx 式：各 worker 自绑 SO_REUSEPORT socket → 独立 accept
 P3（顺手）**。按用户决定（2026-12-29）：方案先存档，**开发延后**——
 确认后按分支纪律在新分支开始。P1 对应 ISSUES 开放条目 #1
 （超时 SQE 累积）；P2 对应重评估 user-guide 已记录的 reuseport 偏差。
+
+**状态更新（会话 24）**：用户指示先处理 ISSUES 台账条目——**P1 已
+落地**于 `perf/timeout-sqe-heartbeat`（先于草案顺序中的 P0；其为台账
+中自包含的修复项）。P3 的 listener 注释项亦并入同分支落地。P0 /
+P2 / 其余 P3 按原暂缓决定继续排队。

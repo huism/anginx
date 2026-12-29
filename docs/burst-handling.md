@@ -116,7 +116,25 @@ permanent loss. Replace all ~18 call sites; delete the two asserts.
 returns `Err` → worker clean exit → master respawn → service
 recovers); c=1000 re-run without regression.
 
-### P1 — timeout-SQE elimination via heartbeat deadlines (≈ 1–2 days; the largest burst-time ring-churn source)
+### P1 — timeout-SQE elimination via heartbeat deadlines (≈ 1–2 days; the largest burst-time ring-churn source) — **LANDED (session 24, branch `perf/timeout-sqe-heartbeat`)**
+
+> **Landed shape (slightly different from the draft below, same
+> semantics)**: instead of deadline *fields* on the connection /
+> request structures, a server-level `DeadlineTable` (HashMap
+> cookie → (Instant, kind)) holds at most one entry per live task —
+> armed at every operation registration (cf. ngx_add_timer replacement
+> semantics), purged via the new `remove_task` wrapper at task removal
+> (cf. ngx_del_timer), swept on the bulk idle-close path, and fired by
+> the existing 100ms heartbeat with state/kind validation against the
+> live task. The table stays bounded by *live* tasks (not request
+> rate), which the field-based draft would not guarantee on its own
+> (stale fields would need the same removal hooks). The keepalive
+> re-arm, the proxy phase registrations and the h2 stream phases all
+> migrated; `KA_TIMEOUT_BIT`, the `ka_ts` / `timeout_ts` timespec
+> fields and both `push_*_timeout` unsafe SQE arms are gone.
+> Acceptance status: timeout-behavior tests all pass (workspace
+> 664 → 668); the B-class RSS / bench-regression items ride the
+> queued B/D micro-optimization session's A/B protocol.
 
 ISSUES open entry #1 (its deferred scope is exactly this item): every
 keep-alive re-arm and every proxy phase pushes a **never-cancelled**
@@ -177,9 +195,10 @@ panics.
   depths; document the invariant (SQ ≤ CQ) in the `ring.rs` comment.
   If depths ever become configurable: check `IORING_SQ_CQ_OVERFLOW`
   after `submit_and_wait` and reap before submitting; keep CQ ≥ 2×SQ.
-- **Stale `listener.rs:6-7` comment sync** (new ISSUES open entry):
-  the module header still says the reuseport directive is "left for
-  later" although it landed in session 14 — a one-line comment fix.
+- ~~**Stale `listener.rs:6-7` comment sync**~~ **done (session 24,
+  folded into `perf/timeout-sqe-heartbeat` per the ISSUES note)**:
+  the module header now documents `SO_REUSEPORT` via
+  `Listener::bind_reuseport`.
 - **limit_req / limit_conn absence**: a feature-parity gap (nginx's
   503 shaping), **not a burst-correctness item** — backlog retransmit
   + pool rejection already cover extreme-overload degradation; a
@@ -224,3 +243,9 @@ a new branch after confirmation (branch discipline). P1 corresponds
 to the ISSUES open entry #1 (timeout-SQE accumulation); P2
 corresponds to re-evaluating the documented reuseport deviation in
 the user-guide.
+
+**Status update (session 24)**: the user directed the ISSUES-ledger
+items first — **P1 landed** on `perf/timeout-sqe-heartbeat` (ahead of
+P0 in the drafted order; it is a self-contained ledger fix). The
+P3 listener-comment item landed folded into the same branch. P0 /
+P2 / remaining P3 stay queued per the original deferral.
