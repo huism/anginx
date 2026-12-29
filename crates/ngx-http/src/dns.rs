@@ -42,20 +42,20 @@ const RESP_CAP: usize = 2048;
 /// ```
 pub fn encode_query(id: u16, name: &str, qtype: u16) -> Vec<u8> {
     let mut buf = Vec::with_capacity(64);
-    // header: id, flags(RD=1 递归期待), qdcount=1, ancount=0,
+    // header: id, flags(RD=1 recursion expected), qdcount=1, ancount=0,
     // nscount=0, arcount=0
     buf.extend_from_slice(&id.to_be_bytes());
     buf.extend_from_slice(&0x0100u16.to_be_bytes());
     buf.extend_from_slice(&1u16.to_be_bytes());
     buf.extend_from_slice(&[0u8; 6]); // ancount/nscount/arcount = 0
-                                      // QNAME：标签编码（对照 ngx_resolver 的 name 序列化）；尾部
-                                      // 根标签 0 结束
+                                      // QNAME: label encoding (cf. the ngx_resolver name serialization); terminated
+                                      // by the root label 0
     for label in name.split('.') {
         if label.is_empty() {
-            continue; // 容忍尾点（FQDN 形式）与空标签
+            continue; // tolerate a trailing dot (FQDN form) and empty labels
         }
         let label = label.as_bytes();
-        let len = label.len().min(63); // 协议上限（防御超长输入）
+        let len = label.len().min(63); // protocol limit (defense against over-long input)
         buf.push(len as u8);
         buf.extend_from_slice(&label[..len]);
     }
@@ -117,8 +117,8 @@ pub fn parse_response(buf: &[u8], id: u16, qtype: u16) -> io::Result<(Vec<IpAddr
         ));
     }
     if flags & 0x0F != 0 {
-        // rcode != 0（NXDOMAIN/SERVFAIL 等——对照 ngx_resolver
-        // 的失败路径：上层按解析失败处理）
+        // rcode != 0 (NXDOMAIN/SERVFAIL etc. — cf. the ngx_resolver
+        // failure path: the caller treats it as a resolution failure)
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("dns rcode {}", flags & 0x0F),
@@ -127,24 +127,24 @@ pub fn parse_response(buf: &[u8], id: u16, qtype: u16) -> io::Result<(Vec<IpAddr
     let qd = u16::from_be_bytes([buf[4], buf[5]]) as usize;
     let an = u16::from_be_bytes([buf[6], buf[7]]) as usize;
 
-    // QUESTION 段跳读（QNAME 压缩指针不可能出现在 question——
-    // 但按通用跳读处理无害）
+    // QUESTION section skip (a QNAME compression pointer cannot appear in the question —
+    // but generic skip handling is harmless)
     let mut pos = 12;
     for _ in 0..qd {
         pos = skip_name(buf, pos)?;
         pos += 4; // QTYPE + QCLASS
     }
 
-    // ANSWER 段提取
+    // ANSWER section extraction
     let mut addrs = Vec::new();
     let mut min_ttl: Option<u32> = None;
     for _ in 0..an {
         pos = skip_name(buf, pos)?;
         if pos + 10 > buf.len() {
-            break; // 截断防御（对照 ngx_resolver 的 bad len 路径）
+            break; // truncation defense (cf. the ngx_resolver bad-len path)
         }
         let rtype = u16::from_be_bytes([buf[pos], buf[pos + 1]]);
-        // class(2) 跳读；ttl(4)；rdlength(2)
+        // class(2) skip; ttl(4); rdlength(2)
         let ttl = u32::from_be_bytes([buf[pos + 4], buf[pos + 5], buf[pos + 6], buf[pos + 7]]);
         let rdlen = u16::from_be_bytes([buf[pos + 8], buf[pos + 9]]) as usize;
         pos += 10;
@@ -163,7 +163,7 @@ pub fn parse_response(buf: &[u8], id: u16, qtype: u16) -> io::Result<(Vec<IpAddr
                     o.copy_from_slice(&buf[pos..pos + 16]);
                     Some(IpAddr::V6(o.into()))
                 }
-                _ => None, // 其他类型（CNAME 等）跳过
+                _ => None, // other types (CNAME etc.) skipped
             };
             if let Some(ip) = ip {
                 addrs.push(ip);
@@ -188,7 +188,7 @@ pub fn parse_response(buf: &[u8], id: u16, qtype: u16) -> io::Result<(Vec<IpAddr
 /// compression pointers 0xC0xx; returns the offset past the pointer
 /// target — a compression skip terminates the scan).
 fn skip_name(buf: &[u8], mut pos: usize) -> io::Result<usize> {
-    // 防御上限：报文长度内必有终止（指针跳读直接 +2 返回）
+    // defensive bound: termination is guaranteed within the message length (pointer skip returns +2 directly)
     for _ in 0..buf.len() {
         if pos >= buf.len() {
             return Err(io::Error::new(
@@ -198,10 +198,10 @@ fn skip_name(buf: &[u8], mut pos: usize) -> io::Result<usize> {
         }
         let len = buf[pos] as usize;
         if len & 0xC0 == 0xC0 {
-            return Ok(pos + 2); // 压缩指针：跳过两字节即终止
+            return Ok(pos + 2); // compression pointer: skipping two bytes ends it
         }
         if len == 0 {
-            return Ok(pos + 1); // 根标签
+            return Ok(pos + 1); // root label
         }
         pos += 1 + len;
     }
@@ -248,17 +248,17 @@ pub fn resolve(
                         got.push(SocketAddr::new(a, port));
                     }
                     if let Some(t) = ttl {
-                        // 多记录/多查询取最小 TTL（对照 ngx_resolver
-                        // 节点 expired 的保守语义）
+                        // multiple records/queries take the minimum TTL (cf. the conservative
+                        // semantics of the ngx_resolver node expired)
                         resp_ttl = Some(resp_ttl.map(|m: u32| m.min(t)).unwrap_or(t));
                     }
                 }
-                Err(e) => last_err = e, // 家族级失败继续下一 server
+                Err(e) => last_err = e, // family-level failure continues to the next server
             }
         }
         if ok_any && !got.is_empty() {
-            // 对照 ngx_resolver：任一 server 成功即止（backup
-            // 语义的简化——不做全量并发查询）
+            // cf. ngx_resolver: the first successful server stops the loop (simplification of
+            // backup semantics — no full concurrent querying)
             let ttl = valid.or_else(|| resp_ttl.map(|t| Duration::from_secs(t as u64)));
             return Ok((got, ttl));
         }
@@ -274,14 +274,14 @@ fn query_one(
     qtype: u16,
     timeout: Duration,
 ) -> io::Result<(Vec<IpAddr>, Option<u32>)> {
-    // 查询 id：纳秒噪声截 16 位（对照 ngx_resolver 的随机 id——
-    // 无 RNG 依赖的子集）
+    // query id: nanosecond noise truncated to 16 bits (cf. the ngx_resolver random id —
+    // a subset without RNG dependency)
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos() as u16)
         .unwrap_or(0x1234);
     let qbuf = encode_query(nanos, host, qtype);
-    // bind 按查询家族选 v4/v6 本地地址（AAAA 需 v6 socket）
+    // bind picks the v4/v6 local address per query family (AAAA needs a v6 socket)
     let sock = if qtype == QTYPE_AAAA {
         UdpSocket::bind("[::]:0")?
     } else {
@@ -309,7 +309,7 @@ mod tests {
         assert_eq!(&q[13..16], b"ngx");
         assert_eq!(q[16], 4);
         assert_eq!(&q[17..21], b"test");
-        assert_eq!(q[21], 0); // 根标签
+        assert_eq!(q[21], 0); // root label
         assert_eq!(u16::from_be_bytes([q[22], q[23]]), QTYPE_AAAA);
         assert_eq!(u16::from_be_bytes([q[24], q[25]]), 1); // QCLASS IN
     }
@@ -323,8 +323,8 @@ mod tests {
         q[5] = 1; // qdcount = 1
         q[6] = (ancount >> 8) as u8;
         q[7] = (ancount & 0xFF) as u8;
-        // question 段（QNAME + QTYPE/QCLASS）已由 encode_query 完整
-        // 编码——直接追加 answer 记录
+        // the question section (QNAME + QTYPE/QCLASS) is fully encoded by
+        // encode_query — append the answer record directly
         for a in answers {
             q.extend_from_slice(a);
         }
@@ -334,7 +334,7 @@ mod tests {
     /// Parsing: A record + TTL; compression-pointer skipping
     #[test]
     fn response_parsing_a() {
-        // 压缩指针指向偏移 12（question QNAME 起点）
+        // compression pointer targets offset 12 (the question QNAME start)
         let ans: &[u8] = &[
             0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01, 0, 0, 0, 60, 0, 4, 10, 0, 0, 1,
         ];
@@ -371,15 +371,15 @@ mod tests {
             0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01, 0, 0, 0, 60, 0, 4, 10, 0, 0, 1,
         ];
         let resp = build_response(7, 0x8180, 1, &[ans]);
-        // id 不符
+        // id mismatch
         assert!(parse_response(&resp, 8, QTYPE_A).is_err());
-        // 非 QR（查询报文形态）
+        // not QR (query-message shape)
         let q = encode_query(7, "a.b", QTYPE_A);
         assert!(parse_response(&q, 7, QTYPE_A).is_err());
         // rcode=3 NXDOMAIN
         let nx = build_response(7, 0x8183, 0, &[]);
         assert!(parse_response(&nx, 7, QTYPE_A).is_err());
-        // 类型不符（问 A 答 AAAA）→ no matching answer
+        // type mismatch (asked A, answered AAAA) → no matching answer
         let resp6 = build_response(7, 0x8180, 1, &[ans]);
         assert!(parse_response(&resp6, 7, QTYPE_AAAA).is_err());
     }
@@ -393,7 +393,7 @@ mod tests {
             1,
             &[&[0xC0, 0x0C, 0x00, 0x01, 0, 0, 0, 60, 0, 99]],
         );
-        // rdlength 99 越界 → 防御性 break → 无匹配 answer 报错
+        // rdlength 99 out of bounds → defensive break → no-matching-answer error
         assert!(parse_response(&resp, 7, QTYPE_A).is_err());
     }
 
@@ -411,7 +411,7 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
-        // 127.0.0.1:1 无服务 → UDP send 成功但 recv 超时/拒绝
+        // 127.0.0.1:1 has no service → UDP send succeeds but recv times out/refuses
         let servers = [ResolverServer {
             addr: "127.0.0.1".parse().unwrap(),
             port: 1,
@@ -427,6 +427,6 @@ mod tests {
             None,
         );
         assert!(r.is_err());
-        assert!(t0.elapsed() < Duration::from_secs(5)); // 超时生效
+        assert!(t0.elapsed() < Duration::from_secs(5)); // timeout in effect
     }
 }

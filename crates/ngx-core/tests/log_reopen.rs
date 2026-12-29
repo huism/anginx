@@ -19,7 +19,7 @@ fn reopen_rotates_log_file() {
     ngx_core::log::init(ngx_core::log::ERROR, Some(&path)).expect("init 独占");
 
     ngx_core::ngx_error!("before reopen");
-    // 模拟日志轮转：改名旧文件
+    // simulate log rotation: rename the old file
     fs::rename(&path, &rotated).unwrap();
     ngx_core::log::reopen().expect("reopen");
     ngx_core::ngx_error!("after reopen");

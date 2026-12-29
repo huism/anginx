@@ -118,21 +118,21 @@ pub fn parse_frame(buf: &[u8]) -> Result<Option<Frame>, FrameError> {
     let length = ((buf[0] as usize) << 16) | ((buf[1] as usize) << 8) | buf[2] as usize;
     let kind = FrameType::from_u8(buf[3]).ok_or(FrameError::UnknownType)?;
     let fl = buf[4];
-    // Stream Identifier：32 位大端，最高位 R 为保留位。
-    // 对照 vendor ngx_http_v2.h:333 `parse_sid(p) = parse_uint32(p) & 0x7fffffff`
-    // ——nginx（与 RFC 7540 §4.1"接收方忽略保留位"一致）屏蔽 R 位而非报错。
-    // （fuzz 发现的实现 bug：曾误检 buf[8]（末字节）顶位——导致
-    // stream_id ≥ 0x80 的合法帧被误拒、≥ 2^31 的 R 位置位帧漏检。）
+    // Stream Identifier: 32-bit big-endian, the top bit R is reserved.
+    // cf. vendor ngx_http_v2.h:333 `parse_sid(p) = parse_uint32(p) & 0x7fffffff`
+    // — nginx (consistent with RFC 7540 §4.1 "the recipient ignores reserved bits") masks
+    // the R bit rather than erroring. (Fuzz-found bug: it once mis-checked buf[8]'s top bit —
+    // legal frames with stream_id ≥ 0x80 wrongly rejected, R-bit frames ≥ 2^31 slipped through.)
     let stream_id = u32::from_be_bytes([buf[5], buf[6], buf[7], buf[8]]) & 0x7f_ff_ff_ff;
     if length > 0xffff {
-        // u24 上限内；对照 max_frame_size 校验留 h2 层（INITIAL 缺省）
+        // within the u24 bound; cf. the max_frame_size check left to the h2 layer (INITIAL default)
         return Err(FrameError::TooLarge);
     }
     if buf.len() < FRAME_HEADER_LEN + length {
         return Ok(None);
     }
     let mut payload = buf[FRAME_HEADER_LEN..FRAME_HEADER_LEN + length].to_vec();
-    // PADDING：首字节为 padding 长度，剥离
+    // PADDING: the first byte is the padding length, stripped
     if fl & flags::PADDING != 0 {
         if payload.is_empty() {
             return Err(FrameError::TooLarge);
@@ -141,7 +141,7 @@ pub fn parse_frame(buf: &[u8]) -> Result<Option<Frame>, FrameError> {
         if pad + 1 > payload.len() {
             return Err(FrameError::TooLarge);
         }
-        // 布局：[pad_len][data][padding×pad]——截尾 padding 再剥首字节
+        // layout: [pad_len][data][padding×pad] — truncate the trailing padding, then strip the first byte
         let data_end = payload.len() - pad;
         payload.truncate(data_end);
         payload.remove(0);
@@ -163,7 +163,7 @@ pub fn write_frame(kind: FrameType, fl: u8, stream_id: u32, payload: &[u8], out:
     out.push(len as u8);
     out.push(kind as u8);
     out.push(fl);
-    out.extend_from_slice(&stream_id.to_be_bytes()); // R bit = 0（id < 2^31）
+    out.extend_from_slice(&stream_id.to_be_bytes()); // R bit = 0 (id < 2^31)
     out.extend_from_slice(payload);
 }
 
@@ -205,7 +205,7 @@ mod tests {
 
     #[test]
     fn parse_basic_frame() {
-        // DATA 帧 stream 1，payload "hi"
+        // DATA frame on stream 1, payload "hi"
         let mut buf = Vec::new();
         write_frame(FrameType::Data, 0, 1, b"hi", &mut buf);
         assert_eq!(buf.len(), 9 + 2);
@@ -219,20 +219,20 @@ mod tests {
     fn parse_partial_returns_none() {
         let mut buf = Vec::new();
         write_frame(FrameType::Data, 0, 1, b"hello", &mut buf);
-        buf.truncate(12); // payload 不全
+        buf.truncate(12); // payload incomplete
         assert!(parse_frame(&buf).unwrap().is_none());
         assert!(parse_frame(&buf[..5]).unwrap().is_none());
     }
 
     #[test]
     fn parse_unknown_type_error() {
-        let buf = vec![0, 0, 0, 0x63, 0, 0, 0, 0, 1]; // type 0x63 未知
+        let buf = vec![0, 0, 0, 0x63, 0, 0, 0, 0, 1]; // type 0x63 unknown
         assert_eq!(parse_frame(&buf), Err(FrameError::UnknownType));
     }
 
     #[test]
     fn parse_padding_stripped() {
-        // DATA + PADDING：payload = [pad_len=2, "a", pad, pad]
+        // DATA + PADDING: payload = [pad_len=2, "a", pad, pad]
         let mut buf = Vec::new();
         write_frame(
             FrameType::Data,
@@ -247,16 +247,16 @@ mod tests {
 
     #[test]
     fn reserved_bit_masked_not_error() {
-        // R 位（Stream Identifier 最高位，即 buf[5] 的 MSB）置位：
-        // 对照 nginx parse_sid 屏蔽而非报错（RFC 7540 §4.1 接收方忽略）。
+        // the R bit (the top bit of the Stream Identifier, i.e. the MSB of buf[5]) set:
+        // cf. the nginx parse_sid masking rather than erroring (RFC 7540 §4.1 recipient ignores).
         // 0x81000080 & 0x7fffffff = 0x01000080
         let mut buf = vec![0, 0, 0, 0, 0];
         buf.extend_from_slice(&[0x81, 0x00, 0x00, 0x80]);
         let f = parse_frame(&buf).unwrap().unwrap();
         assert_eq!(f.stream_id, 0x0100_0080);
 
-        // 末字节顶位置位不再是错误源（旧实现的误拒路径回归防护）：
-        // stream_id = 0x81 → 正常解析
+        // the last byte's top bit is no longer an error source (regression guard for the old
+        // mis-rejection path): stream_id = 0x81 → parses normally
         let mut buf2 = vec![0, 0, 0, 0, 0];
         buf2.extend_from_slice(&[0x00, 0x00, 0x00, 0x81]);
         let f2 = parse_frame(&buf2).unwrap().unwrap();
@@ -265,7 +265,7 @@ mod tests {
 
     #[test]
     fn settings_and_window_update_payloads() {
-        // 构造标准 6 字节条目
+        // build a standard 6-byte entry
         let mut p: Vec<u8> = Vec::new();
         p.extend_from_slice(&setting::HEADER_TABLE_SIZE.to_be_bytes());
         p.extend_from_slice(&4096u32.to_be_bytes());
@@ -283,7 +283,7 @@ mod tests {
         let mut w: Vec<u8> = Vec::new();
         w.extend_from_slice(&1024u32.to_be_bytes());
         assert_eq!(parse_window_update(&w), Some(1024));
-        // R bit 剥离
+        // R-bit stripping
         let w2: [u8; 4] = [0x80, 0, 0, 0];
         assert_eq!(parse_window_update(&w2), Some(0));
     }

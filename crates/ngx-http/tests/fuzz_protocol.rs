@@ -40,7 +40,7 @@ use ngx_http::proxy::{
 use ngx_http::response::{error_page, format_http_date, reason_phrase, HttpResponse};
 
 // ---------------------------------------------------------------------------
-// 确定性 PRNG（与 fuzz_parsers.rs 同构）
+// deterministic PRNG (isomorphic with fuzz_parsers.rs)
 // ---------------------------------------------------------------------------
 
 struct Rng(u64);
@@ -83,7 +83,7 @@ fn rand_str(rng: &mut Rng, max_len: usize) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// h2 帧
+// h2 frames
 // ---------------------------------------------------------------------------
 
 const VALID_FRAME_TYPES: [FrameType; 10] = [
@@ -105,10 +105,10 @@ fn fuzz_h2_frame_roundtrip() {
         let mut rng = Rng::new(seed);
         for _ in 0..512 {
             let kind = *rng.pick(&VALID_FRAME_TYPES);
-            // 安全标志位（END_STREAM/END_HEADERS 组合）；避开 PADDING
-            //（涉及 payload 剥离语义）
+            // safe flag bits (END_STREAM/END_HEADERS combinations); avoid PADDING
+            // (which involves payload-stripping semantics)
             let fl = [0u8, 1, 4, 5][rng.below(4)];
-            // stream_id：非零（用 | 1 而非 +1，避免进位到 MSB）
+            // stream_id: nonzero (use | 1 rather than +1 to avoid carrying into the MSB)
             let stream_id = (rng.next_u64() as u32 & 0x7FFF_FFFF) | 1;
             let payload = rand_bytes(&mut rng, 2000);
 
@@ -128,9 +128,9 @@ fn fuzz_h2_frame_roundtrip() {
                 Err(e) => panic!("合法帧解析报错 {:?}（kind={:?}）", e, kind),
             }
 
-            // R 位置位（stream_id MSB=1）→ 对照 nginx parse_sid 屏蔽而非
-            // 报错：解析 id = 原 id & 0x7fffffff（fuzz 发现的旧 bug：
-            // 曾误检末字节顶位导致合法帧被拒）
+            // R bit set (stream_id MSB=1) → cf. the nginx parse_sid masking rather than
+            // erroring: parsed id = original id & 0x7fffffff (old fuzz-found bug:
+            // it once mis-checked the last byte's top bit, rejecting legal frames)
             let sid_msb = (rng.next_u64() as u32 & 0x7FFF_FFFF) | 0x8000_0000;
             let mut out2 = Vec::new();
             write_frame(kind, fl, sid_msb, &payload, &mut out2);
@@ -157,7 +157,7 @@ fn fuzz_h2_frame_random_bytes() {
         for _ in 0..2048 {
             let mut data = rand_bytes(&mut rng, 40);
             if rng.below(3) == 0 {
-                // 掺入合法帧头形态提高 Some 路径覆盖
+                // interleave legal frame-header shapes to raise Some-path coverage
                 let kind_byte = rng.byte() % 16;
                 let len = rng.below(20) as u32;
                 data.clear();
@@ -168,7 +168,7 @@ fn fuzz_h2_frame_random_bytes() {
                 data.extend(rand_bytes(&mut rng, 30));
             }
             if let Ok(Some(f)) = parse_frame(&data) {
-                // Some 路径结构断言
+                // Some-path structural assertions
                 let _ = &f.payload;
                 assert!(f.payload.len() <= 65535);
             }
@@ -181,12 +181,12 @@ fn fuzz_h2_settings_and_window_update() {
     for &seed in &SEEDS {
         let mut rng = Rng::new(seed);
         for _ in 0..512 {
-            // 随机字节 → 不崩溃
+            // random bytes → no crash
             let data = rand_bytes(&mut rng, 40);
             let _ = parse_settings(&data);
             let _ = parse_window_update(&data);
 
-            // 完整 SETTINGS 负载往返（6 字节/项：id BE u16 + value BE u32）
+            // full SETTINGS payload round-trip (6 bytes/item: id BE u16 + value BE u32)
             let n = rng.below(5);
             let mut payload = Vec::new();
             let mut expect = Vec::new();
@@ -200,7 +200,7 @@ fn fuzz_h2_settings_and_window_update() {
             let got = parse_settings(&payload);
             assert_eq!(got, expect, "SETTINGS 往返不一致");
 
-            // WINDOW_UPDATE 4 字节往返（< 2^31 避免保留位/上限语义干扰）
+            // WINDOW_UPDATE 4-byte round-trip (< 2^31 to avoid reserved-bit/limit interference)
             let inc = (rng.next_u64() & 0x7FFF_FFFF) as u32;
             assert_eq!(parse_window_update(&inc.to_be_bytes()), Some(inc));
         }
@@ -212,8 +212,8 @@ fn fuzz_h2_settings_and_window_update() {
 // ---------------------------------------------------------------------------
 
 fn hpack_name_pool(rng: &mut Rng) -> Vec<u8> {
-    // 无 ':' 前缀（伪头由编码器 :status 路径处理）；含静态表常见名
-    //（触发索引/逃逸路径）与新名（字面量路径）
+    // no ':' prefix (pseudo-headers are handled by the encoder's :status path); includes common static-table names
+    // (triggering index/escape paths) and new names (literal path)
     let base: &[&str] = &[
         "content-type",
         "user-agent",
@@ -229,7 +229,7 @@ fn hpack_name_pool(rng: &mut Rng) -> Vec<u8> {
     } else {
         rand_bytes(rng, 12)
             .into_iter()
-            .map(|b| b & 0x7F) // 可打印-ish ASCII，避免 ':'
+            .map(|b| b & 0x7F) // printable-ish ASCII, avoiding ':'
             .map(|b| if b == b':' { b'b' } else { b })
             .collect()
     };
@@ -254,7 +254,7 @@ fn fuzz_hpack_roundtrip() {
             let mut headers: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
             for _ in 0..n {
                 let name = hpack_name_pool(&mut rng);
-                // 值长度覆盖 <127 与 ≥127（扩展整数路径）
+                // value lengths covering <127 and ≥127 (extended-integer path)
                 let vlen = if rng.below(4) == 0 {
                     127 + rng.below(80)
                 } else {
@@ -278,7 +278,7 @@ fn fuzz_hpack_roundtrip() {
                 ),
             };
 
-            // 期望：:status 伪头首位 + 原头顺序保持
+            // expected: :status pseudo-header first + original header order preserved
             let mut expect: Vec<(Vec<u8>, Vec<u8>)> =
                 vec![(b":status".to_vec(), status.to_string().into_bytes())];
             expect.extend(headers.iter().cloned());
@@ -297,9 +297,9 @@ fn fuzz_hpack_decode_random_blocks() {
         for _ in 0..2048 {
             let block = rand_bytes(&mut rng, 60);
             let mut dec = HpackDecoder::new();
-            // 不崩溃即为通过（Err 是合法结局：InvalidIndex/截断等）
+            // passing means no crash (Err is a legitimate outcome: InvalidIndex/truncation etc.)
             let _ = dec.decode(&block);
-            // 动态表尺寸指令随机干扰后续解码
+            // dynamic-table size directives randomly disturb subsequent decoding
             if rng.below(4) == 0 {
                 dec.set_max_table_size(rng.below(4096));
                 let _ = dec.decode(&rand_bytes(&mut rng, 30));
@@ -309,12 +309,12 @@ fn fuzz_hpack_decode_random_blocks() {
 }
 
 // ---------------------------------------------------------------------------
-// HTTP 日期
+// HTTP date
 // ---------------------------------------------------------------------------
 
 #[test]
 fn fuzz_http_date_roundtrip() {
-    // 2000-01-01 .. 2100-01-01 区间往返
+    // round-trip over 2000-01-01 .. 2100-01-01
     const LO: u64 = 946_684_800;
     const HI: u64 = 4_102_444_800;
     for &seed in &SEEDS {
@@ -332,7 +332,7 @@ fn fuzz_http_date_roundtrip() {
 
 #[test]
 fn fuzz_http_date_extremes_and_garbage() {
-    // 极值：不崩溃（输出形态不限）
+    // extremes: no crash (output shape unconstrained)
     for extreme in [
         0u64,
         1,
@@ -347,7 +347,7 @@ fn fuzz_http_date_extremes_and_garbage() {
         let s = format_http_date(extreme);
         let _ = parse_http_time(&s);
     }
-    // 随机字符串 → Option，不崩溃
+    // random strings → Option, no crash
     for &seed in &SEEDS {
         let mut rng = Rng::new(seed);
         for _ in 0..1024 {
@@ -359,7 +359,7 @@ fn fuzz_http_date_extremes_and_garbage() {
             let _ = parse_http_time(&input);
         }
     }
-    // 结构化突变：合法日期变形
+    // structured mutation: valid-date deformations
     let base = b"Sun, 27 Dec 2026 16:20:00 GMT";
     for &seed in &SEEDS {
         let mut rng = Rng::new(seed);
@@ -391,7 +391,7 @@ fn fuzz_gzip_roundtrip() {
     for &seed in &SEEDS {
         let mut rng = Rng::new(seed);
         for _ in 0..256 {
-            // 数据形态：纯随机 / 重复模式（可压缩）/ 混合
+            // data shapes: pure random / repeating patterns (compressible) / mixed
             let data = match rng.below(3) {
                 0 => rand_bytes(&mut rng, 300),
                 1 => {
@@ -404,7 +404,7 @@ fn fuzz_gzip_roundtrip() {
                     v
                 }
             };
-            let level = (rng.below(13)) as u32; // 0..=12（实现钳制 ≤9）
+            let level = (rng.below(13)) as u32; // 0..=12 (the implementation clamps to ≤9)
             let gz = compress(&data, level).expect("compress 失败");
             let mut dec = flate2::read::GzDecoder::new(&gz[..]);
             let mut back = Vec::new();
@@ -423,7 +423,7 @@ fn fuzz_gzip_should_compress() {
         comp_level: 1,
         vary: false,
     };
-    // 决策矩阵（对照 ngx_http_gzip_module 跳过条件链）
+    // decision matrix (cf. the ngx_http_gzip_module skip-condition chain)
     assert!(should_compress(&cfg, Some("text/html"), 100, Some(b"gzip")));
     assert!(should_compress(
         &cfg,
@@ -470,7 +470,7 @@ fn fuzz_gzip_should_compress() {
         Some(b"gzip")
     ));
 
-    // 随机 Accept-Encoding → 不崩溃
+    // random Accept-Encoding → no crash
     for &seed in &SEEDS {
         let mut rng = Rng::new(seed);
         for _ in 0..512 {
@@ -510,8 +510,8 @@ fn fuzz_response_serialize() {
             let keep_alive = rng.below(2) == 0;
 
             let mut resp = HttpResponse::new(version, status);
-            // 随机附加头（不含 Content-Length/Connection/Server——
-            // 自动填充路径单独断言）
+            // random extra headers (excluding Content-Length/Connection/Server —
+            // the auto-fill path is asserted separately)
             let n = rng.below(4);
             for _ in 0..n {
                 resp = resp.with_header(&rand_str(&mut rng, 16), &rand_str(&mut rng, 24));
@@ -520,7 +520,7 @@ fn fuzz_response_serialize() {
             resp.keep_alive = keep_alive;
 
             let out = resp.serialize(now);
-            // 状态行前缀
+            // status-line prefix
             let prefix = format!(
                 "HTTP/{}.{} {} {}\r\n",
                 version.major,
@@ -534,9 +534,9 @@ fn fuzz_response_serialize() {
                 String::from_utf8_lossy(&out[..out.len().min(40)]),
                 prefix
             );
-            // Server 头（产品名）
+            // Server header (product name)
             assert!(out.windows(7).any(|w| w == &b"Server:"[..]), "缺 Server 头");
-            // Content-Length：body 非空且未显式设置 → 自动填充
+            // Content-Length: body non-empty and not explicitly set → auto-filled
             let manual_cl = resp
                 .headers
                 .iter()
@@ -549,7 +549,7 @@ fn fuzz_response_serialize() {
                     expect
                 );
             }
-            // Connection 头
+            // Connection header
             let expect_conn = if keep_alive {
                 b"Connection: keep-alive".to_vec()
             } else {
@@ -567,7 +567,7 @@ fn fuzz_response_serialize() {
 
 #[test]
 fn fuzz_response_manual_cl_and_error_pages() {
-    // 显式 Content-Length → 不自动覆盖
+    // explicit Content-Length → not auto-overridden
     let resp = HttpResponse::new(HttpVersion::HTTP_1_1, 200)
         .with_header("Content-Length", "999")
         .with_body(b"12345".to_vec());
@@ -576,7 +576,7 @@ fn fuzz_response_manual_cl_and_error_pages() {
     assert!(s.contains("Content-Length: 999"), "{}", s);
     assert!(!s.contains("Content-Length: 5\r"), "{}", s);
 
-    // error_page 全 4xx/5xx → 可序列化且状态行含码
+    // error_page for all 4xx/5xx → serializable and the status line contains the code
     for status in 400u16..=599 {
         let resp = error_page(HttpVersion::HTTP_1_1, status, true);
         let out = resp.serialize(1_700_000_000);
@@ -608,7 +608,7 @@ fn fuzz_access_log_format() {
         let mut rng = Rng::new(seed);
         for _ in 0..512 {
             let secs = if rng.below(8) == 0 {
-                rng.next_u64() // 含极值
+                rng.next_u64() // including extremes
             } else {
                 rng.next_u64() % 5_000_000_000
             };
@@ -629,16 +629,16 @@ fn fuzz_access_log_format() {
             let addr = rand_str(&mut rng, 15);
             let request = rand_str(&mut rng, 30);
 
-            // format_time_local 不崩溃 + 形态（含 " +0000" 时区后缀）
+            // format_time_local does not crash + shape (incl. the " +0000" zone suffix)
             let t = format_time_local(secs);
             assert!(t.ends_with(" +0000"), "time_local 形态: {}", t);
 
-            // format_combined == 手工拼接（属性）
+            // format_combined == manual concatenation (property)
             let fields = LogFields {
                 remote_addr: &addr,
                 time_secs: secs,
                 request: &request,
-                method: "", // format_combined 不使用（ fuzz 仅验 combined 形态）
+                method: "", // unused by format_combined (fuzz only verifies the combined shape)
                 uri: "",
                 status,
                 body_bytes_sent: bytes,
@@ -748,30 +748,30 @@ fn fuzz_proxy_build_request() {
                 keepalive,
             );
 
-            // 请求行前缀
+            // request-line prefix
             let prefix = format!("{} ", method.as_str());
             assert!(out.starts_with(prefix.as_bytes()), "前缀不符: {:?}", out);
-            // Host 头
+            // Host header
             let host_line = format!("Host: {}\r\n", proxy_host);
             assert!(
                 out.windows(host_line.len())
                     .any(|w| w == host_line.as_bytes()),
                 "Host 头不符"
             );
-            // Connection 头（keepalive 语义）
+            // Connection header (keepalive semantics)
             let conn = keep_alive_str(keepalive);
             assert!(
                 out.windows(conn.len()).any(|w| w == conn),
                 "Connection 头不符"
             );
-            // Content-Length：body 非空才有
+            // Content-Length: only when the body is non-empty
             if !body.is_empty() {
                 let cl = format!("Content-Length: {}\r\n", body.len());
                 assert!(out.windows(cl.len()).any(|w| w == cl.as_bytes()), "缺 CL");
             }
-            // body 尾随
+            // body trailer
             assert!(out.ends_with(&body), "body 未尾随");
-            // 排除头不转发（值为空时可能巧合出现 "name: \r\n"——只查非空值）
+            // excluded headers not forwarded (an empty value may coincidentally produce "name: \r\n" — only check non-empty values)
             for h in &headers {
                 if h.invalid || h.value.is_empty() {
                     continue;
@@ -803,7 +803,7 @@ fn keep_alive_str(ka: bool) -> &'static [u8] {
 
 #[test]
 fn fuzz_proxy_body_framing() {
-    // 决策矩阵（对照 RFC 7230 + nginx header_only）
+    // decision matrix (cf. RFC 7230 + nginx header_only)
     let h = |name: &[u8], value: &[u8]| ParsedHeader {
         name: name.to_vec(),
         value: value.to_vec(),
@@ -826,7 +826,7 @@ fn fuzz_proxy_body_framing() {
         body_framing(Method::Get, 200, &[h(b"content-length", b" 42 ")]),
         BodyFraming::Length(42)
     );
-    // TE 优先于 CL（对照 RFC）
+    // TE beats CL (cf. RFC)
     assert_eq!(
         body_framing(
             Method::Get,
@@ -838,14 +838,14 @@ fn fuzz_proxy_body_framing() {
         ),
         BodyFraming::Chunked
     );
-    // CL 非法数字 → UntilClose
+    // illegal CL digits → UntilClose
     assert_eq!(
         body_framing(Method::Get, 200, &[h(b"content-length", b"abc")]),
         BodyFraming::UntilClose
     );
     assert_eq!(body_framing(Method::Get, 200, &[]), BodyFraming::UntilClose);
 
-    // 随机组合 → 不崩溃
+    // random combinations → no crash
     for &seed in &SEEDS {
         let mut rng = Rng::new(seed);
         for _ in 0..512 {
@@ -861,7 +861,7 @@ fn fuzz_proxy_body_framing() {
 
 #[test]
 fn fuzz_proxy_filter_and_host() {
-    // 隐藏头（对照 hide_headers + hop-by-hop）与 invalid 过滤
+    // hidden headers (cf. hide_headers + hop-by-hop) and invalid filtering
     let hidden: &[&str] = &[
         "date",
         "server",
@@ -871,7 +871,7 @@ fn fuzz_proxy_filter_and_host() {
         "connection",
     ];
     {
-        // 固定头集合（无随机性）：隐藏头 + 正常头 + invalid 头
+        // fixed header set (no randomness): hidden headers + normal headers + invalid headers
         for _ in 0..64 {
             let mut headers: Vec<ParsedHeader> = hidden
                 .iter()
@@ -904,7 +904,7 @@ fn fuzz_proxy_filter_and_host() {
         }
     }
 
-    // proxy_host_header 端口规则
+    // proxy_host_header port rule
     for &seed in &SEEDS {
         let mut rng = Rng::new(seed);
         for _ in 0..256 {

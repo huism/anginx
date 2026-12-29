@@ -360,7 +360,7 @@ impl RequestLineParser {
     fn step(&mut self, ch: u8) -> StepResult {
         match self.state {
             State::Start => {
-                // 对照 sw_start：行首 CR/LF 容忍；首字符 [A-Z_-]（大写）
+                // cf. sw_start: leading CR/LF tolerated; first char [A-Z_-] (uppercase)
                 if ch == b'\r' || ch == b'\n' {
                     return StepResult::Continue;
                 }
@@ -374,7 +374,7 @@ impl RequestLineParser {
             }
             State::Method => {
                 if ch == b' ' {
-                    // 对照 sw_method：长度 3-9 + 名字匹配
+                    // cf. sw_method: length 3-9 + name match
                     if self.method.len() < 3 || self.method.len() > 9 {
                         return StepResult::Err(ParseError::InvalidMethod);
                     }
@@ -392,26 +392,26 @@ impl RequestLineParser {
                 }
             }
             State::UriSpace => {
-                // 对照 sw_spaces_before_uri：多空格容忍
+                // cf. sw_spaces_before_uri: multiple spaces tolerated
                 if ch == b' ' {
                     StepResult::Continue
                 } else if ch == b'/' {
                     self.uri.push(ch);
-                    self.after_slash = true; // 首字符即段首（对照 sw_after_slash_in_uri）
+                    self.after_slash = true; // first char is the segment start (cf. sw_after_slash_in_uri)
                     self.state = State::Uri;
                     StepResult::Continue
                 } else {
-                    // 仅 path 形式；absolute-URI（sw_schema 系列）TODO
+                    // path-only form; absolute-URI (sw_schema family) TODO
                     StepResult::Err(ParseError::InvalidRequest)
                 }
             }
             State::Uri => {
-                // 标记语义对照 nginx（sw_after_slash_in_uri / sw_check_uri）：
-                // - 段首 `.`（/./ 模式）→ complex；段中 `.` 仅记 uri_ext
-                //   （不记 uri_ext，静态模块按需重算扩展名）
-                // - 段首 `/`（// 双斜杠）→ complex
-                // - `%`/`#`/`+` 任意位置 → quoted/complex/plus
-                // - 控制字符（<0x20 或 0x7f）→ 400（对照 default 分支）
+                // flag semantics cf. nginx (sw_after_slash_in_uri / sw_check_uri):
+                // - segment-leading `.` (/./ pattern) → complex; mid-segment `.` only records uri_ext
+                //   (no uri_ext recorded; the static module recomputes the extension on demand)
+                // - segment-leading `/` (// double slash) → complex
+                // - `%`/`#`/`+` at any position → quoted/complex/plus
+                // - control chars (<0x20 or 0x7f) → 400 (cf. the default branch)
                 match ch {
                     b' ' => {
                         self.state = State::VersionSpace;
@@ -421,7 +421,7 @@ impl RequestLineParser {
                         self.state = State::Args;
                     }
                     b'\r' => {
-                        // HTTP/0.9：无版本串（对照 sw_http_09）
+                        // HTTP/0.9: no version string (cf. sw_http_09)
                         self.is_09 = true;
                         self.state = State::Cr;
                     }
@@ -434,7 +434,7 @@ impl RequestLineParser {
                         self.uri.push(ch);
                     }
                     b'/' if self.after_slash => {
-                        self.uri_flags.complex = true; // // 模式
+                        self.uri_flags.complex = true; // // pattern
                         self.uri.push(ch);
                     }
                     b'/' => {
@@ -463,9 +463,9 @@ impl RequestLineParser {
                 StepResult::Continue
             }
             State::Args => {
-                // 简化：args 段不做标记（normalize 只处理 uri 段；
-                // args 中 % 等不影响 uri 归一化快路径）。TODO: 对齐
-                // nginx args_start 后继续标记的全行语义（边缘场景）。
+                // simplification: the args section is not flagged (normalize only handles the uri section;
+                // % etc. in args do not affect the uri-normalization fast path). TODO: align with
+                // the nginx whole-line flagging that continues after args_start (edge scenarios).
                 match ch {
                     b' ' => {
                         self.state = State::VersionSpace;
@@ -486,7 +486,7 @@ impl RequestLineParser {
             }
             State::VersionSpace => {
                 match ch {
-                    b' ' => StepResult::Continue, // 多空格容忍
+                    b' ' => StepResult::Continue, // multiple spaces tolerated
                     b'H' => {
                         self.state = State::Http(0);
                         StepResult::Continue
@@ -501,7 +501,7 @@ impl RequestLineParser {
                 }
             }
             State::Http(progress) => {
-                // 对照 sw_http_H/HT/HTT/HTTP：逐字符 "HTTP/"
+                // cf. sw_http_H/HT/HTT/HTTP: char-by-char "HTTP/"
                 let expect = b"TTP/"[progress as usize];
                 if ch != expect {
                     return StepResult::Err(ParseError::InvalidRequest);
@@ -514,13 +514,13 @@ impl RequestLineParser {
                 StepResult::Continue
             }
             State::MajorFirst => {
-                // 对照 sw_first_major_digit：'1'-'9'；'0' → 400
+                // cf. sw_first_major_digit: '1'-'9'; '0' → 400
                 if !(b'1'..=b'9').contains(&ch) {
                     return StepResult::Err(ParseError::InvalidRequest);
                 }
                 self.major = ch - b'0';
                 if self.major > 1 {
-                    // 对照：major > 1 → INVALID_VERSION（505）
+                    // cf.: major > 1 → INVALID_VERSION (505)
                     return StepResult::Err(ParseError::InvalidVersion);
                 }
                 self.state = State::Major;
@@ -561,7 +561,7 @@ impl RequestLineParser {
                     }
                     c if c.is_ascii_digit() => {
                         if self.minor > 99 {
-                            // 对照 sw_minor_digit：>99 → INVALID_REQUEST
+                            // cf. sw_minor_digit: >99 → INVALID_REQUEST
                             return StepResult::Err(ParseError::InvalidRequest);
                         }
                         self.minor = self.minor * 10 + (c - b'0');
@@ -580,7 +580,7 @@ impl RequestLineParser {
                 _ => StepResult::Err(ParseError::InvalidRequest),
             },
             State::Cr => {
-                // 对照 sw_almost_done：CR 后必须 LF
+                // cf. sw_almost_done: LF required after CR
                 if ch == b'\n' {
                     if self.is_09 {
                         self.done_09()
@@ -595,7 +595,7 @@ impl RequestLineParser {
     }
 
     fn done_09(&self) -> StepResult {
-        // HTTP/0.9 仅允许 GET（对照 research：INVALID_09_METHOD → 400）
+        // HTTP/0.9 allows GET only (cf. research: INVALID_09_METHOD → 400)
         if self.method_enum != Some(Method::Get) {
             return StepResult::Err(ParseError::InvalidMethod);
         }
@@ -692,7 +692,7 @@ mod tests {
 
     #[test]
     fn http_09_non_get_rejected() {
-        // 对照 INVALID_09_METHOD → 400
+        // cf. INVALID_09_METHOD → 400
         assert_eq!(parse_line("POST /foo\r\n"), Err(ParseError::InvalidMethod));
     }
 
@@ -713,7 +713,7 @@ mod tests {
     fn multiple_spaces_tolerated() {
         let l = parse_line("GET   /path   HTTP/1.1\r\n").unwrap();
         assert_eq!(l.uri, b"/path");
-        // 版本号后空格（对照 sw_spaces_after_digit）
+        // space after the version number (cf. sw_spaces_after_digit)
         let l2 = parse_line("GET / HTTP/1.1 \r\n").unwrap();
         assert_eq!(l2.version, HttpVersion::HTTP_1_1);
     }
@@ -728,7 +728,7 @@ mod tests {
 
     #[test]
     fn fragmented_feed_byte_by_byte() {
-        // 增量解析跨任意字节边界（io_uring 分片读语义）
+        // incremental parsing across arbitrary byte boundaries (io_uring chunked-read semantics)
         let full = b"POST /api/x?a=1 HTTP/1.1\r\n";
         let mut p = RequestLineParser::new();
         let mut result = None;
@@ -753,7 +753,7 @@ mod tests {
 
     #[test]
     fn fragmented_feed_chunked() {
-        // 任意分块（含跨行边界）
+        // arbitrary chunking (incl. across line boundaries)
         let mut p = RequestLineParser::new();
         assert_eq!(p.feed(b"GET /path"), FeedResult::NeedMore);
         assert_eq!(p.feed(b" HTTP/1.1\r"), FeedResult::NeedMore);
@@ -798,7 +798,7 @@ mod tests {
 
     #[test]
     fn err_uri_not_slash() {
-        // absolute-URI 不支持 → 400（TODO sw_schema）
+        // absolute-URI unsupported → 400 (TODO sw_schema)
         assert_eq!(
             parse_line("GET http://x/ HTTP/1.1\r\n"),
             Err(ParseError::InvalidRequest)
@@ -807,7 +807,7 @@ mod tests {
 
     #[test]
     fn err_http2_version_505() {
-        // major > 1 → INVALID_VERSION（505）
+        // major > 1 → INVALID_VERSION (505)
         assert_eq!(
             parse_line("GET / HTTP/2.0\r\n"),
             Err(ParseError::InvalidVersion)
@@ -820,7 +820,7 @@ mod tests {
 
     #[test]
     fn err_major_zero_400() {
-        // 对照 sw_first_major_digit：'0' → INVALID_REQUEST（400），非 505
+        // cf. sw_first_major_digit: '0' → INVALID_REQUEST (400), not 505
         assert_eq!(
             parse_line("GET / HTTP/0.9\r\n"),
             Err(ParseError::InvalidRequest)
@@ -829,8 +829,8 @@ mod tests {
 
     #[test]
     fn minor_over_99_semantics() {
-        // 对照 sw_minor_digit：检查在累加**之前**（minor>99 才拒），
-        // 故 "1.100" 合法（minor=100），第四位数字触发拒绝
+        // cf. sw_minor_digit: the check happens **before** accumulation (reject only when minor>99),
+        // so "1.100" is legal (minor=100); the fourth digit triggers rejection
         let l = parse_line("GET / HTTP/1.100\r\n").unwrap();
         assert_eq!(l.version.minor, 100);
         assert_eq!(
@@ -841,7 +841,7 @@ mod tests {
 
     #[test]
     fn err_protocol_prefix_mismatch() {
-        // 对照 sw_http_H/HT/HTT/HTTP 逐字符匹配：任何不符 → INVALID_REQUEST（400）
+        // cf. sw_http_H/HT/HTT/HTTP char-by-char matching: any mismatch → INVALID_REQUEST (400)
         assert_eq!(
             parse_line("GET / HTTPX/1.1\r\n"),
             Err(ParseError::InvalidRequest)
@@ -849,16 +849,16 @@ mod tests {
         assert_eq!(
             parse_line("GET / HTTS/1.1\r\n"),
             Err(ParseError::InvalidRequest)
-        ); // 第 3 字符 'S' ≠ 'T'
+        ); // 3rd char 'S' ≠ 'T'
         assert_eq!(
             parse_line("GET / HTT/1.1\r\n"),
             Err(ParseError::InvalidRequest)
-        ); // 缺 'P'
+        ); // missing 'P'
     }
 
     #[test]
     fn err_cr_without_lf() {
-        // 对照 sw_almost_done：CR 后非 LF → 400
+        // cf. sw_almost_done: non-LF after CR → 400
         assert_eq!(
             parse_line("GET / HTTP/1.1\rX\n"),
             Err(ParseError::InvalidRequest)
@@ -867,7 +867,7 @@ mod tests {
 
     #[test]
     fn err_too_long_line_414() {
-        // 8192 上限（对照 large_client_header_buffers.size）
+        // 8192 limit (cf. large_client_header_buffers.size)
         let mut line = b"GET /".to_vec();
         line.extend(std::iter::repeat_n(b'a', MAX_HEADER_LINE));
         line.extend_from_slice(b" HTTP/1.1\r\n");
@@ -887,14 +887,14 @@ mod tests {
 
     #[test]
     fn leading_blank_line_tolerated() {
-        // 对照 sw_start：行首 CR/LF 跳过
+        // cf. sw_start: leading CR/LF skipped
         let l = parse_line("\r\nGET / HTTP/1.1\r\n").unwrap();
         assert_eq!(l.method, Method::Get);
     }
 
     #[test]
     fn err_control_chars_and_bad_version() {
-        // URI 控制字符（< 0x20 / 0x7f）→ InvalidRequest
+        // URI control char (< 0x20 / 0x7f) → InvalidRequest
         assert!(matches!(
             parse_line("GET /a\u{0001}b HTTP/1.1\r\n"),
             Err(ParseError::InvalidRequest)
@@ -903,12 +903,12 @@ mod tests {
             parse_line("GET /a\u{007f} HTTP/1.1\r\n"),
             Err(ParseError::InvalidRequest)
         ));
-        // args 段控制字符 → InvalidRequest
+        // args-section control char → InvalidRequest
         assert!(matches!(
             parse_line("GET /x?a\u{0001} HTTP/1.1\r\n"),
             Err(ParseError::InvalidRequest)
         ));
-        // 版本段非数字 → InvalidRequest；major 多位 > 1 → InvalidVersion
+        // non-digit version section → InvalidRequest; multi-digit major > 1 → InvalidVersion
         assert!(matches!(
             parse_line("GET / HTTP/1.x\r\n"),
             Err(ParseError::InvalidRequest)
@@ -921,18 +921,18 @@ mod tests {
 
     #[test]
     fn http_09_with_args() {
-        // 0.9 行带 args：\r → is_09 → done（对照 Args 态 CR 分支）
+        // 0.9 line with args: \r → is_09 → done (cf. the Args-state CR branch)
         let l = parse_line("GET /x?a=1\r\n").unwrap();
         assert!(l.version.is_09());
         assert_eq!(l.args.as_deref(), Some(&b"a=1"[..]));
-        // 0.9 仅 LF 终止同样受理
+        // 0.9 LF-only termination also accepted
         let l2 = parse_line("GET /y?a=2\n").unwrap();
         assert!(l2.version.is_09());
     }
 
     #[test]
     fn parser_default_impl() {
-        // Default == new（对照 impl Default）
+        // Default == new (cf. impl Default)
         let mut p = RequestLineParser::default();
         assert!(matches!(
             p.feed(b"GET / HTTP/1.1\r\n"),

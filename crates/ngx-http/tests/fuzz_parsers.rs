@@ -26,7 +26,7 @@ use ngx_http::parse::{
 use ngx_http::{chunked, parse, uri};
 
 // ---------------------------------------------------------------------------
-// 确定性 PRNG（与 ngx-conf fuzz 同构）
+// deterministic PRNG (isomorphic with the ngx-conf fuzz)
 // ---------------------------------------------------------------------------
 
 struct Rng(u64);
@@ -63,7 +63,7 @@ fn rand_bytes(rng: &mut Rng, max_len: usize) -> Vec<u8> {
 }
 
 // ---------------------------------------------------------------------------
-// 请求行解析器
+// request-line parser
 // ---------------------------------------------------------------------------
 
 /// Feed data (randomly chunked or in one shot); returns the terminal
@@ -86,7 +86,7 @@ fn feed_line(
                 return (res, consumed);
             }
             if c == 0 {
-                // 防御：解析器无进展时退出，避免死循环
+                // defensive: exit when the parser makes no progress, avoiding an infinite loop
                 return (FeedResult::NeedMore, consumed);
             }
         }
@@ -102,7 +102,7 @@ fn fuzz_request_line_random_bytes() {
         let mut rng = Rng::new(seed);
         for iter in 0..1024 {
             let data = rand_bytes(&mut rng, 200);
-            // 掺入结构字符提高到达终态概率
+            // interleave structural characters to raise the probability of reaching terminal states
             let mut data = data;
             if iter % 3 == 0 {
                 data.extend_from_slice(b"GET /a HTTP/1.1\r\n");
@@ -119,8 +119,8 @@ fn fuzz_request_line_random_bytes() {
             );
             match res {
                 FeedResult::Complete(line) => {
-                    // 结构不变量：uri 无空白/控制字符/'?'/ '#'?（'#' 合法——
-                    // fragment 由归一化层处理；但空白与 CRLF 必定非法）
+                    // structural invariants: uri has no whitespace/control chars/'?'/'#'? ('#' is legal —
+                    // fragments are handled by the normalization layer; but whitespace and CRLF are always illegal)
                     for &b in &line.uri {
                         assert!(
                             b >= 0x20 && b != b'?' && b != b'\r' && b != b'\n',
@@ -135,7 +135,7 @@ fn fuzz_request_line_random_bytes() {
                             assert!(b >= 0x20 && b != b'\r' && b != b'\n');
                         }
                     }
-                    // 终态后防御：继续喂入必须报 InvalidRequest（文档语义）
+                    // post-terminal defense: continued feeding must report InvalidRequest (documented semantics)
                     let after = p.feed(b"X");
                     assert!(
                         matches!(after, FeedResult::Error(parse::ParseError::InvalidRequest)),
@@ -152,8 +152,8 @@ fn fuzz_request_line_random_bytes() {
 
 #[test]
 fn fuzz_request_line_valid_property() {
-    // 属性回归：任意合法组合「METHOD uri[?args] HTTP/x.y CRLF」→ Complete
-    // 且字段一致；逐字节喂入与一次性喂入结果一致。
+    // property regression: any legal combination "METHOD uri[?args] HTTP/x.y CRLF" → Complete
+    // with consistent fields; byte-by-byte feeding agrees with one-shot feeding.
     let methods: Vec<(&str, Method)> = vec![
         ("GET", Method::Get),
         ("POST", Method::Post),
@@ -178,11 +178,11 @@ fn fuzz_request_line_valid_property() {
         b"/a+b",
         b"/a/b/c/d/e/f",
     ];
-    // 注意：HTTP/2.0+ 不在"合法"集——vendor sw_first_major_digit 后
-    // major > 1 → INVALID_VERSION（process_request_line 映射 505），
-    // 本解析器以 InvalidVersion（→505 映射）拒绝，见专项断言。
-    // HTTP/0.9 仅"无版本串"形式合法（显式 "HTTP/0.9" 被 vendor 拒绝：
-    // sw_first_major_digit 仅收 '1'-'9'），见 fuzz_request_line_http09_forms。
+    // note: HTTP/2.0+ is not in the "legal" set — after the vendor sw_first_major_digit,
+    // major > 1 → INVALID_VERSION (process_request_line maps it to 505),
+    // this parser rejects with InvalidVersion (→ 505 mapping); see the dedicated assertion.
+    // HTTP/0.9 is legal only in the "no version string" form (an explicit "HTTP/0.9" is rejected by the vendor:
+    // sw_first_major_digit accepts only '1'-'9'); see fuzz_request_line_http09_forms.
     let versions = [(1u8, 1u8), (1, 0)];
 
     for (mname, method) in &methods {
@@ -214,7 +214,7 @@ fn fuzz_request_line_valid_property() {
                     assert_eq!(got.version.major, *maj);
                     assert_eq!(got.version.minor, *min);
 
-                    // 逐字节喂入 → 一致结果
+                    // byte-by-byte feeding → identical results
                     let mut p2 = RequestLineParser::new();
                     let mut res2 = FeedResult::NeedMore;
                     for &b in line.as_bytes() {
@@ -237,10 +237,10 @@ fn fuzz_request_line_valid_property() {
 
 #[test]
 fn fuzz_request_line_too_long() {
-    // 超长行（无换行）→ TooLongLine 优雅拒绝（对照 nginx 414/494）。
-    // 须用合法前缀：vendor sw_start 首字符即校验 [A-Z_-]，小写 'a' 开头
-    // 在首字节就 InvalidMethod（对照 ngx_http_parse.c sw_start），到不了
-    // 长度检查——两种错误路径分别验证。
+    // over-long line (no newline) → graceful TooLongLine rejection (cf. the nginx 414/494).
+    // a legal prefix is required: the vendor sw_start validates [A-Z_-] at the first char;
+    // a lowercase 'a' start hits InvalidMethod at the first byte (cf. ngx_http_parse.c sw_start),
+    // never reaching the length check — both error paths are verified separately.
     let mut p = RequestLineParser::new();
     let mut data = b"GET /".to_vec();
     data.extend(std::iter::repeat_n(b'a', MAX_HEADER_LINE + 16));
@@ -251,8 +251,8 @@ fn fuzz_request_line_too_long() {
         res
     );
 
-    // 首字符非法（对照 vendor：(ch < 'A' || ch > 'Z') && ch != '_' && ch != '-'
-    // → NGX_HTTP_PARSE_INVALID_METHOD）
+    // illegal first char (cf. the vendor: (ch < 'A' || ch > 'Z') && ch != '_' && ch != '-'
+    //    → NGX_HTTP_PARSE_INVALID_METHOD)
     let mut p2 = RequestLineParser::new();
     let res2 = p2.feed(b"get /a HTTP/1.1\r\n");
     assert!(
@@ -260,7 +260,7 @@ fn fuzz_request_line_too_long() {
         "小写方法未拒绝: {:?}",
         res2
     );
-    // '_'/'-' 开头合法进入 method 状态（对照 vendor 同分支）
+    // '_'/'-' starts legally enter the method state (cf. the same vendor branch)
     let mut p3 = RequestLineParser::new();
     let res3 = p3.feed(b"_XMETHOD /a HTTP/1.1\r\n");
     assert!(
@@ -272,7 +272,7 @@ fn fuzz_request_line_too_long() {
 
 #[test]
 fn fuzz_request_line_flags_consistency() {
-    // UriFlags 派生一致性：含 '%' → quoted；含 '+' → plus
+    // UriFlags derivation consistency: '%' present → quoted; '+' present → plus
     let uris: Vec<&[u8]> = vec![b"/plain", b"/p%41th", b"/a+b", b"/x.y#f", b"/a%2Fb.c"];
     for uri_bytes in uris {
         let line = format!("GET {} HTTP/1.1\r\n", String::from_utf8_lossy(uri_bytes));
@@ -296,7 +296,7 @@ fn fuzz_request_line_flags_consistency() {
 }
 
 // ---------------------------------------------------------------------------
-// 头部解析器
+// header parser
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -311,7 +311,7 @@ fn fuzz_headers_random_bytes() {
             }
             let snapshot = data.clone();
             let mut p = HeadersParser::new();
-            // 随机分片喂入
+            // random chunked feeding
             let mut rest = data.as_slice();
             let mut total = 0usize;
             while !rest.is_empty() {
@@ -332,7 +332,7 @@ fn fuzz_headers_random_bytes() {
                     HeadersFeed::Error(_) => break,
                     HeadersFeed::NeedMore => {
                         if c == 0 && n > 0 {
-                            // 无进展且未报错 → 防御性退出避免死循环
+                            // no progress and no error → defensive exit to avoid an infinite loop
                             break;
                         }
                     }
@@ -344,12 +344,12 @@ fn fuzz_headers_random_bytes() {
 }
 
 fn check_header_invariants(h: &ParsedHeader, input: &[u8]) {
-    // 值首尾空格已 trim（对照 vendor sw_space_after_value 仅处理 ' '；
-    // tab 等其他空白保留）
+    // value leading/trailing spaces are trimmed (cf. the vendor sw_space_after_value handling only ' ';
+    // tabs and other whitespace are kept)
     let v = &h.value;
     let trimmed = trim_spaces(v);
     assert_eq!(v, trimmed, "header 值未 trim 空格: {:?}", v);
-    // 名字小写化（对照 lowcase 表）
+    // name lowercasing (cf. the lowcase table)
     let name = &h.name;
     assert!(
         name.iter().all(|b| !b.is_ascii_uppercase()),
@@ -376,8 +376,8 @@ type HeaderCase<'a> = (&'a [u8], Vec<(&'a str, &'a str)>);
 
 #[test]
 fn fuzz_headers_valid_property() {
-    // 属性回归：合法头块 → done + 名字小写 + 值空格 trim（tab 保留——
-    // 对照 vendor sw_value/sw_space_after_value 仅处理 ' '）
+    // property regression: a legal header block → done + lowercased name + value space trim (tab kept —
+    // cf. the vendor sw_value/sw_space_after_value handling only ' ')
     let cases: Vec<HeaderCase<'_>> = vec![
         (b"Host: example.com\r\n\r\n", vec![("host", "example.com")]),
         (
@@ -405,8 +405,8 @@ fn fuzz_headers_valid_property() {
 
 #[test]
 fn fuzz_headers_leading_space_invalid() {
-    // 行首空格 → INVALID_HEADER（对照 vendor sw_start default 分支：
-    // ch <= 0x20 → NGX_HTTP_PARSE_INVALID_HEADER）
+    // leading space at line start → INVALID_HEADER (cf. the vendor sw_start default branch:
+    //    ch <= 0x20 → NGX_HTTP_PARSE_INVALID_HEADER)
     let mut p = HeadersParser::new();
     let res = p.feed(b"  Leading: value\r\n\r\n");
     assert!(
@@ -418,8 +418,8 @@ fn fuzz_headers_leading_space_invalid() {
 
 #[test]
 fn fuzz_request_line_http2_version_rejected() {
-    // HTTP/2.0+ → InvalidVersion（http 层映射 505——对照 vendor
-    // ngx_http_process_request_line 的 NGX_HTTP_VERSION_NOT_SUPPORTED）
+    // HTTP/2.0+ → InvalidVersion (the http layer maps it to 505 — cf. the vendor
+    // ngx_http_process_request_line NGX_HTTP_VERSION_NOT_SUPPORTED)
     let mut p = RequestLineParser::new();
     let res = p.feed(b"GET / HTTP/2.0\r\n");
     assert!(
@@ -431,8 +431,8 @@ fn fuzz_request_line_http2_version_rejected() {
 
 #[test]
 fn fuzz_request_line_http09_forms() {
-    // HTTP/0.9 三形态（对照 vendor）：
-    // 1. 无版本串 "GET /a\r\n" → Complete version 0.9
+    // three HTTP/0.9 forms (cf. the vendor):
+    // 1. no version string "GET /a\r\n" → Complete version 0.9
     let mut p = RequestLineParser::new();
     let res = p.feed(b"GET /a\r\n");
     let FeedResult::Complete(rl) = res else {
@@ -442,7 +442,7 @@ fn fuzz_request_line_http09_forms() {
     assert_eq!(rl.uri, b"/a");
     assert_eq!(rl.args, None);
 
-    // 2. 无版本串 + 非 GET → InvalidMethod（对照 INVALID_09_METHOD）
+    // 2. no version string + non-GET → InvalidMethod (cf. INVALID_09_METHOD)
     let mut p2 = RequestLineParser::new();
     let res2 = p2.feed(b"POST /a\r\n");
     assert!(
@@ -451,8 +451,8 @@ fn fuzz_request_line_http09_forms() {
         res2
     );
 
-    // 3. 显式 "HTTP/0.9" → InvalidRequest（对照 sw_first_major_digit
-    //    仅收 '1'-'9'，'0' → NGX_HTTP_PARSE_INVALID_REQUEST）
+    // 3. explicit "HTTP/0.9" → InvalidRequest (cf. sw_first_major_digit
+    //    accepting only '1'-'9'; '0' → NGX_HTTP_PARSE_INVALID_REQUEST)
     let mut p3 = RequestLineParser::new();
     let res3 = p3.feed(b"GET /a HTTP/0.9\r\n");
     assert!(
@@ -463,7 +463,7 @@ fn fuzz_request_line_http09_forms() {
 }
 
 // ---------------------------------------------------------------------------
-// 复合请求解析器
+// composite request parser
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -484,7 +484,7 @@ fn fuzz_request_parser_random() {
                 let (res, c) = p.feed_progress(&rest[..n]);
                 match res {
                     RequestFeed::Done(req) => {
-                        // Done 不变量：headers 已过滤 invalid
+                        // Done invariant: headers already filtered of invalid
                         for h in &req.headers {
                             assert!(!h.invalid, "Done 请求含 invalid 头");
                         }
@@ -524,7 +524,7 @@ fn fuzz_request_parser_valid() {
 }
 
 // ---------------------------------------------------------------------------
-// URI 归一化
+// URI normalization
 // ---------------------------------------------------------------------------
 
 fn derive_flags(u: &[u8]) -> UriFlags {
@@ -560,12 +560,12 @@ fn fuzz_uri_normalize_random() {
     for &seed in &SEEDS {
         let mut rng = Rng::new(seed);
         for _ in 0..2048 {
-            // 池采样 + 随机字节拼接
+            // pool sampling + random-byte concatenation
             let mut uri: Vec<u8> = rng.pick(&pool).to_vec();
             if rng.below(2) == 0 {
                 uri.extend(rand_bytes(&mut rng, 40));
             }
-            // flags：内容派生（保证进入处理路径）或随机
+            // flags: derived from content (guaranteeing entry into the processing path) or random
             let flags = if rng.below(4) == 0 {
                 UriFlags {
                     complex: rng.below(2) == 0,
@@ -577,16 +577,16 @@ fn fuzz_uri_normalize_random() {
             };
             let processing = flags.complex || flags.quoted;
             let snapshot = uri.clone();
-            // Err(NullByte / DotDotOverflow) 是合法结局，不断言
+            // Err(NullByte / DotDotOverflow) is a legitimate outcome — not asserted
             if let Ok(out) = uri::normalize(&uri, flags) {
                 if !processing {
-                    // 快路径：原样借用
+                    // fast path: borrowed as-is
                     assert_eq!(out.as_ref(), snapshot.as_slice());
                     continue;
                 }
-                // 处理路径结构不变量。'#' 断言仅在输入无 '%' 时成立：
-                // 字面 '#' 截断，但 '%23' 解码产物 '#' 保留为数据
-                // （对照 nginx goto done 只读字面 '#'——uri.rs 文档语义）
+                // processing-path structural invariants. The '#' assertion holds only when the input has no '%':
+                // a literal '#' truncates, but a '#' decoded from '%23' is kept as data
+                // (cf. the nginx goto done reading only a literal '#' — the uri.rs documented semantics)
                 if !snapshot.contains(&b'%') {
                     assert!(
                         !out.contains(&b'#'),
@@ -615,7 +615,7 @@ fn fuzz_uri_normalize_random() {
 }
 
 // ---------------------------------------------------------------------------
-// chunked 解码
+// chunked decoding
 // ---------------------------------------------------------------------------
 
 /// Build a valid chunked encoding (all pieces non-empty).
@@ -657,7 +657,7 @@ fn fuzz_chunked_random() {
 
 #[test]
 fn fuzz_chunked_roundtrip() {
-    // 属性回归：随机合法编码 → 解码还原拼接 body，消费 = 全长
+    // property regression: random legal encoding → decode restores the concatenated body, consumed = full length
     for &seed in &SEEDS {
         let mut rng = Rng::new(seed);
         for _ in 0..512 {
@@ -685,7 +685,7 @@ fn fuzz_chunked_roundtrip() {
 }
 
 // ---------------------------------------------------------------------------
-// 状态行解析
+// status-line parsing
 // ---------------------------------------------------------------------------
 
 #[test]

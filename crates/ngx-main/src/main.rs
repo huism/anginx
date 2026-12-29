@@ -42,14 +42,14 @@ fn run(args: &[String]) -> Result<i32, String> {
         return Ok(0);
     }
     if opts.version {
-        // 对照 nginx -v："nginx version: nginx/1.27.4"
+        // cf. nginx -v: "nginx version: nginx/1.27.4"
         println!("anginx version: anginx/{}", env!("CARGO_PKG_VERSION"));
         return Ok(0);
     }
     if opts.version_full {
         println!("anginx version: anginx/{}", env!("CARGO_PKG_VERSION"));
         println!("built with: rust (io_uring async nginx)");
-        // 对照 nginx -V 输出 configure arguments；补充构建信息
+        // cf. the nginx -V output of configure arguments; supplemented with build info
         return Ok(0);
     }
 
@@ -60,21 +60,21 @@ fn run(args: &[String]) -> Result<i32, String> {
 
     match config::load_with_param(Path::new(&config_path), opts.conf_param.as_deref()) {
         Ok(cfg) => {
-            // -s 模式（对照 ngx_signal_process：init_cycle 之后向 master
-            // 发信号即退出——pid 路径取自配置）
+            // -s mode (cf. ngx_signal_process: signal the master after init_cycle
+            // and exit — the pid path comes from the config)
             if let Some(sig) = opts.signal.as_deref() {
                 return signal_process(&cfg, sig, opts.prefix.as_deref());
             }
             if opts.test {
-                // 语义校验（对照 nginx -t 的完整 ngx_init_cycle 路径：
-                // 未知指令/配置期 EMERG 亦在此阶段拦截——仅词法通过
-                // 不足以宣告 test is successful）
+                // semantic validation (cf. the full ngx_init_cycle path of nginx -t:
+                // unknown directives / config-time EMERG are caught at this stage too —
+                // passing only the lexer is not enough to declare test is successful)
                 if let Err(e) = master::build_config(&cfg, opts.prefix.as_deref()) {
                     eprintln!("anginx: configuration file {} test failed", config_path);
                     eprintln!("{}", e);
                     return Ok(1);
                 }
-                // 对照 nginx -t 输出格式
+                // cf. the nginx -t output format
                 if !opts.quiet {
                     println!(
                         "anginx: the configuration file {} syntax is ok",
@@ -102,14 +102,14 @@ fn run(args: &[String]) -> Result<i32, String> {
 /// main loop. On non-Linux platforms reports the limitation (io_uring
 /// is Linux-only).
 fn run_server(opts: &Options, cfg: &config::LoadedConfig) -> Result<i32, String> {
-    // 日志初始化：error_log 指令优先（对照 nginx 配置文件解析后于
-    // -e 生效；多条指令 → 多路输出，对照 ngx_core_module error_log
-    // 重复语义），无指令 → -e 文件；均无 → stderr。级别缺省 notice
-    // （对照 nginx error_log 缺省级别）。重复初始化（测试场景并发
-    // 调用）幂等容忍。
+    // log init: the error_log directive takes priority (cf. nginx parsing the config
+    // file and then applying -e; multiple directives → multiple outputs, cf. the
+    // ngx_core_module error_log repeat semantics), no directive → the -e file;
+    // neither → stderr. Level defaults to notice (cf. the nginx error_log default
+    // level). Repeated init (concurrent calls in tests) is tolerated idempotently.
     match config::parse_error_logs(&cfg.directives) {
         Ok(list) if !list.is_empty() => {
-            // 多条 error_log → 多路 sink（级别独立过滤）
+            // multiple error_log → multiple sinks (each filtered by its own level)
             let specs: Vec<(u8, Option<std::path::PathBuf>)> = list
                 .into_iter()
                 .map(|(p, l)| (l.unwrap_or(ngx_core::log::NOTICE), Some(p)))
@@ -165,10 +165,10 @@ fn run_http(opts: &Options, cfg: &config::LoadedConfig) -> Result<i32, String> {
     let max_conns = config::parse_worker_connections(&cfg.directives)?;
     let pid_path = config::resolve_pid_path(&cfg.directives, opts.prefix.as_deref());
     let built = master::build_config(cfg, opts.prefix.as_deref())?;
-    // daemon 化（对照 nginx main：init_cycle/signals 后、master cycle 前
-    // ngx_daemon；-t/-s 路径已在前面早退——时序一致。偏差：nginx 在
-    // daemonize 前已绑定 listen（错误前台可见）——本项目 bind 在
-    // daemon 内，失败静默退出）
+    // daemonize (cf. nginx main: ngx_daemon after init_cycle/signals, before the
+    // master cycle; the -t/-s paths already returned earlier — timing matches).
+    // Deviation: nginx binds listen before daemonize (errors visible in the
+    // foreground) — this project binds inside the daemon; failures exit silently)
     if opts.daemon {
         daemonize()?;
     }
@@ -183,7 +183,7 @@ fn run_http(opts: &Options, cfg: &config::LoadedConfig) -> Result<i32, String> {
         prefix: opts.prefix.clone(),
         // -g global directives string (reread on reload — compare cycle->conf_param)
         conf_param: opts.conf_param.clone(),
-        // 完整 argv（USR2 execv 重执行——对照 ngx_argv）
+        // full argv (USR2 execv re-exec — cf. ngx_argv)
         argv: std::env::args_os().collect(),
     })
 }
@@ -196,7 +196,7 @@ fn run_http(opts: &Options, cfg: &config::LoadedConfig) -> Result<i32, String> {
 #[cfg(target_os = "linux")]
 fn daemonize() -> Result<(), String> {
     unsafe {
-        // 第一次 fork：原始进程立即退出（对照 default 分支 _exit）
+        // first fork: the original process exits immediately (cf. the default-branch _exit)
         match libc::fork() {
             -1 => {
                 return Err(format!(
@@ -210,15 +210,15 @@ fn daemonize() -> Result<(), String> {
         if libc::setsid() == -1 {
             std::process::exit(1);
         }
-        // 对照 signal(SIGHUP, SIG_IGN)
+        // cf. signal(SIGHUP, SIG_IGN)
         libc::signal(libc::SIGHUP, libc::SIG_IGN);
-        // 二次 fork：确保非会话首领（对照 ngx_daemon 第二段）
+        // second fork: ensure not a session leader (cf. the second ngx_daemon stage)
         match libc::fork() {
             -1 => std::process::exit(1),
             0 => {}
             _ => std::process::exit(0),
         }
-        // stdio → /dev/null（对照 open("/dev/null", O_RDWR) + dup2）
+        // stdio → /dev/null (cf. open("/dev/null", O_RDWR) + dup2)
         let path = b"/dev/null\0";
         let fd = libc::open(path.as_ptr() as *const libc::c_char, libc::O_RDWR, 0);
         if fd >= 0 {
@@ -304,7 +304,7 @@ mod tests {
 
     #[test]
     fn test_mode_success() {
-        // -t 现含语义校验（对照 nginx -t 完整路径）——配置须有 http 块
+        // -t now includes semantic validation (cf. the full nginx -t path) — the config must have an http block
         let path = tmp_config(
             "success",
             "worker_processes 1;\nevents { }\nhttp { server { listen 18080; } }\n",
@@ -346,7 +346,7 @@ mod tests {
 
     #[test]
     fn test_mode_failure() {
-        let path = tmp_config("failure", "events {\n"); // 未闭合块
+        let path = tmp_config("failure", "events {\n"); // unclosed block
         let code = run(&args(&["-t", "-c", path.to_str().unwrap()])).unwrap();
         assert_eq!(code, 1);
         fs::remove_file(&path).ok();
@@ -354,8 +354,8 @@ mod tests {
 
     #[test]
     fn run_mode_without_http_block() {
-        // Run 模式解析 http 块；无 http 块 → 配置错误。
-        // 非 Linux：报告 io_uring 平台限制。
+        // Run mode parses the http block; no http block → config error.
+        // Non-Linux: reports the io_uring platform limitation.
         let path = tmp_config("runmode", "worker_processes 1;\n");
         let r = run(&args(&["-c", path.to_str().unwrap()]));
         let err = r.unwrap_err();

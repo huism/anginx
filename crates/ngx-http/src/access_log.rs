@@ -155,10 +155,10 @@ pub fn parse_log_format(args: &[String]) -> Result<LogFormat, crate::config::Con
             strings.push(a);
         }
     }
-    // 多字符串直接拼接（对照 ngx_http_log_module 的 value 连接）
+    // multiple strings joined directly (cf. ngx_http_log_module value concatenation)
     let mut joined = String::new();
     for s in &strings {
-        joined.push_str(s); // 直接拼接（对照 ngx_http_log_module 无分隔符连接）
+        joined.push_str(s); // direct append (cf. ngx_http_log_module separator-less join)
     }
     let mut tokens = Vec::new();
     let mut lit = String::new();
@@ -166,7 +166,7 @@ pub fn parse_log_format(args: &[String]) -> Result<LogFormat, crate::config::Con
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == '$' {
-            // 变量名：字母数字下划线（对照 ngx_http_log 的变量扫描）
+            // variable name: letters, digits, underscore (cf. ngx_http_log variable scan)
             let mut name = String::new();
             let mut j = i + 1;
             while j < bytes.len() && (bytes[j].is_alphanumeric() || bytes[j] == '_') {
@@ -301,8 +301,8 @@ pub fn format_custom(f: &LogFormat, lf: &LogFields) -> String {
             LogToken::Var(v) => {
                 let raw = var_value(*v, lf);
                 match f.escape {
-                    // json：仅转义需转义字符（对照 ngx_escape_json——
-                    // 不加引号；用户格式串自置引号）
+                    // json: escapes only characters that need escaping (cf. ngx_escape_json —
+                    // no surrounding quotes; the user format string supplies its own)
                     LogEscape::Json => json_escape_into(&mut out, &raw),
                     LogEscape::Default | LogEscape::None => out.push_str(&raw),
                 }
@@ -360,7 +360,7 @@ mod tests {
 
     #[test]
     fn time_local_known() {
-        // 1_798_329_600 = 2026-12-27 00:00:00 UTC（Sunday）；
+        // 1_798_329_600 = 2026-12-27 00:00:00 UTC (Sunday);
         // +58800s = 16:20:00
         assert_eq!(
             format_time_local(1_798_329_600),
@@ -414,7 +414,7 @@ mod tests {
             user_agent: None,
         };
         let line = format_combined(&f);
-        // 缺失 referer/UA → 行尾两个 "-"
+        // missing referer/UA → two "-" at line end
         assert!(line.ends_with("\"-\" \"-\""), "缺失头 → -");
         assert!(line.starts_with("::1 - - "));
         assert!(line.contains(" 404 0 "));
@@ -437,33 +437,33 @@ mod tests {
             user_agent: Some("ua \"x\""),
         };
 
-        // 默认（无 escape）：原始值
+        // default (no escape): raw value
         let fmt = parse_log_format(&[
             "$remote_addr $time_local \"$request_method $request_uri\" $status $body_bytes_sent \"$http_user_agent\" $http_referer".to_string(),
         ])
         .unwrap();
         let line = format_custom(&fmt, &f);
-        // 缺省（无 escape）：变量值原始输出（UA 内引号不转义）
+        // default (no escape): raw variable output (quotes inside UA unescaped)
         assert_eq!(
             line,
             r#"10.0.0.1 27/Dec/2026:00:00:00 +0000 "GET /a" 404 7 "ua "x"" -"#
         );
 
-        // escape=json：变量值 JSON 转义 + 引号
+        // escape=json: variable value JSON-escaped + quoted
         let fmtj = parse_log_format(&[
             "escape=json".to_string(),
             "$http_user_agent $status".to_string(),
         ])
         .unwrap();
         let line = format_custom(&fmtj, &f);
-        // json 转义（无引号——对照 ngx_escape_json）：UA 内引号转义
+        // json escape (unquoted — cf. ngx_escape_json): quotes inside UA escaped
         assert_eq!(line, r#"ua \"x\" 404"#);
 
-        // iso8601 变量
+        // iso8601 variable
         let fmti = parse_log_format(&["$time_iso8601".to_string()]).unwrap();
         assert_eq!(format_custom(&fmti, &f), "2026-12-27T00:00:00+00:00");
 
-        // 多字符串直接拼接（对照 ngx_http_log_module 无分隔符连接）
+        // multiple strings joined directly (cf. ngx_http_log_module separator-less join)
         let fmt2 = parse_log_format(&["$status".to_string(), " $remote_addr".to_string()]).unwrap();
         assert_eq!(format_custom(&fmt2, &f), "404 10.0.0.1");
     }

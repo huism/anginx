@@ -67,7 +67,7 @@ pub struct Slab<T> {
     free: Vec<u32>,
 }
 
-// 手动 Default：避免 derive 给 T 附加 Default 约束
+// manual Default: avoid derive attaching a Default bound on T
 impl<T> Default for Slab<T> {
     fn default() -> Self {
         Slab {
@@ -88,7 +88,7 @@ impl<T> Slab<T> {
     pub fn insert(&mut self, value: T) -> Cookie {
         let index = match self.free.pop() {
             Some(i) => {
-                // 复用槽位：世代 +1（u32 回绕时清空全部旧 cookie 风险见下方注释）
+                // slot reuse: generation +1 (the u32 wraparound risk of invalidating all old cookies — see the note below)
                 let e = &mut self.entries[i as usize];
                 e.generation = e.generation.wrapping_add(1);
                 e.value = Some(Arc::new(value));
@@ -172,9 +172,9 @@ impl<T> Slab<T> {
     }
 }
 
-// 世代回绕说明：u32 世代在 2^32 次槽位复用后回绕，理论上陈旧 cookie
-// 可能误命中。事件循环中 CQE 生命周期远短于 2^32 次分配，实际不可达；
-// 若未来引入多 ring/高频分配再评估。
+// generation wraparound note: the u32 generation wraps after 2^32 slot reuses; in theory a stale cookie
+// could collide. In the event loop a CQE lives far shorter than 2^32 allocations — unreachable in practice;
+// revisit if multi-ring or high-frequency allocation is ever introduced.
 
 #[cfg(test)]
 mod tests {
@@ -202,7 +202,7 @@ mod tests {
         let c1 = slab.insert(100);
         slab.remove(c1);
 
-        // 槽位复用：新对象世代 +1，旧 cookie 必须失效
+        // slot reuse: the new object's generation is +1 and the old cookie must be invalidated
         let c_new = slab.insert(200);
         assert_ne!(c_new, c1, "复用槽位后 cookie 世代应不同");
         assert!(slab.get(c1).is_none(), "陈旧 cookie 不应命中新对象");
@@ -212,7 +212,7 @@ mod tests {
     #[test]
     fn invalid_cookies() {
         let mut slab: Slab<i32> = Slab::new();
-        assert!(slab.get(0).is_none()); // 空表任何 cookie 都无效
+        assert!(slab.get(0).is_none()); // any cookie is invalid on an empty slab
         assert!(slab.remove(make_cookie(999, 0)).is_none());
     }
 
@@ -220,7 +220,7 @@ mod tests {
     fn out_of_bounds_index() {
         let mut slab: Slab<i32> = Slab::new();
         let c = slab.insert(1);
-        // 篡改索引部分 → 越界/世代不符 → None
+        // tampered index part → out-of-bounds/generation mismatch → None
         let bogus = make_cookie(9999, cookie_generation(c));
         assert!(slab.get(bogus).is_none());
     }
@@ -236,7 +236,7 @@ mod tests {
         for (i, c) in cookies.iter().enumerate() {
             assert_eq!(slab.get(*c).map(|v| *v), Some(i));
         }
-        // 全部移除后重分配，槽位复用
+        // re-allocate after removing everything — slot reuse
         for c in &cookies {
             slab.remove(*c);
         }
@@ -254,7 +254,7 @@ mod tests {
         assert_eq!(slab.len(), 3);
         assert!(slab.get(cs[0]).is_none(), "移除的 cookie 失效");
         assert!(slab.get(cs[1]).is_some());
-        // 无命中 → 0；移除后可复用槽位
+        // no hit → 0; removed slots become reusable
         assert_eq!(slab.remove_if(|&v| v > 100), 0);
         let c_new = slab.insert(42);
         assert_ne!(c_new, cs[0]);

@@ -60,23 +60,23 @@ pub fn decode_chunked(data: &[u8]) -> Result<(Vec<u8>, usize), ChunkedError> {
     let mut i = 0;
 
     loop {
-        // size 行：hex [chunk-ext] CRLF
+        // size line: hex [chunk-ext] CRLF
         let (size, ext_done) = parse_size_line(data, i)?;
         i = ext_done;
 
         if size == 0 {
-            // last-chunk 已消费（含 CRLF）；进入 trailer 段
+            // last-chunk consumed (incl. CRLF); enter the trailer section
             break;
         }
 
-        // chunk 数据
+        // chunk data
         if i + size as usize > data.len() {
             return Err(ChunkedError::Truncated);
         }
         out.extend_from_slice(&data[i..i + size as usize]);
         i += size as usize;
 
-        // chunk 后分隔 CRLF（裸 LF 宽容——对照 sw_after_data case LF）
+        // post-chunk separator CRLF (bare LF tolerated — cf. sw_after_data case LF)
         if i >= data.len() {
             return Err(ChunkedError::Truncated);
         }
@@ -95,23 +95,23 @@ pub fn decode_chunked(data: &[u8]) -> Result<(Vec<u8>, usize), ChunkedError> {
         }
     }
 
-    // trailer 段：内容宽容跳过（对照 ngx sw_trailer/sw_trailer_header：
-    // 任意非 CR/LF 字符均合法），至空行为止
-    // （对照 RFC 7230 chunked-body = *chunk last-chunk trailer-part CRLF）
+    // trailer section: content skipped tolerantly (cf. ngx sw_trailer/sw_trailer_header:
+    // any non-CR/LF character is legal) until the blank line
+    // (cf. RFC 7230 chunked-body = *chunk last-chunk trailer-part CRLF)
     loop {
         if i >= data.len() {
             return Err(ChunkedError::Truncated);
         }
-        // 找行尾
+        // find the line end
         match find_line_end(data, i) {
             None => return Err(ChunkedError::Truncated),
             Some((line_end, after)) => {
                 if line_end == i {
-                    // 空行：trailer 段结束（末 CRLF 已含在 after 中）
+                    // blank line: trailer section ends (the trailing CRLF is already in after)
                     i = after;
                     break;
                 }
-                // trailer 行：跳过（不消费 trailer 头）
+                // trailer line: skipped (trailer headers not consumed)
                 i = after;
             }
         }
@@ -138,7 +138,7 @@ fn parse_size_line(data: &[u8], mut i: usize) -> Result<(u64, usize), ChunkedErr
         }
         let ch = data[i];
         if ch == b'\r' || ch == b'\n' {
-            // size 行结束
+            // size line ended
             if digits == 0 {
                 return Err(ChunkedError::InvalidSize);
             }
@@ -151,7 +151,7 @@ fn parse_size_line(data: &[u8], mut i: usize) -> Result<(u64, usize), ChunkedErr
             return Ok((size, i + 1));
         }
         if ch == b';' || ch == b' ' || ch == b'\t' {
-            // chunk-ext：扫描至 CRLF 或裸 LF（对照 sw_chunk_extension）
+            // chunk-ext: scan to CRLF or bare LF (cf. sw_chunk_extension)
             i += 1;
             loop {
                 if i >= data.len() {
@@ -193,7 +193,7 @@ fn find_line_end(data: &[u8], from: usize) -> Option<(usize, usize)> {
     let mut i = from;
     while i < data.len() {
         if data[i] == b'\n' {
-            // 行尾 = \n（其前或为 \r）
+            // line end = \n (possibly preceded by \r)
             let mut end = i;
             if end > from && data[end - 1] == b'\r' {
                 end -= 1;
@@ -226,7 +226,7 @@ mod tests {
 
     #[test]
     fn chunk_extensions_ignored() {
-        // chunk-ext（对照 RFC 7230 容忍）
+        // chunk-ext (cf. RFC 7230 tolerance)
         let (body, _) = decode_chunked(b"3;ext=1\r\nabc\r\n0\r\n\r\n").unwrap();
         assert_eq!(body, b"abc");
     }
@@ -236,7 +236,7 @@ mod tests {
         let (body, n) =
             decode_chunked(b"3\r\nabc\r\n0\r\nX-Trailer: v\r\nAnother: w\r\n\r\nrest").unwrap();
         assert_eq!(body, b"abc");
-        // 消费至 trailer 段末 CRLF；"rest" 留后续
+        // consume to the trailer-section CRLF; "rest" left for later
         assert_eq!(
             n,
             b"3\r\nabc\r\n0\r\nX-Trailer: v\r\nAnother: w\r\n\r\n".len()
@@ -251,40 +251,40 @@ mod tests {
         msg.extend_from_slice(b"\r\n0\r\n\r\n");
         let (body, _) = decode_chunked(&msg).unwrap();
         assert_eq!(body, big);
-        // 前导零
+        // leading zeros
         let (body, _) = decode_chunked(b"003\r\nabc\r\n000\r\n\r\n").unwrap();
         assert_eq!(body, b"abc");
     }
 
     #[test]
     fn errors() {
-        // 非法 size（非 hex）
+        // illegal size (non-hex)
         assert_eq!(
             decode_chunked(b"z\r\nabc\r\n0\r\n\r\n"),
             Err(ChunkedError::InvalidSize)
         );
-        // 空 size 行
+        // empty size line
         assert_eq!(
             decode_chunked(b"\r\n0\r\n\r\n"),
             Err(ChunkedError::InvalidSize)
         );
-        // 数据截断
+        // truncated data
         assert_eq!(
             decode_chunked(b"10\r\nabc\r\n0\r\n\r\n"),
             Err(ChunkedError::Truncated)
         );
-        // chunk 后非 CRLF
+        // non-CRLF after chunk
         assert_eq!(
             decode_chunked(b"3\r\nabcXX0\r\n\r\n"),
             Err(ChunkedError::InvalidDelimiter)
         );
-        // 无终止
+        // no terminator
         assert_eq!(decode_chunked(b"3\r\nabc"), Err(ChunkedError::Truncated));
     }
 
     #[test]
     fn binary_safe() {
-        // 二进制内容（含 \r\n 字节序列）按长度切分不受影响
+        // binary content (incl. \r\n byte sequences) split by length unaffected
         let payload: Vec<u8> = (0..=255u8).collect();
         let mut msg = format!("{:x}\r\n", payload.len()).into_bytes();
         msg.extend_from_slice(&payload);
@@ -366,7 +366,7 @@ impl ChunkDecoder {
             match self.phase {
                 ChunkPhase::Done => return Ok(true),
                 ChunkPhase::Trailer => {
-                    // trailer 行：跳过至空行（对照 sw_trailer/sw_trailer_header）
+                    // trailer line: skip to the blank line (cf. sw_trailer/sw_trailer_header)
                     match data[i..].iter().position(|&b| b == b'\n') {
                         None => return Ok(false),
                         Some(p) => {
@@ -392,9 +392,9 @@ impl ChunkDecoder {
                             let (size, _) = parse_size_line(&self.line, 0)?;
                             self.line.clear();
                             if size == 0 {
-                                // 终止块 → trailer 段（对照 ngx sw_trailer：
-                                // 空行才算完成——nginx 对提前 EOF 报
-                                // premature close）
+                                // terminating chunk → trailer section (cf. ngx sw_trailer:
+                                // only a blank line completes it — nginx reports
+                                // premature close)
                                 self.phase = ChunkPhase::Trailer;
                                 continue;
                             }
@@ -486,7 +486,7 @@ mod decoder_tests {
         let data = frames(&[b"hello", b"world"]);
         let mut d = ChunkDecoder::new();
         let mut out = Vec::new();
-        // 前半（size 行完整、数据不足）
+        // first half (size line complete, data short)
         let cut = data.iter().position(|&b| b == b'\n').unwrap() + 3;
         assert!(!d.feed(&data[..cut], &mut out).unwrap());
         assert!(!d.done());
@@ -496,7 +496,7 @@ mod decoder_tests {
 
     #[test]
     fn incremental_decode_empty_chunks() {
-        // 空 chunk 序列（合法：0 字节块跳过）
+        // empty chunk sequence (legal: 0-byte chunks skipped)
         let data = frames(&[]);
         let mut d = ChunkDecoder::new();
         let mut out = Vec::new();
@@ -506,13 +506,13 @@ mod decoder_tests {
 
     #[test]
     fn chunk_ext_forms() {
-        // 对照 nginx ext 引入字符（';' / 空格 / 制表符）与裸 LF 结束
+        // cf. the nginx ext introducer characters (';' / space / tab) and bare-LF termination
         let cases: Vec<(&[u8], &[u8])> = vec![
             (b"3 ;ext\r\nabc\r\n0\r\n\r\n", b"abc"),
             (b"3\text\r\nabc\r\n0\r\n\r\n", b"abc"),
-            (b"3;ext\nabc\r\n0\r\n\r\n", b"abc"), // ext 裸 LF 结束
-            (b"3\r\nabc\n0\r\n\r\n", b"abc"),     // 数据分隔裸 LF
-            (b"0 ;z\r\n\r\n", b""),               // 终止块带 ext
+            (b"3;ext\nabc\r\n0\r\n\r\n", b"abc"), // ext ends with bare LF
+            (b"3\r\nabc\n0\r\n\r\n", b"abc"),     // data separator bare LF
+            (b"0 ;z\r\n\r\n", b""),               // terminating chunk with ext
         ];
         for (case, want) in cases {
             let (out, consumed) = decode_chunked(case).unwrap();
@@ -523,17 +523,17 @@ mod decoder_tests {
 
     #[test]
     fn trailer_section_consumed() {
-        // trailer 行跳过后 consumed 含 trailer 与末空行
-        //（pipelining 场景：空行后的字节归下一请求）
+        // after skipping trailer lines, consumed covers the trailer and the final blank line
+        // (pipelining scenario: bytes after the blank line belong to the next request)
         let data = b"3\r\nabc\r\n0\r\nX-Trailer: 1\r\nAnother: 2\r\n\r\nNEXT";
         let (out, consumed) = decode_chunked(data).unwrap();
         assert_eq!(out, b"abc");
-        assert_eq!(consumed, data.len() - 4); // "NEXT" 留作 surplus
+        assert_eq!(consumed, data.len() - 4); // "NEXT" kept as surplus
     }
 
     #[test]
     fn incremental_trailer_phase() {
-        // 终止块后须消费 trailer 空行才完成（对照 premature close 语义）
+        // the terminating chunk must consume the trailer blank line to complete (cf. premature-close semantics)
         let mut d = ChunkDecoder::new();
         let mut out = Vec::new();
         assert!(!d.feed(b"3\r\nabc\r\n0\r\n", &mut out).unwrap());
@@ -546,18 +546,18 @@ mod decoder_tests {
 
     #[test]
     fn incremental_decode_malformed() {
-        // size 行非法
+        // illegal size line
         let mut d = ChunkDecoder::new();
         let mut out = Vec::new();
         assert!(d.feed(b"zz\r\n", &mut out).is_err());
-        // 数据后非 CRLF
+        // non-CRLF after data
         let mut d2 = ChunkDecoder::new();
         assert!(d2.feed(b"3\r\nabcXX", &mut out).is_err());
     }
 
     #[test]
     fn decoder_matches_full_decode() {
-        // 属性对照：增量解码 == 全缓冲解码
+        // property comparison: incremental decode == full-buffer decode
         let cases: Vec<Vec<u8>> = vec![
             frames(&[b"a"]),
             frames(&[b"", b"", b"x"]),

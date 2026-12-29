@@ -35,7 +35,7 @@ use ngx_http::modules::{
 use ngx_http::response::HttpResponse;
 
 // ---------------------------------------------------------------------------
-// 演示模块（自定义模块接入范例——对照 docs/modules.md 编写指南）
+// demo module (custom-module hookup example — cf. the docs/modules.md writing guide)
 // ---------------------------------------------------------------------------
 
 /// Demo module: `demo_header <value>` adds an `X-Demo` header to all
@@ -108,15 +108,15 @@ impl HttpModule for DemoModule {
         scope: &mut ScopeMut<'_>,
         _reg: &ModuleRegistry,
     ) -> Result<(), ConfigError> {
-        // 缺参报错（对照 nginx ngx_conf 参数个数校验；复用现有错误
-        // 变体承载"指令需要参数"语义）
+        // missing-arg error (cf. nginx ngx_conf argument-count validation; reuses the existing
+        // error variant carrying the "directive needs an argument" semantic)
         let value = d
             .args
             .first()
             .ok_or_else(|| ConfigError::LocationNoBlockArg(d.name.clone()))?
             .clone();
-        // 自定义 conf 走 module_kv 扩展槽（对照 nginx void* conf 的
-        // 过渡替代——docs/modules.md 偏差记录）
+        // custom conf goes into the module_kv extension slot (cf. the nginx void* conf
+        // interim substitute — deviation recorded in docs/modules.md)
         scope
             .http
             .as_mut()
@@ -147,7 +147,7 @@ fn registry_without(name: &str) -> ModuleRegistry {
 }
 
 // ---------------------------------------------------------------------------
-// 测试脚手架
+// test scaffolding
 // ---------------------------------------------------------------------------
 
 fn test_root(name: &str) -> PathBuf {
@@ -237,7 +237,7 @@ fn request(addr: SocketAddr, raw: &str) -> Resp {
 }
 
 // ---------------------------------------------------------------------------
-// 测试
+// tests
 // ---------------------------------------------------------------------------
 
 /// Custom module: directive lands in module_kv + filter header
@@ -254,7 +254,7 @@ fn custom_module_directive_and_filter() {
         &reg,
     )
     .expect("配置解析");
-    // 指令落 module_kv 扩展槽
+    // directive lands in the module_kv extension slot
     assert!(
         cfg.module_kv
             .iter()
@@ -325,7 +325,7 @@ fn removing_static_module_makes_files_404() {
 }
 
 /// A removed module's directives become unknown directive (mirrors nginx EMERG
-/// "unknown directive"）。
+/// "unknown directive").
 #[test]
 fn removing_module_makes_its_directives_unknown() {
     let root = test_root("unknown-after-removal");
@@ -333,9 +333,9 @@ fn removing_module_makes_its_directives_unknown() {
         "gzip on;\nserver {{\n    listen 127.0.0.1:0;\n    root {};\n}}\n",
         root.display()
     );
-    // gzip 模块在 → 解析成功
+    // gzip module present → parse succeeds
     assert!(parse_conf(&src, &ModuleRegistry::new(default_modules())).is_ok());
-    // gzip 模块移除 → unknown directive
+    // gzip module removed → unknown directive
     let err = parse_conf(&src, &registry_without("gzip")).expect_err("应报错");
     match err {
         ConfigError::UnknownDirective(msg) => {

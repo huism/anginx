@@ -1,6 +1,6 @@
 #!/bin/sh
-# 下载 nginx 参考源码到 vendor/（gitignored，仅供研究对照）
-# 用法: scripts/fetch-nginx.sh [版本号]  默认 1.27.4（stable）
+# download nginx reference source into vendor/ (gitignored, for research reference only)
+# usage: scripts/fetch-nginx.sh [version]  default 1.27.4 (stable)
 set -eu
 
 VERSION="${1:-1.27.4}"

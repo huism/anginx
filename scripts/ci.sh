@@ -1,27 +1,27 @@
 #!/bin/sh
-# 本地 CI 流水线（对照 .github/workflows/ci.yml 的检查项）。
+# Local CI pipeline (mirrors the checks in .github/workflows/ci.yml).
 #
-# 直接在 Linux 上运行（cargo 原生执行）。阶段设计（效率优先）：
+# Runs directly on Linux (native cargo). Stage design (efficiency-first):
 #
-#   [1] preflight   cargo fetch——依赖一次性下载缓存（避免后续步骤
-#                   中途解析/下载）
-#   [2] fmt         cargo fmt --check——后台并行（不占 cargo 构建锁，
-#                   与编译步骤真并行）
-#   [3] test        cargo test --workspace——主编译 + 全量测试
-#                   （独立 build 步骤已并入：clippy --all-targets +
-#                   test + release 三态合覆盖全部编译形态，避免重复
-#                   编译）
-#   [4] clippy      cargo clippy -D warnings（复用共享 target 缓存——
-#                   不 clean、不重复下载）
-#   [5] release     cargo build --release（发布产物）
-#   [6] deliver     **并行**：deb/rpm 打包 ∥ release 二进制冒烟
-#                   （-t 配置校验 + 短暂真实服务 curl 验证）
+#   [1] preflight   cargo fetch — one-shot dependency download cache (avoiding
+#                   mid-step resolution/downloads)
+#   [2] fmt         cargo fmt --check — background parallel (no cargo build
+#                   lock held; truly parallel with the build steps)
+#   [3] test        cargo test --workspace — main compile + full tests
+#                   (the separate build step is merged in: clippy --all-targets +
+#                   test + release together cover all compile shapes, avoiding
+#                   repeated compilation)
+#   [4] clippy      cargo clippy -D warnings (reuses the shared target cache —
+#                   no clean, no repeated downloads)
+#   [5] release     cargo build --release (release artifacts)
+#   [6] deliver     **parallel**: deb/rpm packaging ∥ release-binary smoke
+#                   (-t config check + short-lived real-service curl check)
 #
-# 并发说明：cargo 各步骤共享 target 目录（构建锁串行化——共享缓存
-# 才是效率关键，并行 cargo 反而互相等待）；真并行发生在 fmt（无
-# cargo 锁）与交付阶段（打包/冒烟均只读 release 产物）。
+# Concurrency notes: cargo steps share the target directory (the build lock
+# serializes them — the shared cache is the efficiency lever; parallel cargo would
+# just wait on each other). True parallelism happens in fmt (no cargo lock) and the delivery stage (packaging/smoke only read the release artifacts).
 #
-# 用法: scripts/ci.sh [--skip-package]
+# Usage: scripts/ci.sh [--skip-package]
 set -eu
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -33,9 +33,9 @@ SKIP_PACKAGE=0
 T0=$(date +%s)
 elapsed() { echo "(+$(( $(date +%s) - T0 ))s)"; }
 
-# fmt 后台并行（第 2 步启动，末步收口）。set +e：fmt 失败时子 shell
-# 不得被继承的 -e 提前终止——rc 文件必须落盘，主脚本 wait 后才能
-# 打出诊断（否则 set -eu 下 wait 非零直接静默退出）
+# fmt background parallel (started at step 2, collected at the end). set +e: on fmt
+# failure the subshell must not be terminated early by the inherited -e — the rc file
+# must land on disk so the main script can print diagnostics after wait (otherwise under set -eu a non-zero wait exits silently)
 fmt_bg() {
     set +e
     cargo fmt --all -- --check > /tmp/anginx-ci-fmt.log 2>&1
@@ -58,11 +58,11 @@ cargo clippy --workspace --all-targets -- -D warnings
 echo "== [5/6] release build $(elapsed) =="
 cargo build --release --workspace
 
-# ---- 交付阶段：fmt 收口 + 打包 ∥ 冒烟（并行） ----
+# ---- delivery stage: fmt collection + packaging ∥ smoke (parallel) ----
 
 echo "== [6/6] deliver: fmt 收口 + 打包 ∥ release 冒烟 $(elapsed) =="
 
-wait $FMT_PID || true # 子 shell 已自收口（rc 落盘）；退出码在此判定
+wait $FMT_PID || true # subshell already self-collected (rc on disk); exit code decided here
 FMT_RC=$(cat /tmp/anginx-ci-fmt.rc 2>/dev/null || echo 1)
 if [ "$FMT_RC" != "0" ]; then
     echo "fmt check FAILED:"
@@ -72,7 +72,7 @@ if [ "$FMT_RC" != "0" ]; then
 fi
 echo "fmt: ok"
 
-# 冒烟（后台）：release 二进制 -t 校验 + 短暂真实服务
+# smoke (background): release-binary -t check + short-lived real service
 smoke_bg() {
     BIN="$ROOT/target/release/anginx"
     SMOKE_DIR="$(mktemp -d)"

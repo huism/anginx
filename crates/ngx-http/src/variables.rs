@@ -81,7 +81,7 @@ pub fn resolve(name: &str, ctx: &VarCtx<'_>) -> Option<String> {
     match name {
         "uri" | "document_uri" => Some(String::from_utf8_lossy(ctx.uri).into_owned()),
         "request_uri" => {
-            // 对照 r->unparsed_uri：原始 URI + 查询串
+            // cf. r->unparsed_uri: original URI + query string
             let mut v = String::from_utf8_lossy(ctx.raw_uri).into_owned();
             if let Some(a) = ctx.args {
                 v.push('?');
@@ -90,7 +90,7 @@ pub fn resolve(name: &str, ctx: &VarCtx<'_>) -> Option<String> {
             Some(v)
         }
         "host" => {
-            // 对照 $host：Host 头（小写）> server 名 > 回退
+            // cf. $host: Host header (lowercased) > server name > fallback
             if let Some(h) = ctx.host_header {
                 let h = h.trim();
                 if !h.is_empty() {
@@ -100,7 +100,7 @@ pub fn resolve(name: &str, ctx: &VarCtx<'_>) -> Option<String> {
             ctx.server_name.map(|s| s.to_string())
         }
         "request_method" => Some(ctx.method.to_string()),
-        // 对照 ngx_http_variable_args：无 ? 时返回空串（非缺失）
+        // cf. ngx_http_variable_args: no ? → empty string (not missing)
         "args" | "query_string" => {
             Some(String::from_utf8_lossy(ctx.args.unwrap_or(b"")).into_owned())
         }
@@ -108,7 +108,7 @@ pub fn resolve(name: &str, ctx: &VarCtx<'_>) -> Option<String> {
         "server_name" => ctx.server_name.map(|s| s.to_string()),
         "scheme" => Some(ctx.scheme.to_string()),
         _ => {
-            // $http_<name>：名还原（'_'→'-'、小写）后查头
+            // $http_<name>: restore the name ('_'→'-', lowercase) then look up the header
             if let Some(hname) = name.strip_prefix("http_") {
                 if !is_letter_name(hname) {
                     return None;
@@ -150,13 +150,13 @@ pub fn expand(template: &[u8], ctx: &VarCtx<'_>) -> Vec<u8> {
     while i < template.len() {
         if template[i] == b'$' && i + 1 < template.len() {
             if template[i + 1] == b'$' {
-                out.push(b'$'); // $$ 转义
+                out.push(b'$'); // $$ escape
                 i += 2;
                 continue;
             }
-            // 变量名扫描（${...} 或裸名）
+            // variable-name scan (${...} or bare name)
             let (name, next) = if template[i + 1] == b'{' {
-                // ${name}：至下一个 '}'
+                // ${name}: up to the next '}'
                 match template[i + 2..].iter().position(|&c| c == b'}') {
                     Some(rel) => {
                         let name =
@@ -164,14 +164,14 @@ pub fn expand(template: &[u8], ctx: &VarCtx<'_>) -> Vec<u8> {
                         (name, i + 2 + rel + 1)
                     }
                     None => {
-                        // 未闭合 → 字面（防御）
+                        // unclosed → literal (defensive)
                         out.push(b'$');
                         i += 1;
                         continue;
                     }
                 }
             } else {
-                // 裸名：字母数字下划线
+                // bare name: alphanumerics and underscore
                 let mut j = i + 1;
                 while j < template.len()
                     && (template[j].is_ascii_alphanumeric() || template[j] == b'_')
@@ -179,7 +179,7 @@ pub fn expand(template: &[u8], ctx: &VarCtx<'_>) -> Vec<u8> {
                     j += 1;
                 }
                 if j == i + 1 {
-                    out.push(b'$'); // $ 后非标点 → 字面
+                    out.push(b'$'); // non-punctuation after $ → literal
                     i += 1;
                     continue;
                 }
@@ -188,7 +188,7 @@ pub fn expand(template: &[u8], ctx: &VarCtx<'_>) -> Vec<u8> {
             match resolve(&name, ctx) {
                 Some(v) => out.extend_from_slice(v.as_bytes()),
                 None => {
-                    // 未知 → 保留字面 $name（防御——配置期已校验）
+                    // unknown → keep the literal $name (defensive — validated at config time)
                     out.extend_from_slice(&template[i..next]);
                 }
             }
@@ -220,7 +220,7 @@ pub fn first_unknown_variable(template: &str) -> Option<String> {
                         String::from_utf8_lossy(&bytes[i + 2..i + 2 + rel]).into_owned(),
                         i + 2 + rel + 1,
                     ),
-                    None => (String::new(), i + 1), // 未闭合 → 展开期字面
+                    None => (String::new(), i + 1), // unclosed → literal at expansion time
                 }
             } else {
                 let mut j = i + 1;
@@ -275,8 +275,8 @@ mod tests {
                 _ => None,
             }
         };
-        // raw_uri = 路径部分（对照解析器拆分）；$request_uri 由
-        // resolve 追加查询串还原 unparsed_uri 形态
+        // raw_uri = the path part (cf. the parser split); $request_uri is
+        // restored to unparsed_uri form by resolve appending the query string
         let c = ctx(b"/a/b", b"/a/b", Some(b"x=1"), &hdr);
         assert_eq!(resolve("uri", &c).unwrap(), "/a/b");
         assert_eq!(resolve("document_uri", &c).unwrap(), "/a/b");
@@ -290,11 +290,11 @@ mod tests {
         assert_eq!(resolve("scheme", &c).unwrap(), "https");
         assert_eq!(resolve("http_user_agent", &c).unwrap(), "curl/8");
         assert_eq!(resolve("no_such", &c), None);
-        // Host 头缺失 → server 名回退
+        // Host header missing → server-name fallback
         let mut c2 = ctx(b"/", b"/", None, &hdr);
         c2.host_header = None;
         assert_eq!(resolve("host", &c2).unwrap(), "srv.local");
-        // 对照 ngx_http_variable_args：无 ? → 空串
+        // cf. ngx_http_variable_args: no ? → empty string
         assert_eq!(resolve("args", &c2).unwrap(), "");
         assert_eq!(resolve("query_string", &c2).unwrap(), "");
         assert_eq!(resolve("request_uri", &c2).unwrap(), "/");
@@ -304,16 +304,16 @@ mod tests {
     fn expand_forms() {
         let hdr = |_n: &str| -> Option<&[u8]> { None };
         let c = ctx(b"/p/q", b"/p/q", None, &hdr);
-        // 裸名 / ${} / $$ 转义 / 未知保留字面
+        // bare name / ${} / $$ escape / unknown kept literal
         assert_eq!(expand(b"$uri", &c), b"/p/q");
         assert_eq!(expand(b"${uri}!", &c), b"/p/q!");
         assert_eq!(expand(b"$$uri", &c), b"$uri");
         assert_eq!(expand(b"a$remote_addr b", &c), b"a10.1.2.3 b");
         assert_eq!(expand(b"$unknown_var", &c), b"$unknown_var");
         assert_eq!(expand(b"plain", &c), b"plain");
-        // ${} 未闭合 → 字面 $
+        // ${} unclosed → literal $
         assert_eq!(expand(b"${uri", &c), b"${uri");
-        // $ 后非标点 → 字面
+        // non-punctuation after $ → literal
         assert_eq!(expand(b"$-", &c), b"$-");
     }
 
@@ -331,7 +331,7 @@ mod tests {
         assert!(known_variable("http_user_agent"));
         assert!(known_variable("http_x_custom_header"));
         assert!(!known_variable("no_such"));
-        assert!(!known_variable("http_")); // 空名
-        assert!(!known_variable("http_9x")); // 数字首字符
+        assert!(!known_variable("http_")); // empty name
+        assert!(!known_variable("http_9x")); // leading digit
     }
 }

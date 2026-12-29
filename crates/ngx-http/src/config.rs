@@ -219,10 +219,10 @@ impl GzipOverride {
             base.enabled = v;
         }
         if let Some(v) = &self.types {
-            // 对照 ngx_http_types_slot：缺省 text/html 预置 + duplicate
-            // 跳过（大小写不敏感）——本级覆盖 = 种子 ∪ 列表（父级
-            // 列表丢弃，对照 ngx_http_merge_types 子级 keys 优先）；
-            // `*` 哨兵独占（对照 types == (void *)-1）
+            // cf. ngx_http_types_slot: default text/html pre-seeded + duplicate
+            // skipped (case-insensitive) — this level's override = seed ∪ list (parent
+            // list discarded, cf. ngx_http_merge_types child keys win);
+            // the `*` sentinel is exclusive (cf. types == (void *)-1)
             if v.iter().any(|t| t == "*") {
                 base.types = vec!["*".into()];
             } else {
@@ -904,14 +904,14 @@ impl ServerConfig {
 /// ngx_strlow).
 pub fn match_wildcard_names(names: &[&[String]], host: &str) -> Option<usize> {
     let h = host.to_lowercase();
-    // 1. 精确匹配
+    // 1. exact match
     for (i, ns) in names.iter().enumerate() {
         if ns.iter().any(|n| n.to_lowercase() == h) {
             return Some(i);
         }
     }
-    // 2. 前导通配（最长后缀优先；`*.suffix` 匹配 suffix 本身与子域）
-    let mut best: Option<(usize, usize)> = None; // (idx, suffix 长度)
+    // 2. leading wildcard (longest suffix wins; `*.suffix` matches suffix itself and subdomains)
+    let mut best: Option<(usize, usize)> = None; // (idx, suffix length)
     for (i, ns) in names.iter().enumerate() {
         for n in ns.iter() {
             let nl = n.to_lowercase();
@@ -930,8 +930,8 @@ pub fn match_wildcard_names(names: &[&[String]], host: &str) -> Option<usize> {
     if let Some((i, _)) = best {
         return Some(i);
     }
-    // 3. 尾通配（最长前缀优先；要求至少一个尾标签——对照
-    // ngx_hash_find_wc_tail i==len → NULL）
+    // 3. trailing wildcard (longest prefix wins; requires at least one trailing label — cf.
+    // ngx_hash_find_wc_tail i==len → NULL)
     let mut best: Option<(usize, usize)> = None;
     for (i, ns) in names.iter().enumerate() {
         for n in ns.iter() {
@@ -1148,15 +1148,15 @@ impl HttpConfig {
         if h.is_empty() {
             return &self.servers[default_idx];
         }
-        // 1-3. 精确/通配（对照 ngx_hash_find_combined 序 + wc_head/
-        // wc_tail 语义——最长后缀/前缀优先，见 match_wildcard_names）
+        // 1-3. exact/wildcard (cf. the ngx_hash_find_combined order + wc_head/
+        // wc_tail semantics — longest suffix/prefix wins, see match_wildcard_names)
         let refs: Vec<&[String]> = self.servers.iter().map(|s| &s.server_name[..]).collect();
         if let Some(i) = match_wildcard_names(&refs, &h) {
             return &self.servers[i];
         }
-        // 4. 正则 server_name（`~pat`；nginx 声明序——本项目按 server
-        // 声明序展平近似。大小写：模式含大写 → caseless，对照
-        // ngx_http_core_server_name 的 NGX_REGEX_CASELESS 判定）
+        // 4. regex server_name (`~pat`; nginx declaration order — this project approximates by
+        // flattening in server declaration order. Casing: pattern contains uppercase → caseless, cf.
+        // the NGX_REGEX_CASELESS decision of ngx_http_core_server_name)
         for s in &self.servers {
             for n in &s.server_name {
                 let Some(pat) = n.strip_prefix('~') else {
@@ -1169,7 +1169,7 @@ impl HttpConfig {
                 }
             }
         }
-        // 5. 默认 server（per-listener：default_idx）
+        // 5. default server (per-listener: default_idx)
         &self.servers[default_idx]
     }
 
@@ -1210,11 +1210,11 @@ impl HttpConfig {
                     }
                 }
                 LocationKind::Regex | LocationKind::RegexCaseInsensitive => {
-                    // 正则延后评估（前缀/精确先行）
+                    // regex evaluated later (prefix/exact first)
                 }
                 LocationKind::Named => {
-                    // 命名 location 永不参与 URI 匹配（对照
-                    // ngx_http_named_location 仅内部重定向到达）
+                    // named locations never participate in URI matching (cf.
+                    // ngx_http_named_location is only reached via internal redirect)
                 }
             }
         }
@@ -1387,8 +1387,8 @@ pub fn parse_http_with(
     let mut next_upstream = DEFAULT_NEXT_UPSTREAM;
     let mut next_upstream_tries = 0u32;
     let mut next_upstream_timeout = Duration::ZERO;
-    // 指令注册表分派（对照 ngx_conf_file 按 ngx_command_t 注册表分派；
-    // 未知指令 → 报错，对照 nginx EMERG "unknown directive"）
+    // directive registry dispatch (cf. ngx_conf_file dispatching by the ngx_command_t registry;
+    // unknown directive → error, cf. the nginx EMERG "unknown directive")
     for d in block {
         let m = reg
             .find_command(&d.name, CmdContext::Http)
@@ -1418,8 +1418,8 @@ pub fn parse_http_with(
     if servers.is_empty() {
         return Err(ConfigError::NoServer);
     }
-    // default_server 标志重复检查（对照 ngx_http.c 1305-1317：
-    // 每 address:port 至多一个 default_server——重复 → EMERG）
+    // default_server flag duplicate check (cf. ngx_http.c 1305-1317:
+    // at most one default_server per address:port — duplicate → EMERG)
     let mut flagged_addrs: Vec<SocketAddr> = Vec::new();
     for s in &servers {
         if !s.default_server {
@@ -1430,10 +1430,10 @@ pub fn parse_http_with(
         }
         flagged_addrs.push(s.listen);
     }
-    // http 级 gzip：缺省基值 + 本级覆盖
+    // http-level gzip: default base + this level's override
     let mut gzip = crate::gzip::GzipConfig::default();
     gzip_over.apply(&mut gzip);
-    // log_format 重名检查（对照 ngx_http_log_module 的 duplicate 拒绝）
+    // log_format duplicate-name check (cf. the ngx_http_log_module duplicate rejection)
     for (i, (name, _)) in log_formats.iter().enumerate() {
         if log_formats[..i].iter().any(|(n, _)| n == name) {
             return Err(ConfigError::LogFormatInvalid(format!(
@@ -1483,8 +1483,8 @@ pub(crate) fn apply_gzip_directive(
             if d.args.is_empty() {
                 return Err(ConfigError::LocationNoBlockArg("gzip_types".into()));
             }
-            // duplicate MIME 跳过（对照 types_slot 的 WARN + goto
-            // next——大小写不敏感去重，保序）
+            // duplicate MIME skipped (cf. the types_slot WARN + goto
+            // next — case-insensitive dedup, order kept)
             let mut seen: Vec<String> = Vec::with_capacity(d.args.len());
             for t in &d.args {
                 if !seen.iter().any(|s| s.eq_ignore_ascii_case(t)) {
@@ -1500,7 +1500,7 @@ pub(crate) fn apply_gzip_directive(
         "gzip_comp_level" => {
             let s = first_arg(d, "gzip_comp_level")?;
             let n: u32 = s.parse().map_err(|_| ConfigError::SizeInvalid(s.clone()))?;
-            // 对照 nginx comp_level 范围 1-9
+            // cf. the nginx comp_level range 1-9
             if n > 9 {
                 return Err(ConfigError::SizeInvalid(s));
             }
@@ -1639,8 +1639,8 @@ pub(crate) fn parse_access_log(d: &Directive) -> Result<Option<AccessLogConfig>,
         None => Err(ConfigError::AccessLogNoPath),
         Some("off") => Ok(None),
         Some(path) => {
-            // 格式名自由解析（对照 ngx_http_log_module 的 format 槽——
-            // LOG 阶段对 log_formats 解析；未知名回退 combined）
+            // format name freely parsed (cf. the ngx_http_log_module format slot —
+            // the LOG phase resolves log_formats; unknown names fall back to combined)
             let format = d
                 .args
                 .get(1)
@@ -1708,7 +1708,7 @@ pub(crate) fn parse_proxy_pass(d: &Directive) -> Result<ProxyPassConfig, ConfigE
             s
         )));
     };
-    // URI 部分：首个 '/' 起（对照 nginx URL 切分）；其余为 host[:port]
+    // URI part: from the first '/' (cf. the nginx URL split); the rest is host[:port]
     let (hostport, uri) = match rest.find('/') {
         Some(p) => (&rest[..p], Some(rest[p..].to_string())),
         None => (rest, None),
@@ -1735,7 +1735,7 @@ pub(crate) fn parse_upstream(
     let mut ka = 0usize;
     let mut algorithm = UpstreamAlgorithm::default();
     let mut alg_set = false;
-    // 方法指令置位（对照各 *_module 的 duplicate 拒绝语义）
+    // method directive flag setting (cf. each *_module's duplicate rejection semantics)
     let set_alg = |alg: UpstreamAlgorithm,
                    set: &mut bool,
                    cur: &mut UpstreamAlgorithm|
@@ -1755,8 +1755,8 @@ pub(crate) fn parse_upstream(
                 let arg = first_arg(d, "server")?;
                 let (host, port) = split_hostport(&arg, &format!("upstream {} {}", name, arg))?;
                 let mut weight = 1u32;
-                // 健康标记参数（对照 ngx_http_upstream_round_robin
-                // 405-406 缺省：max_fails=1 / fail_timeout=10s）
+                // health-marking parameters (cf. ngx_http_upstream_round_robin
+                // 405-406 defaults: max_fails=1 / fail_timeout=10s)
                 let mut max_fails = 1u32;
                 let mut fail_timeout = Duration::from_secs(10);
                 let mut down = false;
@@ -1777,7 +1777,7 @@ pub(crate) fn parse_upstream(
                     } else if a == "down" {
                         down = true;
                     }
-                    // backups：解析但不使用（对照 backup 语义留后续）
+                    // backups: parsed but unused (cf. the backup semantics deferred)
                 }
                 servers.push(UpstreamServer {
                     host,
@@ -1788,12 +1788,12 @@ pub(crate) fn parse_upstream(
                     down,
                 });
             }
-            // 调度算法方法指令（对照 ngx_http_upstream_*_module）
+            // scheduling-algorithm method directives (cf. ngx_http_upstream_*_module)
             "least_conn" => set_alg(UpstreamAlgorithm::LeastConn, &mut alg_set, &mut algorithm)?,
             "ip_hash" => set_alg(UpstreamAlgorithm::IpHash, &mut alg_set, &mut algorithm)?,
             "hash" => {
                 let key = first_arg(d, "hash")?.to_string();
-                // consistent 参数解析但不实现（ketama 环偏差——文档注明）
+                // consistent parameter parsed but not implemented (ketama ring deviation — noted in docs)
                 set_alg(
                     UpstreamAlgorithm::Hash { key },
                     &mut alg_set,
@@ -1801,7 +1801,7 @@ pub(crate) fn parse_upstream(
                 )?
             }
             "random" => set_alg(UpstreamAlgorithm::Random, &mut alg_set, &mut algorithm)?,
-            // 对照 ngx_http_upstream_keepalive_module 的 keepalive 指令
+            // cf. the ngx_http_upstream_keepalive_module keepalive directive
             "keepalive" => {
                 let n: usize = first_arg(d, "keepalive")?
                     .parse()
@@ -1985,10 +1985,10 @@ pub(crate) fn parse_bool_flag(d: &Directive, what: &str) -> Result<bool, ConfigE
 pub(crate) fn parse_listen(d: &Directive) -> Result<(SocketAddr, bool, bool), ConfigError> {
     let s = first_arg(d, "listen")?;
     let ssl = d.args[1..].iter().any(|a| a == "ssl");
-    // reuseport 参数（对照 ngx_listening_t.reuseport——listen 指令
-    // 参数集子集：ssl/reuseport）
+    // reuseport parameter (cf. ngx_listening_t.reuseport — the listen directive
+    // parameter-set subset: ssl/reuseport)
     let reuseport = d.args[1..].iter().any(|a| a == "reuseport");
-    // 纯端口
+    // bare port
     if let Ok(port) = s.parse::<u16>() {
         return Ok((SocketAddr::from(([0, 0, 0, 0], port)), ssl, reuseport));
     }
@@ -2007,12 +2007,12 @@ pub(crate) fn parse_location_with(
     d: &Directive,
     reg: &ModuleRegistry,
 ) -> Result<LocationConfig, ConfigError> {
-    // 修饰符解析（对照 ngx_http_core_location 逐分支）：
-    // - 双参形式（`location = /x`）：首参必须为有效修饰符，否则
+    // modifier parsing (cf. the ngx_http_core_location branches):
+    // - two-arg form (`location = /x`): the first arg must be a valid modifier, otherwise
     //   EMERG "invalid location modifier"
-    // - 单参/多参其余形式（nginx else 分支只取 value[1]，多余参数
-    //   忽略——quirk 照复刻）：粘连式前缀剥离（`=/x`、`^~/x`、
-    //   `~x`、`~*x`）；否则整 token 为前缀
+    // - single/multi-arg other forms (the nginx else branch takes only value[1], extra args
+    //   ignored — quirk replicated): glued prefix stripping (`=/x`, `^~/x`,
+    //   `~x`, `~*x`); otherwise the whole token is the prefix
     if d.args.is_empty() {
         return Err(ConfigError::LocationNoPrefix);
     }
@@ -2031,7 +2031,7 @@ pub(crate) fn parse_location_with(
         }
     } else {
         let token = d.args[0].as_str();
-        // 顺序敏感：~* 先于 ~ 判定（对照 nginx data[0]=='~' 后查 data[1]）
+        // order-sensitive: ~* judged before ~ (cf. nginx checking data[1] after data[0]=='~')
         if let Some(rest) = token.strip_prefix('=') {
             (LocationKind::Exact, rest.to_string())
         } else if let Some(rest) = token.strip_prefix("^~") {
@@ -2041,15 +2041,15 @@ pub(crate) fn parse_location_with(
         } else if let Some(rest) = token.strip_prefix('~') {
             (LocationKind::Regex, rest.to_string())
         } else if let Some(rest) = token.strip_prefix('@') {
-            // 命名 location（对照 ngx_http_core_location 的 '@' 分支：
-            // clcf->named = 1；双参 `= @x` 形式不识别——对照 nginx
-            // 修饰符分支无 '@' 检查）
+            // named location (cf. the ngx_http_core_location '@' branch:
+            // clcf->named = 1; the two-arg `= @x` form is not recognized — cf. the nginx
+            // modifier branch having no '@' check)
             (LocationKind::Named, rest.to_string())
         } else {
             (LocationKind::Prefix, token.to_string())
         }
     };
-    // 正则编译（解析期——对照 ngx_http_core_regex 的编译失败 EMERG）
+    // regex compilation (parse time — cf. the ngx_http_core_regex compile-failure EMERG)
     let compiled = match kind {
         LocationKind::Regex => Some(compile_regex(&prefix, false)?),
         LocationKind::RegexCaseInsensitive => Some(compile_regex(&prefix, true)?),
@@ -2078,7 +2078,7 @@ pub(crate) fn parse_location_with(
     let mut next_upstream_tries: Option<u32> = None;
     let mut next_upstream_timeout: Option<Duration> = None;
     if let Some(block) = &d.block {
-        // 指令注册表分派（对照 ngx_command_t LOC_CONF 集合）
+        // directive registry dispatch (cf. the ngx_command_t LOC_CONF set)
         for inner in block {
             let m = reg
                 .find_command(&inner.name, CmdContext::Location)
@@ -2113,10 +2113,10 @@ pub(crate) fn parse_location_with(
             m.apply_command(inner, &mut scope, reg)?;
         }
     }
-    // nginx 对照校验（ngx_http_proxy_module.c 4427-4446）：正则
-    // location 禁 proxy_pass URI 部分（配置期 EMERG——无 URI 时
-    // loc_len=0 全 uri 透传，与本实现替换分支一致）。正则 alias
-    // 已支持捕获变量展开（$1..$9——expand_alias_captures）
+    // nginx parity check (ngx_http_proxy_module.c 4427-4446): regex
+    // locations forbid the proxy_pass URI part (config-time EMERG — without a URI
+    // loc_len=0 passes the whole uri through, matching this implementation's replacement branch). Regex alias
+    // already supports capture variable expansion ($1..$9 — expand_alias_captures)
     if matches!(
         kind,
         LocationKind::Regex | LocationKind::RegexCaseInsensitive
@@ -2261,7 +2261,7 @@ mod tests {
     }
 
     fn http_block(src: &str) -> Vec<Directive> {
-        // src 为 http 块**内部**内容
+        // src is content **inside** the http block
         dirs(src)
     }
 
@@ -2432,8 +2432,8 @@ mod tests {
         );
         assert!(cfg.servers[1].default_server);
 
-        // 同地址重复标志 → 配置期报错（对照 "a duplicate default
-        // server for %V"）
+        // duplicate flag on the same address → config-time error (cf. "a duplicate default
+        // server for %V")
         let block = http_block(
             r#"
             server {
@@ -2453,7 +2453,7 @@ mod tests {
             e
         );
 
-        // 不同地址各自标志 → 合法
+        // different addresses each carrying the flag → legal
         let block = http_block(
             r#"
             server {
@@ -2489,7 +2489,7 @@ mod tests {
         assert_eq!(s.locations.len(), 2);
         assert_eq!(s.locations[1].kind, LocationKind::Named);
         assert_eq!(s.locations[1].prefix, "fallback");
-        // URI 匹配永不返回命名 location（前缀 / 兜底命中）
+        // URI matching never returns a named location (prefix / fallback hit)
         let l = cfg.find_location(s, "/zzz").unwrap();
         assert!(!matches!(l.kind, LocationKind::Named));
         assert_eq!(l.prefix, "/");
@@ -2528,26 +2528,26 @@ mod tests {
         let cfg = parse_http(&block).unwrap();
         let names = |h: &str| cfg.find_server(Some(h)).server_name.clone();
 
-        // 精确胜过通配（同后缀）
+        // exact beats wildcard (same suffix)
         assert_eq!(names("exact.wild.example"), vec!["exact.wild.example"]);
-        // 前导通配：子域匹配 + 本体匹配（对照 wc_head "both" 位）
+        // leading wildcard: subdomain match + self match (cf. the wc_head "both" bit)
         assert_eq!(names("www.wild.example"), vec!["*.wild.example"]);
         assert_eq!(names("a.b.wild.example"), vec!["*.wild.example"]);
         assert_eq!(names("wild.example"), vec!["*.wild.example"]);
-        // 尾通配：至少一个尾标签
+        // trailing wildcard: at least one trailing label
         assert_eq!(names("tail.anything"), vec!["tail.*"]);
         assert_eq!(
             names("tail"),
             vec!["default.srv"],
             "尾通配不匹配裸前缀（对照 ngx_hash_find_wc_tail i==len → NULL）"
         );
-        // 正则（声明序；锚定模式）
+        // regex (declaration order; anchored pattern)
         assert_eq!(names("reg.example"), vec![r"~^reg\.example$"]);
         assert_eq!(names("xreg.example"), vec!["default.srv"], "锚定不匹配");
-        // 大小写不敏感（对照 ngx_strlow）
+        // case-insensitive (cf. ngx_strlow)
         assert_eq!(names("WWW.WILD.EXAMPLE"), vec!["*.wild.example"]);
         assert_eq!(names("Exact.Wild.Example"), vec!["exact.wild.example"]);
-        // 未匹配 → 默认（第一个）
+        // no match → default (first)
         assert_eq!(names("nope.other"), vec!["default.srv"]);
     }
 
@@ -2568,17 +2568,17 @@ mod tests {
         assert!(ok("example.*").is_ok(), "`example.*` 合法");
         assert!(ok("~^www\\.").is_ok(), "合法正则");
         assert!(ok("~(WwW)\\.").is_ok(), "含大写 → caseless 编译");
-        // 非法：前导 * 但次字符非 .
+        // illegal: leading * but the next char is not .
         assert!(matches!(
             ok("*example"),
             Err(ConfigError::ServerNameInvalid(_))
         ));
-        // 非法：裸 *
+        // illegal: bare *
         assert!(matches!(ok("*"), Err(ConfigError::ServerNameInvalid(_))));
-        // 非法：裸 .（len < 2——对照 nginx 仅拒 len<2，".example" 合法）
+        // illegal: bare . (len < 2 — cf. nginx rejecting only len<2; ".example" is legal)
         assert!(matches!(ok("."), Err(ConfigError::ServerNameInvalid(_))));
         assert!(ok(".example").is_ok(), "`.example` 合法（len ≥ 2）");
-        // 非法：空正则 / 不可编译正则
+        // illegal: empty regex / uncompilable regex
         assert!(matches!(ok("~"), Err(ConfigError::ServerNameInvalid(_))));
         assert!(matches!(ok("~(["), Err(ConfigError::ServerNameInvalid(_))));
     }
@@ -2591,19 +2591,19 @@ mod tests {
 
     #[test]
     fn etag_autoindex_directives() {
-        // 缺省 off
+        // default off
         let block = http_block("server { listen 80; }");
         let cfg = parse_http(&block).unwrap();
         assert!(!cfg.servers[0].etag);
         assert!(!cfg.servers[0].autoindex);
 
-        // server 级 on
+        // server-level on
         let block = http_block("server { listen 80; etag on; autoindex on; }");
         let cfg = parse_http(&block).unwrap();
         assert!(cfg.servers[0].etag);
         assert!(cfg.servers[0].autoindex);
 
-        // location 级覆盖 + 继承（server：etag on、autoindex off）
+        // location-level override + inheritance (server: etag on, autoindex off)
         let block = http_block(
             r#"
             server {
@@ -2630,7 +2630,7 @@ mod tests {
             "autoindex 继承 server（off）"
         );
 
-        // 非法 flag → 错误
+        // illegal flag → error
         let block = http_block("server { listen 80; etag yes; }");
         assert!(parse_http(&block).is_err());
     }
@@ -2640,7 +2640,7 @@ mod tests {
     /// tries/timeout three-level inheritance; invalid values error).
     #[test]
     fn proxy_next_upstream_directive_group() {
-        // 缺省 error|timeout（对照 nginx 文档缺省）
+        // default error|timeout (cf. the nginx documented default)
         let block = http_block("server { listen 80; }");
         let cfg = parse_http(&block).unwrap();
         let s = &cfg.servers[0];
@@ -2649,7 +2649,7 @@ mod tests {
         assert_eq!(p.tries, 0);
         assert_eq!(p.timeout, Duration::ZERO);
 
-        // http 级累积（OR 叠加缺省）
+        // http-level accumulation (OR-stacked onto the default)
         let block = http_block("proxy_next_upstream http_502; server { listen 80; }");
         let cfg = parse_http(&block).unwrap();
         let s = &cfg.servers[0];
@@ -2658,13 +2658,13 @@ mod tests {
             FT_ERROR | FT_TIMEOUT | FT_HTTP_502
         );
 
-        // off → 清零（对照 ngx_http_upstream 的 off 分支）
+        // off → cleared (cf. the ngx_http_upstream off branch)
         let block = http_block("proxy_next_upstream off; server { listen 80; }");
         let cfg = parse_http(&block).unwrap();
         let s = &cfg.servers[0];
         assert_eq!(cfg.effective_next_upstream(s, None).flags, 0);
 
-        // tries/timeout + server 级继承
+        // tries/timeout + server-level inheritance
         let block = http_block(
             r#"
             proxy_next_upstream_tries 3;
@@ -2686,7 +2686,7 @@ mod tests {
         let pb = cfg.effective_next_upstream(s, Some(b));
         assert_eq!(pb.tries, 1, "location 覆盖");
 
-        // 非法值 → 配置期报错
+        // illegal value → config-time error
         let block = http_block("proxy_next_upstream bogus; server { listen 80; }");
         let e = parse_http(&block).unwrap_err();
         assert!(matches!(e, ConfigError::UpstreamInvalid(_)), "{:?}", e);
@@ -2704,13 +2704,13 @@ mod tests {
         assert!(!s.ssl);
         assert!(s.reuseport, "reuseport 参数应置位");
 
-        // 与 ssl 共存
+        // coexists with ssl
         let block = http_block("server { listen 8443 ssl reuseport; }");
         let cfg = parse_http(&block).unwrap();
         let s = &cfg.servers[0];
         assert!(s.ssl && s.reuseport);
 
-        // 无参数 → 缺省
+        // no parameter → default
         let block = http_block("server { listen 80; }");
         let cfg = parse_http(&block).unwrap();
         assert!(!cfg.servers[0].reuseport);
@@ -2733,10 +2733,10 @@ mod tests {
         ];
         let refs: Vec<&[String]> = lists.iter().map(|v| v.as_slice()).collect();
 
-        // 精确优先于通配
+        // exact beats wildcard
         assert_eq!(match_wildcard_names(&refs, "exact.local"), Some(0));
-        // 最长后缀优先：x.sub.deep.local → *.sub.deep.local(3) 而非
-        // *.example.com 类短后缀（对照 wc_head 链）
+        // longest suffix wins: x.sub.deep.local → *.sub.deep.local(3) rather than
+        // a short suffix like *.example.com (cf. the wc_head chain)
         assert_eq!(match_wildcard_names(&refs, "x.sub.deep.local"), Some(3));
         assert_eq!(
             match_wildcard_names(&refs, "x.deep.local"),
@@ -2749,15 +2749,15 @@ mod tests {
             Some(1),
             "*.com 匹配裸后缀 y.com"
         );
-        // 尾通配：最长前缀优先（a.b.* 胜过 tailwild.*？不同前缀各匹配）
+        // trailing wildcard: longest prefix wins (a.b.* beats tailwild.*? different prefixes match separately)
         assert_eq!(match_wildcard_names(&refs, "tailwild.example"), Some(4));
         assert_eq!(match_wildcard_names(&refs, "a.b.c"), Some(5));
-        // 大小写不敏感
+        // case-insensitive
         assert_eq!(match_wildcard_names(&refs, "EXACT.LOCAL"), Some(0));
         assert_eq!(match_wildcard_names(&refs, "X.SUB.DEEP.LOCAL"), Some(3));
-        // 无命中
+        // no hit
         assert_eq!(match_wildcard_names(&refs, "nope.org"), None);
-        // 尾通配要求至少一个尾标签（对照 wc_tail i==len → NULL）
+        // trailing wildcard requires at least one trailing label (cf. wc_tail i==len → NULL)
         let only: Vec<Vec<String>> = vec![n(&["prefix.*"])];
         let refs2: Vec<&[String]> = only.iter().map(|v| v.as_slice()).collect();
         assert_eq!(match_wildcard_names(&refs2, "prefix"), None);
@@ -2787,7 +2787,7 @@ mod tests {
         let al = cfg.access_log.as_ref().unwrap();
         assert_eq!(al.format, "custom", "access_log 按名引用");
 
-        // 重名 → 报错（对照 duplicate 拒绝）
+        // duplicate name → error (cf. the duplicate rejection)
         let block = http_block(
             r#"
             log_format dup '$status';
@@ -2798,7 +2798,7 @@ mod tests {
         let e = parse_http(&block).unwrap_err();
         assert!(matches!(e, ConfigError::LogFormatInvalid(_)), "{:?}", e);
 
-        // 未知变量 → 报错
+        // unknown variable → error
         let block = http_block("log_format bad '$no_such'; server { listen 80; }");
         let e = parse_http(&block).unwrap_err();
         assert!(matches!(e, ConfigError::LogFormatInvalid(_)), "{:?}", e);
@@ -2810,7 +2810,7 @@ mod tests {
     #[test]
     fn upstream_algorithm_directives() {
         use crate::config::UpstreamAlgorithm;
-        // 缺省加权轮询
+        // default weighted round-robin
         let block = http_block(
             r#"
             server { listen 80; }
@@ -2823,7 +2823,7 @@ mod tests {
             UpstreamAlgorithm::WeightedRoundRobin
         );
 
-        // 各方法指令
+        // each method directive
         for (src_alg, expect) in [
             ("least_conn", UpstreamAlgorithm::LeastConn),
             ("ip_hash", UpstreamAlgorithm::IpHash),
@@ -2837,7 +2837,7 @@ mod tests {
             assert_eq!(cfg.upstreams[0].algorithm, expect, "{}", src_alg);
         }
 
-        // hash key（consistent 参数解析但不影响键值——ketama 偏差）
+        // hash key (the consistent parameter is parsed but does not affect the key — ketama deviation)
         let block = http_block(
             "server { listen 80; }\nupstream g { hash $request_uri consistent; server 10.0.0.1:80; }",
         );
@@ -2849,7 +2849,7 @@ mod tests {
             }
         );
 
-        // 重复方法指令 → 报错（对照各模块 duplicate 拒绝）
+        // duplicate method directive → error (cf. each module's duplicate rejection)
         let block = http_block(
             "server { listen 80; }\nupstream g { least_conn; ip_hash; server 10.0.0.1:80; }",
         );
@@ -2893,14 +2893,14 @@ mod tests {
     /// disabled, invalid values error.
     #[test]
     fn max_ranges_directive() {
-        // 缺省 NGX_MAX_INT32_VALUE（对照 3811-3812 merge 缺省）
+        // default NGX_MAX_INT32_VALUE (cf. the 3811-3812 merge default)
         let block = http_block("server { listen 80; }");
         let cfg = parse_http(&block).unwrap();
         assert_eq!(cfg.max_ranges, DEFAULT_MAX_RANGES);
         let s = &cfg.servers[0];
         assert_eq!(cfg.effective_max_ranges(s, None), DEFAULT_MAX_RANGES);
 
-        // http 级覆盖 + server 级覆盖 + location 继承
+        // http-level override + server-level override + location inheritance
         let block = http_block(
             r#"
             max_ranges 8;
@@ -2928,7 +2928,7 @@ mod tests {
             "location 覆盖（0 = 禁用）"
         );
 
-        // 非法值 → 配置期报错（对照 ngx_conf_set_num_slot EMERG）
+        // illegal value → config-time error (cf. the ngx_conf_set_num_slot EMERG)
         let block = http_block("server { listen 80; max_ranges abc; }");
         let e = parse_http(&block).unwrap_err();
         assert!(matches!(e, ConfigError::MaxRangesInvalid(_)), "{:?}", e);
@@ -2940,8 +2940,8 @@ mod tests {
     /// duplicate errors, invalid-parameter errors.
     #[test]
     fn resolver_directive_group() {
-        // 缺省：无 resolver；resolver_timeout 缺省 30s（对照
-        // ngx_conf_set_msec_slot 30000ms 初值）
+        // default: no resolver; resolver_timeout defaults to 30s (cf.
+        // the ngx_conf_set_msec_slot 30000ms initial value)
         let block = http_block("server { listen 80; }");
         let cfg = parse_http(&block).unwrap();
         assert!(cfg.resolver.is_none());
@@ -2952,7 +2952,7 @@ mod tests {
             std::time::Duration::from_secs(30)
         );
 
-        // http 级：多地址 + valid + ipv6 参数
+        // http level: multi-address + valid + ipv6 parameters
         let block = http_block(
             "resolver 127.0.0.1 10.0.0.2:5353 valid=60s ipv6=off; server { listen 80; }",
         );
@@ -2965,7 +2965,7 @@ mod tests {
         assert_eq!(r.valid, Some(std::time::Duration::from_secs(60)));
         assert!(!r.ipv6 && r.ipv4, "ipv6=off → 仅 A 查询");
 
-        // server 级覆盖 + location 继承（对照 ngx_conf_merge）
+        // server-level override + location inheritance (cf. ngx_conf_merge)
         let block = http_block(
             r#"
             server {
@@ -2998,14 +2998,14 @@ mod tests {
             "location 覆盖"
         );
 
-        // bracketed IPv6 形式 [::1]:5353
+        // bracketed IPv6 form [::1]:5353
         let block = http_block("resolver [::1]:5353; server { listen 80; }");
         let cfg = parse_http(&block).unwrap();
         let r = cfg.resolver.unwrap();
         assert_eq!(r.servers[0].addr.to_string(), "::1");
         assert_eq!(r.servers[0].port, 5353);
 
-        // duplicate → 报错（对照 ngx_http_core_resolver "is duplicate"）
+        // duplicate → error (cf. the ngx_http_core_resolver "is duplicate")
         let block = http_block("resolver 127.0.0.1; resolver 10.0.0.1; server { listen 80; }");
         let e = parse_http(&block).unwrap_err();
         assert!(matches!(e, ConfigError::ResolverDuplicate), "{:?}", e);
@@ -3013,8 +3013,8 @@ mod tests {
         let e = parse_http(&block).unwrap_err();
         assert!(matches!(e, ConfigError::ResolverDuplicate), "{:?}", e);
 
-        // 非法参数 / 地址 → 配置期报错（对照 EMERG "invalid
-        // parameter" / ngx_parse_url 失败路径）
+        // illegal parameter / address → config-time error (cf. the EMERG "invalid
+        // parameter" / ngx_parse_url failure path)
         let block = http_block("resolver 127.0.0.1 ipv6=yes; server { listen 80; }");
         let e = parse_http(&block).unwrap_err();
         assert!(matches!(e, ConfigError::ResolverInvalidParam(_)), "{:?}", e);
@@ -3034,19 +3034,19 @@ mod tests {
     fn if_modified_since_directive() {
         use crate::config::ImsMode;
 
-        // 缺省 exact（对照 nginx 1.27.4 NGX_HTTP_IMS_EXACT 缺省）
+        // default exact (cf. the nginx 1.27.4 NGX_HTTP_IMS_EXACT default)
         let block = http_block("server { listen 80; }");
         let cfg = parse_http(&block);
         let cfg = cfg.unwrap();
         assert_eq!(cfg.if_modified_since, ImsMode::Exact);
         assert_eq!(cfg.effective_ims(&cfg.servers[0], None), ImsMode::Exact);
 
-        // http(main) 级覆盖
+        // http(main)-level override
         let block = http_block("if_modified_since off; server { listen 80; }");
         let cfg = parse_http(&block).unwrap();
         assert_eq!(cfg.if_modified_since, ImsMode::Off);
 
-        // server 级覆盖 + location 继承
+        // server-level override + location inheritance
         let block = http_block(
             r#"
             server {
@@ -3072,7 +3072,7 @@ mod tests {
             "location 覆盖"
         );
 
-        // 非法值 → 配置期报错（对照 ngx_conf_set_enum_slot）
+        // illegal value → config-time error (cf. the ngx_conf_set_enum_slot)
         let block = http_block("server { listen 80; if_modified_since substring; }");
         let e = parse_http(&block).unwrap_err();
         assert!(matches!(e, ConfigError::ImsModeInvalid(_)), "{:?}", e);
@@ -3080,8 +3080,8 @@ mod tests {
 
     #[test]
     fn location_level_core_directives() {
-        // location 级 root/index/client_max_body_size/keepalive_timeout
-        // （继承语义：None = 继承上级）
+        // location-level root/index/client_max_body_size/keepalive_timeout
+        // (inheritance semantics: None = inherit from the parent)
         let block = http_block(
             r#"
             server {
@@ -3121,7 +3121,7 @@ mod tests {
             Duration::from_secs(5)
         );
 
-        // 未配置 → 全继承（server root / http 级 1m / server 级 30s）
+        // not configured → full inheritance (server root / http-level 1m / server-level 30s)
         let plain = cfg.find_location(s, "/plain/x").unwrap();
         assert_eq!(s.effective_root(Some(plain)), PathBuf::from("/srv/base"));
         assert_eq!(s.effective_index(Some(plain)), vec!["index.html"]);
@@ -3137,14 +3137,14 @@ mod tests {
 
     #[test]
     fn client_max_body_size_directive() {
-        // 缺省 1m（对照 nginx 编译期默认）
+        // default 1m (cf. the nginx compile-time default)
         let block = http_block("server { listen 80; }");
         assert_eq!(
             parse_http(&block).unwrap().client_max_body_size,
             DEFAULT_CLIENT_MAX_BODY_SIZE
         );
 
-        // 字节数 + k/m 后缀（对照 ngx_parse_size）
+        // byte size + k/m suffix (cf. ngx_parse_size)
         let block = http_block("client_max_body_size 10; server { listen 80; }");
         assert_eq!(parse_http(&block).unwrap().client_max_body_size, 10);
         let block = http_block("client_max_body_size 2k; server { listen 80; }");
@@ -3152,7 +3152,7 @@ mod tests {
         let block = http_block("client_max_body_size 1m; server { listen 80; }");
         assert_eq!(parse_http(&block).unwrap().client_max_body_size, 1_048_576);
 
-        // server/location 继承
+        // server/location inheritance
         let block = http_block(
             r#"
             server {
@@ -3174,7 +3174,7 @@ mod tests {
             5 * 1024 * 1024
         );
 
-        // 非法值
+        // illegal value
         assert!(parse_http(&http_block(
             "client_max_body_size abc; server { listen 80; }"
         ))
@@ -3183,7 +3183,7 @@ mod tests {
 
     #[test]
     fn gzip_directives() {
-        // 缺省：off + types 缺省 text/html + min_length 20 + level 1
+        // default: off + types default text/html + min_length 20 + level 1
         let block = http_block("server { listen 80; }");
         let cfg = parse_http(&block).unwrap();
         assert!(!cfg.gzip.enabled);
@@ -3192,7 +3192,7 @@ mod tests {
         assert_eq!(cfg.gzip.comp_level, 1);
         assert!(!cfg.gzip.vary, "gzip_vary 缺省 off（对照 nginx）");
 
-        // http 级全指令
+        // http-level all directives
         let block = http_block(
             r#"
             gzip on;
@@ -3205,13 +3205,13 @@ mod tests {
         );
         let cfg = parse_http(&block).unwrap();
         assert!(cfg.gzip.enabled);
-        // 对照 types_slot 缺省 text/html 预置（种子 ∪ 列表）
+        // cf. the types_slot default text/html pre-seed (seed ∪ list)
         assert_eq!(cfg.gzip.types, vec!["text/html", "text/plain", "text/css"]);
         assert_eq!(cfg.gzip.min_length, 100);
         assert_eq!(cfg.gzip.comp_level, 5);
         assert!(cfg.gzip.vary);
 
-        // 三级合并：http 基值 → server 覆盖 → location 覆盖
+        // three-level merge: http base → server override → location override
         let block = http_block(
             r#"
             gzip on;
@@ -3235,8 +3235,8 @@ mod tests {
         assert_eq!(g2.types, vec!["text/html"], "location 级覆盖");
         assert_eq!(g2.min_length, 50, "min_length 继承 server");
 
-        // `*` 哨兵（对照 types_slot (void *)-1）：任意类型匹配；
-        // duplicate 项跳过（对照 WARN + goto next）
+        // the `*` sentinel (cf. types_slot (void *)-1): matches any type;
+        // duplicate items skipped (cf. the WARN + goto next)
         let block = http_block("server { listen 80; gzip_types text/plain text/PLAIN text/css; }");
         let cfg = parse_http(&block).unwrap();
         let g = cfg.effective_gzip(&cfg.servers[0], None);
@@ -3246,13 +3246,13 @@ mod tests {
         let g = cfg.effective_gzip(&cfg.servers[0], None);
         assert_eq!(g.types, vec!["*"]);
 
-        // 非法 comp_level（>9）
+        // illegal comp_level (>9)
         assert!(parse_http(&http_block("gzip_comp_level 10; server { listen 80; }")).is_err());
     }
 
     #[test]
     fn sub_filter_directives() {
-        // 缺省：无 subs + types 缺省 text/html + once 缺省 on
+        // default: no subs + types default text/html + once default on
         let block = http_block("server { listen 80; }");
         let cfg = parse_http(&block).unwrap();
         let s = &cfg.servers[0];
@@ -3261,7 +3261,7 @@ mod tests {
         assert_eq!(sf.types, vec!["text/html"]);
         assert!(sf.once);
 
-        // http 级全指令（subs 声明序追加）
+        // http-level all directives (subs appended in declaration order)
         let block = http_block(
             r#"
             sub_filter foo bar;
@@ -3284,7 +3284,7 @@ mod tests {
         assert_eq!(sf.types, vec!["text/plain", "text/css"]);
         assert!(!sf.once);
 
-        // 三级合并：server 级 subs 整体覆盖 http 级；once 继承 http 级
+        // three-level merge: server-level subs wholesale override the http level; once inherits the http level
         let block = http_block(
             r#"
             sub_filter foo bar;
@@ -3307,7 +3307,7 @@ mod tests {
         let sf2 = cfg.effective_sub_filter(s, Some(loc));
         assert!(sf2.once, "location 级覆盖 once");
 
-        // 非法形式：参数 != 2 / types 无参数 / once 非布尔
+        // illegal forms: args != 2 / types without args / once non-boolean
         assert!(parse_http(&http_block("sub_filter foo; server { listen 80; }")).is_err());
         assert!(parse_http(&http_block("sub_filter_types; server { listen 80; }")).is_err());
         assert!(parse_http(&http_block("sub_filter_once yes2; server { listen 80; }")).is_err());
@@ -3315,7 +3315,7 @@ mod tests {
 
     #[test]
     fn concat_directives() {
-        // 缺省：全关 + unique on + delimiter 空（effective 解析）
+        // default: all off + unique on + delimiter empty (effective parsing)
         let ov = ConcatOverride::default();
         let eff = ov.effective();
         assert!(!eff.enabled);
@@ -3323,7 +3323,7 @@ mod tests {
         assert!(eff.unique, "concat_unique 缺省 on");
         assert_eq!(eff.delimiter, "");
 
-        // location 级全指令
+        // location-level all directives
         let block = http_block(
             r#"
             server {
@@ -3344,7 +3344,7 @@ mod tests {
         assert_eq!(eff.delimiter, "====");
         assert!(eff.unique);
 
-        // concat_unique off → 不去重
+        // concat_unique off → no dedup
         let block = http_block(
             r#"
             server {
@@ -3361,7 +3361,7 @@ mod tests {
         let loc = cfg.find_location(&cfg.servers[0], "/c/x").unwrap();
         assert_eq!(loc.concat.effective().files.len(), 2);
 
-        // 非法形式：on/off 非布尔 / concat_files 无参数
+        // illegal forms: on/off non-boolean / concat_files without args
         assert!(parse_http(&http_block(
             "server { listen 80; location /c { concat maybe; } }"
         ))
@@ -3371,13 +3371,13 @@ mod tests {
         ))
         .is_err());
 
-        // http/server 上下文不接受（仅 location——偏差记录）
+        // not accepted in http/server context (location only — deviation recorded)
         assert!(parse_http(&http_block("concat on; server { listen 80; }")).is_err());
     }
 
     #[test]
     fn try_files_directive() {
-        // 常见形式：$uri $uri/ /index.html
+        // common forms: $uri $uri/ /index.html
         let block = http_block(
             r#"
             server {
@@ -3399,7 +3399,7 @@ mod tests {
             ])
         );
 
-        // =CODE 形式
+        // =CODE form
         let block = http_block("server { listen 80; location / { try_files $uri =404; } }");
         let cfg = parse_http(&block).unwrap();
         let loc = cfg.find_location(&cfg.servers[0], "/x").unwrap();
@@ -3408,7 +3408,7 @@ mod tests {
             vec!["$uri".to_string(), "=404".to_string()]
         );
 
-        // 非法形式（未知变量 / 无参数）
+        // illegal forms (unknown variable / no args)
         assert!(parse_http(&http_block(
             "server { listen 80; location / { try_files $other; } }"
         ))
@@ -3421,7 +3421,7 @@ mod tests {
 
     #[test]
     fn alias_directive() {
-        // location 级 alias
+        // location-level alias
         let block = http_block(
             r#"
             server {
@@ -3437,7 +3437,7 @@ mod tests {
         let loc = cfg.find_location(s, "/images/a.png").unwrap();
         assert_eq!(loc.alias, Some(PathBuf::from("/data/pic/")));
 
-        // 无 alias → None（root 路径）
+        // no alias → None (root path)
         let block = http_block("server { listen 80; location / { root /srv; } }");
         let cfg = parse_http(&block).unwrap();
         let loc = cfg.find_location(&cfg.servers[0], "/x").unwrap();
@@ -3446,7 +3446,7 @@ mod tests {
 
     #[test]
     fn error_page_directive() {
-        // 基本形式：codes + target
+        // basic form: codes + target
         let block = http_block("error_page 404 /404.html; server { listen 80; }");
         let cfg = parse_http(&block).unwrap();
         assert_eq!(
@@ -3458,19 +3458,19 @@ mod tests {
             }]
         );
 
-        // 多码 + =CODE 覆盖
+        // multiple codes + =CODE override
         let block = http_block("error_page 500 502 503 =503 /err.html; server { listen 80; }");
         let cfg = parse_http(&block).unwrap();
         let ep = &cfg.error_pages[0];
         assert_eq!(ep.codes, vec![500, 502, 503]);
         assert_eq!(ep.overwrite, Some(503));
 
-        // 单独 = → 200
+        // bare = → 200
         let block = http_block("error_page 404 = /ok.html; server { listen 80; }");
         let cfg = parse_http(&block).unwrap();
         assert_eq!(cfg.error_pages[0].overwrite, Some(200));
 
-        // server 级 + location 级继承
+        // server level + location-level inheritance
         let block = http_block(
             r#"
             server {
@@ -3490,7 +3490,7 @@ mod tests {
         let pages = cfg.effective_error_pages(s, None);
         assert_eq!(pages[0].target, "/srv404.html", "server 级");
 
-        // http 级继承（server 未配置）
+        // http-level inheritance (server not configured)
         let block = http_block(
             r#"
             error_page 404 /http404.html;
@@ -3504,7 +3504,7 @@ mod tests {
             "/http404.html"
         );
 
-        // 非法形式
+        // illegal form
         assert!(parse_http(&http_block("error_page /404.html; server { listen 80; }")).is_err());
         assert!(parse_http(&http_block("error_page 404; server { listen 80; }")).is_err());
         assert!(parse_http(&http_block("error_page 404 =xyz /x; server { listen 80; }")).is_err());
@@ -3512,7 +3512,7 @@ mod tests {
 
     #[test]
     fn access_log_directive() {
-        // 缺省（无指令）→ None（简化：显式配置才开启）
+        // default (no directive) → None (simplification: enabled only by explicit configuration)
         let block = http_block("server { listen 80; }");
         assert_eq!(parse_http(&block).unwrap().access_log, None);
 
@@ -3520,7 +3520,7 @@ mod tests {
         let block = http_block("access_log off; server { listen 80; }");
         assert_eq!(parse_http(&block).unwrap().access_log, None);
 
-        // path → combined 缺省格式
+        // path → combined default format
         let block = http_block("access_log logs/access.log; server { listen 80; }");
         let cfg = parse_http(&block).unwrap();
         assert_eq!(
@@ -3531,7 +3531,7 @@ mod tests {
             })
         );
 
-        // 显式 combined
+        // explicit combined
         let block =
             http_block("access_log /var/log/nginx/access.log combined; server { listen 80; }");
         let cfg = parse_http(&block).unwrap();
@@ -3540,7 +3540,7 @@ mod tests {
             PathBuf::from("/var/log/nginx/access.log")
         );
 
-        // 无参数 → 错误
+        // no args → error
         let block = http_block("access_log; server { listen 80; }");
         assert_eq!(parse_http(&block), Err(ConfigError::AccessLogNoPath));
     }
@@ -3580,7 +3580,7 @@ mod tests {
         let full = "server { listen 80; location /api { proxy_pass http://b:9000; } } gzip on;";
         assert!(parse_http(&http_block(full)).is_ok());
 
-        // 无 proxy 模块的注册表
+        // registry without the proxy module
         let no_proxy: Vec<std::sync::Arc<dyn crate::modules::HttpModule>> =
             crate::modules::default_modules()
                 .into_iter()
@@ -3595,7 +3595,7 @@ mod tests {
             err
         );
 
-        // 无 gzip 模块
+        // no gzip module
         let no_gzip: Vec<_> = crate::modules::default_modules()
             .into_iter()
             .filter(|m| m.name() != "gzip")
@@ -3656,7 +3656,7 @@ mod tests {
             cfg.effective_keepalive_timeout(s, None),
             Duration::from_secs(30)
         );
-        // 全未配置 → 缺省 75s（对照 nginx NGX_HTTP_KEEPALIVE_TIMEOUT）
+        // all unconfigured → default 75s (cf. the nginx NGX_HTTP_KEEPALIVE_TIMEOUT)
         let block2 = http_block("server { listen 80; }");
         let cfg2 = parse_http(&block2).unwrap();
         assert_eq!(
@@ -3696,7 +3696,7 @@ mod tests {
                 uri: Some("/v2/".into()),
             })
         );
-        // 无端口 → 缺省 80（对照 ngx_parse_url）
+        // no port → default 80 (cf. ngx_parse_url)
         assert_eq!(
             loc("/bare").proxy_pass,
             Some(ProxyPassConfig {
@@ -3745,12 +3745,12 @@ mod tests {
         let s = &cfg.servers[0];
         let loc_a = s.locations.iter().find(|l| l.prefix == "/a").unwrap();
         let loc_b = s.locations.iter().find(|l| l.prefix == "/b").unwrap();
-        // location 覆盖 server
+        // location overrides server
         assert_eq!(
             s.effective_proxy_pass(Some(loc_a)).unwrap().host,
             "loc-level"
         );
-        // location 未配置 → 继承 server（对照 merge 语义）
+        // location unconfigured → inherit server (cf. the merge semantics)
         assert_eq!(
             s.effective_proxy_pass(Some(loc_b)).unwrap().host,
             "server-level"
@@ -3760,25 +3760,25 @@ mod tests {
 
     #[test]
     fn proxy_pass_invalid_forms() {
-        // https 不支持（需 TLS 上游）
+        // https unsupported (needs a TLS upstream)
         let block = http_block("server { listen 80; location /a { proxy_pass https://b/; } }");
         assert!(matches!(
             parse_http(&block),
             Err(ConfigError::ProxyPassInvalid(_))
         ));
-        // 未知 scheme
+        // unknown scheme
         let block = http_block("server { listen 80; location /a { proxy_pass ftp://b/; } }");
         assert!(matches!(
             parse_http(&block),
             Err(ConfigError::ProxyPassInvalid(_))
         ));
-        // 非法端口（split_hostport → AddressInvalid）
+        // illegal port (split_hostport → AddressInvalid)
         let block = http_block("server { listen 80; location /a { proxy_pass http://b:xxx/; } }");
         assert!(matches!(
             parse_http(&block),
             Err(ConfigError::AddressInvalid(_))
         ));
-        // 空 host（hostport 空 → ProxyPassInvalid 前置检查）
+        // empty host (empty hostport → ProxyPassInvalid pre-check)
         let block = http_block("server { listen 80; location /a { proxy_pass http:///x; } }");
         assert!(matches!(
             parse_http(&block),
@@ -3812,9 +3812,9 @@ mod tests {
         assert_eq!(u.servers[1].weight, 3);
         assert_eq!(u.servers[2].host, "::1");
         assert_eq!(u.servers[2].port, 80);
-        // keepalive 缺省 0（对照 nginx 须显式配置）
+        // keepalive default 0 (cf. nginx requiring explicit configuration)
         assert_eq!(u.keepalive, 0);
-        // 组名查找
+        // group-name lookup
         assert_eq!(cfg.find_upstream("backend"), Some(0));
         assert_eq!(cfg.find_upstream("other"), None);
     }
@@ -3860,15 +3860,15 @@ mod tests {
         let cfg = parse_http(&block).unwrap();
         let s = &cfg.servers[0];
         let loc = |pfx: &str| s.locations.iter().find(|l| l.prefix == pfx).unwrap();
-        // location 覆盖 server（逐指令继承）
+        // location overrides server (per-directive inheritance)
         let ta = s.effective_proxy_timeouts(Some(loc("/a")));
         assert_eq!(ta.connect, Duration::from_secs(5));
         assert_eq!(ta.read, Duration::from_millis(100));
         assert_eq!(ta.send, DEFAULT_PROXY_TIMEOUT);
-        // location 未配置字段 → 继承 server
+        // location-unconfigured fields → inherit server
         let tc = s.effective_proxy_timeouts(Some(loc("/c")));
         assert_eq!(tc.read, Duration::from_secs(30));
-        // 无 location → 继承 server 级指令
+        // no location → inherit server-level directives
         let td = s.effective_proxy_timeouts(None);
         assert_eq!(td.connect, Duration::from_secs(5));
         assert_eq!(td.read, Duration::from_secs(30));
@@ -3895,7 +3895,7 @@ mod tests {
             Some(PathBuf::from("certs/server.key"))
         );
         assert_eq!(s.listen.port(), 443);
-        // 无 ssl 参数 → false
+        // no ssl parameter → false
         let block = http_block("server { listen 8080; }");
         let cfg = parse_http(&block).unwrap();
         assert!(!cfg.servers[0].ssl);
@@ -3903,19 +3903,19 @@ mod tests {
 
     #[test]
     fn upstream_invalid_forms() {
-        // 无块
+        // no block
         let block = http_block("upstream x; server { listen 80; }");
         assert!(matches!(
             parse_http(&block),
             Err(ConfigError::UpstreamNoBlock)
         ));
-        // 空组（无 server）
+        // empty group (no server)
         let block = http_block("upstream x { } server { listen 80; }");
         assert!(matches!(
             parse_http(&block),
             Err(ConfigError::UpstreamInvalid(_))
         ));
-        // weight=0 / 非法
+        // weight=0 / illegal
         let block = http_block("upstream x { server 1.2.3.4:80 weight=0; } server { listen 80; }");
         assert!(matches!(
             parse_http(&block),
@@ -3927,7 +3927,7 @@ mod tests {
             parse_http(&block),
             Err(ConfigError::UpstreamInvalid(_))
         ));
-        // 非法地址端口
+        // illegal address port
         let block = http_block("upstream x { server 1.2.3.4:xxx; } server { listen 80; }");
         assert!(matches!(
             parse_http(&block),
@@ -3999,8 +3999,8 @@ mod tests {
         assert_eq!(s.locations[4].kind, LocationKind::Prefix);
         assert_eq!(s.locations[4].prefix, "/plain/");
 
-        // 双参形式非法修饰符 → EMERG（对照 "invalid location modifier"：
-        // `location /foo bar` 的 mod 分支拒绝）
+        // two-arg form illegal modifier → EMERG (cf. "invalid location modifier":
+        // the `location /foo bar` mod-branch rejection)
         let block = http_block("server { listen 8080; location /foo bar { } }");
         let e = parse_http(&block).unwrap_err();
         assert!(matches!(e, ConfigError::LocationInvalid(_)));
@@ -4031,16 +4031,16 @@ mod tests {
             cfg.find_location(&cfg.servers[0], uri)
                 .map(|l| l.prefix.clone())
         };
-        // 精确即刻胜出
+        // exact wins immediately
         assert_eq!(find("/exact").as_deref(), Some("/exact"));
-        // ^~ 最长前缀跳过正则（对照 noregex）
+        // ^~ longest prefix skips regex (cf. noregex)
         assert_eq!(find("/priv/a.php").as_deref(), Some("/priv/"));
-        // 声明序首个正则命中（\.php$ 先于 img$）
+        // first regex hit in declaration order (\.php$ before img$)
         assert_eq!(find("/a.php").as_deref(), Some(r"\.php$"));
         assert_eq!(find("/b.img").as_deref(), Some("img$"));
-        // 正则优先于普通前缀（无前缀 ^~ 时）
+        // regex beats plain prefix (without a prefix ^~)
         assert_eq!(find("/dir/x.php").as_deref(), Some(r"\.php$"));
-        // 无正则命中 → 最长前缀
+        // no regex hit → longest prefix
         assert_eq!(find("/dir/x").as_deref(), Some("/dir/"));
         assert_eq!(find("/other").as_deref(), Some("/"));
     }
@@ -4056,7 +4056,7 @@ mod tests {
         };
         assert_eq!(find("/a.png").as_deref(), Some("PNG$"));
         assert_eq!(find("/a.PNG").as_deref(), Some("PNG$"));
-        // 对照：~ 大小写敏感
+        // cf.: ~ is case-sensitive
         let block = http_block("server { listen 8080; location ~ PNG$ { } location / { } }");
         let cfg = parse_http(&block).unwrap();
         let find = |uri: &str| {
@@ -4072,20 +4072,20 @@ mod tests {
     /// alias capture variables supported
     #[test]
     fn location_regex_errors() {
-        // 非法正则（"*" 非有效 pattern）
+        // illegal regex ("*" is not a valid pattern)
         let block = http_block("server { listen 8080; location ~ * { } }");
         assert!(matches!(
             parse_http(&block),
             Err(ConfigError::LocationInvalid(_))
         ));
-        // regex + proxy_pass URI 部分（对照 ngx_http_proxy_module 4427-4446）
+        // regex + proxy_pass URI part (cf. ngx_http_proxy_module 4427-4446)
         let block = http_block(
             "server { listen 8080; location ~ /x$ { proxy_pass http://127.0.0.1:9/; } }",
         );
         let e = parse_http(&block).unwrap_err();
         assert!(matches!(e, ConfigError::LocationInvalid(_)));
         assert!(e.to_string().contains("cannot have URI part"));
-        // regex + alias：捕获变量展开已实现（$1..$9）——解析合法
+        // regex + alias: capture variable expansion implemented ($1..$9) — parsing is legal
         let block =
             http_block("server { listen 8080; location ~ ^/x/(\\d+)$ { alias /tmp/$1.dat; } }");
         let cfg = parse_http(&block).unwrap();
@@ -4093,8 +4093,8 @@ mod tests {
             cfg.servers[0].locations[0].alias.as_deref(),
             Some(std::path::Path::new("/tmp/$1.dat"))
         );
-        // 单参退化形式：`location = { }` → nginx else 分支语义（空
-        // 精确 pattern）——照复刻接受（对照 data[0]=='=' 剥离）
+        // single-arg degenerate form: `location = { }` → the nginx else-branch semantics (empty
+        // exact pattern) — replicated as-is (cf. the data[0]=='=' stripping)
         let block = http_block("server { listen 8080; location = { } }");
         let cfg = parse_http(&block).unwrap();
         assert_eq!(cfg.servers[0].locations[0].kind, LocationKind::Exact);
@@ -4116,11 +4116,11 @@ mod tests {
 
     #[test]
     fn sendfile_directive() {
-        // 缺省 off（对照 nginx sendfile 缺省语义）
+        // default off (cf. the nginx sendfile default semantics)
         let block = http_block("server { listen 80; }");
         let cfg = parse_http(&block).unwrap();
         assert!(!cfg.effective_sendfile(&cfg.servers[0], None));
-        // http 级 on + server 级覆盖 + location 级（三级决议）
+        // http-level on + server-level override + location level (three-level resolution)
         let block = http_block(
             r#"
             sendfile on;
@@ -4138,22 +4138,22 @@ mod tests {
             !cfg.effective_sendfile(s, Some(loc)),
             "location 级 off 覆盖"
         );
-        // 非法值拒绝（对照 ngx_conf_set_flag_slot）
+        // illegal value rejected (cf. the ngx_conf_set_flag_slot)
         let bad = http_block("sendfile yes_please;\nserver { listen 80; }");
         assert!(parse_http(&bad).is_err());
     }
 
     #[test]
     fn proxy_pass_uri_variables() {
-        // 变量 URI 合法形态（对照 proxy_pass 文档：URI 支持变量）
+        // legal variable-URI form (cf. the proxy_pass docs: the URI supports variables)
         let block =
             http_block("server { listen 127.0.0.1:80; proxy_pass http://backend/$uri?$args; }");
         let cfg = parse_http(&block).unwrap();
         let pp = cfg.servers[0].proxy_pass.as_ref().unwrap();
         assert_eq!(pp.uri.as_deref(), Some("/$uri?$args"));
 
-        // 未知变量 → 配置期拒绝（对照 ngx_http_script 编译期
-        // unknown variable EMERG）
+        // unknown variable → config-time rejection (cf. the ngx_http_script compile-time
+        // unknown variable EMERG)
         let block = http_block("server { listen 127.0.0.1:80; proxy_pass http://b/$nope; }");
         let err = parse_http(&block).unwrap_err();
         match err {
@@ -4163,8 +4163,8 @@ mod tests {
             other => panic!("{:?}", other),
         }
 
-        // ${name} 大括号形态同样校验（对照 nginx conf 词法：{ 为
-        // 词内特殊字符——大括号形态需引号，对照 ngx_conf_read_token）
+        // the ${name} brace form is validated too (cf. the nginx conf lexer: { is
+        // an in-word special character — the brace form needs quotes, cf. ngx_conf_read_token)
         let block =
             http_block("server { listen 127.0.0.1:80; proxy_pass \"http://b/${alsono}\"; }");
         assert!(matches!(
@@ -4172,7 +4172,7 @@ mod tests {
             Err(ConfigError::ProxyPassInvalid(_))
         ));
 
-        // $$ 转义不算变量
+        // the $$ escape is not a variable
         let block = http_block("server { listen 127.0.0.1:80; proxy_pass http://b/$$lit; }");
         let cfg = parse_http(&block).unwrap();
         assert_eq!(

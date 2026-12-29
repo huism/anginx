@@ -123,7 +123,7 @@ impl SignalWatcher {
             for &sig in signals {
                 sigaddset(&mut mask, sig);
             }
-            // 阻塞信号：防止默认处置（终止/终止终端），改由 signalfd 排队
+            // block the signals: prevent the default disposition (terminate / terminal hangup) and queue them via signalfd instead
             if sigprocmask(SIG_BLOCK, &mask, std::ptr::null_mut()) != 0 {
                 return Err(io::Error::last_os_error());
             }
@@ -209,12 +209,12 @@ mod tests {
         let watcher = SignalWatcher::new(&MASTER_SIGNALS).expect("signalfd 创建失败");
         assert!(watcher.fd() >= 0);
 
-        // 给自己发 SIGUSR1，signalfd 应可读
+        // send SIGUSR1 to self — signalfd should become readable
         unsafe {
             assert_eq!(libc::raise(libc::SIGUSR1), 0);
         }
 
-        // signalfd 在信号到达后可读；轮询等待短暂时间
+        // signalfd becomes readable after the signal arrives; poll and wait briefly
         let info = {
             let mut waited = 0;
             loop {
@@ -257,7 +257,7 @@ mod tests {
     /// kill a nonexistent pid → ESRCH
     #[test]
     fn kill_missing_pid() {
-        // pid 1 之外的大数 pid 不存在（不发真实信号）
+        // a large pid other than 1 does not exist (no real signal is sent)
         let r = kill_pid(4_000_000, SIGTERM);
         assert!(r.is_err());
     }
@@ -290,7 +290,7 @@ mod tests {
     #[test]
     fn mask_only_blocks_signals() {
         mask_only(&[SIGUSR1, SIGTERM]).expect("mask_only");
-        // 读当前掩码：SIG_UNBLOCK + 空集 = 无操作，仅取回旧掩码
+        // read the current mask: SIG_UNBLOCK + empty set = no-op, only retrieving the old mask
         let mut empty: libc::sigset_t = unsafe { mem::zeroed() };
         let mut old: libc::sigset_t = unsafe { mem::zeroed() };
         unsafe {

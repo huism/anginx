@@ -97,9 +97,9 @@ pub fn parse(args: &[String]) -> Result<Options, CliError> {
                 let sig = next_arg!("-s");
                 set_signal(&mut opts, sig)?;
             }
-            // getopt 合并短选项（对照 nginx getopt 循环：`-tc`、
-            // `-qV`、`-cfile`、`-g"value"` 等——带参选项吃余下字符，
-            // 余下为空则取下一 argv）
+            // getopt merged short options (cf. the nginx getopt loop: `-tc`,
+            // `-qV`, `-cfile`, `-g"value"` etc. — an option with an argument
+            // consumes the remaining characters; if empty, takes the next argv)
             other if other.starts_with('-') && !other.starts_with("--") && other.len() > 2 => {
                 let chars: Vec<char> = other[1..].chars().collect();
                 let mut j = 0;
@@ -126,7 +126,7 @@ pub fn parse(args: &[String]) -> Result<Options, CliError> {
                             } else {
                                 rest
                             };
-                            j = chars.len(); // 余下字符已消费
+                            j = chars.len(); // remaining characters consumed
                             match c {
                                 'c' => opts.config = Some(val),
                                 'p' => opts.prefix = Some(val),
@@ -210,31 +210,31 @@ mod tests {
 
     #[test]
     fn merged_short_options() {
-        // getopt 合并形（对照 nginx getopt 循环）：布尔连写
+        // getopt merged forms (cf. the nginx getopt loop): boolean runs
         let o = parse(&args(&["-tq"])).unwrap();
         assert!(o.test && o.quiet);
-        // 带参选项吃余下字符
+        // argument options consume the remaining characters
         let o = parse(&args(&["-c/etc/nginx.conf"])).unwrap();
         assert_eq!(o.config.as_deref(), Some("/etc/nginx.conf"));
-        // 布尔 + 带参混合（-tc file：c 余下为空 → 取下一 argv）
+        // boolean + argument mix (-tc file: c has nothing left → take the next argv)
         let o = parse(&args(&["-tc", "conf.conf"])).unwrap();
         assert!(o.test);
         assert_eq!(o.config.as_deref(), Some("conf.conf"));
-        // -g"value" 合并形（回归：原专用分支语义）
+        // -g"value" merged form (regression: the original dedicated-branch semantics)
         let o = parse(&args(&["-gworker_processes 2;"])).unwrap();
         assert_eq!(o.conf_param.as_deref(), Some("worker_processes 2;"));
-        // -s 合并形 + 信号校验
+        // -s merged form + signal validation
         let o = parse(&args(&["-sstop"])).unwrap();
         assert_eq!(o.signal.as_deref(), Some("stop"));
         assert!(parse(&args(&["-sbin"])).is_err());
-        // 合并形中的未知字符 → 该字符报未知选项
+        // unknown character inside a merged run → that character reports unknown option
         let e = parse(&args(&["-tz"])).unwrap_err();
         assert!(
             matches!(e, CliError::UnknownOption(ref s) if s == "-z"),
             "{:?}",
             e
         );
-        // 带参选项余下为空且无下一 argv → 缺参
+        // argument option with empty remainder and no next argv → missing argument
         let e = parse(&args(&["-c"])).unwrap_err();
         assert!(matches!(e, CliError::MissingArgument(_)), "{:?}", e);
     }
@@ -319,7 +319,7 @@ mod tests {
 
     #[test]
     fn lone_dash_is_unexpected() {
-        // "-" 长度为 1，不算选项前缀，按位置参数报错（对照 getopt 行为）
+        // "-" has length 1 and is not an option prefix — reported as a positional argument (cf. getopt behavior)
         let e = parse(&args(&["-"])).unwrap_err();
         assert!(matches!(e, CliError::UnexpectedArgument(_)));
     }

@@ -68,11 +68,11 @@ impl Listener {
         }
 
         let result = (|| -> io::Result<()> {
-            // SO_REUSEADDR（对照 nginx ngx_open_listen 前的 setsockopt）
+            // SO_REUSEADDR (cf. the setsockopt before nginx's ngx_open_listen)
             let one: libc::c_int = 1;
             setsockopt_checked(fd, libc::SOL_SOCKET, libc::SO_REUSEADDR, &one)?;
-            // SO_REUSEPORT（对照 listen reuseport 参数——ngx_open_listen
-            // 的 ls->reuseport 分支）
+            // SO_REUSEPORT (cf. the listen reuseport parameter — the ls->reuseport
+            // branch of ngx_open_listen)
             if reuseport {
                 setsockopt_checked(fd, libc::SOL_SOCKET, libc::SO_REUSEPORT, &one)?;
             }
@@ -94,7 +94,7 @@ impl Listener {
                 return Err(io::Error::last_os_error());
             }
 
-            // 非阻塞（对照 ngx_nonblocking）
+            // non-blocking (cf. ngx_nonblocking)
             set_nonblocking(fd)?;
             Ok(())
         })();
@@ -106,7 +106,7 @@ impl Listener {
             return Err(e);
         }
 
-        // 回读实际地址（:0 端口场景，集成测试需要）
+        // read back the actual address (the :0 port scenario — needed by integration tests)
         let actual = local_addr(fd)?;
         Ok(Listener { fd, addr: actual })
     }
@@ -214,7 +214,7 @@ pub fn to_sockaddr(addr: SocketAddr) -> io::Result<(libc::c_int, sockaddr_storag
             };
             sa.sin6_family = libc::AF_INET6 as _;
             sa.sin6_port = v6.port().to_be();
-            // in6_addr：16 字节按网络序摆放
+            // in6_addr: the 16 bytes laid out in network byte order
             let octets = v6.ip().octets();
             for (dst, src) in sa.sin6_addr.s6_addr.iter_mut().zip(octets.iter()) {
                 *dst = *src;
@@ -238,7 +238,7 @@ pub fn to_sockaddr(addr: SocketAddr) -> io::Result<(libc::c_int, sockaddr_storag
 /// assert_eq!(from_sockaddr(&sa, len).unwrap(), a);
 /// ```
 pub fn from_sockaddr(storage: &sockaddr_storage, _len: socklen_t) -> io::Result<SocketAddr> {
-    // sockaddr_storage 的 ss_family 判断族
+    // determine the family via sockaddr_storage's ss_family
     let family = unsafe { *(storage as *const sockaddr_storage as *const libc::sa_family_t) };
     match family as libc::c_int {
         f if f == libc::AF_INET => {
@@ -314,7 +314,7 @@ mod tests {
         };
         assert_eq!(r, 0);
         assert_eq!(val, 1, "SO_REUSEPORT 应置位");
-        // 对照：普通 bind 不置位
+        // cf.: a plain bind does not set the flag
         let l2 = Listener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
         let mut val2: libc::c_int = 1;
         unsafe {
@@ -331,11 +331,11 @@ mod tests {
 
     #[test]
     fn accept_and_echo_libc_level() {
-        // libc 级 accept 验证（io_uring accept 集成于 http 层）
+        // libc-level accept verification (io_uring accept is integrated at the http layer)
         let l = Listener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
         let mut stream = std::net::TcpStream::connect(l.addr).unwrap();
 
-        // 非阻塞 accept：连接已在队列中（connect 完成即入队）
+        // non-blocking accept: the connection is already queued (enqueue happens when connect completes)
         let mut attempts = 0;
         let fd = loop {
             let fd = unsafe { libc::accept(l.fd(), ptr::null_mut(), ptr::null_mut()) };
@@ -354,7 +354,7 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(1));
         };
 
-        // 回显往返
+        // echo round-trip
         stream.write_all(b"ping").unwrap();
         let mut buf = [0u8; 4];
         unsafe {
@@ -378,7 +378,7 @@ mod tests {
 
     #[test]
     fn reuseaddr_allows_rebind() {
-        // SO_REUSEADDR：TIME_WAIT 后重绑同端口（对照 nginx 语义）
+        // SO_REUSEADDR: rebind the same port after TIME_WAIT (cf. nginx semantics)
         let l1 = Listener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
         let port = l1.addr.port();
         drop(l1);

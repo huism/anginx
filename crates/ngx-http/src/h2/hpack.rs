@@ -172,36 +172,36 @@ impl HpackDecoder {
         while i < block.len() {
             let b = block[i];
             if b & 0x80 != 0 {
-                // Indexed（7 位前缀）
+                // Indexed (7-bit prefix)
                 let (idx, c) = decode_int(&block[i..], 7)?;
                 i += c;
                 out.push(self.get(idx)?);
             } else if b & 0x40 != 0 {
-                // Literal 增量索引（6 位前缀）
+                // Literal with incremental indexing (6-bit prefix)
                 let (idx, c) = decode_int(&block[i..], 6)?;
                 i += c;
                 let (name, value, cc) = self.read_literal(&block[i..], idx)?;
                 i += cc;
-                // 入动态表（对照 §6.2.1）
+                // insert into the dynamic table (cf. §6.2.1)
                 let sz = entry_size(&name, &value);
                 self.dynamic.push_front((name.clone(), value.clone()));
                 self.dynamic_size += sz;
                 self.evict();
                 out.push((name, value));
             } else if b & 0x20 != 0 {
-                // Size update（5 位前缀）
+                // Size update (5-bit prefix)
                 let (sz, c) = decode_int(&block[i..], 5)?;
                 i += c;
                 self.set_max_table_size(sz);
             } else if b & 0x10 != 0 {
-                // Literal never indexed（4 位前缀）
+                // Literal never indexed (4-bit prefix)
                 let (idx, c) = decode_int(&block[i..], 4)?;
                 i += c;
                 let (name, value, cc) = self.read_literal(&block[i..], idx)?;
                 i += cc;
                 out.push((name, value));
             } else {
-                // Literal 不索引（4 位前缀；idx 0 → 字面名）
+                // Literal without indexing (4-bit prefix; idx 0 → literal name)
                 let (idx, c) = decode_int(&block[i..], 4)?;
                 i += c;
                 let (name, value, cc) = self.read_literal(&block[i..], idx)?;
@@ -275,8 +275,8 @@ fn decode_int(buf: &[u8], prefix: u8) -> Result<(usize, usize), HpackError> {
     if first != mask {
         return Ok((first as usize, 1));
     }
-    // 逃逸：base-128 续字节（对照 nginx ngx_http_v2_parse_int：shift 从 0 起，
-    // 首个续字节权重 2^0；此前误从 2^7 起导致索引爆炸 → InvalidIndex）
+    // escape: base-128 continuation bytes (cf. nginx ngx_http_v2_parse_int: shift starts at 0,
+    // the first continuation byte weighs 2^0; starting at 2^7 previously exploded indices → InvalidIndex)
     let mut value = mask as usize;
     let mut m = 0usize;
     let mut i = 1;
@@ -293,7 +293,7 @@ fn decode_int(buf: &[u8], prefix: u8) -> Result<(usize, usize), HpackError> {
     }
 }
 
-// ---- 编码器（简化：无 Huffman、无动态表插入） ----
+// ---- encoder (simplified: no Huffman, no dynamic-table insertion) ----
 
 /// Encode a response header block: `:status` (common codes via
 /// indexed form) plus regular headers (static-table name index or
@@ -308,7 +308,7 @@ fn decode_int(buf: &[u8], prefix: u8) -> Result<(usize, usize), HpackError> {
 /// ```
 pub fn encode(status: u16, headers: &[(&[u8], &[u8])]) -> Vec<u8> {
     let mut out = Vec::new();
-    // :status：静态表索引 8-14 的常见码走 Indexed（单字节）
+    // :status: common codes at static-table indices 8-14 go through Indexed (single byte)
     match status {
         200 => out.push(0x88),
         204 => out.push(0x89),
@@ -318,7 +318,7 @@ pub fn encode(status: u16, headers: &[(&[u8], &[u8])]) -> Vec<u8> {
         404 => out.push(0x8d),
         500 => out.push(0x8e),
         _ => {
-            // never-indexed + :status 索引 8（0001 + 4 位值 8 = 0x18）
+            // never-indexed + :status index 8 (0001 + 4-bit value 8 = 0x18)
             out.push(0x18);
             push_string(&mut out, status.to_string().as_bytes());
         }
@@ -326,18 +326,18 @@ pub fn encode(status: u16, headers: &[(&[u8], &[u8])]) -> Vec<u8> {
     for (n, v) in headers {
         match STATIC_TABLE.iter().position(|(sn, _)| *sn == *n) {
             Some(p) if p + 1 < 15 => {
-                // 0001 + 4 位直接值
+                // 0001 + 4-bit direct value
                 out.push(0x10 | (p + 1) as u8);
                 push_string(&mut out, v);
             }
             Some(p) => {
-                // 逃逸：0001 + 1111，续字节 (index - 15)
+                // escape: 0001 + 1111, continuation bytes (index - 15)
                 out.push(0x1f);
                 push_int_ext(&mut out, p + 1 - 15);
                 push_string(&mut out, v);
             }
             None => {
-                // 新名：不索引形式 + 索引 0 → 字面名 + 值
+                // new name: never-indexed form + index 0 → literal name + value
                 out.push(0x00);
                 push_string(&mut out, n);
                 push_string(&mut out, v);
@@ -386,11 +386,11 @@ mod tests {
     /// chain): index 62+ needs two continuation bytes.
     #[test]
     fn decode_escaped_index_multibyte() {
-        // 0x0f（饱和）→ 差值 = 62 - 15 = 47 → 单字节足够；改用大差值验证链式：
-        // 差值 200：200 = 0b11001000 → 首续字节 (200 % 128) | 0x80 = 0xC8，次 1
-        // 解码：15 + 72 * 2^0 + 1 * 2^7 = 15 + 72 + 128 = 215
+        // 0x0f (saturated) → delta = 62 - 15 = 47 → one byte suffices; use a larger delta to verify chaining:
+        // delta 200: 200 = 0b11001000 → first continuation byte (200 % 128) | 0x80 = 0xC8, then 1
+        // decode: 15 + 72 * 2^0 + 1 * 2^7 = 15 + 72 + 128 = 215
         let mut d = HpackDecoder::new();
-        // 索引 215 超出静态表（61）→ 动态表空 → InvalidIndex（但消费长度正确）
+        // index 215 exceeds the static table (61) → dynamic table empty → InvalidIndex (but the consumed length is correct)
         let err = d.decode(&[0x0f, 0xc8, 0x01, 1, 65]).unwrap_err();
         assert_eq!(err, HpackError::InvalidIndex);
     }
@@ -440,12 +440,12 @@ mod tests {
     #[test]
     fn dynamic_table_insert_and_reference() {
         let mut d = HpackDecoder::new();
-        // 块 1：literal 增量索引（0x40 | 31 = 0x5f）content-type: text/html
+        // block 1: literal with incremental indexing (0x40 | 31 = 0x5f) content-type: text/html
         d.decode(&[
             0x5f, 9, 0x74, 0x65, 0x78, 0x74, 0x2f, 0x68, 0x74, 0x6d, 0x6c,
         ])
         .unwrap();
-        // 块 2：Indexed 62（0x80 | 62 = 0xbe）→ 动态表首条
+        // block 2: Indexed 62 (0x80 | 62 = 0xbe) → first dynamic-table entry
         let hdrs = d.decode(&[0xbe]).unwrap();
         assert_eq!(
             hdrs,

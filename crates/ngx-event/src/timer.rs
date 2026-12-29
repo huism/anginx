@@ -126,8 +126,8 @@ mod tests {
     #[test]
     fn timespec_from_duration() {
         let ts = timespec(Duration::from_millis(1500));
-        // Timespec 内部字段私有，仅验证构造不 panic；
-        // 精确值由 ring 集成测试（timeout_fires）间接验证。
+        // Timespec's inner fields are private; only verify that construction does not panic;
+        // exact values are verified indirectly by the ring integration test (timeout_fires).
         let _ = ts.sec(0);
     }
 
@@ -155,11 +155,11 @@ mod tests {
 
     #[test]
     fn cancel_timeout_via_ring() {
-        // 长超时 + 立即取消：原 Timeout CQE 应返回 -ECANCELED
+        // long timeout + immediate cancel: the original Timeout CQE should return -ECANCELED
         let mut l = EventLoop::new().unwrap();
         let ts = timespec(Duration::from_secs(10));
-        // SAFETY: ts 为局部变量，存活期覆盖 flush（内核在 SQE 处理时
-        // 才读取 timespec 内容并复制）；TimeoutRemove 无缓冲引用。
+        // SAFETY: ts is a local variable whose lifetime covers the flush (the kernel reads
+        // and copies the timespec contents while processing the SQE); TimeoutRemove holds no buffer reference.
         assert!(unsafe { l.push(opcode::Timeout::new(&ts).build().user_data(1)) });
         assert!(unsafe { l.push(remove(1, 2)) });
         l.flush().unwrap();

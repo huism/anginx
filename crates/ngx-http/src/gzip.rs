@@ -107,7 +107,7 @@ pub fn should_compress(
     if !cfg.enabled || body_len < cfg.min_length {
         return false;
     }
-    // Content-Type 匹配（对照 gzip_types；取 ';' 前段忽略参数）
+    // Content-Type matching (cf. gzip_types; take the part before ';' and ignore parameters)
     let ct = match content_type {
         Some(t) => t.split(';').next().unwrap_or(t).trim(),
         None => return false,
@@ -115,7 +115,7 @@ pub fn should_compress(
     if !type_matches(&cfg.types, ct) {
         return false;
     }
-    // Accept-Encoding 检查（对照 ngx_http_gzip_module 的 q 值语义）
+    // Accept-Encoding check (cf. the q-value semantics of ngx_http_gzip_module)
     match accept_encoding {
         Some(ae) => accept_encoding_has_gzip(ae),
         None => false,
@@ -140,8 +140,8 @@ fn accept_encoding_has_gzip(ae: &[u8]) -> bool {
         if !token.eq_ignore_ascii_case("gzip") {
             continue;
         }
-        // q 值（对照 ngx_http_parse_accept_header 子集）：缺省 1；
-        // q=0 → 排除
+        // q value (cf. the ngx_http_parse_accept_header subset): default 1;
+        // q=0 → excluded
         for param in tokens {
             let p = param.trim();
             if let Some(rest) = p.strip_prefix('q') {
@@ -199,7 +199,7 @@ mod tests {
     #[test]
     fn should_compress_decisions() {
         let c = cfg();
-        // 全条件满足
+        // all conditions met
         assert!(should_compress(
             &c,
             Some("text/html"),
@@ -210,20 +210,20 @@ mod tests {
         let mut c2 = c.clone();
         c2.enabled = false;
         assert!(!should_compress(&c2, Some("text/html"), 100, Some(b"gzip")));
-        // 短响应
+        // short response
         assert!(!should_compress(&c, Some("text/html"), 3, Some(b"gzip")));
-        // 类型不匹配
+        // type mismatch
         assert!(!should_compress(&c, Some("image/png"), 100, Some(b"gzip")));
-        // 无 Accept-Encoding
+        // no Accept-Encoding
         assert!(!should_compress(&c, Some("text/html"), 100, None));
-        // AE 无 gzip
+        // AE without gzip
         assert!(!should_compress(
             &c,
             Some("text/html"),
             100,
             Some(b"deflate")
         ));
-        // Content-Type 带参数（charset）
+        // Content-Type with parameters (charset)
         assert!(should_compress(
             &c,
             Some("text/html; charset=utf-8"),
@@ -246,12 +246,12 @@ mod tests {
     fn gzip_types_matching() {
         let types = vec!["text/html".to_string(), "text/css".to_string()];
         assert!(type_matches(&types, "text/html"));
-        // 大小写不敏感（对照哈希小写化）
+        // case-insensitive (cf. the hash lowercasing)
         assert!(type_matches(&types, "TEXT/CSS"));
-        // 无通配（对照 vendor 精确匹配）
+        // no wildcard (cf. the vendor exact match)
         assert!(!type_matches(&types, "text/*"));
         assert!(!type_matches(&types, "image/png"));
-        // `*` 哨兵 → 任意类型（对照 types_slot (void*)-1）
+        // the `*` sentinel → any type (cf. types_slot (void*)-1)
         let any = vec!["*".to_string()];
         assert!(type_matches(&any, "application/json"));
         assert!(type_matches(&any, "text/html"));
@@ -261,9 +261,9 @@ mod tests {
     fn compress_roundtrip() {
         let data = b"hello gzip world".repeat(10);
         let gz = compress(&data, 1).unwrap();
-        // gzip 魔数
+        // gzip magic
         assert_eq!(&gz[..2], &[0x1f, 0x8b]);
-        // 解压验证（flate2 read）
+        // decompression verification (flate2 read)
         let mut dec = flate2::read::GzDecoder::new(&gz[..]);
         let mut out = Vec::new();
         std::io::Read::read_to_end(&mut dec, &mut out).unwrap();
@@ -272,7 +272,7 @@ mod tests {
 
     #[test]
     fn compress_level_clamped() {
-        // comp_level > 9 钳制不 panic
+        // comp_level > 9 clamps without panicking
         let gz = compress(b"data", 99).unwrap();
         assert_eq!(&gz[..2], &[0x1f, 0x8b]);
     }

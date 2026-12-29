@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # ============================================================
-# anginx 演示站一键部署（Linux 直接执行；io_uring 仅
-# Linux——环境准备见 docs/development.md）。
+# anginx demo-site one-click deploy (runs directly on Linux; io_uring is
+# Linux-only — environment prep see docs/development.md).
 #
-# 步骤：release 构建 → 生成证书/大文件 → 启动后端 API
-#       → 配置检查（-t）→ 启动 anginx（-d daemon）
-#       → 就绪自检 → 打印访问方式。
+# Steps: release build → generate certs/large file → start backend API
+#       → config check (-t) → start anginx (-d daemon)
+#       → readiness self-check → print access instructions.
 #
-# 幂等：重复执行会先停旧实例再重新部署。
+# Idempotent: repeated runs stop the old instance first, then redeploy.
 # ============================================================
 set -euo pipefail
 
@@ -36,11 +36,11 @@ echo "== [3/6] 停旧实例（幂等重部署）=="
 "$HERE/stop.sh" >/dev/null 2>&1 || true
 
 echo "== [4/6] 启动后端 API（python3，127.0.0.1:18082）=="
-# 后台化：nohup 单独成句 + stdin/stdout/stderr 全重定向（脱离会话）
+# backgrounding: nohup as a standalone statement + stdin/stdout/stderr fully redirected (detached from session)
 cd "$HERE"
 nohup python3 backend/api.py 18082 > run/backend.log 2>&1 < /dev/null &
 echo $! > run/backend.pid
-# 等待后端端口就绪（stop.sh 的 TERM 异步——避免与旧实例 bind 竞态）
+# wait for the backend port to be ready (stop.sh's TERM is async — avoid bind races with the old instance)
 backend_ready=0
 for _ in $(seq 1 30); do
     if curl -sf -m 1 -o /dev/null http://127.0.0.1:18082/api/stats; then
@@ -56,7 +56,7 @@ fi
 cd "$ROOT"
 
 echo "== [5/6] 配置检查 + 启动 anginx（-d daemon）=="
-# conf 内相对路径（run/、www/、certs/）按 CWD 解析——在 example/ 内执行
+# relative paths inside conf (run/, www/, certs/) resolve against CWD — run inside example/
 cd "$HERE"
 "$ROOT/target/release/anginx" -t -c conf/nginx.conf -p .
 "$ROOT/target/release/anginx" -d -c conf/nginx.conf -p .
@@ -75,7 +75,7 @@ if [ "$ready" != "1" ]; then
     echo "!! 18080 未就绪——查看 example/run/error.log 与 example/run/backend.log"
     exit 1
 fi
-# 冒烟：代理 / TLS 各验一发（代理路径带重试——上游连接建立可能滞后）
+# smoke: one check each for proxy / TLS (proxy path retried — upstream connection may lag)
 smoke_ok=0
 for _ in $(seq 1 10); do
     if curl -sf -m 3 http://127.0.0.1:18080/api/echo >/dev/null; then

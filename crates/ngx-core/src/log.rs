@@ -165,7 +165,7 @@ fn logger() -> &'static Mutex<LogCore> {
     LOGGER.get_or_init(|| {
         Mutex::new(LogCore {
             sinks: vec![Sink {
-                level: ERROR, // 对照 nginx 默认 error_log 级别
+                level: ERROR, // cf. the nginx default error_log level
                 writer: Box::new(io::stderr()),
                 path: None,
             }],
@@ -283,10 +283,10 @@ pub fn reconfigure(level: u8, file: Option<&Path>) -> io::Result<()> {
 pub fn reconfigure_sinks(specs: &[(u8, Option<std::path::PathBuf>)]) -> io::Result<()> {
     let mut core = logger().lock().unwrap_or_else(|e| e.into_inner());
     if specs.is_empty() {
-        return Ok(()); // 无指令 → 维持当前输出（对照 ngx_init_cycle）
+        return Ok(()); // no directive → keep the current output (cf. ngx_init_cycle)
     }
-    // 先全量试开（任一失败 → 旧输出集原样保留，对照 ngx_init_cycle
-    // 失败回退）；再提交：同路径旧 sink 复用 writer（路径未变不重开）
+    // try opening everything first (any failure → the old output set is kept as-is, cf. the ngx_init_cycle
+    // failure fallback); then commit: a same-path old sink reuses the writer (no reopen when the path is unchanged)
     let mut opened: Vec<(u8, Option<std::path::PathBuf>, Sink)> = Vec::with_capacity(specs.len());
     for &(level, ref file) in specs {
         opened.push((level, file.clone(), open_sink(level, file.as_deref())?));
@@ -294,7 +294,7 @@ pub fn reconfigure_sinks(specs: &[(u8, Option<std::path::PathBuf>)]) -> io::Resu
     let mut old = std::mem::take(&mut core.sinks);
     let mut next = Vec::with_capacity(opened.len());
     for (level, file, fresh) in opened {
-        // 同路径旧 sink → 复用 writer（对照路径未变不重开）
+        // same-path old sink → reuse the writer (cf. no reopen when the path is unchanged)
         let mut writer = fresh.writer;
         if let Some(p) = file.as_deref() {
             if let Some(i) = old.iter().position(|s| s.path.as_deref() == Some(p)) {
@@ -320,7 +320,7 @@ pub fn reconfigure_sinks(specs: &[(u8, Option<std::path::PathBuf>)]) -> io::Resu
 pub fn log(level: u8, args: fmt::Arguments) {
     let core = logger();
     let mut core = core.lock().unwrap_or_else(|e| e.into_inner());
-    // 逐路过滤（对照 ngx_log_write_ctx 的 per-context 级别判定）
+    // per-path filtering (cf. the per-context level check in ngx_log_write_ctx)
     let admitted: Vec<usize> = (0..core.sinks.len())
         .filter(|&i| level <= core.sinks[i].level)
         .collect();
@@ -333,7 +333,7 @@ pub fn log(level: u8, args: fmt::Arguments) {
         .unwrap_or(0);
     let msg = format!("{}", args);
     let line = format_line(now, level, &msg);
-    // 日志写失败不致命（对照 nginx 容忍 log 写错误）
+    // a log write failure is not fatal (cf. nginx tolerating log write errors)
     for i in admitted {
         let _ = writeln!(core.sinks[i].writer, "{}", line);
     }
@@ -385,17 +385,17 @@ mod tests {
 
     #[test]
     fn known_dates() {
-        // 2024-01-01 00:00:00 UTC = 1704067200（公认锚点）
+        // 2024-01-01 00:00:00 UTC = 1704067200 (well-known anchor)
         assert_eq!(format_timestamp(1_704_067_200), "2024/01/01 00:00:00");
         // 2026-12-27 00:00:00 UTC = 1704067200 + (366+365+360)*86400
         assert_eq!(format_timestamp(1_798_329_600), "2026/12/27 00:00:00");
-        // 闰日：2024-02-29
-        // 2024-01-01 + 59 天 = 2024-02-29
+        // leap day: 2024-02-29
+        // 2024-01-01 + 59 days = 2024-02-29
         assert_eq!(
             format_timestamp(1_704_067_200 + 59 * 86_400),
             "2024/02/29 00:00:00"
         );
-        // 世纪年非闰：2100-03-01（2024-01-01 起算 27759+59=27818 天）
+        // century non-leap year: 2100-03-01 (27759+59=27818 days from 2024-01-01)
         assert_eq!(
             format_timestamp(1_704_067_200 + 27_818 * 86_400),
             "2100/03/01 00:00:00"
@@ -432,7 +432,7 @@ mod tests {
         let _ = std::fs::remove_file(&fa);
         let _ = std::fs::remove_file(&fb);
 
-        // 两路：a = warn 级、b = error 级
+        // two paths: a = warn level, b = error level
         reconfigure_sinks(&[(WARN, Some(fa.clone())), (ERROR, Some(fb.clone()))]).unwrap();
         log(WARN, format_args!("warn-msg"));
         log(ERROR, format_args!("error-msg"));
@@ -451,14 +451,14 @@ mod tests {
         );
         assert!(!a.contains("notice-dropped"), "notice 超两路阈值");
 
-        // 打开失败 → 旧输出集保留（对照 ngx_init_cycle 失败回退）
+        // open failure → the old output set is kept (cf. the ngx_init_cycle failure fallback)
         let bad = dir.join("anginx-logtest-missing-dir").join("x.log");
         assert!(reconfigure_sinks(&[(ERROR, Some(bad))]).is_err());
         log(ERROR, format_args!("after-failure"));
         let a2 = std::fs::read_to_string(&fa).unwrap();
         assert!(a2.contains("after-failure"), "失败后旧路仍在: {}", a2);
 
-        // 同路径复用 writer（不重开——追加语义保持）
+        // the same path reuses the writer (no reopen — append semantics kept)
         reconfigure_sinks(&[(WARN, Some(fa.clone())), (ERROR, Some(fb.clone()))]).unwrap();
         log(ERROR, format_args!("reuse-msg"));
         let b2 = std::fs::read_to_string(&fb).unwrap();

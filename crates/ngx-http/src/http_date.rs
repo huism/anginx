@@ -22,7 +22,7 @@ fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     let y = y - i64::from(m <= 2);
     let era = if y >= 0 { y } else { y - 399 } / 400;
     let yoe = y - era * 400; // [0, 399]
-    let mp = if m > 2 { m as i64 - 3 } else { m as i64 + 9 }; // [0, 11]（3月起）
+    let mp = if m > 2 { m as i64 - 3 } else { m as i64 + 9 }; // [0, 11] (March-based)
     let doy = (153 * mp + 2) / 5 + d as i64 - 1; // [0, 365]
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     era * 146_097 + doe - 719_468
@@ -55,23 +55,23 @@ pub fn parse_http_time(s: &str) -> Option<u64> {
     let b = s.as_bytes();
     let mut i = 0;
 
-    // 可选星期前缀："Sun, " / "Sunday,"（找逗号跳过；逗号须在前 10 字节内）
+    // optional weekday prefix: "Sun, " / "Sunday," (find the comma and skip; it must be within the first 10 bytes)
     if let Some(comma_pos) = b.iter().position(|&c| c == b',') {
         if comma_pos <= 9 {
             i = comma_pos + 1;
         }
     }
-    // 跳过空白
+    // skip whitespace
     while i < b.len() && (b[i] == b' ' || b[i] == b'\t') {
         i += 1;
     }
 
-    // day：1-2 位数字
+    // day: 1-2 digits
     let (day, ni) = parse_u32_range(b, i, 1, 31)?;
     i = ni;
     skip_spaces(b, &mut i);
 
-    // month：3 字符名
+    // month: 3-character name
     if i + 3 > b.len() {
         return None;
     }
@@ -79,12 +79,12 @@ pub fn parse_http_time(s: &str) -> Option<u64> {
     i += 3;
     skip_spaces(b, &mut i);
 
-    // year：4 位数字
+    // year: 4 digits
     let (year, ni) = parse_u32_range(b, i, 1970, 9999)?;
     i = ni;
     skip_spaces(b, &mut i);
 
-    // time：HH:MM:SS
+    // time: HH:MM:SS
     let (hh, ni) = parse_u32_range(b, i, 0, 23)?;
     i = ni;
     if i >= b.len() || b[i] != b':' {
@@ -100,7 +100,7 @@ pub fn parse_http_time(s: &str) -> Option<u64> {
     let (ss, ni) = parse_u32_range(b, i, 0, 59)?;
     i = ni;
 
-    // 尾部容忍空白 + "GMT"/"Z"/空（时区后缀不校验偏移）
+    // trailing tolerance: whitespace + "GMT"/"Z"/empty (no offset validation on the zone suffix)
     skip_spaces(b, &mut i);
     let _ = i;
 
@@ -139,7 +139,7 @@ mod tests {
 
     #[test]
     fn days_roundtrip_with_ngx_core() {
-        // days_from_civil 与 ngx-core civil_from_days 互逆
+        // days_from_civil and the ngx-core civil_from_days are inverses
         for days in [-719_468i64, 0, 1, 19_000, 20_814, 25_000] {
             let (y, m, d) = civil_from_days(days);
             assert_eq!(days_from_civil(y, m, d), days, "days={}", days);
@@ -157,22 +157,22 @@ mod tests {
 
     #[test]
     fn parse_tolerant_forms() {
-        // 无星期前缀
+        // no weekday prefix
         assert_eq!(
             parse_http_time("27 Dec 2026 16:20:00 GMT"),
             Some(1_798_329_600 + 58_800)
         );
-        // 多空白
+        // extra whitespace
         assert_eq!(
             parse_http_time("  27  Dec  2026  16:20:00  GMT"),
             Some(1_798_329_600 + 58_800)
         );
-        // 月份大小写
+        // month casing
         assert_eq!(
             parse_http_time("27 dec 2026 16:20:00 GMT"),
             Some(1_798_329_600 + 58_800)
         );
-        // 完整星期名
+        // full weekday name
         assert_eq!(
             parse_http_time("Sunday, 27 Dec 2026 16:20:00 GMT"),
             Some(1_798_329_600 + 58_800)
@@ -183,15 +183,15 @@ mod tests {
     fn parse_failures() {
         assert_eq!(parse_http_time(""), None);
         assert_eq!(parse_http_time("not a date"), None);
-        assert_eq!(parse_http_time("32 Dec 2026 00:00:00 GMT"), None); // day 越界
-        assert_eq!(parse_http_time("27 Xxx 2026 00:00:00 GMT"), None); // 月名非法
-        assert_eq!(parse_http_time("27 Dec 2026 25:00:00 GMT"), None); // hour 越界
-        assert_eq!(parse_http_time("27 Dec 1969 00:00:00 GMT"), None); // 1970 前
+        assert_eq!(parse_http_time("32 Dec 2026 00:00:00 GMT"), None); // day out of range
+        assert_eq!(parse_http_time("27 Xxx 2026 00:00:00 GMT"), None); // illegal month name
+        assert_eq!(parse_http_time("27 Dec 2026 25:00:00 GMT"), None); // hour out of range
+        assert_eq!(parse_http_time("27 Dec 1969 00:00:00 GMT"), None); // before 1970
     }
 
     #[test]
     fn parse_known_values() {
-        // 与 response.rs format_http_date 互逆验证
+        // inverse check against response.rs format_http_date
         let secs = 1_704_067_200; // 2024-01-01 00:00:00 UTC
         let formatted = crate::response::format_http_date(secs);
         assert_eq!(parse_http_time(&formatted), Some(secs));

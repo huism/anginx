@@ -25,14 +25,14 @@
 use ngx_conf::{tokenize, Lexer, MAX_NESTING_DEPTH};
 
 // ---------------------------------------------------------------------------
-// 确定性 PRNG：xorshift64*（无外部依赖；固定种子可复现）
+// deterministic PRNG: xorshift64* (no external dependency; a fixed seed is reproducible)
 // ---------------------------------------------------------------------------
 
 struct Rng(u64);
 
 impl Rng {
     fn new(seed: u64) -> Self {
-        // 避免全零状态
+        // avoid the all-zero state
         Rng(seed ^ 0x9E37_79B9_7F4A_7C15 | 1)
     }
 
@@ -56,7 +56,7 @@ impl Rng {
 }
 
 // ---------------------------------------------------------------------------
-// 输入生成器
+// input generator
 // ---------------------------------------------------------------------------
 
 /// Weighted character pool: letters/digits/path characters (high
@@ -107,7 +107,7 @@ fn gen_config_like(rng: &mut Rng, pool: &[char]) -> String {
     for _ in 0..n_items {
         match rng.below(10) {
             0..=3 => {
-                // 普通指令：word arg... ;
+                // plain directive: word arg... ;
                 let w = rng.pick(WORDS);
                 out.push_str(w);
                 let n_args = rng.below(3);
@@ -119,7 +119,7 @@ fn gen_config_like(rng: &mut Rng, pool: &[char]) -> String {
                             out.push_str(&gen_text(rng, pool, n));
                         }
                         1 => {
-                            // 带空格引号参数
+                            // quoted argument containing spaces
                             let n = 1 + rng.below(10);
                             out.push('"');
                             out.push_str(&gen_text(rng, pool, n));
@@ -135,7 +135,7 @@ fn gen_config_like(rng: &mut Rng, pool: &[char]) -> String {
                 out.push(';');
             }
             4..=6 => {
-                // 块（1..2 层随机嵌套）
+                // block (random 1..2 level nesting)
                 let depth = 1 + rng.below(2);
                 for _ in 0..depth {
                     let w = rng.pick(WORDS);
@@ -150,14 +150,14 @@ fn gen_config_like(rng: &mut Rng, pool: &[char]) -> String {
                 }
             }
             7 => {
-                // 注释行
+                // comment line
                 let n = rng.below(20);
                 out.push('#');
                 out.push_str(&gen_text(rng, pool, n));
                 out.push('\n');
             }
             _ => {
-                // 垃圾行
+                // garbage line
                 let n = 1 + rng.below(20);
                 out.push_str(&gen_text(rng, pool, n));
                 out.push('\n');
@@ -173,20 +173,20 @@ fn gen_adversarial(rng: &mut Rng, pool: &[char]) -> String {
     let mut out = String::new();
     match rng.below(8) {
         0 | 1 => {
-            // 深嵌套爆发：超过 MAX_NESTING_DEPTH 的连续 '{'
+            // deep-nesting burst: consecutive '{' beyond MAX_NESTING_DEPTH
             let n = MAX_NESTING_DEPTH + rng.below(100);
             out.push_str(&"{".repeat(n));
             let m = rng.below(20);
             out.push_str(&gen_text(rng, pool, m));
         }
         2 => {
-            // 未闭合引号 + 内嵌结构字符
+            // unclosed quote + embedded structural characters
             let n = 1 + rng.below(50);
             out.push('"');
             out.push_str(&gen_text(rng, pool, n));
         }
         3 => {
-            // '}{' 交替与多余闭合
+            // '}{' alternation and extra closers
             let n = rng.below(30);
             for _ in 0..n {
                 out.push('}');
@@ -194,17 +194,17 @@ fn gen_adversarial(rng: &mut Rng, pool: &[char]) -> String {
             }
         }
         4 => {
-            // 超长单字符 run（空白/词内）
+            // over-long single-character runs (whitespace / in-word)
             let c = rng.pick(&[" ", "\t", "a", ";", "#"]);
             let n = 1 + rng.below(300);
             out.push_str(&c.repeat(n));
         }
         5 => {
-            // 词内引号拼接 + 注释交错
+            // in-word quotes + comment interleaving
             out.push_str("foo\"bar baz\"'qux' # comment\n;a}\n");
         }
         6 => {
-            // 深嵌套但交替闭合（合法深结构边界）
+            // deep nesting with alternating closers (valid deep-structure boundary)
             let n = 1 + rng.below(MAX_NESTING_DEPTH + 2);
             for _ in 0..n {
                 out.push_str("w {");
@@ -215,7 +215,7 @@ fn gen_adversarial(rng: &mut Rng, pool: &[char]) -> String {
             }
         }
         _ => {
-            // 混合垃圾
+            // mixed garbage
             let n = 1 + rng.below(100);
             out.push_str(&gen_text(rng, pool, n));
         }
@@ -224,7 +224,7 @@ fn gen_adversarial(rng: &mut Rng, pool: &[char]) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// 不变量检查
+// invariant checks
 // ---------------------------------------------------------------------------
 
 fn total_lines(s: &str) -> usize {
@@ -289,20 +289,20 @@ fn run_round(src: &str, seed: u64, gen: &str) {
         );
     };
 
-    // 1. 词法不崩溃 + 确定性
+    // 1. lexing does not crash + determinism
     let toks = match tokenize(src) {
         Ok(t) => t,
-        Err(_) => return, // LexError（未闭合引号等）是合法结局
+        Err(_) => return, // LexError (unclosed quotes etc.) is a legitimate outcome
     };
     let toks2 = tokenize(src).unwrap_or_else(|_| fail("确定性：二次 tokenize 意外失败"));
     if toks != toks2 {
         fail("确定性：两次 tokenize 结果不一致");
     }
 
-    // 2. 行号不变量
+    // 2. line-number invariants
     check_line_invariants(src, &toks);
 
-    // 3. 增量 Lexer 与批量一致
+    // 3. the incremental Lexer agrees with the batch path
     let mut lexer = Lexer::new(src);
     let mut incremental = Vec::new();
     loop {
@@ -310,7 +310,7 @@ fn run_round(src: &str, seed: u64, gen: &str) {
             Ok(Some(t)) => incremental.push(t),
             Ok(None) => break,
             Err(_) => {
-                // 增量路径报错而批量成功 → 不一致（批量已成功说明词法整体可行）
+                // incremental path errors while batch succeeds → inconsistent (batch success proves the whole input is lexable)
                 fail("增量 Lexer 报错但批量 tokenize 成功");
             }
         }
@@ -319,14 +319,14 @@ fn run_round(src: &str, seed: u64, gen: &str) {
         fail("增量 Lexer 与批量 tokenize 结果不一致");
     }
 
-    // 4. 语法不崩溃 + 树不变量（Err 是合法结局：结构化报错即可）
+    // 4. parsing does not crash + tree invariants (Err is a legitimate outcome: a structured error is fine)
     if let Ok(dirs) = ngx_conf::parse(&toks) {
         check_tree_invariants(&dirs, src, 1);
     }
 }
 
 // ---------------------------------------------------------------------------
-// 测试入口
+// test entry
 // ---------------------------------------------------------------------------
 
 const SEEDS: [u64; 6] = [
@@ -377,8 +377,8 @@ fn fuzz_adversarial_never_panics() {
 
 #[test]
 fn fuzz_arbitrary_bytes_via_lossy_utf8() {
-    // 任意字节流（含非法 UTF-8 序列）经 lossy 转换后必须安全处理——
-    // 覆盖 lexer 的多字节续字节复制路径（from_utf8(...).unwrap_or("")）
+    // arbitrary byte streams (including invalid UTF-8 sequences) must be handled safely after the lossy conversion —
+    // covering the lexer's multibyte continuation-copy path (from_utf8(...).unwrap_or(""))
     for &seed in &SEEDS {
         let mut rng = Rng::new(seed);
         for _ in 0..512 {
@@ -392,8 +392,8 @@ fn fuzz_arbitrary_bytes_via_lossy_utf8() {
 
 #[test]
 fn fuzz_tokens_well_formed() {
-    // 词法产物形态不变量：Word 非空或来自纯引号输入；Open/Close/Semi
-    // 单字符语义；任何输入下 token 序列可被解析器消费而不崩溃
+    // lexical-product shape invariants: Word is non-empty or comes from pure quoted input; Open/Close/Semi
+    // carry single-character semantics; under any input the token sequence can be consumed by the parser without crashing
     let pool = char_pool();
     for &seed in &SEEDS {
         let mut rng = Rng::new(seed);
@@ -401,11 +401,11 @@ fn fuzz_tokens_well_formed() {
             let src = gen_config_like(&mut rng, &pool);
             if let Ok(toks) = tokenize(&src) {
                 for t in &toks {
-                    // match 穷尽性由编译器保证（Word/Open/Close/Semi）
+                    // match exhaustiveness is compiler-guaranteed (Word/Open/Close/Semi)
                     let _ = &t.token;
                     assert!(t.line >= 1);
                 }
-                // 解析要么成功要么结构化报错——绝不 panic（run_round 已查）
+                // parsing either succeeds or reports a structured error — never panics (run_round already checks)
                 let _ = ngx_conf::parse(&toks);
             }
         }

@@ -88,8 +88,8 @@ macro_rules! ngx_debug {
 mod tests {
     #[test]
     fn log_macros_compile_and_run() {
-        // 默认 logger（stderr, ERROR 阈值）：error 会输出，debug 被过滤。
-        // 仅验证不 panic 与宏展开正确；输出内容测试在 log 模块纯函数中覆盖。
+        // default logger (stderr, ERROR threshold): error is emitted, debug is filtered.
+        // verifies only that nothing panics and macros expand correctly; output content is covered by the log-module pure-function tests.
         ngx_error!("test error {}", 42);
         ngx_debug!("filtered debug message");
     }

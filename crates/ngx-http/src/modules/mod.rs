@@ -39,7 +39,7 @@ use crate::parse::ParsedRequest;
 use crate::response::HttpResponse;
 
 // ---------------------------------------------------------------------------
-// 指令注册表条目（对照 ngx_command_t 子集：name + 上下文）
+// directive registry entry (cf. the ngx_command_t subset: name + context)
 // ---------------------------------------------------------------------------
 
 /// Directive application context (mirrors NGX_HTTP_MAIN_CONF /
@@ -66,7 +66,7 @@ pub struct CommandDef {
 }
 
 // ---------------------------------------------------------------------------
-// 阶段引擎（对照 ngx_http_core_phase_engine 的阶段子集）
+// phase engine (cf. the phase subset of ngx_http_core_phase_engine)
 // ---------------------------------------------------------------------------
 
 /// Request processing phases (the meaningful subset of
@@ -207,7 +207,7 @@ pub const NO_HANDLERS: PhaseHandlers = PhaseHandlers {
 };
 
 // ---------------------------------------------------------------------------
-// 配置作用域（apply_command 的写入目标）
+// config scope (the write target of apply_command)
 // ---------------------------------------------------------------------------
 
 /// `http`-level config scope: a mutable view over the `parse_http`
@@ -383,7 +383,7 @@ impl<'a> ScopeMut<'a> {
 }
 
 // ---------------------------------------------------------------------------
-// 模块 trait（对照 ngx_module_t + ngx_http_module_t）
+// module trait (cf. ngx_module_t + ngx_http_module_t)
 // ---------------------------------------------------------------------------
 
 /// An HTTP module. Merges nginx's `ngx_module_t` (type
@@ -435,7 +435,7 @@ pub trait HttpModule: Send + Sync {
 }
 
 // ---------------------------------------------------------------------------
-// 模块注册表（对照 ngx_modules[]）
+// module registry (cf. ngx_modules[])
 // ---------------------------------------------------------------------------
 
 /// Module registry: assembly order defines handler execution order
@@ -561,7 +561,7 @@ impl ModuleRegistry {
 }
 
 // ---------------------------------------------------------------------------
-// 请求解析辅助（模块处理器复用；从 http_server 迁移语义）
+// request-parsing helpers (reused by module handlers; semantics migrated from http_server)
 // ---------------------------------------------------------------------------
 
 /// Collect the fields needed to build a `StaticRequest` from an
@@ -593,7 +593,7 @@ pub fn static_request_of<'a>(
 pub fn map_uri_path(loc: Option<&LocationConfig>, root: &Path, uri: &[u8]) -> Option<PathBuf> {
     if let Some(l) = loc {
         if let Some(alias) = &l.alias {
-            // 正则 location：$1..$9 捕获展开（对照 static handler 同源）
+            // regex location: $1..$9 capture expansion (cf. the static handler, same source)
             return Some(
                 if matches!(
                     l.kind,
@@ -615,7 +615,7 @@ pub use builtin::*;
 mod builtin;
 
 // ---------------------------------------------------------------------------
-// 测试
+// tests
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
@@ -629,7 +629,7 @@ mod tests {
     fn default_registry_contract() {
         let reg = ModuleRegistry::new(default_modules());
         let names: Vec<&str> = reg.modules().iter().map(|m| m.name()).collect();
-        // 对照 nginx 模块集（本项目内置七模块）
+        // cf. the nginx module set (this project embeds seven modules)
         assert!(names.contains(&"core"), "{:?}", names);
         assert!(names.contains(&"static"), "{:?}", names);
         assert!(names.contains(&"proxy"), "{:?}", names);
@@ -637,7 +637,7 @@ mod tests {
         assert!(names.contains(&"try_files"), "{:?}", names);
         assert!(names.contains(&"access_log"), "{:?}", names);
         assert!(names.contains(&"ssl"), "{:?}", names);
-        // CONTENT 顺序：proxy 在 static 前（static 兜底）
+        // CONTENT order: proxy before static (static as fallback)
         let pi = names.iter().position(|n| *n == "proxy").unwrap();
         let si = names.iter().position(|n| *n == "static").unwrap();
         assert!(
@@ -649,31 +649,31 @@ mod tests {
     #[test]
     fn command_lookup_by_context() {
         let reg = ModuleRegistry::new(default_modules());
-        // proxy_pass：server + location 级
+        // proxy_pass: server + location level
         assert!(reg.find_command("proxy_pass", CmdContext::Server).is_some());
         assert!(reg
             .find_command("proxy_pass", CmdContext::Location)
             .is_some());
         assert!(reg.find_command("proxy_pass", CmdContext::Http).is_none());
-        // try_files：仅 location
+        // try_files: location only
         assert!(reg
             .find_command("try_files", CmdContext::Location)
             .is_some());
         assert!(reg.find_command("try_files", CmdContext::Server).is_none());
-        // access_log：仅 http
+        // access_log: http only
         assert!(reg.find_command("access_log", CmdContext::Http).is_some());
         assert!(reg.find_command("access_log", CmdContext::Server).is_none());
-        // gzip 指令组：三级
+        // gzip directive group: three levels
         for ctx in [CmdContext::Http, CmdContext::Server, CmdContext::Location] {
             assert!(reg.find_command("gzip_types", ctx).is_some(), "{:?}", ctx);
         }
-        // sub_filter 指令组：三级
+        // sub_filter directive group: three levels
         for cmd in ["sub_filter", "sub_filter_types", "sub_filter_once"] {
             for ctx in [CmdContext::Http, CmdContext::Server, CmdContext::Location] {
                 assert!(reg.find_command(cmd, ctx).is_some(), "{:?} {:?}", cmd, ctx);
             }
         }
-        // 未知指令
+        // unknown directive
         assert!(reg
             .find_command("no_such_directive", CmdContext::Http)
             .is_none());
@@ -682,16 +682,16 @@ mod tests {
     #[test]
     fn phase_handler_ordering() {
         let reg = ModuleRegistry::new(default_modules());
-        // PREACCESS：try_files
+        // PREACCESS: try_files
         let pre = reg.request_handlers(Phase::PreAccess);
         assert_eq!(pre.len(), 1);
         assert_eq!(pre[0].name(), "try_files");
-        // CONTENT：proxy + concat + static（注册表顺序——concat 命中
-        // 即合并交付，static 兜底）
+        // CONTENT: proxy + concat + static (registry order — concat hits
+        // and delivers merged; static as fallback)
         let content = reg.request_handlers(Phase::Content);
         let cnames: Vec<&str> = content.iter().map(|m| m.name()).collect();
         assert_eq!(cnames, vec!["proxy", "concat", "static"]);
-        // concat 指令组：仅 location
+        // concat directive group: location only
         for cmd in [
             "concat",
             "concat_files",
@@ -705,7 +705,7 @@ mod tests {
             assert!(reg.find_command(cmd, CmdContext::Http).is_none(), "{cmd}");
             assert!(reg.find_command(cmd, CmdContext::Server).is_none(), "{cmd}");
         }
-        // 过滤器：sub_filter → gzip（注册序：替换作用于未压缩体）
+        // filters: sub_filter → gzip (registration order: replacement acts on the uncompressed body)
         assert_eq!(reg.filter_chain().len(), 2);
         assert_eq!(
             reg.modules
@@ -715,7 +715,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["sub_filter", "gzip"]
         );
-        // LOG：access_log
+        // LOG: access_log
         assert_eq!(reg.log_handlers().len(), 1);
     }
 
@@ -741,7 +741,7 @@ mod tests {
             vec!["concat", "static"],
             "proxy 移除后 CONTENT 剩 concat + static"
         );
-        // 方法接受聚合：无 proxy → false（405 判定恢复 GET/HEAD only）
+        // method acceptance aggregation: no proxy → false (405 verdict back to GET/HEAD only)
         assert!(!reg.accepts_any_method_for(&test_server(None), None));
     }
 
@@ -780,9 +780,9 @@ mod tests {
     #[test]
     fn accepts_any_method_tracks_proxy_conf() {
         let reg = ModuleRegistry::new(default_modules());
-        // 无 proxy_pass → false（static 仅 GET/HEAD → 405 路径）
+        // no proxy_pass → false (static is GET/HEAD only → 405 path)
         assert!(!reg.accepts_any_method_for(&test_server(None), None));
-        // server 级 proxy_pass → true
+        // server-level proxy_pass → true
         let srv = test_server(Some(ProxyPassConfig {
             host: "127.0.0.1".into(),
             port: 8080,

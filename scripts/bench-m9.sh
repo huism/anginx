@@ -1,29 +1,29 @@
 #!/bin/sh
-# 基准测试：anginx vs nginx 1.27.4（Linux 直接运行）。
+# Benchmarks: anginx vs nginx 1.27.4 (runs directly on Linux).
 #
-# 前提（结果报告见 docs/benchmarks/m9-report.md）：
-# - nginx 1.27.4 已构建：vendor/nginx-1.27.4 内
-#   `./configure --prefix=/tmp/nginx-bench && make -j4`（objs/nginx 存在）
-# - release 二进制：`cargo build --release -p ngx-main`
-#   （产物 target/release/anginx，二进制名保持产品名）
-# - ab 已装：`sudo apt-get install apache2-utils`
-#   （wrk/wrk2 路线因外部仓库构建安全策略受阻——用官方仓库 ab 替代；
-#   两侧同一压测器，对比公平）
+# Prerequisites (result report: docs/benchmarks/m9-report.md):
+# - nginx 1.27.4 built: inside vendor/nginx-1.27.4
+#   `./configure --prefix=/tmp/nginx-bench && make -j4` (objs/nginx exists)
+# - release binary: `cargo build --release -p ngx-main`
+#   (artifact target/release/anginx; binary name keeps the product name)
+# - ab installed: `sudo apt-get install apache2-utils`
+#   (the wrk/wrk2 route is blocked by external-repo build security policy —
+#   use the official-repo ab instead; both sides use the same load generator, fair comparison)
 #
-# 拓扑：origin(8081, nginx 静态源站) ← 两被测服务器 /p/ 代理至 origin；
-#       nginx 被测(8082) vs anginx 被测(8083)；两侧 worker_processes 4。
-# 场景：A 静态小文件（无 keep-alive）/ B 静态小文件（keep-alive）/
-#       C 静态大文件 1MB / D 代理小文件（keep-alive）/
-#       E concat 合并交付（会话 9 特性——vendor 快照无 concat 模块，
-#       仅被测侧绝对值）/ F sub_filter 替换（会话 9 特性，两侧对比）
-# 公平性说明（方法学）：同机回环、同压测器、同 worker 数；
-#       **多轮取中位**（ROUNDS 轮，默认 3——中位数剔除单轮离群）+
-#       **调度对冲**（奇数轮 nginx 先、偶数轮被测先——顺序偏置对称
-#       化）；轮间无冷却（回环负载轻，热漂移可忽略）。
+# Topology: origin(8081, nginx static origin) ← two tested servers proxy /p/ to origin;
+#       nginx tested(8082) vs anginx tested(8083); both sides worker_processes 4.
+# Scenarios: A static small files (no keep-alive) / B static small files (keep-alive) /
+#       C static large file 1MB / D proxied small files (keep-alive) /
+#       E concat merged delivery (session-9 feature — the vendor snapshot has no concat
+#       module, tested-side absolute values only) / F sub_filter replacement (session-9 feature, both sides compared)
+# Fairness notes (methodology): same-machine loopback, same load generator, same worker count;
+#       **multi-round median** (ROUNDS rounds, default 3 — the median removes single-round
+#       outliers) + **scheduling hedging** (odd rounds nginx first, even rounds tested
+#       first — order bias symmetrized); no inter-round cooldown (loopback load is light, thermal drift negligible).
 #
-# 用法（Linux）：
-#   bash scripts/bench-m9.sh          # 默认 3 轮
-#   ROUNDS=5 bash scripts/bench-m9.sh # 自定义轮数
+# Usage (Linux):
+#   bash scripts/bench-m9.sh          # default 3 rounds
+#   ROUNDS=5 bash scripts/bench-m9.sh # custom round count
 set -eu
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -42,12 +42,12 @@ rm -rf "$BENCH"
 mkdir -p "$WWW" "$RESULTS" "$BENCH/logs"
 printf 'hello world\n' > "$WWW/hello.txt"
 dd if=/dev/urandom of="$WWW/big.bin" bs=1M count=1 2>/dev/null
-# E/F 场景素材（concat 源文件 + sub_filter 页面）
+# E/F scenario material (concat source files + sub_filter page)
 printf 'part-a-content\n' > "$WWW/a.txt"
 printf 'part-b-content\n' > "$WWW/b.txt"
 printf '<html><body>hello sub_filter target page for bench</body></html>\n' > "$WWW/page.html"
 
-# ---- 配置（两侧同构：worker_processes 4 + /p/ 代理 origin） ----
+# ---- configuration (both sides isomorphic: worker_processes 4 + /p/ proxy to origin) ----
 
 cat > "$BENCH/origin.conf" <<EOF
 worker_processes 4;
@@ -74,7 +74,7 @@ http {
         listen 127.0.0.1:8082;
         root $WWW;
         location /p/ { proxy_pass http://127.0.0.1:8081/; }
-        # 注：vendor 快照裁剪无 concat 模块——E 场景仅被测侧绝对值
+        # note: the vendor snapshot is trimmed without the concat module — scenario E has tested-side absolute values only
         location /s/ {
             sub_filter hello world;
             sub_filter_once off;
@@ -105,7 +105,7 @@ http {
 }
 EOF
 
-# ---- 启动（nginx daemon 模式自 detach；被测 foreground + nohup） ----
+# ---- startup (nginx daemon mode self-detaches; tested foreground + nohup) ----
 
 "$NGX" -p "$BENCH" -c origin.conf
 "$NGX" -p "$BENCH" -c nginx-test.conf
@@ -122,7 +122,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# 就绪等待（三端口可连，≤10s）
+# readiness wait (three ports connectable, ≤10s)
 i=0
 while [ $i -lt 100 ]; do
     ok=1
@@ -135,9 +135,9 @@ while [ $i -lt 100 ]; do
 done
 [ $i -lt 100 ] || { echo "服务未就绪"; cat "$BENCH/our-stdout.log"; exit 1; }
 
-# ---- 场景执行（多轮 + 调度对冲） ----
+# ---- scenario execution (multi-round + scheduling hedging) ----
 
-# 轮数（中位数样本量；奇偶轮交换先后顺序对冲调度偏置）
+# round count (median sample size; odd/even rounds swap order to hedge scheduling bias)
 ROUNDS=${ROUNDS:-3}
 
 run_ab() {
@@ -146,8 +146,8 @@ run_ab() {
     echo "  round ${ROUND}/${ROUNDS}: ${name}"
 }
 
-# 场景表：id | nginx URL | 被测 URL | ab 参数（E 场景 vendor 无
-# concat 模块——仅被测侧绝对值，nginx URL 占位 "-"）
+# scenario table: id | nginx URL | tested URL | ab params (scenario E: vendor has no
+# concat module — tested-side absolute values only, nginx URL placeholder "-")
 SCENARIOS="
 A|http://127.0.0.1:8082/hello.txt|http://127.0.0.1:8083/hello.txt|-n 50000 -c 50
 B|http://127.0.0.1:8082/hello.txt|http://127.0.0.1:8083/hello.txt|-k -n 50000 -c 50
@@ -161,7 +161,7 @@ echo "== 场景执行（${ROUNDS} 轮，奇偶轮顺序对冲） =="
 r=1
 while [ $r -le "$ROUNDS" ]; do
     ROUND=$r
-    # 调度对冲：奇数轮 nginx 先 / 偶数轮被测先（顺序偏置对称化）
+    # scheduling hedge: odd rounds nginx first / even rounds tested first (order bias symmetrized)
     echo "$SCENARIOS" | while IFS='|' read -r sid nurl oururl args; do
         [ -n "$sid" ] || continue
         if [ $((ROUND % 2)) -eq 1 ]; then
@@ -171,16 +171,16 @@ while [ $r -le "$ROUNDS" ]; do
             run_ab "${sid}-our" "$oururl" $args
             if [ "$nurl" != "-" ]; then run_ab "${sid}-nginx" "$nurl" $args; fi
         fi
-        # 场景间静默（上一场景负载余波落定——轻量冷却）
+        # inter-scenario silence (let the previous scenario's load aftermath settle — light cooldown)
         sleep 1
     done
     r=$((r + 1))
 done
 
-# ---- 汇总（多轮中位数——sort 后取中间样本） ----
+# ---- summary (multi-round median — middle sample after sort) ----
 
-# median <vals...>：数值中位数（奇数样本取中间；偶数取中间两均值——
-# awk 实现）
+# median <vals...>: numeric median (odd samples take the middle; even samples average the
+# middle two — awk implementation)
 median() {
     printf '%s\n' "$@" | sort -n | awk '
         $1 != "-" { v[++n] = $1 }
@@ -191,7 +191,7 @@ median() {
         }'
 }
 
-# 提取单文件指标（缺失 → "-"）
+# extract single-file metrics (missing → "-")
 metric() {
     f=$1; field=$2; pat=$3
     [ -f "$f" ] || { echo "-"; return; }

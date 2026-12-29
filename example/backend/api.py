@@ -26,7 +26,7 @@ _lock = threading.Lock()
 CONNECTIONS = 0
 REQUESTS = 0
 
-# 回显时选取的请求头（避免泄漏环境相关头）
+# request headers selected for echo (avoid leaking environment-related headers)
 ECHO_HEADERS = (
     "host",
     "user-agent",
@@ -40,14 +40,14 @@ ECHO_HEADERS = (
 
 
 class Handler(BaseHTTPRequestHandler):
-    # HTTP/1.1 → keep-alive（响应必须带 Content-Length——基类满足）
+    # HTTP/1.1 → keep-alive (the response must carry Content-Length — the base class satisfies)
     protocol_version = "HTTP/1.1"
     server_version = "demo-api/1.0"
 
     def log_message(self, fmt, *args):
         sys.stderr.write("%s - %s\n" % (self.address_string(), fmt % args))
 
-    # ---- 通用响应 ----
+    # ---- common responses ----
 
     def _json(self, status, obj, extra_headers=None):
         body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
@@ -63,7 +63,7 @@ class Handler(BaseHTTPRequestHandler):
     def _read_body(self):
         te = (self.headers.get("Transfer-Encoding") or "").lower()
         if "chunked" in te:
-            # 手动解码 chunked（演示 chunked 请求体透传/解码）
+            # manually decode chunked (demo chunked request-body pass-through/decoding)
             data = b""
             while True:
                 line = self.rfile.readline().strip()
@@ -72,10 +72,10 @@ class Handler(BaseHTTPRequestHandler):
                 except ValueError:
                     break
                 if size == 0:
-                    self.rfile.readline()  # 尾 CRLF
+                    self.rfile.readline()  # trailing CRLF
                     break
                 data += self.rfile.read(size)
-                self.rfile.readline()  # 块间 CRLF
+                self.rfile.readline()  # inter-chunk CRLF
             return data
         length = int(self.headers.get("Content-Length") or 0)
         return self.rfile.read(length) if length else b""
@@ -112,7 +112,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/chunked":
             with _lock:
                 REQUESTS += 1
-            # chunked 流式响应（对照 ngx_http_chunked_filter 客户端帧化）
+            # chunked streaming response (cf. the ngx_http_chunked_filter client framing)
             self.send_response(200)
             self.send_header("Content-Type", "application/octet-stream")
             self.send_header("Transfer-Encoding", "chunked")
@@ -149,7 +149,7 @@ class Handler(BaseHTTPRequestHandler):
         self._json(404, {"error": "not found", "path": path})
 
     def do_HEAD(self):
-        # HEAD 复用 GET 逻辑但不写 body（_json 内已判 command）
+        # HEAD reuses the GET logic but writes no body (_json already checks command)
         self.do_GET()
 
     def do_POST(self):
@@ -177,7 +177,7 @@ class Server(ThreadingHTTPServer):
     allow_reuse_address = True
 
     def process_request(self, request, client_address):
-        # 每接受一条 TCP 连接 +1（keep-alive 复用观测口径）
+        # +1 per accepted TCP connection (keep-alive reuse observation metric)
         global CONNECTIONS
         with _lock:
             CONNECTIONS += 1

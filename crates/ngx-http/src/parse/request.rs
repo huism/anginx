@@ -151,9 +151,9 @@ impl RequestParser {
                 match res {
                     FeedResult::NeedMore => (RequestFeed::NeedMore, consumed),
                     FeedResult::Complete(line) => {
-                        // HTTP/0.9：无 header 阶段，请求行完成即请求完成
-                        // （对照 nginx process_request_line 的 0.9 分支：
-                        // 直接进 read handler，不解析 header）
+                        // HTTP/0.9: no header phase; the request completes when the request line does
+                        // (cf. the nginx process_request_line 0.9 branch:
+                        // goes straight to the read handler, no header parsing)
                         if line.version.is_09() {
                             self.phase = Phase::Finished;
                             return (
@@ -166,7 +166,7 @@ impl RequestParser {
                         }
                         self.line = Some(line);
                         self.phase = Phase::Headers;
-                        // 同一 chunk 的剩余字节交 header 解析
+                        // the remaining bytes of the same chunk go to header parsing
                         if consumed < data.len() {
                             let (feed, hc) = self.feed_headers(&data[consumed..]);
                             (feed, consumed + hc)
@@ -184,8 +184,8 @@ impl RequestParser {
                 let (feed, hc) = self.feed_headers(data);
                 (feed, hc)
             }
-            // 防御：Finished/Failed 后不应再喂（http 层重置 parser；
-            // body 阶段由 http 层在 feed 之前拦截）
+            // defensive: no feeding after Finished/Failed (the http layer resets the parser;
+            // the body phase is intercepted by the http layer before feeding)
             Phase::Finished | Phase::Failed => (RequestFeed::NeedMore, data.len()),
         }
     }
@@ -194,7 +194,7 @@ impl RequestParser {
         match self.hdr.feed_progress(data) {
             (super::headers::HeadersFeed::NeedMore, consumed) => (RequestFeed::NeedMore, consumed),
             (super::headers::HeadersFeed::Progress { headers, done }, consumed) => {
-                // ignore_invalid_headers on（默认）：静默丢弃 invalid 行
+                // ignore_invalid_headers on (default): invalid lines silently dropped
                 for h in headers {
                     if !h.invalid {
                         self.headers.push(h);
@@ -236,7 +236,7 @@ mod tests {
 
     #[test]
     fn single_chunk_full_request() {
-        // 请求行 + header + 空行全在一个 chunk（消费进度衔接验证）
+        // request line + headers + blank line all in one chunk (consumed-progress handoff check)
         let req =
             parse_all(b"GET /index.html HTTP/1.1\r\nHost: example.com\r\nAccept: */*\r\n\r\n");
         assert_eq!(req.line.method, Method::Get);
@@ -249,7 +249,7 @@ mod tests {
 
     #[test]
     fn request_line_spans_chunks_with_headers_in_last() {
-        // 请求行跨 chunk；header 全在最后一 chunk
+        // request line across chunks; headers all in the last chunk
         let mut p = RequestParser::new();
         assert_eq!(p.feed(b"GET /a"), RequestFeed::NeedMore);
         assert_eq!(p.feed(b" HTTP/1.1\r\nHost: h\r\n"), RequestFeed::NeedMore);
@@ -264,7 +264,7 @@ mod tests {
 
     #[test]
     fn invalid_headers_filtered() {
-        // ignore_invalid_headers on：invalid 行静默丢弃
+        // ignore_invalid_headers on: invalid lines silently dropped
         let req = parse_all(b"GET / HTTP/1.1\r\nBad_Header: v\r\nHost: ok\r\n\r\n");
         assert_eq!(req.headers.len(), 1);
         assert_eq!(req.header("host").unwrap(), b"ok");
@@ -290,7 +290,7 @@ mod tests {
     #[test]
     fn header_error_propagation() {
         let mut p = RequestParser::new();
-        // 控制字符 header → InvalidHeader
+        // control-char header → InvalidHeader
         assert_eq!(
             p.feed(b"GET / HTTP/1.1\r\nA\x01B: v\r\n"),
             RequestFeed::Err(RequestError::Header(HeaderError::InvalidHeader))
@@ -299,9 +299,9 @@ mod tests {
 
     #[test]
     fn feed_progress_body_offset() {
-        // 请求行 + header + 空行 + body 起始在同一 chunk：
-        // Done 时 consumed = 空行结束位（其后字节属 body——对照
-        // nginx 单次解析调用后 b->pos 前移语义）
+        // request line + headers + blank line + body start in the same chunk:
+        // at Done, consumed = the end of the blank line (following bytes belong to the body — cf.
+        // the nginx b->pos advance semantics after a single parse call)
         let mut p = RequestParser::new();
         let full = b"GET /a HTTP/1.1\r\nHost: h\r\n\r\nbody...";
         let headers_end = b"GET /a HTTP/1.1\r\nHost: h\r\n\r\n".len();
@@ -312,7 +312,7 @@ mod tests {
         }
         assert_eq!(consumed, headers_end);
 
-        // 跨 chunk：header 未完成时 consumed = 已吸收字节
+        // across chunks: while the header is incomplete, consumed = absorbed bytes
         let mut p2 = RequestParser::new();
         let (feed2, c2) = p2.feed_progress(b"GET /a HT");
         assert_eq!(feed2, RequestFeed::NeedMore);
@@ -321,14 +321,14 @@ mod tests {
 
     #[test]
     fn http09_no_header_phase() {
-        // HTTP/0.9：请求行完成即请求完成（无 header 阶段）
+        // HTTP/0.9: the request completes when the request line does (no header phase)
         let req = parse_all(b"GET /index.html\r\n");
         assert_eq!(req.line.method, Method::Get);
         assert_eq!(req.line.uri, b"/index.html");
         assert_eq!(req.line.version, HttpVersion::HTTP_0_9);
         assert!(req.headers.is_empty());
 
-        // 0.9 非 GET → InvalidMethod（对照 done_09 的 400 语义）
+        // 0.9 non-GET → InvalidMethod (cf. the done_09 400 semantics)
         let mut p = RequestParser::new();
         assert_eq!(
             p.feed(b"POST /x\r\n"),
@@ -338,7 +338,7 @@ mod tests {
 
     #[test]
     fn byte_by_byte_full_request() {
-        // 逐字节喂入（极端分片）
+        // byte-by-byte feeding (extreme chunking)
         let full = b"POST /x?a=1 HTTP/1.1\r\nHost: h\r\nContent-Length: 0\r\n\r\n";
         let mut p = RequestParser::new();
         let mut result = None;
@@ -373,7 +373,7 @@ mod tests {
         let mut q = RequestParser::new();
         let _ = q.feed(b"GET /x HTTP/1.1\r\nHost: t\r\n\r\n");
         assert!(!q.is_idle(), "完成请求后（未重建）非空闲");
-        // keepalive 转换重建后恢复空闲
+        // idle restored after the keepalive transition rebuild
         let r = RequestParser::new();
         assert!(r.is_idle());
     }

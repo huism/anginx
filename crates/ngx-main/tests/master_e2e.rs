@@ -13,7 +13,7 @@
 //!   the new file is recreated, old content retained)
 //! - USR2 binary upgrade: execv of the new binary + listen fd
 //!   inheritance + .oldbin yield
-//!   （usr2_binary_upgrade_handoff）；WINCH noaccept
+//!   (usr2_binary_upgrade_handoff); WINCH noaccept
 //! - the respawn branch (mirrors ngx_reap_children): a worker
 //!   exiting cleanly → respawned; crashing (SIGKILL) → not
 //!   respawned
@@ -149,8 +149,8 @@ mod e2e {
         fs::write(www.join("hello.txt"), b"hello world").unwrap();
         let pid_path = dir.join("run").join("nginx.pid");
         let log_path = dir.join("logs").join("access.log");
-        // access_log 打开语义：create 文件但不建父目录（宽容 warn 禁用）
-        // ——测试预建目录（对照 nginx 用户自建 logs/）
+        // access_log open semantics: create the file but not parent dirs (tolerant warn-disable)
+        // — tests pre-create the directory (cf. nginx users creating logs/ themselves)
         fs::create_dir_all(log_path.parent().unwrap()).unwrap();
         let port = free_port();
         let conf = dir.join("nginx.conf");
@@ -220,7 +220,7 @@ mod e2e {
             .output()
             .expect("pgrep");
         if !out.status.success() {
-            return 0; // pgrep 无匹配退出码 1
+            return 0; // pgrep exits 1 when nothing matches
         }
         String::from_utf8_lossy(&out.stdout)
             .lines()
@@ -356,7 +356,7 @@ mod e2e {
         wait_ready(&env);
         assert!(curl_get(env.port, "/hello.txt").contains("hello world"));
 
-        // 新 root（不同内容）+ 重写配置
+        // new root (different content) + rewritten config
         let www2 = env.dir.join("www2");
         fs::create_dir_all(&www2).unwrap();
         fs::write(www2.join("hello.txt"), b"new config content").unwrap();
@@ -364,7 +364,7 @@ mod e2e {
 
         signal_master(&env, "HUP");
 
-        // 重叠期旧 worker 可能仍 accept（共享 listen fd）——重试至新内容
+        // overlap window: old workers may still accept (shared listen fd) — retry until new content
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             let body = curl_get(env.port, "/hello.txt");
@@ -375,7 +375,7 @@ mod e2e {
             std::thread::sleep(Duration::from_millis(100));
         }
 
-        // 旧代已退（QUIT 后即时退出）→ 子进程数回到 2
+        // old generation gone (exits right after QUIT) → child count back to 2
         std::thread::sleep(Duration::from_millis(500));
         assert_eq!(
             worker_count(env.master_pid()),
@@ -397,24 +397,24 @@ mod e2e {
         let mut env = setup("reopen", "1", true);
         wait_ready(&env);
         assert!(curl_get(env.port, "/hello.txt").contains("hello"));
-        // access log 文件在 worker bind 期创建
+        // access log file created during worker bind
         let deadline = Instant::now() + Duration::from_secs(5);
         while !env.log_path.exists() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(50));
         }
         assert!(env.log_path.exists(), "access log 应已创建");
 
-        // 轮转：改名旧文件
+        // rotation: rename the old file
         let rotated = env.dir.join("logs").join("access.log.1");
         fs::rename(&env.log_path, &rotated).unwrap();
 
         signal_master(&env, "USR1");
         std::thread::sleep(Duration::from_millis(300));
 
-        // 新请求 → 日志行进重开后的新 fd
+        // new request → log line goes to the reopened fd
         assert!(curl_get(env.port, "/hello.txt").contains("hello"));
 
-        // QUIT → worker 退出前 flush（缓冲行确定落盘）
+        // QUIT → workers flush before exiting (buffered lines land on disk deterministically)
         signal_master(&env, "QUIT");
         env.wait_exit(Duration::from_secs(5));
 
@@ -444,7 +444,7 @@ mod e2e {
         let master = env.master_pid();
         assert_eq!(worker_count(master), 2);
 
-        // 1. 直接 QUIT 一个 worker → 干净退出 → master 重生 → 数量恢复 2
+        // 1. QUIT one worker directly → clean exit → master respawns → count back to 2
         let wps = worker_pids(master);
         assert_eq!(wps.len(), 2);
         signal_pid(wps[0], "QUIT");
@@ -453,7 +453,7 @@ mod e2e {
         loop {
             let pids = worker_pids(master);
             if pids.len() == 2 && !pids.contains(&wps[0]) {
-                break; // 新 pid 顶替
+                break; // new pid took over
             }
             assert!(
                 Instant::now() < deadline,
@@ -463,14 +463,14 @@ mod e2e {
             std::thread::sleep(Duration::from_millis(50));
         }
 
-        // 2. SIGKILL 另一个 → 非干净退出 → 不重生 → 数量 1
+        // 2. SIGKILL another → dirty exit → no respawn → count 1
         let wps = worker_pids(master);
         signal_pid(wps[0], "KILL");
         wait_stderr_contains(&env, "not respawning", Duration::from_secs(5));
         std::thread::sleep(Duration::from_millis(300));
         assert_eq!(worker_count(master), 1, "崩溃不应重生");
 
-        // 3. QUIT master → 干净退出（崩溃 worker 已收割）
+        // 3. QUIT master → clean exit (the crashed worker was already reaped)
         signal_master(&env, "QUIT");
         env.wait_exit(Duration::from_secs(5));
         env.cleanup();
@@ -485,8 +485,8 @@ mod e2e {
         let mut env = setup("usr2winch", "1", false);
         wait_ready(&env);
 
-        // WINCH → worker noaccept（对照 ngx_noaccepting：停止接受，
-        // master/worker 均不退出）
+        // WINCH → workers noaccept (cf. ngx_noaccepting: stop accepting,
+        // neither master nor worker exits)
         signal_master(&env, "WINCH");
         std::thread::sleep(Duration::from_millis(300));
         assert!(
@@ -494,15 +494,15 @@ mod e2e {
             "WINCH 不应终止 master"
         );
         assert_eq!(worker_count(env.master_pid()), 1);
-        // 新连接不被受理（backlog 挂起——无响应）
+        // new connections are not accepted (backlog pending — no response)
         let mut c = TcpStream::connect(("127.0.0.1", env.port)).unwrap();
         c.set_read_timeout(Some(Duration::from_millis(800)))
             .unwrap();
         c.write_all(b"GET /hello.txt HTTP/1.1\r\nHost: t\r\n\r\n")
             .unwrap();
         let mut buf = [0u8; 64];
-        // 两种拒绝形态均可：已提交 accept SQE 完成 → 立即关闭（RST/EOF）；
-        // 无待决 SQE → backlog 挂起（读超时 WouldBlock）
+        // both rejection shapes are acceptable: a committed accept SQE completes → immediate close (RST/EOF);
+        // no pending SQE → backlog pending (read timeout WouldBlock)
         let r = c.read(&mut buf);
         assert!(
             matches!(&r, Err(e)
@@ -514,8 +514,8 @@ mod e2e {
         );
         drop(c);
 
-        // HUP reload：新一代 fork（同 listen fd）恢复接受——对照
-        // USR2→WINCH→HUP 升级流程的旧代让位语义
+        // HUP reload: the new generation forks (same listen fd) and resumes accepting — cf.
+        // the old-generation yield semantics of the USR2→WINCH→HUP upgrade flow
         signal_master(&env, "HUP");
         assert!(curl_get(env.port, "/hello.txt").contains("hello"));
 
@@ -542,7 +542,7 @@ mod e2e {
 
         signal_master(&env, "USR2");
 
-        // .oldbin 出现 + 新 master 重写 pid 文件（pid 不同）
+        // .oldbin appears + the new master rewrites the pid file (different pid)
         let deadline = Instant::now() + Duration::from_secs(10);
         let new_pid = loop {
             if oldbin.exists() && env.pid_path.exists() {
@@ -562,12 +562,12 @@ mod e2e {
             std::thread::sleep(Duration::from_millis(50));
         };
 
-        // 新代服务持续（共享 listen fd——内核分发）
+        // the new generation keeps serving (shared listen fd — kernel distribution)
         assert!(curl_get(env.port, "/hello.txt").contains("hello"));
-        // 新代 fork 自己的 worker
+        // the new generation forks its own workers
         assert_eq!(worker_count(new_pid), 1, "新 master 应有自己的 worker");
 
-        // 旧代让位：WINCH（noaccept）→ QUIT（排空退出）
+        // old generation yields: WINCH (noaccept) → QUIT (drain and exit)
         let _ = Command::new("kill")
             .args(["-WINCH", &old_pid.to_string()])
             .output();
@@ -577,11 +577,11 @@ mod e2e {
         let st = env.wait_exit(Duration::from_secs(5));
         assert!(st.success(), "旧代应干净退出: {:?}", st);
 
-        // 旧代退出：.oldbin 清理；新代继续服务
+        // old generation exits: .oldbin cleaned up; the new generation keeps serving
         assert!(!oldbin.exists(), ".oldbin 应随旧代退出清理");
         assert!(curl_get(env.port, "/hello.txt").contains("hello"));
 
-        // 清理新代
+        // clean up the new generation
         let _ = Command::new("kill")
             .args(["-QUIT", &new_pid.to_string()])
             .output();
@@ -621,7 +621,7 @@ mod e2e {
         );
         signal_master(&env, "HUP");
 
-        // 新端口可用且服务正确
+        // the new port is available and serving correctly
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             let conn = TcpStream::connect(("127.0.0.1", new_port)).is_ok();
@@ -642,7 +642,7 @@ mod e2e {
             std::thread::sleep(Duration::from_millis(100));
         }
 
-        // 旧端口随旧代 worker 退出关闭（继承 fd 释放）
+        // the old port closes as the old-generation workers exit (inherited fd released)
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             if TcpStream::connect(("127.0.0.1", old_port)).is_err() {
@@ -703,7 +703,7 @@ mod e2e {
             .spawn()
             .expect("spawn anginx");
 
-        // 双端口就绪
+        // both ports ready
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             let c1 = TcpStream::connect(("127.0.0.1", p1)).is_ok();
@@ -736,7 +736,7 @@ mod e2e {
         let mut env = setup("busyport", "1", false);
         wait_ready(&env);
 
-        // 测试进程占用目标端口
+        // the test process occupies the target port
         let blocker = TcpListener::bind("127.0.0.1:0").unwrap();
         let busy_port = blocker.local_addr().unwrap().port();
 
@@ -751,7 +751,7 @@ mod e2e {
         signal_master(&env, "HUP");
         std::thread::sleep(Duration::from_millis(500));
 
-        // master 存活、旧端口仍服务、旧代未被替换
+        // master alive, old port still serving, old generation not replaced
         assert!(
             env.child.try_wait().ok().flatten().is_none(),
             "重绑失败不应退出 master"
@@ -791,7 +791,7 @@ mod e2e {
         );
         signal_master(&env, "HUP");
 
-        // 新 pid 文件出现 + 旧删除
+        // new pid file appears + old one removed
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             if new_pid_path.exists() && !old_pid_path.exists() {
@@ -806,7 +806,7 @@ mod e2e {
             std::thread::sleep(Duration::from_millis(50));
         }
 
-        // 服务持续（新一代）；新 pid 内容 = master pid
+        // service continues (new generation); new pid content = master pid
         assert!(curl_get(env.port, "/hello.txt").contains("hello world"));
         let pid_text = fs::read_to_string(&new_pid_path).unwrap();
         assert_eq!(
@@ -815,7 +815,7 @@ mod e2e {
             "新 pid 文件应为 master pid"
         );
 
-        // 退出清理走新路径
+        // exit cleanup goes through the new path
         env.pid_path = new_pid_path.clone();
         signal_master(&env, "QUIT");
         env.wait_exit(Duration::from_secs(5));
@@ -838,7 +838,7 @@ mod e2e {
         let mut env = setup("quit-drain", "1", false);
         wait_ready(&env);
 
-        // 连接 A：keepalive 请求/响应一轮后进入空闲
+        // connection A: idle after one keepalive request/response round
         let mut a = TcpStream::connect(("127.0.0.1", env.port)).unwrap();
         a.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         a.write_all(b"GET /hello.txt HTTP/1.1\r\nHost: t\r\n\r\n")
@@ -851,23 +851,23 @@ mod e2e {
             buf.extend_from_slice(&chunk[..n]);
         }
 
-        // 连接 B：在途请求（header 未完成，缺尾空行）
+        // connection B: in-flight request (headers incomplete, missing trailing blank line)
         let mut b = TcpStream::connect(("127.0.0.1", env.port)).unwrap();
         b.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         b.write_all(b"GET /hello.txt HTTP/1.1\r\nHost: t\r\n")
             .unwrap();
-        std::thread::sleep(Duration::from_millis(300)); // 确保已受理并解析
+        std::thread::sleep(Duration::from_millis(300)); // ensure it is accepted and parsed
 
-        // 直接向 worker 发 QUIT（绕过 master 广播）
+        // send QUIT to the worker directly (bypassing the master broadcast)
         let wpid = worker_pids(env.master_pid())[0];
         signal_pid(wpid, "QUIT");
 
-        // ① A 空闲 → 服务端关闭 → EOF
+        // ① A idle → server closes → EOF
         let mut eof = [0u8; 64];
         let n = a.read(&mut eof).unwrap_or(0);
         assert_eq!(n, 0, "空闲连接应被 QUIT 排空关闭（EOF）");
 
-        // ② B 在途 → 不切断；补全请求 → 响应送达
+        // ② B in-flight → not cut; complete the request → response delivered
         b.write_all(b"\r\n").unwrap();
         let mut got = Vec::new();
         loop {
@@ -888,7 +888,7 @@ mod e2e {
             "在途请求应排空完成"
         );
 
-        // ③ 排空完成 → 旧 worker 退出（respawn 为新 pid，不影响断言）
+        // ③ drain complete → old worker exits (respawned with a new pid — does not affect assertions)
         let deadline = Instant::now() + Duration::from_secs(5);
         while worker_pids(env.master_pid()).contains(&wpid) {
             assert!(
@@ -913,11 +913,11 @@ mod e2e {
         use std::io::{Read, Write};
         let mut env = setup_with_events("wconn", "1", false, "events { worker_connections 1; }\n");
         wait_ready(&env);
-        // wait_ready 的探测连接需先被回收（EOF → slab 移除），否则
-        // 与限额 1 竞争名额
+        // the wait_ready probe connection must be reclaimed first (EOF → slab removal), otherwise
+        // it competes for the quota of 1
         std::thread::sleep(Duration::from_millis(500));
 
-        // 连接 1：正常服务（占用唯一名额——keepalive 空闲保持）
+        // connection 1: served normally (occupies the only slot — keepalive idle held)
         let mut a = TcpStream::connect(("127.0.0.1", env.port)).unwrap();
         a.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         a.write_all(b"GET /hello.txt HTTP/1.1\r\nHost: t\r\n\r\n")
@@ -930,13 +930,13 @@ mod e2e {
             buf.extend_from_slice(&chunk[..n]);
         }
 
-        // 连接 2：超限 → accept 后立即关闭（无响应；客户端见 EOF/RST）
+        // connection 2: over the limit → closed right after accept (no response; client sees EOF/RST)
         let mut b = TcpStream::connect(("127.0.0.1", env.port)).unwrap();
         b.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
         b.write_all(b"GET /hello.txt HTTP/1.1\r\nHost: t\r\n\r\n")
             .unwrap();
         let mut got = [0u8; 64];
-        // 关闭时有未读请求数据 → RST（对照内核语义）；EOF/RST 均视为拒绝
+        // unread request data at close → RST (cf. kernel semantics); EOF/RST both count as rejection
         let n = match b.read(&mut got) {
             Ok(n) => n,
             Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => 0,
@@ -944,14 +944,14 @@ mod e2e {
         };
         assert_eq!(n, 0, "超限连接应被拒绝（无响应数据）");
 
-        // stderr 告警（对照 ngx_log "worker_connections are not enough"）
+        // stderr warning (cf. the ngx_log "worker_connections are not enough")
         wait_stderr_contains(
             &env,
             "worker_connections are not enough",
             Duration::from_secs(3),
         );
 
-        // 连接 1 释放后（关闭）名额回收：新连接正常
+        // after connection 1 releases (closes), the slot is reclaimed: a new connection works
         drop(a);
         std::thread::sleep(Duration::from_millis(300));
         let c = curl_get(env.port, "/hello.txt");
@@ -985,7 +985,7 @@ mod e2e {
             .stderr(std::process::Stdio::null())
             .spawn()
             .expect("spawn -d");
-        // 原始进程应立即退出（daemonize 首段 fork 后 _exit）
+        // the original process should exit immediately (_exit after the first daemonize fork)
         let status = child.wait().expect("wait");
         assert!(
             status.success(),
@@ -993,7 +993,7 @@ mod e2e {
             status
         );
 
-        // daemon 进程就绪：pid 文件 + 端口
+        // daemon process ready: pid file + port
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             if pid_path.exists() && TcpStream::connect(("127.0.0.1", port)).is_ok() {
@@ -1004,7 +1004,7 @@ mod e2e {
         }
         assert!(curl_get(port, "/hello.txt").contains("hello world"));
 
-        // TERM 停止（对照 ngx_term_handler → 干净退出 + pid 删除）
+        // TERM stop (cf. ngx_term_handler → clean exit + pid removal)
         let pid: u32 = fs::read_to_string(&pid_path)
             .unwrap()
             .trim()

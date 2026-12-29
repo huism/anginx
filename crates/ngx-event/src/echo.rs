@@ -123,7 +123,7 @@ enum State {
 /// `ngx_connection_t`.
 struct Connection {
     fd: RawFd,
-    peer: SocketAddr, // HTTP 层使用（日志/虚拟主机选择）
+    peer: SocketAddr, // used by the HTTP layer (logging / virtual-host selection)
     state: State,
     /// Read destination buffer. No-alias discipline: nothing touches
     /// it while the Read SQE is in flight (state-machine guarantee:
@@ -139,21 +139,21 @@ struct Connection {
 
 impl Drop for Connection {
     fn drop(&mut self) {
-        // 对照 ngx_close_connection：fd 随对象销毁关闭
+        // cf. ngx_close_connection: the fd is closed when the object is destroyed
         unsafe {
             libc::close(self.fd);
         }
     }
 }
 
-// SAFETY（thread confinement）：Connection（含 UnsafeCell 读缓冲）仅在
-// 调用 run() 的事件循环线程上访问——EchoServer 经 spawn 移入该线程后
-// 不再跨线程共享（ServerHandle 仅持 Arc<AtomicBool>）。
-// 单线程事件循环模型下无数据竞争，与 nginx worker 单线程模型同构。
+// SAFETY (thread confinement): Connection (including the UnsafeCell read buffer) is only
+// accessed on the event-loop thread that calls run() — once EchoServer is moved into that thread by spawn
+// it is never shared across threads again (ServerHandle only holds an Arc<AtomicBool>).
+// the single-threaded event-loop model has no data races, mirroring the nginx worker single-threaded model.
 //
-// Send：对象可被移入事件循环线程（spawn move）。
-// Sync：仅为满足 slab 中 Arc<Connection> 的 Send 约束；纪律上引用
-// 永不跨线程共享（所有访问发生在同一事件循环线程内）。
+// Send: the object may be moved into the event-loop thread (spawn move).
+// Sync: only to satisfy the Arc<Connection> Send bound in the slab; by discipline, references
+// are never shared across threads (all access happens on the same event-loop thread).
 unsafe impl Send for Connection {}
 unsafe impl Sync for Connection {}
 
@@ -241,7 +241,7 @@ impl EchoServer {
     pub fn run(&mut self) -> io::Result<()> {
         self.running = true;
         while self.running {
-            // 两阶段：poll 收集 CQE（ring 可变借用结束）→ dispatch 全可变访问
+            // two phases: poll collects CQEs (ending the mutable borrow of ring) → dispatch has full mutable access
             let events = self.ring.poll(1)?;
             for (res, ud) in events {
                 self.dispatch(res, ud);
@@ -250,7 +250,7 @@ impl EchoServer {
         Ok(())
     }
 
-    // ---- SQE 注册 ----
+    // ---- SQE registration ----
 
     /// Register the accept SQE (**single-shot; on_accept
     /// re-registers after each completion**).
@@ -271,17 +271,17 @@ impl EchoServer {
     /// submission); revisit switching back once benchmarks show
     /// pressure and the crate adapts to multishot.
     fn register_accept(&mut self) {
-        // 字段级拆分借用：accept_ctx(可写) / listener(只读) / ring(可写)
+        // field-level split borrow: accept_ctx (writable) / listener (read-only) / ring (writable)
         let addr_ptr = &mut self.accept_ctx.addr as *mut sockaddr_storage as *mut sockaddr;
         let len_ptr = &mut self.accept_ctx.len as *mut socklen_t;
         let fd = self.listener.fd();
         let sqe = opcode::Accept::new(Fd(fd), addr_ptr, len_ptr)
             .build()
             .user_data(self.accept_cookie);
-        // SAFETY: accept_ctx 为 Box 堆对象，地址稳定且存活至 server drop；
-        // single-shot accept 在 CQE 完成前内核持有 addr/len 引用，
-        // 完成后的重注册发生在下一次 dispatch，时序安全。
-        // addr 内容被忽略（peer 地址经 getpeername 获取）。
+        // SAFETY: accept_ctx is a Box heap object with a stable address that lives until the server drops;
+        // for a single-shot accept the kernel holds the addr/len references until the CQE completes;
+        // re-registration after completion happens on the next dispatch — timing is safe.
+        // the addr content is ignored (the peer address comes from getpeername).
         assert!(
             unsafe { self.ring.push(sqe) },
             "accept SQE push 失败（SQ 满？）"
@@ -289,10 +289,10 @@ impl EchoServer {
     }
 
     fn register_heartbeat(&mut self) {
-        // count=0 + MULTISHOT：无限周期重复（内核自动 rearm）
+        // count=0 + MULTISHOT: infinite periodic repetition (the kernel rearms automatically)
         let sqe = crate::timer::periodic(&self.heartbeat_ts, 0, self.heartbeat_cookie);
-        // SAFETY: heartbeat_ts 为 Box 堆对象，地址稳定且存活至 server drop；
-        // 内核在 SQE 处理时（下次 poll 提交后）读取 timespec，届时堆块仍存活。
+        // SAFETY: heartbeat_ts is a Box heap object with a stable address that lives until the server drops;
+        // the kernel reads the timespec while processing the SQE (after the next poll submission), when the heap block is still alive.
         unsafe {
             self.ring.push(sqe);
         }
@@ -307,12 +307,12 @@ impl EchoServer {
             Task::Conn(c) => (c.fd, c.read_buf.get() as *mut u8),
             _ => return,
         };
-        drop(task); // 结束借用，允许随后可变借用 self.ring
+        drop(task); // end the borrow, allowing the subsequent mutable borrow of self.ring
         let sqe = opcode::Read::new(Fd(fd), buf, READ_BUF_CAP as u32)
             .build()
             .user_data(cookie);
-        // SAFETY: read_buf 位于 Connection（slab Arc 堆对象，地址稳定）；
-        // no-alias 纪律：SQE 在途期间状态机不访问 read_buf。
+        // SAFETY: read_buf lives in the Connection (a slab Arc heap object with a stable address);
+        // no-alias discipline: while the SQE is in flight the state machine does not touch read_buf.
         unsafe {
             self.ring.push(sqe);
         }
@@ -334,17 +334,17 @@ impl EchoServer {
         let sqe = opcode::Write::new(Fd(fd), ptr, len as u32)
             .build()
             .user_data(cookie);
-        // SAFETY: write_buf 的 Vec 堆缓冲地址稳定；Writing 态在途期间
-        // 无代码修改/重分配 write_buf（状态机保证）。
+        // SAFETY: the write_buf Vec heap buffer has a stable address; while the Writing state is in flight
+        // no code modifies or reallocates write_buf (state-machine guarantee).
         unsafe {
             self.ring.push(sqe);
         }
     }
 
-    // ---- CQE 分发 ----
+    // ---- CQE dispatch ----
 
     fn dispatch(&mut self, res: i32, ud: u64) {
-        // 先查类型（不可变借用），再调用 &mut self 方法（NLL 保证借用结束）
+        // check the type first (immutable borrow), then call the &mut self method (NLL ends the borrow)
         #[derive(PartialEq, Eq)]
         enum Action {
             Accept,
@@ -361,7 +361,7 @@ impl EchoServer {
                     State::Writing => Action::Write,
                 },
             },
-            // 陈旧 cookie（世代不匹配）：忽略，对照 nginx 事件去抖
+            // stale cookie (generation mismatch): ignore — cf. nginx event debouncing
             None => return,
         };
         match action {
@@ -374,14 +374,14 @@ impl EchoServer {
 
     fn on_accept(&mut self, res: i32) {
         if res < 0 {
-            // accept 失败（对照 ngx_event_accept 错误分支，
-            // ngx_event_accept.c 70-127）：瞬态错误（EAGAIN/
-            // ECONNABORTED/ENOBUFS/EINTR/EMFILE/ENFILE）→ 暂停
-            // 接受 + 心跳 tick 延迟重注册（对照 disable_accept_
-            // events + accept_mutex_delay 定时器——避免 fd 耗尽
-            // 时忙轮询/静默死亡）；其余（EINVAL/ENOTSOCK 等）→
-            // 禁用该 listener（对照 ngx_disable_accept_events
-            // 致命分支）
+            // accept failure (cf. the ngx_event_accept error branch,
+            // ngx_event_accept.c 70-127): transient errors (EAGAIN/
+            // ECONNABORTED/ENOBUFS/EINTR/EMFILE/ENFILE) → pause
+            // accepts + heartbeat-tick delayed re-registration (cf. disable_accept_
+            // events + the accept_mutex_delay timer — avoiding busy polling or silent death when fds run out
+            // ); the rest (EINVAL/ENOTSOCK etc.) →
+            // disable that listener (cf. the ngx_disable_accept_events
+            // fatal branch)
             let errno = -res;
             if accept_transient(errno) {
                 ngx_core::ngx_error!(
@@ -400,21 +400,21 @@ impl EchoServer {
             return;
         }
 
-        // single-shot 链式：立即注册下一个 accept SQE
-        // （对照 nginx ngx_event_accept 处理完即重新等待读事件）
+        // single-shot chaining: register the next accept SQE immediately
+        // (cf. nginx's ngx_event_accept re-arming the read wait right after handling)
         self.register_accept();
         let fd = res;
         let peer = match peer_addr_of(fd) {
             Ok(p) => p,
             Err(_) => {
-                // getpeername 失败：直接关闭（Drop 语义手动触发）
+                // getpeername failure: close directly (Drop semantics triggered manually)
                 unsafe {
                     libc::close(fd);
                 }
                 return;
             }
         };
-        set_nodelay(fd); // 对照 nginx tcp_nodelay 默认 on
+        set_nodelay(fd); // cf. the nginx tcp_nodelay default on
 
         let conn = Connection {
             fd,
@@ -431,11 +431,11 @@ impl EchoServer {
 
     fn on_heartbeat(&mut self, res: i32) {
         if res < 0 {
-            // 心跳异常（正常不可达）：记录；服务器仍可靠连接 CQE 运转
+            // heartbeat anomaly (unreachable in normal operation): log it; the server keeps running on connection CQEs
             ngx_core::ngx_error!("heartbeat timeout error: {}", res);
         }
-        // accept 退避重试（对照 ngx_add_timer(ev, accept_mutex_delay)
-        // 的延迟重注册——瞬态错误后暂停的 accept 到期重新挂 SQE）
+        // accept backoff retry (cf. the delayed re-registration of ngx_add_timer(ev, accept_mutex_delay)
+        // — paused accepts re-arm the SQE when the timer fires)
         if let Some(t) = self.accept_backoff {
             if t.elapsed() >= ACCEPT_RETRY_DELAY {
                 self.accept_backoff = None;
@@ -445,25 +445,25 @@ impl EchoServer {
         if self.stop.load(Ordering::Relaxed) {
             self.running = false;
         }
-        // periodic multishot：内核自动重复，无需重注册
+        // periodic multishot: the kernel repeats automatically — no re-registration needed
     }
 
     fn on_read(&mut self, res: i32, cookie: Cookie) {
-        // take-out-modify-reinsert：旧 cookie 世代+1 失效
+        // take-out-modify-reinsert: the old cookie's generation is +1, invalidating it
         let task = match self.slab.remove(cookie) {
             Some(t) => t,
             None => return,
         };
         let mut conn = match Arc::try_unwrap(task) {
             Ok(Task::Conn(c)) => c,
-            // 其余分支在单线程纪律下不可达（read CQE 只命中 Conn）
+            // the remaining branches are unreachable under the single-threaded discipline (a read CQE only hits Conn)
             Ok(_) | Err(_) => return,
         };
 
         if res > 0 {
             let n = res as usize;
-            // SAFETY: Read 操作已完成（收到 CQE），内核不再写 read_buf；
-            // n <= READ_BUF_CAP（SQE len 保证）。
+            // SAFETY: the Read operation completed (CQE received) — the kernel no longer writes read_buf;
+            // n <= READ_BUF_CAP (guaranteed by the SQE len).
             let data: &[u8] =
                 unsafe { std::slice::from_raw_parts(conn.read_buf.get() as *const u8, n) };
             conn.write_buf = data.to_vec();
@@ -472,12 +472,12 @@ impl EchoServer {
             let nc = self.slab.insert(Task::Conn(conn));
             self.register_write(nc);
         } else if res == 0 {
-            // 对端关闭（FIN）：对照 ngx_event_closed；Drop 关闭 fd
+            // peer close (FIN): cf. ngx_event_closed; Drop closes the fd
         } else {
-            // 读错误：对照 ngx_connection_error；Drop 关闭 fd
+            // read error: cf. ngx_connection_error; Drop closes the fd
             ngx_core::ngx_warn!("connection read error: {}", res);
         }
-        // conn 在此 drop（错误路径）或已移入 slab（正常路径）
+        // conn is dropped here (error path) or already moved into the slab (normal path)
     }
 
     fn on_write(&mut self, res: i32, cookie: Cookie) {
@@ -493,21 +493,21 @@ impl EchoServer {
         if res >= 0 {
             conn.write_off += res as usize;
             if conn.write_off >= conn.write_buf.len() {
-                // 写完成 → 回到 Reading（keepalive 循环，对照
-                // ngx_http_keepalive_handler 的连接复用语义）
+                // write complete → back to Reading (the keepalive loop — cf.
+                // ngx_http_keepalive_handler's connection-reuse semantics)
                 conn.write_buf.clear();
                 conn.write_off = 0;
                 conn.state = State::Reading;
                 let nc = self.slab.insert(Task::Conn(conn));
                 self.register_read(nc);
             } else {
-                // 部分写：余量重提交（对照 ngx_writev_chain 循环）
+                // partial write: resubmit the remainder (cf. the ngx_writev_chain loop)
                 let nc = self.slab.insert(Task::Conn(conn));
                 self.register_write(nc);
             }
         } else {
             ngx_core::ngx_warn!("connection write error: {}", res);
-            // Drop 关闭 fd
+            // Drop closes the fd
         }
     }
 }
@@ -559,7 +559,7 @@ mod tests {
         let addr = server.local_addr();
         let handle = server.handle();
         let jh = std::thread::spawn(move || {
-            let mut server = server; // move 捕获后需 mut 绑定以调用 &mut self
+            let mut server = server; // after the move capture, a mut binding is needed to call &mut self
             server.run().expect("server run failed");
         });
         (jh, handle, addr)
@@ -569,7 +569,7 @@ mod tests {
     /// branches of ngx_event_accept: retry set vs fatal-disable set).
     #[test]
     fn accept_transient_classification() {
-        // 瞬态：照常重试/延迟重试
+        // transient: retry as usual / delayed retry
         for e in [
             libc::EAGAIN,
             libc::ECONNABORTED,
@@ -580,7 +580,7 @@ mod tests {
         ] {
             assert!(accept_transient(e), "{} 应为瞬态", e);
         }
-        // 致命：禁用 listener
+        // fatal: disable the listener
         for e in [libc::EINVAL, libc::ENOTSOCK, libc::EBADF, libc::EIO] {
             assert!(!accept_transient(e), "{} 应为致命", e);
         }
@@ -602,7 +602,7 @@ mod tests {
 
     #[test]
     fn echo_sequential_on_one_connection() {
-        // 同一连接多轮读写（keepalive 循环语义）
+        // multiple read/write rounds on one connection (keepalive-loop semantics)
         let (jh, handle, addr) = spawn(bind_local());
 
         let mut stream = TcpStream::connect(addr).unwrap();
@@ -641,8 +641,8 @@ mod tests {
 
     #[test]
     fn echo_large_data() {
-        // 256KB 往返：READ_BUF_CAP=4096 → 64 轮读写；
-        // 客户端写/读并发（scope 线程）避免流控死锁
+        // 256KB round-trip: READ_BUF_CAP=4096 → 64 read/write rounds;
+        // concurrent client write/read (scope thread) avoids a flow-control deadlock
         let size = 256 * 1024;
         let (jh, handle, addr) = spawn(bind_local());
 
@@ -653,8 +653,8 @@ mod tests {
 
         let mut writer = stream.try_clone().unwrap();
         std::thread::scope(|s| {
-            // 非 move 闭包：writer 可变借用、payload 不可变借用，
-            // scope 保证子线程存活期；payload 归外层所有供断言
+            // non-move closure: writer mutably borrowed, payload immutably borrowed;
+            // the scope guarantees the child thread's lifetime; the payload stays owned outside for assertions
             s.spawn(|| {
                 writer.write_all(&payload).unwrap();
             });
@@ -668,7 +668,7 @@ mod tests {
 
     #[test]
     fn echo_multiple_clients_sequential_phases() {
-        // 分批客户端：验证 slab 槽位复用与世代失效机制
+        // batched clients: verify slab slot reuse and generation invalidation
         let (jh, handle, addr) = spawn(bind_local());
         for batch in 0..3 {
             let mut stream = TcpStream::connect(addr).unwrap();
@@ -677,7 +677,7 @@ mod tests {
             let mut buf = vec![0u8; msg.len()];
             stream.read_exact(&mut buf).unwrap();
             assert_eq!(String::from_utf8(buf).unwrap(), msg);
-            drop(stream); // 触发对端关闭（res==0 路径）
+            drop(stream); // trigger the peer close (the res==0 path)
         }
         handle.stop();
         jh.join().unwrap();
