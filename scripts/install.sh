@@ -1,18 +1,18 @@
 #!/bin/sh
-# anginx 安装脚本（Linux 直接运行；对照 nginx `make install` 布局）。
+# anginx install script (runs directly on Linux; mirrors the nginx `make install` layout).
 #
-# 布局（对照 nginx 编译期 prefix 缺省 /usr/local）：
-#   $PREFIX/bin/anginx        二进制
-#   $PREFIX/conf/nginx.conf   参考配置（已存在则不覆盖——对照
-#                             nginx 安装不覆盖既有配置）
-#   $PREFIX/logs/             日志目录（pid/error/access 相对路径基）
-#   $PREFIX/html/             静态根（server root html 相对 prefix）
-#   /etc/systemd/system/anginx.service  systemd 单元（存在 systemd 时）
+# Layout (cf. the nginx compile-time prefix default /usr/local):
+#   $PREFIX/bin/anginx        binary
+#   $PREFIX/conf/nginx.conf   reference config (not overwritten if present — cf.
+#                             nginx install not overwriting existing config)
+#   $PREFIX/logs/             log directory (base for pid/error/access relative paths)
+#   $PREFIX/html/             static root (server root html relative to prefix)
+#   /etc/systemd/system/anginx.service  systemd unit (when systemd exists)
 #
-# 用法：
+# Usage:
 #   cargo build --release -p ngx-main
 #   sudo PREFIX=/usr/local scripts/install.sh
-# 卸载：
+# Uninstall:
 #   sudo PREFIX=/usr/local scripts/install.sh --uninstall
 set -eu
 
@@ -37,19 +37,19 @@ fi
     exit 1
 }
 
-# /usr 前缀需 root（对照 nginx make install 的 root 要求）
+# /usr prefix requires root (cf. the nginx make install root requirement)
 case "$PREFIX" in
     /usr/*) [ "$(id -u)" = "0" ] || { echo "需要 root（$PREFIX）" >&2; exit 1; } ;;
 esac
 
 install -d "$PREFIX/bin" "$PREFIX/conf" "$PREFIX/logs" "$PREFIX/html"
 install -m 755 "$BIN" "$PREFIX/bin/anginx"
-# 配置：已存在不覆盖（对照 nginx 安装语义——用户配置优先）
+# config: not overwritten if present (cf. nginx install semantics — user config wins)
 if [ ! -f "$PREFIX/conf/nginx.conf" ]; then
     install -m 644 "$ROOT/conf/nginx.conf" "$PREFIX/conf/nginx.conf"
 fi
 
-# systemd 单元（存在且可写时——对照 root 安装语义；@PREFIX@ 占位替换）
+# systemd unit (when present and writable — cf. root install semantics; @PREFIX@ placeholder replaced)
 if [ -d /etc/systemd/system ] && [ -w /etc/systemd/system ]; then
     install -m 644 "$ROOT/packaging/systemd/anginx.service" "/etc/systemd/system/$UNIT_NAME"
     sed -i "s|@PREFIX@|$PREFIX|g" "/etc/systemd/system/$UNIT_NAME"

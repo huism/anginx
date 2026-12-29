@@ -216,8 +216,8 @@ impl<'a> Parser<'a> {
                     token: Token::Open, ..
                 }) => {
                     self.bump();
-                    // 深度限制：递归下降防栈溢出（nginx 为迭代状态机无此
-                    // 限制——偏差记录于 docs，见 MAX_NESTING_DEPTH 注释）
+                    // depth limit: recursive descent prevents stack overflow (nginx uses an iterative state machine without this
+                    // limit — deviation recorded in docs, see the MAX_NESTING_DEPTH comment)
                     if self.depth >= MAX_NESTING_DEPTH {
                         return Err(ParseError::NestingTooDeep { line });
                     }
@@ -232,7 +232,7 @@ impl<'a> Parser<'a> {
                     });
                 }
                 Some(s) => {
-                    // `}` 由 parse_block 处理；此处遇到属于非法结构
+                    // `}` is handled by parse_block; meeting one here is an illegal structure
                     let desc = token_desc(&s.token);
                     let ln = s.line;
                     return Err(ParseError::Unexpected {
@@ -310,7 +310,7 @@ mod tests {
     #[test]
     fn error_missing_semi() {
         let err = parse_src("foo bar\nbaz").unwrap_err();
-        // "bar" 后遇到 Word "baz"——仍属合法参数序列；真正缺分号在 EOF 暴露
+        // After "bar" a Word "baz" follows — still a valid argument sequence; the truly missing semicolon only surfaces at EOF
         assert!(matches!(err, ParseError::Eof { expected: ";" }));
     }
 
@@ -328,8 +328,8 @@ mod tests {
 
     #[test]
     fn error_close_in_middle() {
-        // 块内提前闭合是合法的（属于外层块的结束）；
-        // 但顶层多余 } 报错——上面已覆盖。此处测块嵌套错配：
+        // an early close inside a block is legal (it ends the outer block);
+        // but an extra top-level } is an error — covered above. Here we test block-nesting mismatch:
         let err = parse_src("a { b { c; } } }").unwrap_err();
         assert!(matches!(err, ParseError::UnexpectedClose { .. }));
     }
@@ -345,7 +345,7 @@ mod tests {
 
     #[test]
     fn nesting_within_limit_ok() {
-        // 100 层嵌套（低于 MAX_NESTING_DEPTH=512）正常解析
+        // 100 levels of nesting (below MAX_NESTING_DEPTH=512) parses fine
         let depth = 100;
         let mut src = String::new();
         for _ in 0..depth {
@@ -356,8 +356,8 @@ mod tests {
             src.push_str("}\n");
         }
         let dirs = parse_src(&src).unwrap();
-        // 沿最内层走到底验证结构：dirs[0]=blk1，走 depth-1 步到 blk100，
-        // 其块内首条即 inner
+        // walk down the innermost path to verify the structure: dirs[0]=blk1, depth-1 steps to blk100,
+        // whose first entry inside the block is inner
         let mut cur = &dirs[0];
         for _ in 0..depth - 1 {
             cur = &cur.block.as_ref().unwrap()[0];
@@ -368,9 +368,9 @@ mod tests {
 
     #[test]
     fn deep_nesting_rejected_not_crash() {
-        // 对抗性输入：超过深度限制 → 报错而非栈溢出（fuzz 发现的风险点）。
-        // 注意须用 "a{" 形态（指令名 + 块开始）才能进入递归；裸 "{" 序列
-        // 在首 token 即报 Unexpected（directive name 期望），到不了深处。
+        // adversarial input: exceeding the depth limit → an error rather than a stack overflow (the risk fuzz uncovered).
+        // note the "a{" form (directive name + block start) is needed to reach recursion; a bare "{" sequence
+        // reports Unexpected at the first token (directive name expected) — never reaching the deep levels.
         let src = "a{".repeat(MAX_NESTING_DEPTH + 50);
         let err = parse_src(&src).unwrap_err();
         assert!(
@@ -380,7 +380,7 @@ mod tests {
         );
         assert!(err.to_string().contains("nesting too deep"));
 
-        // 边界确认：恰好 MAX_NESTING_DEPTH 层（正确闭合）解析成功
+        // boundary confirmation: exactly MAX_NESTING_DEPTH levels (correctly closed) parses successfully
         let mut src2 = String::new();
         for _ in 0..MAX_NESTING_DEPTH {
             src2.push_str("a{");
@@ -399,7 +399,7 @@ mod tests {
 
     #[test]
     fn sibling_blocks_do_not_accumulate_depth() {
-        // 兄弟块各自 depth=1，不应累积触发误报
+        // sibling blocks each have depth=1 and must not accumulate into a false positive
         let src = "a { x; }\n".repeat(600);
         let dirs = parse_src(&src).unwrap();
         assert_eq!(dirs.len(), 600);

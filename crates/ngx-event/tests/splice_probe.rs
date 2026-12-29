@@ -23,7 +23,7 @@ fn splice_file_to_pipe_position_mode() {
     assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
     let (pipe_r, pipe_w) = (fds[0], fds[1]);
 
-    // off_in = -1：fd 当前位置（起点 0）
+    // off_in = -1: the fd's current position (starting at 0)
     let sqe = opcode::Splice::new(Fd(fd), -1, Fd(pipe_w), -1, 4096)
         .build()
         .user_data(1);
@@ -39,7 +39,7 @@ fn splice_file_to_pipe_position_mode() {
     }
     assert_eq!(res, Some(4096), "splice 位置形态失败: {:?}", res);
 
-    // 二次 splice（位置推进）→ EOF 0
+    // second splice (position advanced) → EOF 0
     let sqe = opcode::Splice::new(Fd(fd), -1, Fd(pipe_w), -1, 4096)
         .build()
         .user_data(2);

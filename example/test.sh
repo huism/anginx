@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # ============================================================
-# anginx 演示站功能测试套件（Linux 直接执行，curl 断言）。
-# 覆盖：静态/缓存/Range/multipart/max_ranges/gzip/sendfile/路由/
-#       代理（变量 URI/重试策略）/sub_filter/concat/h2/TLS/
-#       连接行为/并发/日志/运维信号。
-# 前置：先运行 example/deploy.sh。
+# anginx demo-site feature test suite (runs directly on Linux, curl assertions).
+# Coverage: static/cache/Range/multipart/max_ranges/gzip/sendfile/routing/
+#       proxy (variable URI/retry policy)/sub_filter/concat/h2/TLS/
+#       connection behavior/concurrency/logging/ops signals.
+# Prerequisite: run example/deploy.sh first.
 # ============================================================
 set -u
 
@@ -33,11 +33,11 @@ expect_eq() {
 code() { curl -s -o /dev/null -m 10 -w '%{http_code}' "$@"; }
 body() { curl -s -m 10 "$@"; }
 hdrs() { curl -sI -m 10 "$@"; }
-# GET 方式取响应头（HEAD 无 body——gzip 等 body 相关特性不生效，
-# 对照 nginx HEAD 不压缩语义）
+# fetch response headers via GET (HEAD has no body — body-related features like gzip don't apply,
+# cf. the nginx HEAD no-compression semantics)
 gethdrs() { curl -s -D - -o /dev/null -m 10 "$@" | tr -d '\r'; }
 
-# ---- 前置检查 ----
+# ---- prerequisite check ----
 if [ "$(code "$BASE/")" != "200" ]; then
     echo "服务未就绪（$BASE/ 非 200）——先执行 example/deploy.sh"
     exit 1
@@ -54,8 +54,8 @@ expect "css 200 + text/css" "$(hdrs "$BASE/css/style.css" | tr -d '\r')" "text/c
 etag=$(hdrs "$BASE/css/style.css" | tr -d '\r' | awk -F': ' 'tolower($1)=="etag"{print $2}')
 if [ -n "$etag" ]; then ok "ETag 头存在（${etag}）"; else bad "ETag 头存在" "无 ETag（etag on 未生效?）"; fi
 c=$(code -H "If-None-Match: $etag" "$BASE/css/style.css"); expect_eq "If-None-Match → 304" "$c" "304"
-# If-Modified-Since：exact 语义（nginx 缺省）——与 Last-Modified 相等 → 304；
-# 未来日期 ≠ mtime → 200（对照 not_modified_filter：exact 模式 ims != lm 即 serve）
+# If-Modified-Since: exact semantics (nginx default) — equal to Last-Modified → 304;
+# future date ≠ mtime → 200 (cf. not_modified_filter: exact mode ims != lm → serve)
 lm=$(hdrs "$BASE/css/style.css" | tr -d '\r' | awk -F': ' 'tolower($1)=="last-modified"{print $2}')
 c=$(code -H "If-Modified-Since: $lm" "$BASE/css/style.css")
 expect_eq "If-Modified-Since（与 Last-Modified 相等）→ 304" "$c" "304"
@@ -80,12 +80,12 @@ expect "multipart 含两段 Content-Range" "$mp" "Content-Range: bytes 200-299/$
 
 c=$(code -H "Range: bytes=99999999-" "$BASE/downloads/large.bin"); expect_eq "越界 Range → 416" "$c" "416"
 
-# max_ranges 1（/dl1/）：单区间不受限（206），多区间超限 → 完整 200
+# max_ranges 1 (/dl1/): single range unrestricted (206), multi-range over limit → full 200
 c=$(code -H "Range: bytes=0-99" "$BASE/dl1/large.bin"); expect_eq "max_ranges 1：单区间 → 206" "$c" "206"
 c=$(code -H "Range: bytes=0-99,200-299" "$BASE/dl1/large.bin"); expect_eq "max_ranges 1：多区间超限 → 200（完整响应）" "$c" "200"
 
-# 大文件下载完整性（sendfile on → io_uring splice 零拷贝路径）：
-# 源文件 sha256 与下载比对（splice 字节精确性验证）
+# large-file download integrity (sendfile on → io_uring splice zero-copy path):
+# source-file sha256 vs downloaded comparison (splice byte-exactness check)
 sha256() {
     if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1"; else shasum -a 256 "$1"; fi
 }
@@ -123,9 +123,9 @@ expect "try_files fallback（/probe/x → index）" "$(body "$BASE/probe/spa/rou
 c404=$(code "$BASE/nope-such-page"); expect_eq "不存在路径 → 404" "$c404" "404"
 expect "自定义 404 页" "$(body "$BASE/nope-such-page")" "自定义错误页"
 
-# sub_filter（响应体字面量替换）
+# sub_filter (response-body literal replacement)
 expect "sub_filter 替换（</body> 注入）" "$(body "$BASE/sub-demo.html")" "<p>sub_filter demo</p></body>"
-# concat（多文件合并，delimiter 分隔）
+# concat (multi-file merge, delimiter-separated)
 cj=$(body "$BASE/concat/")
 expect "concat 合并（含文件 A 内容）" "$cj" "演示文件 A"
 expect "concat 合并（含文件 B 内容）" "$cj" "演示文件 B"
@@ -143,18 +143,18 @@ cj=$(curl -s -m 10 -H 'Transfer-Encoding: chunked' -d 'chunked-body-demo' "$BASE
 expect "chunked 请求体解码回显" "$cj" "chunked-body-demo"
 vj=$(body "$BASE/v1/echo")
 expect "前缀替换（/v1/echo → 后端 /api/echo）" "$vj" '"/api/echo"'
-# proxy_pass 变量 URI（模板自带 ?——原始查询串不透传，变量求值注入）
+# proxy_pass variable URI (template carries ? — original query string not passed through, variables injected)
 vv=$(body "$BASE/var-uri/x")
 expect '变量 URI（$uri 求值）' "$vv" "u=/var-uri/x"
 expect "变量 URI（模板常量 tag）" "$vv" "tag=demo"
-# proxy_next_upstream（http_502 重试；单服务器组 → 最终仍透传 502）
+# proxy_next_upstream (http_502 retry; single-server group → 502 still passed through)
 expect "retry-demo 路由（前缀替换到 /api/）" "$(body "$BASE/retry-demo/echo")" '"method": "GET"'
 c=$(code "$BASE/retry-demo/status/502"); expect_eq "proxy_next_upstream http_502（单服务器组透传 502）" "$c" "502"
 
-# upstream keepalive 池复用（增量口径——池内连接可能早已建立）：
-# 预热 1 请求后快照，再 2 请求 → 后端 TCP 连接数增量 = 0（全复用）
+# upstream keepalive pool reuse (delta accounting — pooled connections may pre-exist):
+# warm up with 1 request, snapshot, then 2 requests → backend TCP connection delta = 0 (full reuse)
 statval() { body "$BASE/api/stats" | grep -o "\"$1\": *[0-9]*" | grep -o '[0-9]*'; }
-body "$BASE/api/echo" >/dev/null  # 预热（确保池内有连接）
+body "$BASE/api/echo" >/dev/null  # warm-up (ensures the pool holds a connection)
 c1=$(statval connections); r1=$(statval requests)
 body "$BASE/api/echo" >/dev/null
 body "$BASE/api/echo" >/dev/null
@@ -185,14 +185,14 @@ expect "h2c 下 proxy_pass" "$h2j" '"method": "GET"'
 c=$(code -sk "$TLS/"); expect_eq "TLS https → 200" "$c" "200"
 v=$(curl -sk -m 10 --http2 -o /dev/null -w '%{http_version}' "$TLS/")
 expect_eq "TLS ALPN 协商 h2" "$v" "2"
-# TLS-h2 下 proxy_pass（共享 rustls 会话，流任务代写加密响应帧）
+# proxy_pass under TLS-h2 (shared rustls session, stream task writes encrypted response frames)
 tj=$(curl -sk -m 10 --http2 "$TLS/api/echo")
 expect "TLS-h2 下 proxy_pass" "$tj" '"method": "GET"'
 
 # ============================================================
 head2 "G. 连接行为与并发"
 # ============================================================
-# 客户端 keep-alive 复用：单条 TCP 连接先后两个请求均完整响应
+# client keep-alive reuse: two requests on one TCP connection both fully answered
 ka2=$(python3 - <<'PYEOF'
 import socket
 s = socket.create_connection(("127.0.0.1", 18080), timeout=5)
@@ -219,7 +219,7 @@ PYEOF
 )
 expect_eq "客户端 keep-alive 复用（1 连接 2 请求）" "$ka2" "2"
 
-# keepalive_timeout 2s：空闲 3s 后服务端应关闭连接
+# keepalive_timeout 2s: after 3s idle the server should close the connection
 ka_out=$(python3 - "$KA" <<'PYEOF'
 import socket, sys, time
 base = sys.argv[1]
@@ -232,7 +232,7 @@ while b"\r\n\r\n" not in data:
     if not c:
         break
     data += c
-# 读全响应体（Content-Length）后再计空闲
+# read the full response body (Content-Length) before counting idle time
 cl = 0
 for line in data.split(b"\r\n"):
     if line.lower().startswith(b"content-length:"):
@@ -261,14 +261,14 @@ expect_eq "并发 30x 代理全 200" "$auniq" "200 "
 # ============================================================
 head2 "H. 日志与运维信号"
 # ============================================================
-# log_format demo：$remote_addr [$time_iso8601] "$request" $status ...
+# log_format demo: $remote_addr [$time_iso8601] "$request" $status ...
 if grep -Eq '^[0-9.]+ \[[0-9]{4}-[0-9]{2}-[0-9]{2}T.*"GET /api/echo HTTP/1.1" 200 ' "$HERE/run/access.log" 2>/dev/null; then
     ok "access_log（log_format demo 自定义格式）记录代理请求"
 else
     bad "access_log（log_format demo 自定义格式）" "run/access.log 无 demo 格式的 GET /api/echo 行"
 fi
 
-# USR1 日志轮转：改名旧文件 → USR1 → 新 access.log 重建并记录新请求
+# USR1 log rotation: rename old file → USR1 → new access.log rebuilt and records new requests
 mv "$HERE/run/access.log" "$HERE/run/access.log.old" 2>/dev/null || true
 npid=$(cat "$HERE/run/nginx.pid" 2>/dev/null)
 if [ -n "$npid" ]; then
@@ -288,7 +288,7 @@ else
     bad "USR1 日志重开" "无 pid 文件"
 fi
 
-# HUP reload：重配置后服务照常
+# HUP reload: service as usual after reconfiguration
 if [ -n "$npid" ]; then
     kill -HUP "$npid"
     sleep 1

@@ -216,10 +216,10 @@ impl HeadersParser {
     fn step(&mut self, ch: u8) -> Step {
         match self.state {
             State::Start => {
-                // 对照 sw_start：CR/LF → 空行（header 集合结束）
+                // cf. sw_start: CR/LF → blank line (end of the header set)
                 match ch {
                     b'\r' => {
-                        self.pending_line = None; // 空行标记
+                        self.pending_line = None; // blank-line marker
                         self.state = State::AlmostDone;
                         Step::Continue
                     }
@@ -227,9 +227,9 @@ impl HeadersParser {
                     _ => {
                         self.begin_line();
                         self.state = State::Name;
-                        // 对照 nginx sw_start default：**内联处理首字符**
-                        // （与 sw_name 差异：无 ':' 分支；控制字符含
-                        // 前导空格 → INVALID_HEADER 400）
+                        // cf. nginx sw_start default: **the first char is handled inline**
+                        // (difference from sw_name: no ':' branch; control chars incl.
+                        // leading space → INVALID_HEADER 400)
                         if let Some(c) = lowcase(ch) {
                             self.name.push(c);
                         } else if ch == b'_' {
@@ -237,7 +237,7 @@ impl HeadersParser {
                         } else if ch == b'\0' || ch <= 0x20 || ch == 0x7f {
                             return Step::Err(HeaderError::InvalidHeader);
                         } else {
-                            // ':' 等表外字符：invalid 标记（首字符位置无 ':' 语义）
+                            // chars outside the table like ':': invalid mark (no ':' semantics at the first-char position)
                             self.invalid = true;
                         }
                         Step::Continue
@@ -246,7 +246,7 @@ impl HeadersParser {
             }
             State::Name => self.step_name_char(ch),
             State::SpaceBeforeValue => {
-                // 对照 sw_space_before_value：前导空格跳过
+                // cf. sw_space_before_value: leading spaces skipped
                 match ch {
                     b' ' => Step::Continue,
                     b'\r' => self.cr_in_line(),
@@ -260,7 +260,7 @@ impl HeadersParser {
                 }
             }
             State::Value => {
-                // 对照 sw_value：收集（含中间空格）；尾随 trim 在 build 时做
+                // cf. sw_value: collect (incl. interior spaces); trailing trim happens at build time
                 match ch {
                     b' ' => {
                         self.state = State::SpaceAfterValue;
@@ -276,9 +276,9 @@ impl HeadersParser {
                 }
             }
             State::SpaceAfterValue => {
-                // 对照 sw_space_after_value：空格跳过；常规字符回 Value。
-                // 回 Value 时先补回该空格——否则 "va lue" 中间空格被吞
-                // （nginx header_end 机制等效保留中间空格）。
+                // cf. sw_space_after_value: spaces skipped; normal chars return to Value.
+                // When returning to Value, put the space back first — otherwise the interior space of "va lue" is swallowed
+                // (the nginx header_end mechanism equivalently preserves interior spaces).
                 match ch {
                     b' ' => Step::Continue,
                     b'\r' => self.cr_in_line(),
@@ -292,7 +292,7 @@ impl HeadersParser {
                 }
             }
             State::AlmostDone => {
-                // 对照 sw_almost_done / sw_header_almost_done：CR 后必须 LF
+                // cf. sw_almost_done / sw_header_almost_done: LF required after CR
                 if ch != b'\n' {
                     return Step::Err(HeaderError::InvalidHeader);
                 }
@@ -321,7 +321,7 @@ impl HeadersParser {
                 Step::Continue
             }
             b'_' => {
-                // underscores_in_headers off（默认）→ invalid 标记
+                // underscores_in_headers off (default) → invalid mark
                 self.invalid = true;
                 Step::Continue
             }
@@ -330,7 +330,7 @@ impl HeadersParser {
             b'\0' => Step::Err(HeaderError::InvalidHeader),
             c if c <= 0x20 || c == 0x7f => Step::Err(HeaderError::InvalidHeader),
             _ => {
-                // 其余字符：invalid 标记，字符丢弃（对照 else 分支）
+                // other chars: invalid mark, char dropped (cf. the else branch)
                 self.invalid = true;
                 Step::Continue
             }
@@ -358,12 +358,12 @@ impl HeadersParser {
         self.name.clear();
         self.value.clear();
         self.invalid = false;
-        self.line_len = 0; // 8192 上限按行计（对照每行独立 buffer 语义）
+        self.line_len = 0; // the 8192 limit is per line (cf. the per-line independent buffer semantics)
     }
 
     fn build_header(&self) -> ParsedHeader {
         let mut value = self.value.clone();
-        // 首尾空白 trim（对照 header_start/header_end 机制）
+        // trim leading/trailing whitespace (cf. the header_start/header_end mechanism)
         let start = value.iter().position(|&b| b != b' ').unwrap_or(value.len());
         let end = value
             .iter()
@@ -453,7 +453,7 @@ mod tests {
 
     #[test]
     fn empty_value_lines() {
-        // "Name:\r\n" 与 "Name\r\n"（无冒号）都是合法空值行
+        // "Name:\r\n" and "Name\r\n" (no colon) are both legal empty-value lines
         let mut p = HeadersParser::new();
         match p.feed(b"A:\r\nB\r\n\r\n") {
             HeadersFeed::Progress { headers, done } => {
@@ -468,7 +468,7 @@ mod tests {
 
     #[test]
     fn underscore_marks_invalid() {
-        // underscores_in_headers off（默认）→ invalid 标记
+        // underscores_in_headers off (default) → invalid mark
         let mut p = HeadersParser::new();
         match p.feed(b"X_Forward: v\r\n\r\n") {
             HeadersFeed::Progress { headers, .. } => {
@@ -481,7 +481,7 @@ mod tests {
 
     #[test]
     fn invalid_char_marks_and_drops() {
-        // '.'/@ 等不在 lowcase 表 → invalid 标记 + 字符丢弃
+        // '.'/@ etc. not in the lowcase table → invalid mark + char dropped
         let mut p = HeadersParser::new();
         match p.feed(b"X.Custom@!: v\r\n\r\n") {
             HeadersFeed::Progress { headers, .. } => {
@@ -547,10 +547,10 @@ mod tests {
 
     #[test]
     fn fragmented_feed() {
-        // CR/LF 跨 feed 边界（对照 sw_almost_done 等 LF 语义）
+        // CR/LF across feed boundaries (cf. the sw_almost_done etc. LF semantics)
         let mut p = HeadersParser::new();
         assert_eq!(p.feed(b"A: val"), HeadersFeed::NeedMore);
-        assert_eq!(p.feed(b"\r"), HeadersFeed::NeedMore); // CR 收，等 LF
+        assert_eq!(p.feed(b"\r"), HeadersFeed::NeedMore); // CR taken, awaiting LF
         match p.feed(b"\n") {
             HeadersFeed::Progress { headers, done } => {
                 assert!(!done);
@@ -563,7 +563,7 @@ mod tests {
     #[test]
     fn multiple_feeds_mixed() {
         let mut p = HeadersParser::new();
-        // 第一个 feed：一行完整 + 下一行开头
+        // first feed: one full line + the start of the next
         match p.feed(b"A: 1\r\nB: 2") {
             HeadersFeed::Progress { headers, done } => {
                 assert!(!done);
@@ -592,14 +592,14 @@ mod tests {
     }
     #[test]
     fn edge_nul_space_lf_and_feed_after_done() {
-        // SpaceBeforeValue 段 NUL → InvalidHeader（对照 null_byte 判定同臂）
+        // NUL in the SpaceBeforeValue section → InvalidHeader (cf. the null_byte check, same arm)
         let mut p = HeadersParser::new();
         assert_eq!(
             p.feed(b"A: \0x\r\n"),
             HeadersFeed::Error(HeaderError::InvalidHeader)
         );
 
-        // 值后直接 LF（无 CR）：行尾容忍（对照 sw_lf 语义）
+        // LF directly after the value (no CR): line-ending tolerated (cf. the sw_lf semantics)
         let mut p2 = HeadersParser::new();
         match p2.feed(b"A: v\n\n") {
             HeadersFeed::Progress { headers, done } => {
@@ -609,8 +609,8 @@ mod tests {
             other => panic!("意外: {:?}", other),
         }
 
-        // done 后继续 feed_progress：空 headers + done + 全消费偏移
-        // （对照 body discard 的偏移语义——header 区外字节归 body）
+        // continue feed_progress after done: empty headers + done + fully consumed offset
+        // (cf. the body-discard offset semantics — bytes outside the header region belong to the body)
         let mut p3 = HeadersParser::new();
         let (f1, off1) = p3.feed_progress(b"A: v\r\n\r\nbody-part");
         match f1 {

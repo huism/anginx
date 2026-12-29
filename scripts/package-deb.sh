@@ -1,9 +1,9 @@
 #!/bin/sh
-# anginx 最小 .deb 打包（Linux 直接运行；dpkg-deb 路线——无
-# debhelper 依赖）。产物：dist/anginx_<version>_<arch>.deb
+# anginx minimal .deb packaging (runs directly on Linux; dpkg-deb route — no
+# debhelper dependency). Artifact: dist/anginx_<version>_<arch>.deb
 #
-# 布局对照 install.sh：usr/local/bin + usr/local/conf + usr/local/logs
-# + systemd 单元（etc/systemd/system，@PREFIX@ 已展开）。
+# Layout mirrors install.sh: usr/local/bin + usr/local/conf + usr/local/logs
+# + systemd unit (etc/systemd/system, @PREFIX@ expanded).
 set -eu
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -39,7 +39,7 @@ sed "s|@PREFIX@|/usr/local|g" "$ROOT/packaging/systemd/anginx.service" \
     > "$STAGE/etc/systemd/system/anginx.service"
 sed -e "s|@VERSION@|$VERSION|g" -e "s|@ARCH@|$DEBARCH|g" \
     "$ROOT/packaging/deb/control.template" > "$STAGE/DEBIAN/control"
-# control 终行换行保证（dpkg-deb 解析要求）
+# control trailing-newline guarantee (dpkg-deb parsing requirement)
 tail -c1 "$STAGE/DEBIAN/control" | read -r _ || echo >> "$STAGE/DEBIAN/control"
 
 mkdir -p "$ROOT/dist"

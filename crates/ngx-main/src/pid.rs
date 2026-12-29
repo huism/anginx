@@ -63,7 +63,7 @@ mod tests {
         let _ = fs::remove_file(&p);
         write(&p, 4242).unwrap();
         assert_eq!(read(&p).unwrap(), 4242);
-        // 文件内容为 "4242\n"（对照 "%P%N"）
+        // file content is "4242\n" (cf. "%P%N")
         assert_eq!(fs::read_to_string(&p).unwrap(), "4242\n");
         remove(&p);
         assert!(!p.exists());
@@ -102,6 +102,6 @@ mod tests {
     #[test]
     fn remove_missing_is_tolerated() {
         remove(Path::new("/tmp/ioring-pid-definitely-missing"));
-        // 不 panic 即过（对照 ngx_delete_pidfile 容忍语义）
+        // passing means no panic (cf. the tolerant semantics of ngx_delete_pidfile)
     }
 }

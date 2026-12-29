@@ -1,7 +1,7 @@
 #!/bin/sh
-# anginx 最小 .rpm 打包（Linux 直接运行；rpmbuild 路线）。
-# 产物：dist/anginx-<version>.<arch>.rpm（rpmbuild 输出在 ~/rpmbuild/RPMS）。
-# rpmbuild 缺失时提示并退出（非阻塞——deb/脚本安装路线仍可用）。
+# anginx minimal .rpm packaging (runs directly on Linux; rpmbuild route).
+# Artifact: dist/anginx-<version>.<arch>.rpm (rpmbuild outputs to ~/rpmbuild/RPMS).
+# when rpmbuild is missing, notify and exit (non-blocking — the deb/script install route still works).
 set -eu
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"

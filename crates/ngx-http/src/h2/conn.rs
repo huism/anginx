@@ -279,7 +279,7 @@ impl H2Conn {
     pub fn feed(&mut self, data: &[u8], out: &mut Vec<u8>) -> Vec<H2Event> {
         let mut events = Vec::new();
         let mut buf = data;
-        // 本端 SETTINGS 首帧（对照 RFC 7540 §6.5 / ngx_http_v2 初始化）
+        // our own SETTINGS first frame (cf. RFC 7540 §6.5 / ngx_http_v2 initialization)
         if !self.settings_sent {
             self.settings_sent = true;
             write_frame(FrameType::Settings, 0, 0, &[], out);
@@ -288,11 +288,11 @@ impl H2Conn {
             if buf.len() < super::frame::FRAME_HEADER_LEN {
                 break;
             }
-            // 线路帧长（帧头 length 字段；payload 剥离后以此为准）
+            // wire frame length (the frame header length field; authoritative after payload stripping)
             let wire_len = ((buf[0] as usize) << 16) | ((buf[1] as usize) << 8) | buf[2] as usize;
             let frame = match parse_frame(buf) {
                 Ok(Some(f)) => f,
-                Ok(None) => break, // 帧不完整
+                Ok(None) => break, // frame incomplete
                 Err(_) => {
                     events.push(H2Event::ProtocolError("frame error"));
                     self.send_goaway(out);
@@ -308,7 +308,7 @@ impl H2Conn {
                 FrameType::Settings => self.on_settings(&frame, &mut events, out),
                 FrameType::Ping => {
                     if frame.flags & flags::ACK == 0 {
-                        // PING ACK 回显（对照 payload 反转语义）
+                        // PING ACK echo (cf. the payload-reversal semantics)
                         let mut p = frame.payload.clone();
                         p.reverse();
                         write_frame(FrameType::Ping, flags::ACK, 0, &p, out);
@@ -317,8 +317,8 @@ impl H2Conn {
                 FrameType::Headers => self.on_headers(&frame, &mut events, out),
                 FrameType::Continuation => self.on_continuation(&frame, &mut events, out),
                 FrameType::Data => {
-                    // 帧长上限（RFC §6.5.2：超 MAX_FRAME_SIZE →
-                    // FRAME_SIZE_ERROR 连接错误）
+                    // frame length cap (RFC §6.5.2: over MAX_FRAME_SIZE →
+                    // FRAME_SIZE_ERROR connection error)
                     if wire_len > MAX_FRAME {
                         events.push(H2Event::ProtocolError("frame size error"));
                         self.send_goaway(out);
@@ -327,10 +327,10 @@ impl H2Conn {
                     self.on_data(&frame, &mut events, out);
                 }
                 FrameType::WindowUpdate => {
-                    // 窗口回补 → 续发挂起 DATA（对照 ngx_http_v2 的
-                    // send window 更新路径）：stream 0 = 连接级；
-                    // 非 0 = 流级（对照 hirc/hws window 更新；未知流
-                    // 忽略——RFC §6.9 流关闭后到达的更新丢弃）
+                    // window replenishment → resume pending DATA (cf. the ngx_http_v2
+                    // send-window update path): stream 0 = connection level;
+                    // nonzero = stream level (cf. the hirc/hws window updates; unknown streams
+                    // ignored — RFC §6.9 discards updates arriving after stream close)
                     if let Some(inc) = parse_window_update(&frame.payload) {
                         if frame.stream_id == 0 {
                             self.send_window = (self.send_window as i64 + inc as i64)
@@ -344,7 +344,7 @@ impl H2Conn {
                 }
                 FrameType::RstStream => {
                     self.streams.remove(&frame.stream_id);
-                    // 流级发送窗口与挂起 DATA 随流重置丢弃
+                    // stream-level send window and pending DATA dropped on stream reset
                     self.send_windows.remove(&frame.stream_id);
                     self.pending_data.retain(|(sid, _)| *sid != frame.stream_id);
                     events.push(H2Event::StreamReset(frame.stream_id));
@@ -356,7 +356,7 @@ impl H2Conn {
                 FrameType::PushPromise => {}
             }
         }
-        // 批量 WINDOW_UPDATE（连接级消费回补；接收窗口同步回补）
+        // batched WINDOW_UPDATE (connection-level consumption replenish; receive window synced)
         if self.pending_window > 0 && !self.closed {
             let inc = std::mem::take(&mut self.pending_window);
             self.recv_window = (self.recv_window as i64 + inc as i64).min(MAX_WINDOW as i64) as i32;
@@ -364,7 +364,7 @@ impl H2Conn {
             p.extend_from_slice(&inc.to_be_bytes());
             write_frame(FrameType::WindowUpdate, 0, 0, &p, out);
         }
-        // 挂起 DATA 续发（窗口余量内）
+        // pending DATA resume (within window headroom)
         if !self.closed {
             self.flush_pending(out);
         }
@@ -378,10 +378,10 @@ impl H2Conn {
     fn flush_pending(&mut self, out: &mut Vec<u8>) {
         loop {
             if self.send_window <= 0 {
-                break; // 连接窗耗尽：等连接级 WINDOW_UPDATE
+                break; // connection window exhausted: wait for a connection-level WINDOW_UPDATE
             }
-            // 候选：首个「非空且流窗 > 0」的挂起（FIFO 序保持——
-            // 对照 send chain 顺序）
+            // candidates: the first pending with "non-empty and stream window > 0" (FIFO order kept —
+            // cf. the send-chain order)
             let pos = match self.pending_data.iter().position(|(sid, d)| {
                 !d.is_empty() && self.send_windows.get(sid).map(|w| *w > 0).unwrap_or(false)
             }) {
@@ -398,7 +398,7 @@ impl H2Conn {
             *self.send_windows.get_mut(&sid).expect("候选已检") -= n as i32;
             let last = self.pending_data[pos].1.is_empty();
             if last {
-                // 流定稿：流窗表项移除（对照流销毁路径）
+                // stream finalized: stream-window table entry removed (cf. the stream-destroy path)
                 self.send_windows.remove(&sid);
             }
             write_frame(
@@ -424,9 +424,9 @@ impl H2Conn {
     /// the same rank).
     pub fn stream_priority(&self, id: u32) -> Option<StreamPriority> {
         let mut rec = *self.priorities.get(&id)?;
-        // 依赖链收集：[id, parent, grandparent, ...]（止于根/未知/环；
-        // 对照 set_dependency 4806 行：依赖未知/已关闭节点 → parent
-        // 回落 ROOT——本节点即根之子）
+        // dependency-chain collection: [id, parent, grandparent, ...] (stops at root/unknown/cycle;
+        // cf. set_dependency line 4806: dependency on unknown/closed nodes → parent
+        // falls back to ROOT — this node is a child of the root)
         let mut chain: Vec<u32> = vec![id];
         let mut cur = id;
         while let Some(r) = self.priorities.get(&cur) {
@@ -441,7 +441,7 @@ impl H2Conn {
                 break;
             }
         }
-        // 自顶向下计算 rank/rel_weight（虚拟根 rel = 1.0）
+        // top-down rank/rel_weight computation (virtual root rel = 1.0)
         let mut parent_rel = 1.0f64;
         for &sid in chain.iter().rev() {
             let w = self.priorities[&sid].weight as f64;
@@ -482,8 +482,8 @@ impl H2Conn {
             self.send_goaway(out);
             return;
         }
-        // priority_limit 递减（对照 1990 行：--priority_limit == 0 →
-        // ENHANCE_YOUR_CALM）
+        // priority_limit decrement (cf. line 1990: --priority_limit == 0 →
+        // ENHANCE_YOUR_CALM)
         self.priority_budget -= 1;
         if self.priority_budget == 0 {
             events.push(H2Event::ProtocolError("too many PRIORITY frames"));
@@ -496,7 +496,7 @@ impl H2Conn {
                 dependency: depend,
                 weight,
                 exclusive: excl,
-                // rank/rel_weight 查询时沿依赖链计算（stream_priority）
+                // rank/rel_weight computed along the dependency chain at query time (stream_priority)
                 rank: 0,
                 rel_weight: 0.0,
             },
@@ -508,11 +508,11 @@ impl H2Conn {
             if id == setting::HEADER_TABLE_SIZE {
                 self.decoder.set_max_table_size(val as usize);
             } else if id == setting::INITIAL_WINDOW_SIZE {
-                // 流级窗口初值（对照 ngx_http_v2 的 stream window
-                // size 设置路径）：越界 → 连接错误（RFC §6.5.2）；
-                // 开放流增量调整（对照 update_stream_window_size 的
-                // delta 语义）；连接级窗口不受影响（RFC：INITIAL_
-                // WINDOW_SIZE 仅流级）
+                // stream-level window initial value (cf. the ngx_http_v2 stream window
+                // size setup path): out of bounds → connection error (RFC §6.5.2);
+                // open-stream incremental adjustment (cf. the update_stream_window_size
+                // delta semantics); the connection-level window is unaffected (RFC: INITIAL_
+                // WINDOW_SIZE is stream-level only)
                 if val > MAX_WINDOW as u32 {
                     events.push(H2Event::ProtocolError("initial window size error"));
                     self.send_goaway(out);
@@ -524,7 +524,7 @@ impl H2Conn {
                     *w = (*w as i64 + delta).clamp(i32::MIN as i64, MAX_WINDOW as i64) as i32;
                 }
             }
-            // MAX_CONCURRENT_STREAMS/ENABLE_PUSH：不生效（记录偏差）
+            // MAX_CONCURRENT_STREAMS/ENABLE_PUSH: not effective (deviation recorded)
         }
         if frame.flags & flags::ACK == 0 && !self.settings_acked {
             write_frame(FrameType::Settings, flags::ACK, 0, &[], out);
@@ -554,7 +554,7 @@ impl H2Conn {
         let id = s.id;
         let done = s.headers_done && s.end_stream_seen;
         self.streams.insert(id, s);
-        // priority_limit 回补（对照 3099 行：流创建 += concurrent_streams）
+        // priority_limit replenish (cf. line 3099: stream creation += concurrent_streams)
         self.priority_budget += V2_CONCURRENT_STREAMS;
         if done {
             self.maybe_complete(id, events);
@@ -584,8 +584,8 @@ impl H2Conn {
     }
 
     fn on_data(&mut self, frame: &Frame, events: &mut Vec<H2Event>, out: &mut Vec<u8>) {
-        // 对端守窗强制（对照 ngx_http_v2 的 recv window 检查：
-        // CONNECTION_FLOW_CONTROL_ERROR——RFC §6.9.1 超窗即连接错误）
+        // peer window-guard enforcement (cf. the ngx_http_v2 recv-window check:
+        // CONNECTION_FLOW_CONTROL_ERROR — RFC §6.9.1 over-window is a connection error)
         self.recv_window = self.recv_window.saturating_sub(frame.payload.len() as i32);
         if self.recv_window < 0 {
             events.push(H2Event::ProtocolError("connection flow control error"));
@@ -596,20 +596,20 @@ impl H2Conn {
             match self.streams.get_mut(&frame.stream_id) {
                 Some(s) => {
                     if !s.headers_done {
-                        // DATA 先于头完 → 协议错误（对照 §5.1 顺序）
+                        // DATA before headers complete → protocol error (cf. the §5.1 ordering)
                         events.push(H2Event::ProtocolError("DATA before END_HEADERS"));
                         return;
                     }
-                    // 流级守窗强制（对照 ngx_http_v2 流窗口检查：
-                    // 流错误 RST_STREAM FLOW_CONTROL_ERROR——连接
-                    // 继续，对照 RFC §6.9.1）
+                    // stream-level window-guard enforcement (cf. the ngx_http_v2 stream-window check:
+                    // stream error RST_STREAM FLOW_CONTROL_ERROR — the connection
+                    // continues, cf. RFC §6.9.1)
                     s.recv_window = s.recv_window.saturating_sub(frame.payload.len() as i32);
                     if s.recv_window < 0 {
                         let sid = s.id;
                         self.streams.remove(&sid);
                         self.send_windows.remove(&sid);
                         self.pending_data.retain(|(x, _)| *x != sid);
-                        // RST_STREAM payload = error code（RFC §7.2）
+                        // RST_STREAM payload = error code (RFC §7.2)
                         let mut p = Vec::with_capacity(4);
                         p.extend_from_slice(&3u32.to_be_bytes()); // FLOW_CONTROL_ERROR
                         write_frame(FrameType::RstStream, 0, sid, &p, out);
@@ -625,7 +625,7 @@ impl H2Conn {
                     }
                     (s.id, s.headers_done && s.end_stream_seen)
                 }
-                None => return, // 已关流上的 DATA：忽略
+                None => return, // DATA on a closed stream: ignored
             }
         };
         if done {
@@ -726,8 +726,8 @@ impl H2Conn {
         headers: &[(String, String)],
         body: &[u8],
     ) -> Vec<u8> {
-        // 小写化名字持有区（h2 线路要求头名小写——RFC 7540 §8.1.2；
-        // 先收集再引用——String 堆地址稳定，借用寿命超出 encode）
+        // lowercased name retention area (h2 wire requires lowercase header names — RFC 7540 §8.1.2;
+        // collect first then reference — the String heap address is stable, the borrow outlives encode)
         let kept: Vec<(String, &[u8])> = headers
             .iter()
             .filter(|(n, _)| {
@@ -761,11 +761,11 @@ impl H2Conn {
                 &block,
                 &mut out,
             );
-            // 发送窗口约束（对照 ngx_http_v2_send_chain）：首块受
-            // min(连接窗, 流窗) 与 MAX_FRAME 限；超窗余量挂起
-            // （WINDOW_UPDATE 后续发，END_STREAM 随末块）。流窗表项
-            // 惰性建立（初值 = INITIAL_WINDOW_SIZE 现值）；流定稿
-            // （单帧发尽）即移除
+            // send-window constraint (cf. ngx_http_v2_send_chain): the first chunk is limited by
+            // min(connection window, stream window) and MAX_FRAME; over-window headroom is pending
+            // (resumed by WINDOW_UPDATE, END_STREAM rides the last chunk). The stream-window entry
+            // is created lazily (initial = the current INITIAL_WINDOW_SIZE); stream finalization
+            // (single frame fully sent) removes it
             let w = self
                 .send_windows
                 .entry(stream_id)
@@ -788,7 +788,7 @@ impl H2Conn {
                 *w -= n as i32;
             }
             if n == body.len() {
-                // 流定稿：表项移除（对照流销毁）
+                // stream finalized: entry removed (cf. stream destroy)
                 self.send_windows.remove(&stream_id);
             } else {
                 self.pending_data.push((stream_id, body[n..].to_vec()));
@@ -805,7 +805,7 @@ mod tests {
 
     fn client_preface_and_settings() -> Vec<u8> {
         let mut v = PREFACE.to_vec();
-        // 空 SETTINGS
+        // empty SETTINGS
         write_frame(FrameType::Settings, 0, 0, &[], &mut v);
         v
     }
@@ -860,11 +860,11 @@ mod tests {
     #[test]
     fn preface_validation() {
         let mut c = H2Conn::new();
-        // 不足 24 字节 → 等待
+        // fewer than 24 bytes → wait
         assert!(!c.consume_preface(b"PRI * HT").unwrap());
-        // 错误前言
+        // wrong preamble
         assert!(c.consume_preface(b"GET / HTTP/1.1\r\nHost: x\r").is_err());
-        // 正确
+        // correct
         assert!(c.consume_preface(PREFACE).unwrap());
         assert!(c.preface_seen());
     }
@@ -876,27 +876,27 @@ mod tests {
         let mut out = Vec::new();
         let mut data = Vec::new();
         write_frame(FrameType::Settings, 0, 0, &[], &mut data);
-        // PING payload 8 字节
+        // PING payload 8 bytes
         let mut ping = Vec::new();
         ping.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
         write_frame(FrameType::Ping, 0, 0, &ping, &mut data);
         let events = c.feed(&data, &mut out);
         assert!(events.is_empty());
-        // 输出：自家 SETTINGS + SETTINGS ACK + PING ACK（回显反转）
-        // （RFC 7540 §6.5：服务器首个帧必须是SETTINGS——feed 最先行产出）
+        // output: our SETTINGS + SETTINGS ACK + PING ACK (echo reversed)
+        // (RFC 7540 §6.5: the server's first frame must be SETTINGS — feed produces it first)
         assert!(out.len() > 9);
-        // 第一帧：自家 SETTINGS（flags = 0）
+        // first frame: our SETTINGS (flags = 0)
         let f1 = super::super::frame::parse_frame(&out).unwrap().unwrap();
         assert_eq!(f1.kind, FrameType::Settings);
         assert_eq!(f1.flags, 0);
-        // 第二帧：SETTINGS ACK
+        // second frame: SETTINGS ACK
         let off = super::super::frame::FRAME_HEADER_LEN + f1.payload.len();
         let f2 = super::super::frame::parse_frame(&out[off..])
             .unwrap()
             .unwrap();
         assert_eq!(f2.kind, FrameType::Settings);
         assert_eq!(f2.flags & flags::ACK, flags::ACK);
-        // 第三帧：PING ACK（payload 反转回显）
+        // third frame: PING ACK (payload echo reversed)
         let off2 = off + super::super::frame::FRAME_HEADER_LEN + f2.payload.len();
         let f3 = super::super::frame::parse_frame(&out[off2..])
             .unwrap()
@@ -911,7 +911,7 @@ mod tests {
         let mut c = H2Conn::new();
         c.preface_seen = true;
         let mut out = Vec::new();
-        // preface 由调用方剥离（对照集成路径）——此处只喂帧
+        // the preface is stripped by the caller (cf. the integration path) — only frames are fed here
         let mut data = client_preface_and_settings();
         let _ = data.drain(..PREFACE.len());
         data.extend_from_slice(&request_frames(1, b"GET", b"/hello.txt", None));
@@ -935,7 +935,7 @@ mod tests {
             }
             other => panic!("unexpected event: {:?}", other),
         }
-        // SETTINGS ACK 已产出
+        // SETTINGS ACK produced
         assert!(!out.is_empty());
     }
 
@@ -951,7 +951,7 @@ mod tests {
             H2Event::RequestComplete { body, .. } => assert_eq!(body, b"payload"),
             other => panic!("{:?}", other),
         }
-        // 消费回补 WINDOW_UPDATE（帧头 length=4/type=8/stream=0）
+        // consumption replenish WINDOW_UPDATE (frame header length=4/type=8/stream=0)
         let has_wu = out
             .windows(9)
             .any(|w| w[2] == 4 && w[3] == 8 && w[4] == 0 && w[5..9] == [0, 0, 0, 0]);
@@ -960,7 +960,7 @@ mod tests {
 
     #[test]
     fn fragmented_headers_and_data() {
-        // HEADERS（无 END_HEADERS）+ CONTINUATION + DATA 分片
+        // HEADERS (no END_HEADERS) + CONTINUATION + DATA fragments
         let hdrs: Vec<(&[u8], &[u8])> = vec![(b":method", b"GET"), (b":path", b"/x")];
         let block = hpack_encode(&hdrs);
         let mid = block.len() / 2;
@@ -995,7 +995,7 @@ mod tests {
 
     #[test]
     fn headers_without_end_stream_waits() {
-        // 头齐但无 END_STREAM/DATA → 不完成（等待）
+        // headers complete but no END_STREAM/DATA → not complete (waiting)
         let hdrs: Vec<(&[u8], &[u8])> = vec![(b":method", b"GET"), (b":path", b"/y")];
         let block = hpack_encode(&hdrs);
         let mut data = Vec::new();
@@ -1005,7 +1005,7 @@ mod tests {
         let mut out = Vec::new();
         let events = c.feed(&data, &mut out);
         assert!(events.is_empty());
-        // 后续 END_STREAM DATA → 完成
+        // subsequent END_STREAM DATA → complete
         let mut data2 = Vec::new();
         write_frame(FrameType::Data, flags::END_STREAM, 7, &[], &mut data2);
         let events = c.feed(&data2, &mut out);
@@ -1023,7 +1023,7 @@ mod tests {
         let events = c.feed(&data, &mut out);
         assert!(matches!(events[0], H2Event::ProtocolError(_)));
         assert!(c.is_closed());
-        // GOAWAY 已产出
+        // GOAWAY produced
         assert!(out.len() >= 9 + 8);
 
         // DATA before END_HEADERS
@@ -1031,7 +1031,7 @@ mod tests {
         c.preface_seen = true;
         let mut out = Vec::new();
         let mut data = Vec::new();
-        write_frame(FrameType::Headers, 0, 1, b"\x82", &mut data); // 头未完
+        write_frame(FrameType::Headers, 0, 1, b"\x82", &mut data); // headers incomplete
         write_frame(FrameType::Data, flags::END_STREAM, 1, b"x", &mut data);
         let events = c.feed(&data, &mut out);
         assert!(events
@@ -1047,11 +1047,11 @@ mod tests {
             200,
             &[
                 ("Content-Type".into(), "text/plain".into()),
-                ("Connection".into(), "close".into()), // 剔除
+                ("Connection".into(), "close".into()), // stripped
             ],
             b"hello",
         );
-        // 两帧：HEADERS(END_HEADERS) + DATA(END_STREAM)
+        // two frames: HEADERS(END_HEADERS) + DATA(END_STREAM)
         let f1 = super::super::frame::parse_frame(&out).unwrap().unwrap();
         assert_eq!(f1.kind, FrameType::Headers);
         assert_eq!(f1.stream_id, 1);
@@ -1084,7 +1084,7 @@ mod tests {
         let mut c = H2Conn::new();
         let body = vec![b'x'; 70_000];
         let out = c.response_frames(1, 200, &[], &body);
-        // 首块：HEADERS + DATA(16384，无 END_STREAM——余量挂起)
+        // first chunk: HEADERS + DATA(16384, no END_STREAM — headroom pending)
         let mut f = super::super::frame::parse_frame(&out).unwrap().unwrap();
         assert_eq!(f.kind, FrameType::Headers);
         let hl = ((out[0] as usize) << 16) | ((out[1] as usize) << 8) | out[2] as usize;
@@ -1095,8 +1095,8 @@ mod tests {
         assert!(!f.has_end_stream());
         assert!(c.pending_data.len() == 1 && c.pending_data[0].1.len() == 70_000 - 16_384);
 
-        // 双窗回补（连接级 + 流级——对照 RFC §6.9 双层窗口需各自
-        // 补充）→ 续发直至发尽（末块 END_STREAM）
+        // dual-window replenish (connection + stream level — cf. the RFC §6.9 two-layer windows needing
+        // separate replenishment) → resume until fully sent (last chunk END_STREAM)
         let mut data = Vec::new();
         let mut wu = Vec::new();
         wu.extend_from_slice(&16_384u32.to_be_bytes());
@@ -1105,7 +1105,7 @@ mod tests {
         wu.extend_from_slice(&53_616u32.to_be_bytes());
         write_frame(FrameType::WindowUpdate, 0, 1, &wu, &mut data);
         let mut out2 = Vec::new();
-        c.settings_sent = true; // 跳过 feed 首帧 SETTINGS（聚焦 DATA 续发）
+        c.settings_sent = true; // skip the feed's first-frame SETTINGS (focus on DATA resume)
         c.feed(&data, &mut out2);
         let mut total = 16_384usize;
         let mut last_end = false;
@@ -1133,7 +1133,7 @@ mod tests {
         c.preface_seen = true;
         let mut out = Vec::new();
         let mut data = Vec::new();
-        // 头（END_STREAM 前）+ 超窗 DATA：70000 > 65535
+        // headers (before END_STREAM) + over-window DATA: 70000 > 65535
         let hdrs: Vec<(&[u8], &[u8])> = vec![(b":method", b"POST"), (b":path", b"/up")];
         let block = hpack_encode(&hdrs);
         write_frame(FrameType::Headers, flags::END_HEADERS, 1, &block, &mut data);
@@ -1164,7 +1164,7 @@ mod tests {
         c.preface_seen = true;
         let mut out = Vec::new();
         let mut data = Vec::new();
-        // SETTINGS：INITIAL_WINDOW_SIZE = 100（流级初值）
+        // SETTINGS: INITIAL_WINDOW_SIZE = 100 (stream-level initial)
         let mut payload = Vec::new();
         payload.extend_from_slice(&4u16.to_be_bytes());
         payload.extend_from_slice(&100u32.to_be_bytes());
@@ -1172,7 +1172,7 @@ mod tests {
         c.feed(&data, &mut out);
         assert_eq!(c.initial_window, 100);
 
-        // 响应 body 200 > 流窗 100 → 首块 100 字节，余量挂起
+        // response body 200 > stream window 100 → first chunk 100 bytes, headroom pending
         let body = vec![b'q'; 200];
         let out = c.response_frames(1, 200, &[], &body);
         let mut f = super::super::frame::parse_frame(&out).unwrap().unwrap();
@@ -1185,7 +1185,7 @@ mod tests {
         assert!(!f.has_end_stream());
         assert_eq!(c.pending_data.len(), 1);
 
-        // 流级 WINDOW_UPDATE(100) → 余量续发直至发尽（末块 END_STREAM）
+        // stream-level WINDOW_UPDATE(100) → resume until fully sent (last chunk END_STREAM)
         let mut wu = Vec::new();
         wu.extend_from_slice(&100u32.to_be_bytes());
         let mut data2 = Vec::new();
@@ -1221,14 +1221,14 @@ mod tests {
         c.preface_seen = true;
         let mut out = Vec::new();
         let mut data = Vec::new();
-        // SETTINGS：INITIAL_WINDOW_SIZE = 50
+        // SETTINGS: INITIAL_WINDOW_SIZE = 50
         let mut payload = Vec::new();
         payload.extend_from_slice(&4u16.to_be_bytes());
         payload.extend_from_slice(&50u32.to_be_bytes());
         write_frame(FrameType::Settings, 0, 0, &payload, &mut data);
         c.feed(&data, &mut out);
 
-        // HEADERS(END_HEADERS) + DATA 60 > 流窗 50（连接窗 65535 足）
+        // HEADERS(END_HEADERS) + DATA 60 > stream window 50 (connection window 65535 sufficient)
         let hdrs: Vec<(&[u8], &[u8])> = vec![(b":method", b"POST"), (b":path", b"/up")];
         let block = hpack_encode(&hdrs);
         let mut data2 = Vec::new();
@@ -1253,7 +1253,7 @@ mod tests {
             "超流窗应流重置: {:?}",
             events
         );
-        // RST_STREAM(code=3) 帧在输出中
+        // RST_STREAM(code=3) frame in the output
         let mut found_rst = false;
         let mut buf = &out2[..];
         while let Ok(Some(fr)) = super::super::frame::parse_frame(buf) {
@@ -1282,8 +1282,8 @@ mod tests {
     /// payload[4] + 1) + validation error paths.
     #[test]
     fn priority_limit_dos_throttle() {
-        // 对照 ngx_http_v2 priority_limit：初值 128（max(concurrent,
-        // 100)）；每 PRIORITY 帧递减；耗尽 → GOAWAY
+        // cf. ngx_http_v2 priority_limit: initial 128 (max(concurrent,
+        // 100)); decremented per PRIORITY frame; exhausted → GOAWAY
         // ENHANCE_YOUR_CALM (0x0b)
         let mut c = H2Conn::new();
         assert!(c.consume_preface(PREFACE).unwrap());
@@ -1301,7 +1301,7 @@ mod tests {
             sid = sid.wrapping_add(2);
         }
         assert_eq!(exhausted_at, PRIORITY_BUDGET_INIT as u32, "耗尽时机异常");
-        // 解析输出中的 GOAWAY（type 7）错误码
+        // parse the GOAWAY (type 7) error code in the output
         let mut p: &[u8] = &out;
         let mut goaway_code = None;
         while p.len() >= 9 {
@@ -1317,11 +1317,11 @@ mod tests {
         }
         assert_eq!(goaway_code, Some(0x0b), "GOAWAY 错误码非 ENHANCE_YOUR_CALM");
 
-        // 流创建回补（对照 3099 行 += concurrent_streams）：开流后
-        // 预算恢复，可再承受 128 帧
+        // stream-creation replenish (cf. line 3099 += concurrent_streams): after opening a stream
+        // the budget recovers, able to take 128 more frames
         let mut c2 = H2Conn::new();
         assert!(c2.consume_preface(PREFACE).unwrap());
-        // 消耗 127 帧（余 1）
+        // consume 127 frames (1 left)
         let mut sid = 3u32;
         for _ in 0..(PRIORITY_BUDGET_INIT as u32 - 1) {
             let mut d = Vec::new();
@@ -1330,16 +1330,16 @@ mod tests {
             sid = sid.wrapping_add(2);
         }
         assert!(!c2.is_closed());
-        // 开一个流（HEADERS END_STREAM）→ 回补 128
+        // open one stream (HEADERS END_STREAM) → replenish 128
         let mut d = Vec::new();
-        // 最小 HEADERS：HPACK 字面字面量 :status 200 ——用现有测试
-        // 辅助？直接构造受限——改用空 payload 会 HPACK 错误。
-        // 以 :method/:path/:scheme/:status/:authority 完整头帧构造：
+        // minimal HEADERS: HPACK literal :status 200 — use the existing test
+        // helpers? Direct construction is limited — an empty payload would be an HPACK error.
+        // Build with a full header frame of :method/:path/:scheme/:status/:authority:
         {
-            // 客户端请求头块（编码侧仅编码器自用——手工字面量编码：
+            // client request header block (the encoding side is encoder-only — hand-written literal encoding:
             // :method GET / :path / / :scheme http / :authority t /
-            // :status 200 非必需——on_headers 仅要求可解码块；用
-            // 解码器可吞的空块最简：0 长度 payload）
+            // :status 200 is not required — on_headers only needs a decodable block; the simplest
+            // empty block the decoder can swallow: 0-length payload)
             write_frame(
                 FrameType::Headers,
                 crate::h2::frame::flags::END_STREAM,
@@ -1350,8 +1350,8 @@ mod tests {
         }
         c2.feed(&d, &mut Vec::new());
         assert!(!c2.is_closed(), "开流误判关闭");
-        // 回补为**加算**（对照 3099 行 += ）：余 1 + 128 = 129，
-        // 第 129 帧耗尽
+        // the replenish is **additive** (cf. line 3099 +=): 1 left + 128 = 129,
+        // the 129th frame exhausts it
         let mut closed_at = 0u32;
         for i in 1..=(PRIORITY_BUDGET_INIT as u32 + 1) {
             let mut d = Vec::new();
@@ -1381,7 +1381,7 @@ mod tests {
         c.preface_seen = true;
         let mut out = Vec::new();
         let mut data = Vec::new();
-        // dep = 3；weight 字节 = 7 → 8
+        // dep = 3; weight byte = 7 → 8
         let mut payload = Vec::new();
         payload.extend_from_slice(&3u32.to_be_bytes());
         payload.push(7);
@@ -1394,7 +1394,7 @@ mod tests {
         assert_eq!(p.weight, 8);
         assert!(!p.exclusive);
 
-        // exclusive：dependency bit 31
+        // exclusive: dependency bit 31
         let mut data2 = Vec::new();
         let mut payload = Vec::new();
         payload.extend_from_slice(&0x8000_0003u32.to_be_bytes());
@@ -1408,7 +1408,7 @@ mod tests {
         assert!(p.exclusive);
         assert_eq!(p.weight, 1);
 
-        // 错误路径：sid == 0 / 依赖自环 / 长度 ≠ 8 → 协议错误 + GOAWAY
+        // error paths: sid == 0 / self-dependency / length ≠ 8 → protocol error + GOAWAY
         for bad in [
             // sid 0
             {
@@ -1416,7 +1416,7 @@ mod tests {
                 write_frame(FrameType::Priority, 0, 0, &payload, &mut d);
                 d
             },
-            // 依赖自环（sid 7 dep 7）
+            // self-dependency (sid 7 dep 7)
             {
                 let mut d = Vec::new();
                 let mut pl = Vec::new();
@@ -1425,7 +1425,7 @@ mod tests {
                 write_frame(FrameType::Priority, 0, 7, &pl, &mut d);
                 d
             },
-            // 长度 ≠ 8
+            // length ≠ 8
             {
                 let mut d = Vec::new();
                 write_frame(FrameType::Priority, 0, 8, b"short", &mut d);
@@ -1480,7 +1480,7 @@ mod tests {
             "rel_C = (1.0/256)*16"
         );
 
-        // 环守护：7 ↔ 9 互相依赖 → 链在环处截断（不死循环）
+        // cycle guard: 7 ↔ 9 depend on each other → the chain truncates at the cycle (no infinite loop)
         let mut data2 = Vec::new();
         for (sid, dep) in [(7u32, 9u32), (9, 7)] {
             let mut payload = Vec::new();
@@ -1493,7 +1493,7 @@ mod tests {
         let p = c.stream_priority(7).expect("7");
         assert_eq!(p.rank, 2, "环链截断：[7, 9]");
 
-        // 无 PRIORITY 记录的流 → None（调用方用 Default：rank 1）
+        // a stream with no PRIORITY record → None (the caller uses Default: rank 1)
         assert!(c.stream_priority(999).is_none());
     }
 
@@ -1518,15 +1518,15 @@ mod tests {
         c.preface_seen = true;
         let mut out = Vec::new();
         let mut data = Vec::new();
-        // 头齐未 END_STREAM 的流
+        // a stream with complete headers but no END_STREAM
         let hdrs: Vec<(&[u8], &[u8])> = vec![(b":method", b"GET"), (b":path", b"/z")];
         let block = hpack_encode(&hdrs);
         write_frame(FrameType::Headers, flags::END_HEADERS, 9, &block, &mut data);
         write_frame(FrameType::RstStream, 0, 9, &0u32.to_be_bytes(), &mut data);
         let events = c.feed(&data, &mut out);
-        // RST → StreamReset 事件（h2 proxy 流中止信号源）
+        // RST → StreamReset event (the h2 proxy stream-abort signal source)
         assert_eq!(events, vec![H2Event::StreamReset(9)]);
-        // RST 后 DATA 忽略（不再产出事件）
+        // DATA after RST ignored (no further events produced)
         let mut data2 = Vec::new();
         write_frame(FrameType::Data, flags::END_STREAM, 9, b"x", &mut data2);
         let events = c.feed(&data2, &mut out);

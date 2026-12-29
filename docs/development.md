@@ -61,16 +61,22 @@ bash scripts/bench-m9.sh           # benchmark (needs the nginx vendor build + a
    docs link `.zh.md` targets (except banners). Exceptions:
    `CLAUDE.md` is Chinese-only by design; `CLAUDE.local.md` /
    `docs/development-local.md` are untracked and not bilingual.
-2. **Rustdoc** (`///` and `//!` doc comments, user rule,
-   2026-12-28): **English only**, and **no task-management
-   language** — no task-pool numbers, session numbers, milestones,
-   or "separate task"-style phrasing. Document only **functional
-   behavior, caveats (deviations/limitations), and examples**;
-   nginx source references (`mirrors ngx_xxx`) are functional and
-   stay. Plain `//` code comments are exempt (the nginx-correspondence
-   convention keeps Chinese). Watch for line-leading `+` / numbered
-   list continuations (clippy `doc_lazy_continuation`). Self-check:
-   `grep -rnP "^\s*(///|//!).*[一-鿿]" crates/` must be empty.
+2. **Code comments** (user rule, 2026-12-28): **every code comment
+   in the repo is English** — Rust doc comments (`///` / `//!`),
+   plain `//` comments (including the nginx-correspondence
+   convention, noted in English `cf.` form), and `#` comments in
+   `scripts/` / `example/`. Rust doc comments additionally carry
+   **no task-management language** — no task-pool numbers, session
+   numbers, milestones, or "separate task"-style phrasing; document
+   only **functional behavior, caveats (deviations/limitations),
+   and examples** (nginx source references like `mirrors ngx_xxx`
+   are functional and stay). Watch for line-leading `+` / numbered
+   list continuations (clippy `doc_lazy_continuation`). Strings,
+   log messages, and assertion messages are not comments and keep
+   Chinese. Self-checks (must be empty):
+   `grep -rnP "(//|///|//!).*[一-鿿]" crates/` and
+   `grep -rnP "#.*[一-鿿]" scripts/ example/ --include='*.sh'
+   --include='*.py' --include='*.conf'`.
 
 ## Platform limitations (important)
 

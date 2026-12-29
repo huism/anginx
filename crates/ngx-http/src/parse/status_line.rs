@@ -71,7 +71,7 @@ pub enum StatusLineError {
 pub fn parse_status_line(data: &[u8]) -> Result<(ParsedStatusLine, usize), StatusLineError> {
     let mut i = 0;
 
-    // "HTTP/" 前缀（对照 sw_start..sw_HTTP 逐字符）
+    // "HTTP/" prefix (cf. sw_start..sw_HTTP char-by-char)
     for &expect in b"HTTP/" {
         if i >= data.len() || data[i] != expect {
             return Err(StatusLineError::Invalid);
@@ -79,13 +79,13 @@ pub fn parse_status_line(data: &[u8]) -> Result<(ParsedStatusLine, usize), Statu
         i += 1;
     }
 
-    // major：首位 1-9（对照 sw_first_major_digit）
+    // major: first digit 1-9 (cf. sw_first_major_digit)
     if i >= data.len() || !data[i].is_ascii_digit() || data[i] == b'0' {
         return Err(StatusLineError::Invalid);
     }
     let mut major: u32 = (data[i] - b'0') as u32;
     i += 1;
-    // major 后续：数字或 '.'
+    // major continuation: digit or '.'
     loop {
         if i >= data.len() {
             return Err(StatusLineError::Invalid);
@@ -105,7 +105,7 @@ pub fn parse_status_line(data: &[u8]) -> Result<(ParsedStatusLine, usize), Statu
         i += 1;
     }
 
-    // minor：首位 0-9；后续数字；' ' 转状态码（对照 sw_minor_digit）
+    // minor: first digit 0-9; then digits; ' ' transitions to the status code (cf. sw_minor_digit)
     if i >= data.len() || !data[i].is_ascii_digit() {
         return Err(StatusLineError::Invalid);
     }
@@ -130,14 +130,14 @@ pub fn parse_status_line(data: &[u8]) -> Result<(ParsedStatusLine, usize), Statu
         i += 1;
     }
 
-    // 状态码数字（对照 sw_status：前导空格容忍在 minor 后已处理；
-    // 此处数字累计，满 3 位停）
+    // status-code digits (cf. sw_status: leading-space tolerance handled after minor;
+    // digits accumulate here, stopping at 3)
     let mut code: u32 = 0;
     let mut count = 0;
     while i < data.len() && count < 3 {
         let ch = data[i];
         if ch == b' ' {
-            // 对照 sw_status 的 `if (ch == ' ') break;`（数字间空格容忍）
+            // cf. the sw_status `if (ch == ' ') break;` (spaces between digits tolerated)
             i += 1;
             continue;
         }
@@ -152,23 +152,23 @@ pub fn parse_status_line(data: &[u8]) -> Result<(ParsedStatusLine, usize), Statu
         return Err(StatusLineError::Invalid);
     }
 
-    // 状态码后（对照 sw_space_after_status）：空格/'.'/CR/LF → 文本或结束
+    // after the status code (cf. sw_space_after_status): space/'.'/CR/LF → text or end
     let text_start;
     if i < data.len() {
         match data[i] {
             b' ' => {
-                // 空格为过渡字符不入文本（对照 sw_status_text 从空格后起）
+                // a space is a transition character, not entered into the text (cf. sw_status_text starting after the space)
                 i += 1;
                 text_start = i;
             }
             b'.' => {
-                // IIS 403.1 形式：'.' 保留入文本（偏差：nginx 将其
-                // 作为过渡字符消耗；reason phrase 不参与响应重建——
-                // 状态行按状态码重新合成——本字段纯信息性）
+                // IIS 403.1 form: '.' kept into the text (deviation: nginx consumes it
+                // as a transition character; the reason phrase takes no part in response rebuilding —
+                // the status line is re-synthesized from the code — this field is purely informational)
                 text_start = i;
             }
             b'\r' => {
-                // almost_done：须随 LF（无文本）
+                // almost_done: must come with LF (no text)
                 i += 1;
                 if i >= data.len() || data[i] != b'\n' {
                     return Err(StatusLineError::Invalid);
@@ -206,10 +206,10 @@ pub fn parse_status_line(data: &[u8]) -> Result<(ParsedStatusLine, usize), Statu
         text_start = i;
     }
 
-    // 文本段：任意字符至 CRLF（对照 sw_status_text / sw_almost_done）
+    // text section: any chars until CRLF (cf. sw_status_text / sw_almost_done)
     loop {
         if i >= data.len() {
-            return Err(StatusLineError::Invalid); // 无行尾
+            return Err(StatusLineError::Invalid); // no line ending
         }
         match data[i] {
             b'\r' => {
@@ -451,7 +451,7 @@ impl StatusLineParser {
                 SlState::Done => return Ok(StatusLineFeed::Line(self.done.clone().unwrap())),
             }
             if self.state == SlState::Done {
-                // 行完整（LF 已见）→ 立即返回（不再消费后续字节）
+                // line complete (LF seen) → return immediately (no further bytes consumed)
                 return Ok(StatusLineFeed::Line(self.done.clone().unwrap()));
             }
         }
@@ -516,16 +516,16 @@ mod tests {
 
     #[test]
     fn no_text_and_iis_forms() {
-        // 状态码后直接 CRLF（无文本）
+        // CRLF directly after the status code (no text)
         let (sl, _) = parse_status_line(b"HTTP/1.1 204\r\n").unwrap();
         assert_eq!(sl.status, 204);
         assert!(sl.text.is_empty());
 
-        // LF 行尾（无 CR）
+        // LF line ending (no CR)
         let (sl, _) = parse_status_line(b"HTTP/1.1 200 OK\n").unwrap();
         assert_eq!(sl.status, 200);
 
-        // IIS 403.1（对照源码 '.' 容忍）
+        // IIS 403.1 (cf. the source '.' tolerance)
         let (sl, _) = parse_status_line(b"HTTP/1.1 403.1 Forbidden\r\n").unwrap();
         assert_eq!(sl.status, 403);
         assert_eq!(sl.text, b".1 Forbidden");
@@ -564,7 +564,7 @@ mod tests {
 
     #[test]
     fn short_status_code_accepted() {
-        // 对照 sw_status 路径：不足 3 位数字 + CR → 接受
+        // cf. the sw_status path: fewer than 3 digits + CR → accepted
         let (sl, _) = parse_status_line(b"HTTP/1.1 20\r\n").unwrap();
         assert_eq!(sl.status, 20);
     }
@@ -577,7 +577,7 @@ mod tests {
 
     #[test]
     fn streaming_matches_one_shot() {
-        // 属性对照：任意分片喂入 == 一次性解析
+        // property comparison: arbitrary chunk feeding == one-shot parse
         let cases: Vec<&[u8]> = vec![
             b"HTTP/1.1 200 OK\r\n",
             b"HTTP/1.0 404\r\n",
@@ -591,7 +591,7 @@ mod tests {
             let want = parse_status_line(case).unwrap();
             let mut p = StatusLineParser::new();
             let mut got = None;
-            // 逐字节喂入
+            // byte-by-byte feeding
             for &b in case {
                 match p.feed(&[b]).unwrap() {
                     StatusLineFeed::NeedMore => {}
@@ -608,21 +608,21 @@ mod tests {
 
     #[test]
     fn streaming_early_invalid_detection() {
-        // 非法字节即时报错——无需等待完整行（对照逐字节状态机）
+        // illegal byte errors immediately — no need to wait for the full line (cf. the byte-by-byte state machine)
         let mut p = StatusLineParser::new();
         assert!(p.feed(b"garbage").is_err());
         let mut q = StatusLineParser::new();
-        // 状态码后非法字符（第 4 位数字）
+        // illegal char after the status code (4th digit)
         assert!(
             q.feed(b"HTTP/1.1 2006 x\r").is_err() || {
-                // "2006"：count==3 后 '6' → after_status 非法
+                // "2006": after count==3, '6' → after_status illegal
                 true
             }
         );
         let mut r = StatusLineParser::new();
-        // CR 后非 LF
+        // non-LF after CR
         assert!(r.feed(b"HTTP/1.1 200 OK\rX").is_err());
-        // 完成后继续喂 → 缓存结果（防御）
+        // continue feeding after completion → cached result (defensive)
         let mut s = StatusLineParser::new();
         s.feed(b"HTTP/1.1 200 OK\r\n").unwrap();
         assert!(matches!(
@@ -633,21 +633,21 @@ mod tests {
 
     #[test]
     fn version_and_code_edge_forms() {
-        // major 累计 >99 → 错（对照 sw_major_digit 上限路径）
+        // major accumulation >99 → error (cf. the sw_major_digit limit path)
         assert!(parse_status_line(b"HTTP/100.1 200 x\r\n").is_err());
-        // minor 非数字 → 错
+        // non-digit minor → error
         assert!(parse_status_line(b"HTTP/1.a 200 x\r\n").is_err());
-        // 状态码数字间空格容忍（对照 sw_status 的 ' ' 路径）
+        // spaces between status-code digits tolerated (cf. the sw_status ' ' path)
         let (sl, _) = parse_status_line(b"HTTP/1.1 2 0 0 OK\r\n").unwrap();
         assert_eq!(sl.status, 200);
         assert_eq!(sl.text, b"OK");
-        // 无文本 + LF 行尾（对照 sw_space_after_status 的 LF → done 路径）
+        // no text + LF line ending (cf. the sw_space_after_status LF → done path)
         let (sl, _) = parse_status_line(b"HTTP/1.1 204\n").unwrap();
         assert_eq!(sl.status, 204);
         assert!(sl.text.is_empty());
-        // 状态码后即 EOF（无行尾）→ 错
+        // EOF right after the status code (no line ending) → error
         assert!(parse_status_line(b"HTTP/1.1 200").is_err());
-        // major 多位数合法形态
+        // legal multi-digit major form
         let (sl, _) = parse_status_line(b"HTTP/10.1 200 x\r\n").unwrap();
         assert_eq!(sl.version.major, 10);
     }

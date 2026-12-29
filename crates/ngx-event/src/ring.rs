@@ -129,8 +129,8 @@ impl EventLoop {
 
 impl Drop for EventLoop {
     fn drop(&mut self) {
-        // IoUring 自身 Drop 会关闭 ring fd；
-        // 在途 SQE 随 ring 关闭而失效（对照 nginx 关闭监听 fd 语义）。
+        // IoUring's own Drop closes the ring fd;
+        // in-flight SQEs are invalidated when the ring closes (cf. nginx's semantics of closing the listening fd).
     }
 }
 
@@ -151,7 +151,7 @@ mod tests {
     fn nop_completes() {
         let mut l = EventLoop::new().unwrap();
         let sqe = opcode::Nop::new().build().user_data(7);
-        // SAFETY: Nop/Timeout SQE 不引用外部缓冲，无生命周期约束
+        // SAFETY: Nop/Timeout SQEs reference no external buffers — no lifetime constraints
         assert!(unsafe { l.push(sqe) });
         l.flush().unwrap();
 
@@ -170,15 +170,15 @@ mod tests {
         let mut l = EventLoop::new().unwrap();
         let ts: Timespec = Duration::from_millis(20).into();
         let sqe = opcode::Timeout::new(&ts).build().user_data(99);
-        // SAFETY: Nop/Timeout SQE 不引用外部缓冲，无生命周期约束
+        // SAFETY: Nop/Timeout SQEs reference no external buffers — no lifetime constraints
         assert!(unsafe { l.push(sqe) });
 
         let start = std::time::Instant::now();
         let mut fired = false;
         l.wait(1, |res, ud| {
             assert_eq!(ud, 99);
-            // 到期 Timeout 的 CQE res 默认为 -ETIME（内核语义）；
-            // 取消路径为 -ECANCELED；设 ETIME_SUCCESS flag 则到期为 0。
+            // an expired Timeout's CQE res defaults to -ETIME (kernel semantics);
+            // the cancel path is -ECANCELED; setting the ETIME_SUCCESS flag makes expiry return 0.
             assert_eq!(res, -libc::ETIME, "到期 Timeout 的 res 应为 -ETIME");
             fired = true;
         })
@@ -192,10 +192,10 @@ mod tests {
 
     #[test]
     fn push_many_and_drain() {
-        // SQ 批量推入 + 一次收割
+        // batch-push SQEs + a single harvest
         let mut l = EventLoop::new().unwrap();
         for i in 0..10u64 {
-            // SAFETY: Nop 不引用外部缓冲
+            // SAFETY: Nop references no external buffers
             assert!(unsafe { l.push(opcode::Nop::new().build().user_data(i)) });
         }
         l.flush().unwrap();

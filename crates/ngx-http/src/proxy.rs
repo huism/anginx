@@ -66,7 +66,7 @@ fn is_hidden_response_header(name: &[u8]) -> bool {
             | b"x-accel-limit-rate"
             | b"x-accel-buffering"
             | b"x-accel-charset"
-            // hop-by-hop / 帧头（缓冲转发按 Content-Length 重新帧化）
+            // hop-by-hop / framing headers (buffered forwarding re-frames by Content-Length)
             | b"connection"
             | b"keep-alive"
             | b"transfer-encoding"
@@ -133,12 +133,12 @@ pub fn build_proxy_request(
 ) -> Vec<u8> {
     let mut out = Vec::with_capacity(256 + body.len());
 
-    // 请求行
+    // request line
     out.extend_from_slice(method.as_str().as_bytes());
     out.push(b' ');
     out.extend_from_slice(upstream_uri);
-    // 对照 proxy_pass 文档语义：URI 自带 ?（含变量展开产物）时
-    // 原始请求参数不再透传
+    // cf. the documented proxy_pass semantics: when the URI carries a ? (including
+    // variable-expansion products) the original request args are not passed through
     if let Some(args) = args {
         if !args.is_empty() && !upstream_uri.contains(&b'?') {
             out.push(b'?');
@@ -147,10 +147,10 @@ pub fn build_proxy_request(
     }
     out.extend_from_slice(b" HTTP/1.1\r\n");
 
-    // Host（对照默认头列表首项）
+    // Host (cf. the first entry of the default header list)
     out.extend_from_slice(format!("Host: {}\r\n", proxy_host).as_bytes());
 
-    // 转发的客户端头（排除集合）
+    // forwarded client headers (exclusion set)
     for h in client_headers {
         if h.invalid {
             continue;
@@ -165,17 +165,17 @@ pub fn build_proxy_request(
         out.extend_from_slice(b"\r\n");
     }
 
-    // Connection（对照默认列表次项；upstream keepalive 启用时发
-    // keep-alive——对照 proxy_http_version 1.1 + 清空 Connection 头的
-    // keepalive 配置形态）
+    // Connection (cf. the second entry of the default list; with upstream keepalive
+    // enabled, send keep-alive — cf. the proxy_http_version 1.1 + cleared Connection
+    // header keepalive configuration shape)
     if keepalive {
         out.extend_from_slice(b"Connection: keep-alive\r\n");
     } else {
         out.extend_from_slice(b"Connection: close\r\n");
     }
 
-    // Content-Length：仅 body 非空（对照 $proxy_internal_body_length
-    // 空值跳过）
+    // Content-Length: only when the body is non-empty (cf. the $proxy_internal_body_length
+    // empty-value skip)
     if !body.is_empty() {
         out.extend_from_slice(format!("Content-Length: {}\r\n", body.len()).as_bytes());
     }
@@ -219,11 +219,11 @@ pub enum BodyFraming {
 /// Framing decision (`method` is the client request method — HEAD
 /// means the upstream sends no body).
 pub fn body_framing(method: Method, status: u16, headers: &[ParsedHeader]) -> BodyFraming {
-    // 对照 RFC 7230 §3.3 + nginx header_only：HEAD/1xx/204/304 无 body
+    // cf. RFC 7230 §3.3 + nginx header_only: HEAD/1xx/204/304 have no body
     if method == Method::Head || (100..200).contains(&status) || status == 204 || status == 304 {
         return BodyFraming::None;
     }
-    // TE: chunked 优先（对照 RFC：TE 优先于 CL）
+    // TE: chunked takes precedence (cf. RFC: TE beats CL)
     if let Some(te) = find_header(headers, "transfer-encoding") {
         let v = String::from_utf8_lossy(te).to_lowercase();
         if v.contains("chunked") {
@@ -262,7 +262,7 @@ mod tests {
 
     #[test]
     fn proxy_host_header_port_rules() {
-        // 对照 ngx_http_proxy_set_vars：缺省端口 → 仅 host
+        // cf. ngx_http_proxy_set_vars: default port → host only
         assert_eq!(
             proxy_host_header("backend.internal", 80),
             "backend.internal"
@@ -296,15 +296,15 @@ mod tests {
             false,
         );
         let s = String::from_utf8_lossy(&req).into_owned();
-        // 请求行：HTTP/1.1 + args
+        // request line: HTTP/1.1 + args
         assert!(s.starts_with("GET /api/x?a=1 HTTP/1.1\r\n"), "{}", s);
-        // Host 替换为 $proxy_host
+        // Host replaced with $proxy_host
         assert!(s.contains("Host: backend.internal\r\n"), "{}", s);
-        // 转发头保留（小写 casing——偏差）
+        // forwarded headers kept (lowercase casing — deviation)
         assert!(s.contains("user-agent: curl/8.0\r\n"), "{}", s);
         assert!(s.contains("accept: */*\r\n"), "{}", s);
         assert!(s.contains("x-custom: v\r\n"), "{}", s);
-        // 排除集合不透传
+        // exclusion set not passed through
         assert!(!s.contains("client.example"), "{}", s);
         assert!(!s.contains("keep-alive: timeout"), "{}", s);
         assert!(!s.contains("te: trailers"), "{}", s);
@@ -312,9 +312,9 @@ mod tests {
         assert!(!s.contains("upgrade:"), "{}", s);
         assert!(!s.contains("content-length: 5"), "{}", s);
         assert!(!s.contains("transfer-encoding"), "{}", s);
-        // Connection: close（代理层重建）
+        // Connection: close (rebuilt by the proxy layer)
         assert!(s.contains("Connection: close\r\n"), "{}", s);
-        // 空 body → 无 Content-Length；头块以空行结束
+        // empty body → no Content-Length; the header block ends with a blank line
         assert!(s.ends_with("\r\n\r\n"), "{}", s);
     }
 
@@ -365,49 +365,49 @@ mod tests {
             hdr(b"x-pad", b"\r\n"),
             hdr(b"cache-control", b"no-cache"),
             hdr(b"etag", b"\"abc\""),
-            hdr(b"bad header", b"v"), // invalid（名字含空格——解析器会标 invalid）
+            hdr(b"bad header", b"v"), // invalid (name contains a space — the parser marks it invalid)
         ];
         let mut headers = headers;
-        // 手工标 invalid 模拟解析器产物
+        // manually mark invalid to simulate a parser product
         headers.last_mut().unwrap().invalid = true;
 
         let filtered = filter_response_headers(&headers);
         let names: Vec<&str> = filtered.iter().map(|(n, _)| n.as_str()).collect();
-        // 保留
+        // kept
         assert!(names.contains(&"content-type"));
         assert!(names.contains(&"cache-control"));
         assert!(names.contains(&"etag"));
-        // 隐藏（Date/Server 本端重建；X-Accel-*/X-Pad 隐藏）
+        // hidden (Date/Server rebuilt locally; X-Accel-*/X-Pad hidden)
         assert!(!names.contains(&"date"));
         assert!(!names.contains(&"server"));
         assert!(!names.contains(&"x-accel-redirect"));
         assert!(!names.contains(&"x-pad"));
-        // hop-by-hop/帧头不透传
+        // hop-by-hop/framing headers not passed through
         assert!(!names.contains(&"connection"));
         assert!(!names.contains(&"transfer-encoding"));
         assert!(!names.contains(&"keep-alive"));
-        // invalid 丢弃；保留集 = content-type/cache-control/etag
+        // invalid dropped; kept set = content-type/cache-control/etag
         assert_eq!(filtered.len(), 3);
     }
 
     #[test]
     fn body_framing_decisions() {
-        // HEAD → 无 body
+        // HEAD → no body
         assert_eq!(body_framing(Method::Head, 200, &[]), BodyFraming::None);
-        // 1xx/204/304 → 无 body
+        // 1xx/204/304 → no body
         assert_eq!(body_framing(Method::Get, 100, &[]), BodyFraming::None);
         assert_eq!(body_framing(Method::Get, 204, &[]), BodyFraming::None);
         assert_eq!(body_framing(Method::Get, 304, &[]), BodyFraming::None);
         // CL
         let h = vec![hdr(b"content-length", b"42")];
         assert_eq!(body_framing(Method::Get, 200, &h), BodyFraming::Length(42));
-        // chunked 优先于 CL（对照 RFC）
+        // chunked beats CL (cf. RFC)
         let h2 = vec![
             hdr(b"transfer-encoding", b"chunked"),
             hdr(b"content-length", b"42"),
         ];
         assert_eq!(body_framing(Method::Get, 200, &h2), BodyFraming::Chunked);
-        // 无帧化 → UntilClose
+        // no framing → UntilClose
         assert_eq!(body_framing(Method::Get, 200, &[]), BodyFraming::UntilClose);
     }
 }

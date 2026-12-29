@@ -94,7 +94,7 @@ pub fn build_config(cfg: &LoadedConfig, prefix: Option<&str>) -> Result<Built, S
     let mut http_config =
         parse_http(http_block).map_err(|e| format!("http config error: {}", e))?;
 
-    // -p prefix：相对 root 以 prefix 为基（对照 nginx prefix/html 语义）
+    // -p prefix: relative root is based on the prefix (cf. the nginx prefix/html semantics)
     if let Some(prefix) = prefix {
         let prefix = std::path::Path::new(prefix);
         for server in &mut http_config.servers {
@@ -111,15 +111,15 @@ pub fn build_config(cfg: &LoadedConfig, prefix: Option<&str>) -> Result<Built, S
         }
     }
 
-    // listen 地址去重（server 声明序——同地址多 server 共享 socket；
-    // :0 ephemeral 每次声明独立 socket——测试场景）
+    // listen address dedup (server declaration order — same address across servers shares a socket;
+    // :0 ephemeral gets an independent socket per declaration — test scenario)
     let mut listen_addrs: Vec<SocketAddr> = Vec::new();
     let mut listen_reuseport: Vec<bool> = Vec::new();
     for s in &http_config.servers {
         if s.listen.port() == 0 || !listen_addrs.contains(&s.listen) {
             listen_addrs.push(s.listen);
-            // reuseport 标志随首声明 server（对照 ngx_listening_t
-            // 的 per-listening 标志）
+            // the reuseport flag follows the first declaring server (cf. the per-listening
+            // flag of ngx_listening_t)
             listen_reuseport.push(s.reuseport);
         }
     }
@@ -201,11 +201,11 @@ struct MasterState {
 /// The master process (mirrors ngx_master_process_cycle). Returns
 /// the exit code.
 pub fn run(params: MasterParams) -> Result<i32, String> {
-    // 1. 绑定 listen（master 持 fd，fork 后 worker 继承——对照
-    //    ngx_open_listening_sockets 在 fork 前完成）。USR2 升级
-    //    场景：NGINX 环境继承旧代 listen fd 列表（对照
-    //    ngx_add_inherited_sockets——不重绑，新旧代共享同一
-    //    open file description，内核分发 accept）
+    // 1. bind listen (the master holds the fd; workers inherit it after fork — cf.
+    //    ngx_open_listening_sockets completing before fork). USR2 upgrade
+    //    scenario: inherit the old generation's listen fd list in the NGINX
+    //    environment (cf. ngx_add_inherited_sockets — no rebind; old and new
+    //    generations share one open file description; the kernel distributes accepts)
     let listeners: Vec<Listener> = match std::env::var("NGINX") {
         Ok(v) => {
             ngx_core::ngx_notice!("using inherited sockets from \"{}\"", v);
@@ -244,15 +244,15 @@ pub fn run(params: MasterParams) -> Result<i32, String> {
         ngx_core::ngx_notice!("listening on {}", l.addr);
     }
 
-    // 2. pid 文件（对照 ngx_create_pidfile）
+    // 2. pid file (cf. ngx_create_pidfile)
     pid::write(&params.pid_path, std::process::id())
         .map_err(|e| format!("open() \"{}\" failed: {}", params.pid_path.display(), e))?;
 
-    // 3. 信号掩码 + signalfd（对照 ngx_master_process_cycle 的
-    //    sigprocmask 块集；master 阻塞读 signalfd——对照 sigsuspend）
+    // 3. signal mask + signalfd (cf. the sigprocmask block set of
+    //    ngx_master_process_cycle; the master blocks reading signalfd — cf. sigsuspend)
     let watcher = SignalWatcher::new(&MASTER_SIGNALS).map_err(|e| format!("signalfd: {}", e))?;
 
-    // 4. fork workers（对照 ngx_start_worker_processes）
+    // 4. fork workers (cf. ngx_start_worker_processes)
     let n = params.worker_processes;
     if n == 0 {
         return Err("worker_processes must be greater than 0".to_string());
@@ -288,8 +288,8 @@ pub fn run(params: MasterParams) -> Result<i32, String> {
         term_delay: 0,
     };
 
-    // 5. 主循环（对照 ngx_master_process_cycle 的 for(;;)：
-    //    子进程全收且 terminate/quit → 退出）
+    // 5. main loop (cf. the for(;;) of ngx_master_process_cycle:
+    //    all children reaped and terminate/quit → exit)
     while !(state.workers.is_empty()
         && state.old_workers.is_empty()
         && (state.terminate || state.quit))
@@ -302,8 +302,8 @@ pub fn run(params: MasterParams) -> Result<i32, String> {
         match signo {
             libc::SIGCHLD => reap_children(&mut state),
             libc::SIGTERM | libc::SIGINT => {
-                // 对照 ngx_terminate 分支：首次激活 escalation
-                // （delay = 50ms 起步——ngx_master_process_cycle 182 行）
+                // cf. the ngx_terminate branch: escalation activates on first hit
+                // (delay starts at 50ms — ngx_master_process_cycle line 182)
                 state.terminate = true;
                 if state.term_delay == 0 {
                     state.term_delay = 50;
@@ -312,10 +312,10 @@ pub fn run(params: MasterParams) -> Result<i32, String> {
                 broadcast(&state, libc::SIGTERM);
             }
             libc::SIGALRM => {
-                // 对照 ngx_sigalrm 处理（140 行）：delay *= 2 指数退避
-                // → 重发 TERM；delay > 1000 → SIGKILL 一次性兜底
+                // cf. the ngx_sigalrm handling (line 140): delay *= 2 exponential backoff
+                // → resend TERM; delay > 1000 → one-shot SIGKILL fallback
                 if !state.terminate {
-                    continue; // 陈旧告警（防御：escalation 未激活）
+                    continue; // stale alarm (defensive: escalation not active)
                 }
                 let (kill, next) = term_step(state.term_delay);
                 state.term_delay = next;
@@ -327,16 +327,16 @@ pub fn run(params: MasterParams) -> Result<i32, String> {
                 }
             }
             libc::SIGQUIT => {
-                // 对照 ngx_quit 分支：worker 收 QUIT + master 关监听 fd
-                // （worker 继承 fd 不受影响——open file description 引用计数）
+                // cf. the ngx_quit branch: workers get QUIT + the master closes the listen fds
+                // (workers' inherited fds unaffected — open file description refcounting)
                 state.quit = true;
                 broadcast(&state, libc::SIGQUIT);
                 state.listeners.clear();
             }
             libc::SIGHUP => reload(&mut state),
             libc::SIGUSR1 => {
-                // 对照 ngx_reopen_logs：master 自身 error_log 按路径
-                // 重开 + 广播 worker（access_log/error_log 均重开）
+                // cf. ngx_reopen_logs: the master's own error_log reopens by path
+                // + broadcasts to workers (access_log/error_log both reopen)
                 ngx_core::ngx_notice!("reopening logs");
                 if let Err(e) = ngx_core::log::reopen() {
                     ngx_core::ngx_error!("error_log reopen failed: {}", e);
@@ -344,9 +344,9 @@ pub fn run(params: MasterParams) -> Result<i32, String> {
                 broadcast(&state, libc::SIGUSR1);
             }
             libc::SIGUSR2 => {
-                // 对照 ngx_change_binary 分支：fork + execv 新二进制
-                // （NGINX 环境继承 listen fd）；旧代继续服务至
-                // WINCH（noaccept）+ QUIT
+                // cf. the ngx_change_binary branch: fork + execv the new binary
+                // (NGINX env inherits the listen fds); the old generation keeps serving
+                // WINCH (noaccept) + QUIT
                 ngx_core::ngx_notice!("changing binary");
                 match exec_new_binary(&mut state) {
                     Ok(pid) => {
@@ -356,9 +356,9 @@ pub fn run(params: MasterParams) -> Result<i32, String> {
                 }
             }
             libc::SIGWINCH => {
-                // noaccept 广播（对照 ngx_signal_worker_processes：
-                // worker 停止接受、在途照常服务——USR2 升级流程旧代
-                // 让位；本项目直接广播，不等 reconfigure 时序）
+                // noaccept broadcast (cf. ngx_signal_worker_processes: workers stop accepting,
+                // in-flight requests are served normally — the old generation yields during the
+                // USR2 upgrade flow; this project broadcasts directly, not waiting for reconfigure timing)
                 ngx_core::ngx_notice!("SIGWINCH (noaccept): broadcasting to workers");
                 broadcast(&state, libc::SIGWINCH);
             }
@@ -368,9 +368,9 @@ pub fn run(params: MasterParams) -> Result<i32, String> {
         }
     }
 
-    // 6. 清理：删 pid 文件（对照 ngx_master_process_exit → ngx_delete_pidfile）
+    // 6. cleanup: remove the pid file (cf. ngx_master_process_exit → ngx_delete_pidfile)
     pid::remove(&state.pid_path);
-    // .oldbin 清理（对照 ngx_new_binary=1 时 ngx_delete_pidfile → oldpid）
+    // .oldbin cleanup (cf. ngx_delete_pidfile → oldpid when ngx_new_binary=1)
     if let Some(ob) = state.oldbin_path.take() {
         let _ = std::fs::remove_file(ob);
     }
@@ -395,7 +395,7 @@ fn exec_new_binary(state: &mut MasterState) -> io::Result<i32> {
     if state.listeners.is_empty() {
         return Err(io::Error::new(io::ErrorKind::NotConnected, "no listener"));
     }
-    // 全部 listen fd（NGINX 环境列表——对照 ngx_add_inherited_sockets）
+    // all listen fds (NGINX environment list — cf. ngx_add_inherited_sockets)
     let fds: Vec<i32> = state.listeners.iter().map(|l| l.fd()).collect();
     let nginx_env = {
         let mut s = String::new();
@@ -405,7 +405,7 @@ fn exec_new_binary(state: &mut MasterState) -> io::Result<i32> {
         }
         s
     };
-    // pid 文件让位：改名 .oldbin（新 master 启动后重写原路径）
+    // pid file yield: rename to .oldbin (the new master rewrites the original path after starting)
     let oldbin = oldbin_path(&state.pid_path);
     std::fs::rename(&state.pid_path, &oldbin)?;
     state.oldbin_path = Some(oldbin);
@@ -419,22 +419,22 @@ fn exec_new_binary(state: &mut MasterState) -> io::Result<i32> {
     unsafe {
         let pid = libc::fork();
         if pid < 0 {
-            // 回滚改名（失败不留 .oldbin 残留）
+            // roll back the rename (no .oldbin leftover on failure)
             if let Some(ob) = state.oldbin_path.take() {
                 let _ = std::fs::rename(&ob, &state.pid_path);
             }
             return Err(io::Error::last_os_error());
         }
         if pid == 0 {
-            // ---- 子进程 ----
+            // ---- child process ----
             use std::os::unix::process::CommandExt;
-            // Command::exec：argv/env 构造由 std 承担（对照
-            // ngx_exec_new_binary 的 execv——偏差：经 std exec）
+            // Command::exec: argv/env construction is handled by std (cf.
+            // ngx_exec_new_binary's execv — deviation: goes through std exec)
             let err = std::process::Command::new(&state.argv[0])
                 .args(state.argv.iter().skip(1))
                 .env("NGINX", nginx_env.clone())
                 .exec();
-            // exec 失败 → 诊断 + 127 退出（master 收割 → 改名回滚）
+            // exec failure → diagnostics + exit 127 (master reaps → rename rolled back)
             let _ = std::io::Write::write_all(
                 &mut std::io::stderr(),
                 format!(
@@ -461,8 +461,8 @@ fn reap_children(state: &mut MasterState) {
         if pid <= 0 {
             break;
         }
-        // USR2 新二进制提前退出 → 改名回滚（对照 ngx_reap_children
-        // 的 ngx_new_binary 收割分支：oldbin → pid 恢复）
+        // the new USR2 binary exiting early → rename rollback (cf. the ngx_new_binary
+        // reap branch of ngx_reap_children: oldbin → pid restored)
         if state.new_binary != 0 && pid == state.new_binary {
             state.new_binary = 0;
             if let Some(ob) = state.oldbin_path.take() {
@@ -518,7 +518,7 @@ fn arm_term_alarm(delay_ms: u32) {
     itv.it_interval.tv_usec = 0;
     itv.it_value.tv_sec = (delay_ms / 1000) as libc::time_t;
     itv.it_value.tv_usec = ((delay_ms % 1000) * 1000) as libc::suseconds_t;
-    // SAFETY: itv 栈对象；setitimer 内核拷贝值。
+    // SAFETY: itv is a stack object; setitimer copies the value into the kernel.
     unsafe {
         libc::setitimer(libc::ITIMER_REAL, &itv, std::ptr::null_mut());
     }
@@ -539,14 +539,14 @@ fn broadcast(state: &MasterState, sig: libc::c_int) {
 /// generation + wait 100ms (mirrors ngx_msleep(100)) + the old
 /// generation exits gracefully (QUIT).
 fn reload(state: &mut MasterState) {
-    // quit/terminate 优先（对照 master 循环：terminate/quit 分支先于
-    // reconfigure 且 continue）
+    // quit/terminate take priority (cf. the master loop: the terminate/quit branches
+    // precede reconfigure and continue)
     if state.quit || state.terminate {
         return;
     }
     ngx_core::ngx_notice!("reconfiguring");
 
-    // 重读 + 解释（对照 ngx_init_cycle）
+    // re-read + interpret (cf. ngx_init_cycle)
     let cfg = match config::load_with_param(&state.conf_path, state.conf_param.as_deref()) {
         Ok(c) => c,
         Err(e) => {
@@ -571,9 +571,9 @@ fn reload(state: &mut MasterState) {
             return;
         }
     };
-    // error_log 指令重应用（对照 ngx_init_cycle 重新解析 error_log：
-    // 多条指令 → 多路输出重配置——路径变化切换 writer / 级别更新；
-    // worker fork 继承 logger 状态）
+    // error_log directive re-applied (cf. ngx_init_cycle re-parsing error_log:
+    // multiple directives → multi-output reconfiguration — path change switches the
+    // writer / level updates; workers fork inheriting the logger state)
     match config::parse_error_logs(&cfg.directives) {
         Ok(list) if !list.is_empty() => {
             let specs: Vec<(u8, Option<std::path::PathBuf>)> = list
@@ -585,7 +585,7 @@ fn reload(state: &mut MasterState) {
                 return;
             }
         }
-        Ok(_) => {} // 无指令 → 维持当前 logger
+        Ok(_) => {} // no directive → keep the current logger
         Err(e) => {
             ngx_core::ngx_error!("reconfiguring failed: {}", e);
             return;
@@ -599,7 +599,7 @@ fn reload(state: &mut MasterState) {
         }
     };
 
-    // pid 路径变化（对照 ngx_init_cycle：创新删旧）
+    // pid path change (cf. ngx_init_cycle: create new, remove old)
     let new_pid_path = config::resolve_pid_path(&cfg.directives, state.prefix.as_deref());
     if new_pid_path != state.pid_path {
         if let Err(e) = pid::write(&new_pid_path, std::process::id()) {
@@ -610,9 +610,9 @@ fn reload(state: &mut MasterState) {
         state.pid_path = new_pid_path;
     }
 
-    // listen 地址集：不变则复用 fd（对照 ngx_init_cycle 的 listening
-    // 复用）；变化 → master 全量重绑（旧 worker 继承 fd 不受影响；
-    // 偏差：逐 socket 增量对照留后续——集合变化即全绑）
+    // listen address set: unchanged → reuse the fds (cf. the ngx_init_cycle listening
+    // reuse); changed → the master rebinds everything (old workers' inherited fds
+    // unaffected; deviation: per-socket incremental comparison deferred — any set change rebinds all)
     if built.listen_addrs != state.listen_addrs || built.listen_reuseport != state.listen_reuseport
     {
         let mut new_listeners = Vec::with_capacity(built.listen_addrs.len());
@@ -635,7 +635,7 @@ fn reload(state: &mut MasterState) {
         state.listen_reuseport = built.listen_reuseport;
     }
 
-    // fork 新一代（对照 ngx_start_worker_processes(JUST_RESPAWN)）
+    // fork the new generation (cf. ngx_start_worker_processes(JUST_RESPAWN))
     if state.listeners.is_empty() {
         return;
     }
@@ -650,11 +650,11 @@ fn reload(state: &mut MasterState) {
         }
     }
 
-    // 允许新进程启动（对照 ngx_msleep(100)）
+    // allow the new process to start (cf. ngx_msleep(100))
     std::thread::sleep(Duration::from_millis(100));
 
-    // 旧代优雅退出（对照 ngx_signal_worker_processes(SHUTDOWN)——
-    // 仅旧代收 QUIT，新一代不受影响）
+    // old generation exits gracefully (cf. ngx_signal_worker_processes(SHUTDOWN) —
+    // only the old generation receives QUIT; the new generation is unaffected)
     let old = std::mem::replace(&mut state.workers, new_workers);
     state.old_workers = old;
     state.config = built.config;
@@ -684,7 +684,7 @@ fn fork_worker(
             return Err(format!("fork() failed: {}", io::Error::last_os_error()));
         }
         if pid == 0 {
-            // ---- 子进程 ----
+            // ---- child process ----
             let _ = signal::mask_only(&WORKER_SIGNAL_SET);
             let ls: Vec<Listener> = listeners
                 .iter()
@@ -692,7 +692,7 @@ fn fork_worker(
                 .collect();
             let code = match HttpServer::with_listeners(config.clone(), ls) {
                 Ok(mut srv) => {
-                    // worker_connections 强制（对照 ngx_get_connection）
+                    // worker_connections enforcement (cf. ngx_get_connection)
                     srv.set_connection_limit(max_conns);
                     match srv.run() {
                         Ok(()) => 0,
@@ -714,9 +714,9 @@ fn fork_worker(
 }
 
 // ---------------------------------------------------------------------------
-// 单元测试（Linux 运行——master 模块仅 Linux）。
-// fork/事件循环路径由 tests/master_e2e.rs 覆盖；此处覆盖纯逻辑分支：
-// prefix 校正、防御性错误、reload 早退与失败路径。
+// unit tests (run on Linux — the master module is Linux-only).
+// fork/event-loop paths are covered by tests/master_e2e.rs; these cover pure-logic branches:
+// prefix correction, defensive errors, reload early-exit and failure paths.
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
@@ -725,7 +725,7 @@ mod tests {
     use std::path::Path;
 
     fn tmp_conf(name: &str, content: &str) -> PathBuf {
-        // 含线程 id：并行测试间不冲突（libtest 每测试一线程）
+        // includes the thread id: no conflicts between parallel tests (libtest: one thread per test)
         let path = std::env::temp_dir().join(format!(
             "anginx-master-unit-{}-{:?}-{}.conf",
             std::process::id(),
@@ -780,7 +780,7 @@ mod tests {
         );
         let cfg = loaded(&path);
 
-        // 带 prefix：相对 root 拼接
+        // with prefix: joined onto the relative root
         let built = build_config(&cfg, Some("/opt/pfx")).unwrap();
         let srv = &built.config.servers[0];
         assert_eq!(srv.root, PathBuf::from("/opt/pfx/html"));
@@ -789,7 +789,7 @@ mod tests {
         let y = srv.locations.iter().find(|l| l.prefix == "/y/").unwrap();
         assert_eq!(y.root, Some(PathBuf::from("/abs/y")), "绝对 root 不拼接");
 
-        // 无 prefix：相对 root 原样
+        // without prefix: the relative root as-is
         let built2 = build_config(&cfg, None).unwrap();
         assert_eq!(built2.config.servers[0].root, PathBuf::from("html"));
 
@@ -856,7 +856,7 @@ mod tests {
     #[test]
     fn term_escalation_sequence() {
         let mut d = 50u32;
-        let mut term_count = 1; // 初始 TERM（terminate 分支）
+        let mut term_count = 1; // initial TERM (terminate branch)
         loop {
             let (kill, next) = term_step(d);
             d = next;
@@ -893,12 +893,12 @@ mod tests {
     /// new-generation fork, pid untouched).
     #[test]
     fn reload_error_paths_keep_old() {
-        // 1. 配置文件不存在 → 270-272 区段
+        // 1. config file missing → the 270-272 region
         let mut state = test_state(PathBuf::from("/nonexistent/nginx.conf"), false);
         reload(&mut state);
         assert!(state.old_workers.is_empty());
 
-        // 2. worker_processes 非法（0）→ 280-282 区段
+        // 2. illegal worker_processes (0) → the 280-282 region
         let p2 = tmp_conf(
             "rel-wp0",
             "worker_processes 0;\nhttp { server { listen 127.0.0.1:18083; } }",
@@ -907,7 +907,7 @@ mod tests {
         reload(&mut state);
         assert!(state.old_workers.is_empty());
 
-        // 3. 无 http 块 → build_config 失败 287-289 区段
+        // 3. no http block → build_config failure, the 287-289 region
         let p3 = tmp_conf("rel-nohttp", "worker_processes 1;");
         state.conf_path = p3;
         reload(&mut state);
@@ -936,27 +936,27 @@ mod tests {
     fn exec_new_binary_failure_paths() {
         let mut state = test_state(PathBuf::from("/nonexistent.conf"), false);
 
-        // 1. 无 listener → NotConnected（改名前早退）
+        // 1. no listener → NotConnected (early exit before the rename)
         let err = exec_new_binary(&mut state).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::NotConnected);
         assert!(state.oldbin_path.is_none());
 
-        // 2. pid 文件不存在 → rename 失败（listener 就绪前提下）
+        // 2. pid file missing → rename failure (with the listener ready)
         let l = Listener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
         state.listeners.push(l);
         state.pid_path = PathBuf::from("/nonexistent-dir/anginx-unit.pid");
         let err = exec_new_binary(&mut state).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::NotFound);
 
-        // 3. argv 缺失 → InvalidInput（改名已发生——.oldbin 在位；
-        //    对照 fork 前失败不回滚的既有语义）
-        let pid_file = tmp_conf("execbin-pid", "x"); // 复用临时文件工厂
+        // 3. argv missing → InvalidInput (the rename already happened — .oldbin in place;
+        //    cf. the existing semantics of no rollback for pre-fork failures)
+        let pid_file = tmp_conf("execbin-pid", "x"); // reuse the temp-file factory
         state.pid_path = pid_file.clone();
         state.argv = Vec::new();
         let err = exec_new_binary(&mut state).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         assert!(oldbin_path(&pid_file).exists(), "改名应已发生");
-        // 清理：.oldbin → 原路径还原 + 删除
+        // cleanup: .oldbin → restore the original path + remove
         let _ = std::fs::rename(oldbin_path(&pid_file), &pid_file);
         std::fs::remove_file(&pid_file).ok();
     }
@@ -979,7 +979,7 @@ mod tests {
             std::process::exit(0);
         }
         state.workers.push(pid);
-        // 子进程退出有延迟——轮询收割至多 1s
+        // child exit is delayed — poll reaping for up to 1s
         for _ in 0..100 {
             reap_children(&mut state);
             if state.workers.is_empty() {
@@ -1051,7 +1051,7 @@ mod tests {
     fn broadcast_dead_pid_tolerated() {
         let _guard = FORK_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let mut state = test_state(PathBuf::from("/nonexistent.conf"), false);
-        // fork + 立即收割 → pid 已消亡（复用窗口极小；SIGCONT 无害）
+        // fork + immediate reap → the pid is dead (tiny reuse window; SIGCONT is harmless)
         let pid = unsafe { libc::fork() };
         assert!(pid > 0);
         if pid == 0 {
@@ -1061,7 +1061,7 @@ mod tests {
             libc::waitpid(pid, std::ptr::null_mut(), 0);
         }
         state.workers.push(pid);
-        broadcast(&state, libc::SIGCONT); // 死 pid → warn 路径（不 panic）
+        broadcast(&state, libc::SIGCONT); // dead pid → warn path (no panic)
     }
 
     /// arm_term_alarm with a long delay (mirrors a one-shot
@@ -1071,6 +1071,6 @@ mod tests {
     #[test]
     fn arm_term_alarm_arms_without_fire() {
         arm_term_alarm(3_600_000);
-        // 到达此处即未触发（默认处置下触发 = 进程终止）
+        // reaching this point means it did not fire (firing under the default disposition = process termination)
     }
 }

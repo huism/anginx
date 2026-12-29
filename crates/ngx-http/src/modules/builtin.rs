@@ -23,7 +23,7 @@ use crate::parse::Method;
 use crate::response::{error_page, HttpResponse};
 
 // ---------------------------------------------------------------------------
-// core（对照 ngx_http_core_module.c）
+// core (cf. ngx_http_core_module.c)
 // ---------------------------------------------------------------------------
 
 /// Core module: structural directives (server/location blocks) plus
@@ -105,15 +105,15 @@ const CORE_COMMANDS: &[CommandDef] = &[
         name: "client_max_body_size",
         contexts: &[CmdContext::Http, CmdContext::Server, CmdContext::Location],
     },
-    // keepalive_timeout：注册以消除未知指令误报（§4 示例配置使用）；
-    // 值解析校验但不强制执行（空闲 keepalive 超时强制留后续——同
-    // worker_connections 先例；对照 ngx_http_core_module 指令归属）
+    // keepalive_timeout: registered to eliminate unknown-directive false reports (used in the §4 example config);
+    // the value is parsed and validated but not enforced (idle keepalive timeout enforcement is deferred — same
+    // precedent as worker_connections; cf. the ngx_http_core_module directive ownership)
     CommandDef {
         name: "keepalive_timeout",
         contexts: &[CmdContext::Http, CmdContext::Server, CmdContext::Location],
     },
-    // sendfile：splice 零拷贝门禁（对照 ngx_http_core_module 的
-    // sendfile 指令；缺省 off——nginx 缺省语义）
+    // sendfile: splice zero-copy gate (cf. the ngx_http_core_module
+    // sendfile directive; default off — nginx default semantics)
     CommandDef {
         name: "sendfile",
         contexts: &[CmdContext::Http, CmdContext::Server, CmdContext::Location],
@@ -136,7 +136,7 @@ impl HttpModule for CoreModule {
         reg: &ModuleRegistry,
     ) -> Result<(), ConfigError> {
         match d.name.as_str() {
-            // 结构块：递归解析（对照 ngx_conf 块分派 + parse_server）
+            // structured block: recursive parse (cf. the ngx_conf block dispatch + parse_server)
             "server" => {
                 let dirs = d.block.as_ref().ok_or(ConfigError::ServerNoBlock)?;
                 let srv = config::parse_server_with(dirs, reg)?;
@@ -167,9 +167,9 @@ impl HttpModule for CoreModule {
             }
             "server_name" => {
                 let s = scope.server.as_mut().expect("server_name 仅 server 上下文");
-                // default_server 标志提取（对照 ngx_http_core_server_name
-                // 的 "default_server" token——非名字，置 clcf 标志；
-                // 其余 token 为名字列表）
+                // default_server flag extraction (cf. the ngx_http_core_server_name
+                // "default_server" token — not a name; sets the clcf flag;
+                // the remaining tokens form the name list)
                 let flagged = d.args.iter().any(|a| a == "default_server");
                 let names: Vec<String> = d
                     .args
@@ -177,7 +177,7 @@ impl HttpModule for CoreModule {
                     .filter(|a| a.as_str() != "default_server")
                     .cloned()
                     .collect();
-                // 配置期校验（对照 ngx_http_core_server_name EMERG）
+                // config-time validation (cf. the ngx_http_core_server_name EMERG)
                 config::validate_server_names(&names)?;
                 *s.server_name = names;
                 *s.default_server = flagged;
@@ -193,7 +193,7 @@ impl HttpModule for CoreModule {
                 Ok(())
             }
             "index" => {
-                // server 级：空参数报错（对照现状）；location 级：空忽略
+                // server level: empty args are an error (cf. current behavior); location level: empty ignored
                 if let Some(s) = scope.server.as_mut() {
                     if d.args.is_empty() {
                         return Err(ConfigError::LocationNoBlockArg("index".into()));
@@ -216,8 +216,8 @@ impl HttpModule for CoreModule {
                 Ok(())
             }
             "if_modified_since" => {
-                // 对照 ngx_conf_set_enum_slot（off/exact/before，
-                // ngx_http_core_module.c 132-136）
+                // cf. ngx_conf_set_enum_slot (off/exact/before,
+                // ngx_http_core_module.c 132-136)
                 let v =
                     d.args.first().map(|s| s.as_str()).ok_or_else(|| {
                         ConfigError::ImsModeInvalid("missing argument".to_string())
@@ -233,10 +233,10 @@ impl HttpModule for CoreModule {
                 Ok(())
             }
             "resolver" => {
-                // 对照 ngx_http_core_resolver：每级至多一条
-                // （duplicate → 报错）；参数扫描对照
-                // ngx_resolver_create（valid=/ipv4=/ipv6= 前缀，
-                // 其余为地址字面量）
+                // cf. ngx_http_core_resolver: at most one per level
+                // (duplicate → error); argument scanning cf.
+                // ngx_resolver_create (valid=/ipv4=/ipv6= prefixes,
+                // the rest are address literals)
                 let parsed = config::parse_resolver_args(&d.args)?;
                 if let Some(h) = scope.http.as_mut() {
                     if h.resolver.is_some() {
@@ -257,8 +257,8 @@ impl HttpModule for CoreModule {
                 Ok(())
             }
             "resolver_timeout" => {
-                // 对照 ngx_conf_set_msec_slot（默认 30000ms——
-                // effective_resolver_timeout 缺省）
+                // cf. ngx_conf_set_msec_slot (default 30000ms —
+                // the effective_resolver_timeout default)
                 let v = config::first_arg(d, "resolver_timeout")?;
                 let dur = config::parse_time_value(&v, "resolver_timeout")?;
                 if let Some(h) = scope.http.as_mut() {
@@ -271,9 +271,9 @@ impl HttpModule for CoreModule {
                 Ok(())
             }
             "max_ranges" => {
-                // 对照 ngx_conf_set_num_slot（缺省 NGX_MAX_INT32_VALUE
-                // = DEFAULT_MAX_RANGES；0 = 禁用 Range 处理——
-                // ngx_http_range_filter_module 166 行）
+                // cf. ngx_conf_set_num_slot (default NGX_MAX_INT32_VALUE
+                // = DEFAULT_MAX_RANGES; 0 = disable Range handling —
+                // ngx_http_range_filter_module line 166)
                 let v = config::first_arg(d, "max_ranges")?;
                 let n: u64 = v
                     .parse()
@@ -288,9 +288,9 @@ impl HttpModule for CoreModule {
                 Ok(())
             }
             "proxy_next_upstream" => {
-                // 对照 ngx_http_upstream_module：FT 位累积（重复指令
-                // OR 合并；off → 清零—— ngx_http_upstream 的
-                // next_upstream |= flags 语义子集）
+                // cf. ngx_http_upstream_module: FT-bit accumulation (repeated directives
+                // OR-merged; off → cleared — a subset of the ngx_http_upstream
+                // next_upstream |= flags semantics)
                 let mut bits = 0u32;
                 let mut off = false;
                 for a in &d.args {
@@ -302,8 +302,8 @@ impl HttpModule for CoreModule {
                     }
                 }
                 if let Some(h) = scope.http.as_mut() {
-                    // off → 清零替换（对照 ngx_http_upstream 的
-                    // off 分支）；否则 OR 累积
+                    // off → clear-and-replace (cf. the ngx_http_upstream
+                    // off branch); otherwise OR-accumulate
                     if off {
                         *h.next_upstream = 0;
                     } else {
@@ -319,7 +319,7 @@ impl HttpModule for CoreModule {
                 Ok(())
             }
             "proxy_next_upstream_tries" => {
-                // 对照 ngx_conf_set_num_slot（0 = 无限 → peer 预算）
+                // cf. ngx_conf_set_num_slot (0 = unlimited → peer budget)
                 let v = config::first_arg(d, "proxy_next_upstream_tries")?;
                 let n: u32 = v
                     .parse()
@@ -334,7 +334,7 @@ impl HttpModule for CoreModule {
                 Ok(())
             }
             "proxy_next_upstream_timeout" => {
-                // 对照 ngx_conf_set_msec_slot（0 = 无限）
+                // cf. ngx_conf_set_msec_slot (0 = unlimited)
                 let v = config::first_arg(d, "proxy_next_upstream_timeout")?;
                 let dur = config::parse_time_value(&v, "proxy_next_upstream_timeout")?;
                 if let Some(h) = scope.http.as_mut() {
@@ -361,7 +361,7 @@ impl HttpModule for CoreModule {
                 Ok(())
             }
             "error_page" => {
-                // 多条累积（对照 error_pages 数组 append）
+                // multiple accumulate (cf. the error_pages array append)
                 let ep = parse_error_page(d)?;
                 if let Some(h) = scope.http.as_mut() {
                     h.error_pages.push(ep);
@@ -385,9 +385,9 @@ impl HttpModule for CoreModule {
                 }
                 Ok(())
             }
-            // keepalive_timeout：时间值解析 + 三级累积（对照
-            // ngx_http_core_module 的 merge 语义；空闲强制见
-            // effective_keepalive_timeout）
+            // keepalive_timeout: time-value parse + three-level accumulation (cf.
+            // the ngx_http_core_module merge semantics; idle enforcement see
+            // effective_keepalive_timeout)
             "keepalive_timeout" => {
                 let v = config::first_arg(d, "keepalive_timeout")?;
                 let dur = config::parse_time_value(&v, "keepalive_timeout")?;
@@ -400,8 +400,8 @@ impl HttpModule for CoreModule {
                 }
                 Ok(())
             }
-            // sendfile：bool 三级累积（对照 ngx_http_core_module；
-            // http_server splice 门禁消费）
+            // sendfile: bool three-level accumulation (cf. ngx_http_core_module;
+            // consumed by the http_server splice gate)
             "sendfile" => {
                 let v = config::parse_bool_flag(d, "sendfile")?;
                 if let Some(h) = scope.http.as_mut() {
@@ -422,7 +422,7 @@ impl HttpModule for CoreModule {
 }
 
 // ---------------------------------------------------------------------------
-// ssl（对照 ngx_http_ssl_module.c）
+// ssl (cf. ngx_http_ssl_module.c)
 // ---------------------------------------------------------------------------
 
 /// TLS module: certificate directives (the `ssl` flag on `listen` is
@@ -475,7 +475,7 @@ impl HttpModule for SslModule {
 }
 
 // ---------------------------------------------------------------------------
-// access_log（对照 ngx_http_log_module.c）
+// access_log (cf. ngx_http_log_module.c)
 // ---------------------------------------------------------------------------
 
 /// Access-log module: the `access_log` directive (http level) plus
@@ -523,8 +523,8 @@ impl HttpModule for AccessLogModule {
             .expect("access_log/log_format 仅 http 上下文");
         match d.name.as_str() {
             "access_log" => *h.access_log = parse_access_log(d)?,
-            // log_format name [escape=...] "fmt"...（对照
-            // ngx_http_log_module 的 log_format 指令）
+            // log_format name [escape=...] "fmt"... (cf.
+            // the ngx_http_log_module log_format directive)
             "log_format" => {
                 let name = config::first_arg(d, "log_format")?.to_string();
                 let fmt = crate::access_log::parse_log_format(&d.args[1..])?;
@@ -569,8 +569,8 @@ fn log_handler(ctx: &LogCtx<'_>) -> Option<String> {
         method,
         uri: &uri,
         status: ctx.resp.status,
-        // 已发送字节（对照 r->sent）：流式提示 > 流式文件计划
-        // 长度 > body 长度
+        // bytes sent (cf. r->sent): streaming hint > streaming file plan
+        // length > body length
         body_bytes_sent: ctx.resp.sent_bytes.unwrap_or(match &ctx.resp.file {
             Some(f) => f.len as usize,
             None => ctx.resp.body.len(),
@@ -578,8 +578,8 @@ fn log_handler(ctx: &LogCtx<'_>) -> Option<String> {
         referer: referer.as_deref(),
         user_agent: user_agent.as_deref(),
     };
-    // 格式解析（对照 ngx_http_log_module 的 format 槽查询——LOG
-    // 阶段按名解析 log_formats；未知名回退内置 combined）
+    // format parse (cf. the ngx_http_log_module format-slot lookup — the LOG
+    // phase resolves log_formats by name; unknown names fall back to built-in combined)
     let fmt = ctx.http.access_log.as_ref().and_then(|c| {
         ctx.http
             .log_formats
@@ -594,7 +594,7 @@ fn log_handler(ctx: &LogCtx<'_>) -> Option<String> {
 }
 
 // ---------------------------------------------------------------------------
-// gzip（对照 ngx_http_gzip_module.c）
+// gzip (cf. ngx_http_gzip_module.c)
 // ---------------------------------------------------------------------------
 
 /// gzip module: the directive group (three levels) plus the response
@@ -648,8 +648,8 @@ impl HttpModule for GzipModule {
         scope: &mut ScopeMut<'_>,
         _reg: &ModuleRegistry,
     ) -> Result<(), ConfigError> {
-        // 层级部分覆盖累积（http 基值 + server/location 覆盖，对照
-        // ngx_conf_merge 逐指令合并）
+        // level partial-override accumulation (http base + server/location overrides, cf.
+        // the ngx_conf_merge per-directive merge)
         if let Some(h) = scope.http.as_mut() {
             config::apply_gzip_directive(d, h.gzip_over)?;
         } else if let Some(s) = scope.server.as_mut() {
@@ -664,14 +664,14 @@ impl HttpModule for GzipModule {
 /// gzip response filter (cf. the handler decision chain of
 /// ngx_http_gzip_module).
 fn gzip_filter(ctx: &FilterCtx<'_>, resp: &mut HttpResponse) {
-    // 状态集对照 ngx_http_gzip_filter_header_filter（200/403/404；
-    // 206 Range 不在集合 → 不压缩）；GET only（对照 r->header_only
-    // 跳过——HEAD 不发压缩体）
+    // status set cf. ngx_http_gzip_filter_header_filter (200/403/404;
+    // 206 Range not in the set → not compressed); GET only (cf. the r->header_only
+    // skip — HEAD sends no compressed body)
     if !matches!(resp.status, 200 | 403 | 404) || ctx.req.line.method != Method::Get {
         return;
     }
-    // 流式文件响应：gzip 需全量 body——回退在 http 层 postprocess
-    // （偏差记录：流式与 gzip 互斥，nginx gzip 流式压缩留后续）
+    // streaming file response: gzip needs the full body — fallback in the http-layer postprocess
+    // (deviation note: streaming and gzip are mutually exclusive; nginx gzip streaming compression deferred)
     if resp.file.is_some() {
         return;
     }
@@ -694,14 +694,14 @@ fn gzip_filter(ctx: &FilterCtx<'_>, resp: &mut HttpResponse) {
                 resp.body = compressed;
                 resp.headers
                     .push(("Content-Encoding".into(), "gzip".into()));
-                // Vary: Accept-Encoding（对照 ngx_http_header_filter
-                // 的 r->gzip_vary + clcf->gzip_vary——指令开启时附加，
-                // 缓存协商语义对照）
+                // Vary: Accept-Encoding (cf. the ngx_http_header_filter
+                // r->gzip_vary + clcf->gzip_vary — appended when the directive is on,
+                // cf. the cache-negotiation semantics)
                 if gz.vary {
                     resp.headers.push(("Vary".into(), "Accept-Encoding".into()));
                 }
-                // Content-Length 由 serialize 按压缩后 body 长度自动补
-                //（对照 gzip 链替换 content_length）
+                // Content-Length is auto-filled by serialize from the compressed body length
+                // (cf. the gzip chain replacing content_length)
             }
             Err(e) => ngx_core::ngx_warn!("gzip failed: {}", e),
         }
@@ -709,7 +709,7 @@ fn gzip_filter(ctx: &FilterCtx<'_>, resp: &mut HttpResponse) {
 }
 
 // ---------------------------------------------------------------------------
-// sub_filter（对照 ngx_http_sub_filter_module.c）
+// sub_filter (cf. ngx_http_sub_filter_module.c)
 // ---------------------------------------------------------------------------
 
 /// Sub-filter module: the `sub_filter` / `sub_filter_types` /
@@ -775,7 +775,7 @@ impl HttpModule for SubFilterModule {
 /// synchronous read). Registered before gzip so the replacement
 /// operates on the uncompressed body).
 fn sub_filter_filter(ctx: &FilterCtx<'_>, resp: &mut HttpResponse) {
-    // HEAD：不做替换（对照 header_only——body 不参与过滤，CL 保留原长）
+    // HEAD: no replacement (cf. header_only — the body does not pass through the filter, CL keeps the original length)
     if ctx.req.line.method != Method::Get {
         return;
     }
@@ -783,8 +783,8 @@ fn sub_filter_filter(ctx: &FilterCtx<'_>, resp: &mut HttpResponse) {
     if sf.subs.is_empty() {
         return;
     }
-    // types 判定（对照 sub_filter_types——缺省 text/html；Content-Type
-    // 的媒体类型段参与匹配——参数段（charset 等）剔除）
+    // types matching (cf. sub_filter_types — default text/html; the Content-Type
+    // media-type segment participates — the parameter segment (charset etc.) is stripped)
     let ct = resp
         .headers
         .iter()
@@ -801,8 +801,8 @@ fn sub_filter_filter(ctx: &FilterCtx<'_>, resp: &mut HttpResponse) {
     if !matched {
         return;
     }
-    // 流式文件响应：物化全量 body（对照 nginx 全缓冲要求——偏差：
-    // 同步读；显式 CL 去除后 serialize 按新体长自动补——对照 gzip 链）
+    // streaming file response: materialize the full body (cf. the nginx full-buffering requirement — deviation:
+    // synchronous read; after explicit CL removal, serialize auto-fills from the new body length — cf. the gzip chain)
     if let Some(f) = resp.file.take() {
         match crate::static_mod::read_range(&f.path, f.offset, f.len) {
             Ok(data) => {
@@ -820,7 +820,7 @@ fn sub_filter_filter(ctx: &FilterCtx<'_>, resp: &mut HttpResponse) {
     if resp.body.is_empty() {
         return;
     }
-    // 逐对替换（声明序——对照 subs 数组顺序应用）
+    // per-pair replacement (declaration order — cf. applying the subs array in order)
     for (from, to) in &sf.subs {
         if from.is_empty() || from.len() > resp.body.len() {
             continue;
@@ -828,7 +828,7 @@ fn sub_filter_filter(ctx: &FilterCtx<'_>, resp: &mut HttpResponse) {
         let fb = from.as_bytes();
         if sf.once {
             if let Some(pos) = resp.body.windows(fb.len()).position(|w| w == fb) {
-                // Vec::replace_range 是 String 方法——Vec<u8> 用 splice
+                // Vec::replace_range is a String method — Vec<u8> uses splice
                 resp.body
                     .splice(pos..pos + fb.len(), to.as_bytes().iter().copied());
             }
@@ -847,7 +847,7 @@ fn sub_filter_filter(ctx: &FilterCtx<'_>, resp: &mut HttpResponse) {
 }
 
 // ---------------------------------------------------------------------------
-// try_files（对照 ngx_http_try_files_module.c）
+// try_files (cf. ngx_http_try_files_module.c)
 // ---------------------------------------------------------------------------
 
 /// try_files module: a PREACCESS-phase handler (mirrors
@@ -910,17 +910,17 @@ fn try_files_handler(ctx: &PhaseCtx<'_>) -> PhaseOutcome {
     for (i, item) in tf.iter().enumerate() {
         let last = i == last_idx;
 
-        // 末位参数特判（对照 handler 的 fallback 分支：恒不 stat）
+        // last-argument special case (cf. the handler fallback branch: never stat)
         if last {
             if let Some(code) = item.strip_prefix('=') {
-                // 配置期已校验数字形式
+                // numeric form validated at config time
                 let status: u16 = code.parse().unwrap_or(500);
                 return PhaseOutcome::Response(error_page(version, status, ctx.keep_alive));
             }
             if let Some(name) = item.strip_prefix('@') {
-                // 命名 location fallback（对照 ngx_http_named_location：
-                // 保留原 URI 换 loc_conf 静态服务）。偏差：无
-                // uri_changes 环保护（单次交付）
+                // named-location fallback (cf. ngx_http_named_location:
+                // keep the original URI and switch to loc_conf static serving). Deviation: no
+                // uri_changes loop protection (single delivery)
                 let nloc = ctx
                     .server
                     .locations
@@ -941,8 +941,8 @@ fn try_files_handler(ctx: &PhaseCtx<'_>) -> PhaseOutcome {
                         ))
                     }
                     None => {
-                        // 找不到命名 location → 500（对照
-                        // ngx_http_named_location "could not find"）
+                        // named location not found → 500 (cf.
+                        // ngx_http_named_location "could not find")
                         ngx_core::ngx_warn!("try_files: named location '{}' not found", item);
                         PhaseOutcome::Response(error_page(version, 500, ctx.keep_alive))
                     }
@@ -953,23 +953,23 @@ fn try_files_handler(ctx: &PhaseCtx<'_>) -> PhaseOutcome {
                     item, &ctx.root, &ctx.index, &sreq,
                 ));
             }
-            // 末位 $uri/$uri/ 形式：落入下方 stat（对照 nginx 亦 stat）
+            // trailing $uri/$uri/ form: falls through to the stat below (cf. nginx also stats)
         }
 
-        // stat 目标判定
+        // stat target determination
         let (cand_uri, test_dir) = match item.as_str() {
             "$uri" => (ctx.normalized.to_vec(), false),
             "$uri/" => {
                 let mut v = ctx.normalized.to_vec();
-                // 尾斜杠已存在则不重复追加（对照 merge_slashes 语义，
-                // 避免 "//" 映射逃逸）
+                // do not append a duplicate trailing slash (cf. the merge_slashes semantics,
+                // avoiding "//" mapping escape)
                 if !v.ends_with(b"/") {
                     v.push(b'/');
                 }
                 (v, true)
             }
             other => {
-                // 字面相对路径（配置期已校验形式）：尾斜杠 → 目录测试
+                // literal relative path (form validated at config time): trailing slash → directory test
                 let test_dir = other.ends_with('/');
                 let mut v: Vec<u8> = Vec::new();
                 if !other.starts_with('/') {
@@ -987,7 +987,7 @@ fn try_files_handler(ctx: &PhaseCtx<'_>) -> PhaseOutcome {
 
         let cand = match super::map_uri_path(Some(loc), &ctx.root, &cand_uri) {
             Some(p) => p,
-            None => continue, // 映射拒绝（.. 防御）→ 视为 miss
+            None => continue, // mapping refused (.. defense) → treated as a miss
         };
         let hit = if test_dir {
             cand.is_dir()
@@ -998,9 +998,9 @@ fn try_files_handler(ctx: &PhaseCtx<'_>) -> PhaseOutcome {
             continue;
         }
 
-        // 命中：对照 handler 的 r->uri 设定 + NGX_DECLINED 后续阶段
+        // hit: cf. the handler r->uri setting + NGX_DECLINED following phases
         return match item.as_str() {
-            "$uri" => PhaseOutcome::Next, // uri 不变 → 正常流程服务同一文件
+            "$uri" => PhaseOutcome::Next, // uri unchanged → normal flow serves the same file
             _ => PhaseOutcome::Response(crate::static_mod::serve_path(
                 &cand, &cand_uri, &ctx.index, &sreq,
             )),
@@ -1019,7 +1019,7 @@ fn try_files_fallback(
     index: &[String],
     sreq: &crate::static_mod::StaticRequest<'_>,
 ) -> HttpResponse {
-    // ?args 分割（对照 split_args；静态服务不消费 args）
+    // ?args split (cf. split_args; static serving does not consume args)
     let path_part = target.split('?').next().unwrap_or(target);
     let flags = crate::parse::UriFlags {
         complex: path_part.contains('.') || path_part.contains('#'),
@@ -1033,8 +1033,8 @@ fn try_files_fallback(
 }
 
 // ---------------------------------------------------------------------------
-// proxy（对照 ngx_http_proxy_module.c；upstream 组解析并入——偏差记录：
-// nginx 为独立 ngx_http_upstream_module）
+// proxy (cf. ngx_http_proxy_module.c; upstream group parsing merged in — deviation note:
+// nginx has a separate ngx_http_upstream_module)
 // ---------------------------------------------------------------------------
 
 /// Reverse-proxy module: the `proxy_pass` / `proxy_*_timeout`
@@ -1091,10 +1091,10 @@ impl HttpModule for ProxyModule {
         match d.name.as_str() {
             "proxy_pass" => {
                 let pp = parse_proxy_pass(d)?;
-                // 变量校验（对照 ngx_http_script 编译期 unknown
-                // variable → EMERG；proxy_pass URI 支持变量——
-                // sub_filter 不支持，对照 vendor
-                // ngx_http_sub_filter_module.c 无 script 编译）
+                // variable validation (cf. the ngx_http_script compile-time unknown
+                // variable → EMERG; proxy_pass URI supports variables —
+                // sub_filter does not, cf. the vendor
+                // ngx_http_sub_filter_module.c having no script compilation)
                 if let Some(u) = pp.uri.as_ref() {
                     if let Some(name) = crate::variables::first_unknown_variable(u) {
                         return Err(ConfigError::ProxyPassInvalid(format!(
@@ -1157,8 +1157,8 @@ fn proxy_content_handler(ctx: &PhaseCtx<'_>) -> PhaseOutcome {
     };
     let upstream_uri = match (pp.uri.as_ref(), ctx.loc) {
         (Some(u), l) => {
-            // 变量展开（对照 ngx_http_script 的 proxy_pass 编译段
-            // 求值；模板含 $ 时才构建上下文——常见字面路径零开销）
+            // variable expansion (cf. the ngx_http_script proxy_pass compiled-segment
+            // evaluation; the context is built only when the template contains $ — common literal paths cost nothing)
             let expanded = if u.contains('$') {
                 let hdr = |name: &str| ctx.req.header(name);
                 let host_hdr = ctx.req.header("host").map(|v| String::from_utf8_lossy(v));
@@ -1202,7 +1202,7 @@ fn proxy_content_handler(ctx: &PhaseCtx<'_>) -> PhaseOutcome {
 }
 
 // ---------------------------------------------------------------------------
-// static（对照 ngx_http_static_module.c）
+// static (cf. ngx_http_static_module.c)
 // ---------------------------------------------------------------------------
 
 /// Static-file module: the CONTENT-phase fallback handler (root/alias
@@ -1228,7 +1228,7 @@ impl HttpModule for StaticModule {
         _scope: &mut ScopeMut<'_>,
         _reg: &ModuleRegistry,
     ) -> Result<(), ConfigError> {
-        Ok(()) // 无指令（root/index/etag/autoindex/alias 属 core）
+        Ok(()) // no directives (root/index/etag/autoindex/alias belong to core)
     }
 }
 
@@ -1238,8 +1238,8 @@ fn static_content_handler(ctx: &PhaseCtx<'_>) -> PhaseOutcome {
     let resp = match ctx.loc {
         Some(l) if l.alias.is_some() => {
             let alias = l.alias.as_ref().expect("已判 is_some");
-            // 正则 location：$1..$9 捕获展开（对照 ngx_http_sub_
-            // variables）；前缀 location：前缀剥离拼接
+            // regex location: $1..$9 capture expansion (cf. ngx_http_sub_
+            // variables); prefix location: prefix-strip concatenation
             let fs = if matches!(
                 l.kind,
                 LocationKind::Regex | LocationKind::RegexCaseInsensitive
@@ -1256,7 +1256,7 @@ fn static_content_handler(ctx: &PhaseCtx<'_>) -> PhaseOutcome {
 }
 
 // ---------------------------------------------------------------------------
-// concat（对照 ngx_http_concat_module.c）
+// concat (cf. ngx_http_concat_module.c)
 // ---------------------------------------------------------------------------
 
 /// Concat module: a CONTENT-phase handler (mirrors
@@ -1335,18 +1335,18 @@ fn concat_handler(ctx: &PhaseCtx<'_>) -> PhaseOutcome {
     let mut last_modified: u64 = 0;
     let mut seen: Vec<&str> = Vec::new();
     for f in &ov.files {
-        // unique 去重（对照 concat_unique：同路径仅合并一次）
+        // unique dedup (cf. concat_unique: the same path is merged only once)
         if ov.unique && seen.contains(&f.as_str()) {
             continue;
         }
         seen.push(f);
-        // root 相对（对照 nginx root+file 字面拼接——前导 `/` 是
-        // root 内路径而非文件系统绝对路径；Path::join 会替换整路径）
+        // root-relative (cf. the nginx root+file literal concatenation — a leading `/`
+        // is a path inside root, not a filesystem-absolute path; Path::join would replace the whole path)
         let path = ctx.root.join(f.trim_start_matches('/'));
         let data = match std::fs::read(&path) {
             Ok(d) => d,
             Err(_) => {
-                // 对照子请求失败 → 整体 404（error_page 后处理参与）
+                // cf. subrequest failure → whole-request 404 (error_page postprocessing participates)
                 return PhaseOutcome::Response(error_page(version, 404, ctx.keep_alive));
             }
         };
@@ -1362,7 +1362,7 @@ fn concat_handler(ctx: &PhaseCtx<'_>) -> PhaseOutcome {
                 last_modified = last_modified.max(secs);
             }
         }
-        // 间隔符（对照 delimiter：文件间插入——首文件前不插）
+        // delimiter (cf. delimiter: inserted between files — not before the first)
         if !first {
             body.extend_from_slice(ov.delimiter.as_bytes());
         }
@@ -1385,7 +1385,7 @@ fn concat_handler(ctx: &PhaseCtx<'_>) -> PhaseOutcome {
 }
 
 // ---------------------------------------------------------------------------
-// 组装（对照 auto/modules 生成 ngx_modules[]）
+// assembly (cf. auto/modules generating ngx_modules[])
 // ---------------------------------------------------------------------------
 
 /// The default module assembly, following the order nginx's build
@@ -1407,11 +1407,11 @@ pub fn default_modules() -> Vec<Arc<dyn HttpModule>> {
         Arc::new(CoreModule),
         Arc::new(SslModule),
         Arc::new(AccessLogModule),
-        Arc::new(SubFilterModule), // filter 序先于 gzip（替换作用于未压缩体）
+        Arc::new(SubFilterModule), // filter order before gzip (replacement acts on the uncompressed body)
         Arc::new(GzipModule),
         Arc::new(TryFilesModule),
-        Arc::new(ProxyModule),  // CONTENT 先于 static（兜底顺序契约）
-        Arc::new(ConcatModule), // CONTENT 先于 static（concat 命中即合并交付）
+        Arc::new(ProxyModule), // CONTENT before static (fallback-order contract)
+        Arc::new(ConcatModule), // CONTENT before static (concat hit delivers merged)
         Arc::new(StaticModule),
     ]
 }
@@ -1423,7 +1423,7 @@ pub fn default_registry() -> ModuleRegistry {
 }
 
 // ---------------------------------------------------------------------------
-// 单元测试（过滤器/LOG 处理器的直测——构造 FilterCtx/LogCtx，不经网络）
+// unit tests (direct tests of the filter/LOG handlers — constructing FilterCtx/LogCtx, no network)
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
@@ -1523,7 +1523,7 @@ mod tests {
         }
     }
 
-    // ---- gzip_filter（缓冲响应直路径——流式回退在 http 层 postprocess）----
+    // ---- gzip_filter (buffered-response direct path — streaming fallback in the http-layer postprocess) ----
 
     #[test]
     fn gzip_filter_buffered_compress_and_vary() {
@@ -1547,7 +1547,7 @@ mod tests {
             loc: None,
         };
 
-        // 可压缩 text/html（>= min_length 20）→ 压缩 + CE + Vary
+        // compressible text/html (>= min_length 20) → compressed + CE + Vary
         let original: Vec<u8> = std::iter::repeat_n(b'a', 200).collect();
         let mut resp = crate::response::HttpResponse::new(HttpVersion::HTTP_1_1, 200);
         resp.headers
@@ -1562,7 +1562,7 @@ mod tests {
         dec.read_to_end(&mut out).unwrap();
         assert_eq!(out, original);
 
-        // 无 AE → 不压缩
+        // no AE → not compressed
         let r2 = req(Method::Get, HttpVersion::HTTP_1_1, "/", &[]);
         let ctx2 = FilterCtx {
             req: &r2,
@@ -1579,9 +1579,9 @@ mod tests {
         assert_eq!(resp2.body, original);
         assert_eq!(hdr(&resp2, "Content-Encoding"), None);
 
-        // 非 200 / HEAD / 已有 CE / 流式 file → 跳过
+        // non-200 / HEAD / existing CE / streaming file → skipped
         for skip in [
-            // (构造 resp 的闭包参数): status, method, 预置 CE, file
+            // (closure params for constructing resp): status, method, preset CE, file
             (304, Method::Get, false, false),
             (200, Method::Head, false, false),
             (200, Method::Get, true, false),
@@ -1622,7 +1622,7 @@ mod tests {
         }
     }
 
-    // ---- sub_filter_filter 守卫分支 ----
+    // ---- sub_filter_filter guard branches ----
 
     #[test]
     fn sub_filter_guard_branches() {
@@ -1631,7 +1631,7 @@ mod tests {
         let subs = Some(vec![("foo".to_string(), "bar".to_string())]);
         let r = req(Method::Get, HttpVersion::HTTP_1_1, "/", &[]);
 
-        // loc 级覆盖承载 subs（server 无覆盖）
+        // loc-level override carries subs (server has no override)
         let sf = SubFilterOverride {
             subs,
             once: None,
@@ -1653,7 +1653,7 @@ mod tests {
         sub_filter_filter(&ctx_loc, &mut resp);
         assert_eq!(resp.body, b"foo foo", "无 CT 不替换");
 
-        // types "*" 全类型匹配（application/json）
+        // types "*" matches all types (application/json)
         let mut loc_all = loc.clone();
         loc_all.sub_filter.types = Some(vec!["*".into()]);
         let mut resp2 = crate::response::HttpResponse::new(HttpVersion::HTTP_1_1, 200);
@@ -1672,7 +1672,7 @@ mod tests {
         );
         assert_eq!(resp2.body, b"bar");
 
-        // 空 body → 早退
+        // empty body → early exit
         let mut resp3 = crate::response::HttpResponse::new(HttpVersion::HTTP_1_1, 200);
         resp3
             .headers
@@ -1688,7 +1688,7 @@ mod tests {
         );
         assert!(resp3.body.is_empty());
 
-        // from 长于 body → 跳过（不 panic）
+        // from longer than body → skipped (no panic)
         let mut loc_long = loc.clone();
         loc_long.sub_filter.subs = Some(vec![("a-very-long-string".to_string(), "x".to_string())]);
         let mut resp4 = crate::response::HttpResponse::new(HttpVersion::HTTP_1_1, 200);
@@ -1707,7 +1707,7 @@ mod tests {
         );
         assert_eq!(resp4.body, b"foo");
 
-        // once 未命中 → 不变
+        // once miss → unchanged
         let mut resp5 = crate::response::HttpResponse::new(HttpVersion::HTTP_1_1, 200);
         resp5
             .headers
@@ -1724,7 +1724,7 @@ mod tests {
         );
         assert_eq!(resp5.body, b"baz");
 
-        // 流式文件物化失败（路径不存在）→ 恢复 file、body 不动
+        // streaming file materialization failure (path missing) → restore file, body untouched
         let mut resp6 = crate::response::HttpResponse::new(HttpVersion::HTTP_1_1, 200);
         resp6
             .headers
@@ -1787,7 +1787,7 @@ mod tests {
         let mut resp = crate::response::HttpResponse::new(HttpVersion::HTTP_1_1, 200);
         resp.body = b"hello".to_vec();
 
-        // 未配置 → None
+        // not configured → None
         let ctx = LogCtx {
             req: &req(Method::Get, HttpVersion::HTTP_1_1, "/", &[]),
             resp: &resp,
@@ -1797,7 +1797,7 @@ mod tests {
         };
         assert!(log_handler(&ctx).is_none());
 
-        // 配置后：1.1 全格式 + 0.9 无版本段 + sent_bytes 优先
+        // after configuration: 1.1 full format + 0.9 no-version segment + sent_bytes priority
         let mut http2 = base_http();
         http2.access_log = Some(AccessLogConfig {
             path: PathBuf::from("/dev/null"),

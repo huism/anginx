@@ -340,9 +340,9 @@ impl ReadChain {
             .iter_mut()
             .map(|s| {
                 let cap = s.vec.capacity();
-                // SAFETY: 暴露 [written, capacity) 的 spare 区域供调用方写入
-                //（readv 目标）。前提：调用方写入后必须调用 commit_read
-                // 同步 Vec 的 len，之后才允许再次安全访问该 Vec。
+                // SAFETY: expose the spare region [written, capacity) for caller writes
+                // (the readv target). Precondition: after writing, the caller must call commit_read
+                // to sync the Vec len before the Vec may be safely accessed again.
                 unsafe {
                     std::slice::from_raw_parts_mut(
                         s.vec.as_mut_ptr().add(s.written),
@@ -367,9 +367,9 @@ impl ReadChain {
             }
             let spare = seg.spare();
             let take = remaining.min(spare);
-            // SAFETY: 调用方已通过 segments_mut 暴露的 spare 区域写入数据
-            // （范围 [written, capacity) 内的内存已初始化），
-            // 将 Vec 的 len 扩展到覆盖已提交区域是安全的。
+            // SAFETY: the caller has written data into the spare region exposed via segments_mut
+            // (the memory in [written, capacity) is initialized),
+            // so extending the Vec len to cover the committed region is safe.
             unsafe {
                 seg.vec.set_len(seg.written + take);
             }
@@ -411,7 +411,7 @@ mod tests {
         let (head, tail) = b.split_off(4);
         assert_eq!(head.as_slice(), b"abcd");
         assert_eq!(tail.as_slice(), b"ef");
-        // 越界拆分截断到长度
+        // out-of-bounds split truncates to length
         let (head2, tail2) = b.split_off(100);
         assert_eq!(head2.as_slice(), b"abcdef");
         assert!(tail2.is_empty());
@@ -421,7 +421,7 @@ mod tests {
     fn writable_buf_write_and_convert() {
         let mut wb = WritableBuf::with_capacity(8);
         assert_eq!(wb.write(b"abc"), 3);
-        assert_eq!(wb.write(b"defgh"), 5); // 截断到剩余 5
+        assert_eq!(wb.write(b"defgh"), 5); // truncated to the remaining 5
         assert_eq!(wb.written(), 8);
         assert_eq!(wb.spare(), 0);
         assert_eq!(wb.write(b"x"), 0);
@@ -450,7 +450,7 @@ mod tests {
 
     #[test]
     fn read_chain_flow() {
-        // 模拟 readv 读入：2 段 x 4 字节，读入 6 字节
+        // simulate a readv read: 2 segments x 4 bytes, reading 6 bytes
         let mut rc = ReadChain::with_segments(2, 4);
         {
             let mut segs = rc.segments_mut();
@@ -465,12 +465,12 @@ mod tests {
 
     #[test]
     fn buf_from_conversions_and_views() {
-        // From<Vec<u8>> / From<Bytes>（零拷贝路径）
+        // From<Vec<u8>> / From<Bytes> (zero-copy paths)
         let v: Buf = vec![1u8, 2, 3].into();
         assert_eq!(v.as_slice(), &[1, 2, 3]);
         let shared = bytes::Bytes::from_static(b"xyz");
         let b: Buf = shared.clone().into();
-        // as_bytes 共享底层（同指针——零拷贝契约）
+        // as_bytes shares the backing store (same pointer — zero-copy contract)
         assert_eq!(b.as_bytes().as_ptr(), shared.as_ptr());
         assert_eq!(b.as_bytes(), &shared);
     }
@@ -479,10 +479,10 @@ mod tests {
     fn writable_buf_spare_slice_and_clear() {
         let mut wb = WritableBuf::with_capacity(8);
         assert_eq!(wb.write(b"ab"), 2);
-        // spare 区域视图 = [written, capacity)
+        // spare-region view = [written, capacity)
         assert_eq!(wb.spare_slice(), &[]);
         assert_eq!(wb.spare(), 6);
-        // clear 后复用（written 归零——容量保留）
+        // reuse after clear (written reset — capacity retained)
         wb.clear();
         assert_eq!(wb.written(), 0);
         assert_eq!(wb.written_slice(), b"");
@@ -503,7 +503,7 @@ mod tests {
 
     #[test]
     fn read_chain_partial_and_empty() {
-        // 读满第一段即止：第二段不提交（remaining==0 提前退出）
+        // stops after filling the first segment: the second segment is not committed (remaining==0 early exit)
         let mut rc = ReadChain::with_segments(3, 4);
         {
             let mut segs = rc.segments_mut();
@@ -514,7 +514,7 @@ mod tests {
         assert_eq!(chain.len(), 1, "未写段被跳过");
         assert_eq!(chain.to_vec(), b"abcd");
 
-        // 零读入 → 空链（into_chain 过滤 written==0）
+        // zero-length read → empty chain (into_chain filters written==0)
         let rc2 = ReadChain::with_segments(2, 4);
         assert!(rc2.into_chain().is_empty());
     }

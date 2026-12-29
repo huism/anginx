@@ -146,7 +146,7 @@ impl<'a> Lexer<'a> {
                     self.bump();
                 }
                 Some(b'#') => {
-                    // 注释至行尾（对照 ngx_conf_read_token 的 '#' 分支）
+                    // comment runs to end of line (cf. the '#' branch of ngx_conf_read_token)
                     while let Some(c) = self.peek() {
                         if c == b'\n' {
                             break;
@@ -187,7 +187,7 @@ impl<'a> Lexer<'a> {
 }
 
 impl<'a> Lexer<'a> {
-    // 复制一个字符（含多字节 UTF-8 续字节）到输出。
+    // Copy one character (including multibyte UTF-8 continuation bytes) to the output.
     fn push_char(&mut self, out: &mut String) {
         let start = self.pos;
         self.bump();
@@ -197,26 +197,26 @@ impl<'a> Lexer<'a> {
         out.push_str(std::str::from_utf8(&self.src[start..self.pos]).unwrap_or(""));
     }
 
-    // Read one word（对照 ngx_conf_read_token 的词状态机）：
+    // Read one word (mirrors the ngx_conf_read_token word state machine):
     //
-    // - 词首引号（`'`/`"`）进入对应类型的引号模式：开/闭引号字符
-    //   不入词；异型引号是词内普通字符（对照 s_quoted/d_quoted
-    //   分态——log_format 的 `"$request"` 字面引号由此保留）
-    // - 无引号词：引号为普通字符；词终于空白/`;`/`{`（`}` 词内
-    //   字面、`#` 词内字面——对照 else 分支仅列空白/`;`/`{`）
-    // - `$` 后紧跟 `{` 为字面字符（`${name}` 形态——对照
-    //   variable 标志分支）
-    // - `\` 转义：下一字符跳过一切特殊处理；`\"`/`\'`/`\\` 解码为
-    //   字符本身，`\t`/`\r`/`\n` 解码为控制符，其余转义保留
-    //   反斜杠原样（对照拷贝循环的 switch 落穿）
-    // - 闭引号后须为空白/`;`/`{`（对照 need_space 检查）
+    // - a word-opening quote ('`/`"`) enters quote mode of that type: the opening and closing
+    //   quote characters are excluded from the word; a quote of the other type is an ordinary
+    //   in-word character (cf. the s_quoted/d_quoted split state — this is how log_format's
+    //   literal "$request" quotes survive)
+    // - unquoted word: quotes are ordinary characters; the word ends at whitespace/`;`/`{` —
+    //   `}` and `#` are literal mid-word (cf. the else branch listing only whitespace/`;`/`{`)
+    // - a `{` directly after `$` is literal (the `${name}` form — cf. the variable-flag branch)
+    // - backslash escape: the next character skips all special handling; `\"`/`\'`/`\\` decode
+    //   to the character itself, `\t`/`\r`/`\n` decode to control characters, other escapes
+    //   keep the backslash verbatim (cf. the copy-loop switch fall-through)
+    // - after a closing quote: whitespace/`;`/`{` required (cf. the need_space check)
     fn read_word(&mut self) -> Result<Token, LexError> {
         let mut out = String::new();
-        let mut quote: Option<u8> = None; // 当前引号类型
-        let mut escaped = false; // 上一字符为 `\`（对照 quoted 标志）
-        let mut variable = false; // 上一字符为 `$`（对照 variable 标志）
+        let mut quote: Option<u8> = None; // current quote type
+        let mut escaped = false; // previous character was `\` (cf. the quoted flag)
+        let mut variable = false; // previous character was `$` (cf. the variable flag)
 
-        // 词首引号探测（对照 last_space 分支的 '"/' case——start++ 跳过开引号）
+        // word-opening quote detection (cf. the '"/\' cases in the last_space branch — start++ skips the opening quote)
         if matches!(self.peek(), Some(b'\'' | b'"')) {
             let q = self.bump().unwrap_or(b'"');
             quote = Some(q);
@@ -230,7 +230,7 @@ impl<'a> Lexer<'a> {
                 break;
             };
 
-            // 转义后的字符：跳过一切特殊处理直接入词（对照 quoted 标志 continue）
+            // character after an escape: skip all special handling and join the word (cf. the quoted-flag continue)
             if escaped {
                 escaped = false;
                 self.push_char(&mut out);
@@ -240,9 +240,9 @@ impl<'a> Lexer<'a> {
 
             if b == b'\\' {
                 self.bump();
-                // 已知转义就地解码；未知转义保留反斜杠、下一字符按字面
-                // 处理（对照拷贝循环 switch：\" \' \\ 去反斜杠，
-                // \t \r \n 控制符，其余落穿原样拷贝）
+                // known escapes decode in place; unknown escapes keep the backslash and treat the next
+                // character literally (cf. the copy-loop switch: \" \' \\ strip the backslash,
+                // \t \r \n control chars, the rest fall through and copy verbatim)
                 match self.peek() {
                     Some(nb @ (b't' | b'r' | b'n' | b'"' | b'\'' | b'\\')) => {
                         self.bump();
@@ -266,8 +266,8 @@ impl<'a> Lexer<'a> {
             if let Some(q) = quote {
                 if b == q {
                     self.bump();
-                    // need_space：闭引号后仅允许空白/`;`/`{`/EOF
-                    // （对照 need_space 分支——其余字符 EMERG）
+                    // need_space: after a closing quote only whitespace/`;`/`{`/EOF are allowed
+                    // (cf. the need_space branch — other characters EMERG)
                     match self.peek() {
                         None => {}
                         Some(c) if c.is_ascii_whitespace() || c == b';' || c == b'{' => {}
@@ -280,19 +280,19 @@ impl<'a> Lexer<'a> {
                     }
                     break;
                 }
-                self.push_char(&mut out); // 引号内：异型引号/空白/特殊字符一律字面
+                self.push_char(&mut out); // inside quotes: other-type quotes/whitespace/special characters are all literal
                 variable = false;
                 continue;
             }
 
-            // 无引号词内
+            // inside an unquoted word
             if b == b'$' {
                 variable = true;
                 self.push_char(&mut out);
                 continue;
             }
             if b == b'{' && variable {
-                // `${name}` 形态：`$` 后的 `{` 是字面字符（对照 continue 分支）
+                // the `${name}` form: a `{` after `$` is a literal character (cf. the continue branch)
                 variable = false;
                 self.push_char(&mut out);
                 continue;
@@ -354,7 +354,7 @@ mod tests {
 
     #[test]
     fn braces_and_blocks() {
-        // events { worker_connections 1024; } → 6 个 token
+        // events { worker_connections 1024; } → 6 tokens
         let toks = tokenize("events { worker_connections 1024; }").unwrap();
         assert_eq!(toks[0].token, Token::Word("events".into()));
         assert_eq!(toks[1].token, Token::Open);
@@ -372,7 +372,7 @@ mod tests {
 
     #[test]
     fn quoted_words() {
-        // 引号内空白保留（对照 ngx_conf_read_token 引号模式）
+        // whitespace inside quotes is kept (cf. the ngx_conf_read_token quote mode)
         let toks = tokenize(r#"error_log "logs/error with space.log";"#).unwrap();
         assert_eq!(
             toks[1].token,
@@ -382,7 +382,7 @@ mod tests {
 
     #[test]
     fn mixed_quoted_unquoted() {
-        // listen "8080" # comment → [listen, 8080]，# 后内容被注释
+        // listen "8080" # comment → [listen, 8080]; content after # is commented out
         let toks = tokenize(r#"listen "8080" # comment"#).unwrap();
         assert_eq!(toks.len(), 2);
         assert_eq!(toks[0].token, Token::Word("listen".into()));
@@ -392,8 +392,8 @@ mod tests {
     #[test]
     fn word_internal_quotes_literal() {
         // set $x foo"bar baz"; → set / $x / foo"bar / baz" / ;
-        // （对照 nginx：词内引号为普通字符，空白照常分词——else 分支
-        // 无引号模式时 `"` 不参与任何状态）
+        // (cf. nginx: in-word quotes are ordinary characters and whitespace still splits words —
+        // with no quote mode active a `"` takes part in no state)
         let toks = tokenize(r#"set $x foo"bar baz";"#).unwrap();
         assert_eq!(toks[0].token, Token::Word("set".into()));
         assert_eq!(toks[1].token, Token::Word("$x".into()));
@@ -404,8 +404,8 @@ mod tests {
 
     #[test]
     fn typed_quote_states() {
-        // 对照 s_quoted/d_quoted 分态：单引号词内的双引号是字面字符
-        // （log_format '$x "$y" z' → 一词 $x "$y" z）；反之亦然
+        // cf. the s_quoted/d_quoted split state: double quotes inside a single-quoted word
+        // are literal (log_format '$x "$y" z' → one word $x "$y" z); and vice versa
         let toks = tokenize(r#"log_format demo '$remote "$request" $status';"#).unwrap();
         assert_eq!(
             toks[2].token,
@@ -417,46 +417,46 @@ mod tests {
 
     #[test]
     fn empty_quoted_word() {
-        // "" → 空词（对照 nginx 引号对可为空）
+        // "" → empty word (cf. nginx: a quote pair may be empty)
         let toks = tokenize(r#"foo "";"#).unwrap();
         assert_eq!(toks[1].token, Token::Word(String::new()));
     }
 
     #[test]
     fn escapes_decode() {
-        // \" \' \\ → 字符本身；\t \r \n → 控制符；其余转义保留反斜杠
+        // \" \' \\ → the character itself; \t \r \n → control chars; other escapes keep the backslash
         let toks = tokenize(r#"foo "a\"b" 'c\\d' "e\Lf";"#).unwrap();
         assert_eq!(toks[1].token, Token::Word("a\"b".into()));
         assert_eq!(toks[2].token, Token::Word("c\\d".into()));
         assert_eq!(toks[3].token, Token::Word("e\\Lf".into()));
-        // 转义后的字符跳过分词：引号内 \ 后随闭合引号不成对
+        // the escaped character skips word splitting: inside quotes a \ before the closing quote keeps them unpaired
         let toks2 = tokenize(r#"foo "a\"b c";"#).unwrap();
         assert_eq!(toks2[1].token, Token::Word("a\"b c".into()));
     }
 
     #[test]
     fn dollar_brace_literal() {
-        // ${name} 形态：$ 后的 { 为字面字符（对照 variable 标志）
+        // the ${name} form: a { after $ is a literal character (cf. the variable flag)
         let toks = tokenize("log_format x a${uri}b;").unwrap();
         assert_eq!(toks[2].token, Token::Word("a${uri}b".into()));
     }
 
     #[test]
     fn hash_inside_word_literal() {
-        // 词内 # 为普通字符（对照：'#' case 仅在 last_space 分支）
+        // a # inside a word is an ordinary character (cf.: the '#' case exists only in the last_space branch)
         let toks = tokenize("root /path#dir;").unwrap();
         assert_eq!(toks[1].token, Token::Word("/path#dir".into()));
     }
 
     #[test]
     fn need_space_after_quote() {
-        // 闭引号后非空白/;/ { → 错误（对照 need_space 分支 EMERG）
+        // after a closing quote: non-whitespace/;/ { → error (cf. the need_space branch EMERG)
         let err = tokenize(r#"foo "bar"baz;"#).unwrap_err();
         assert_eq!(err, LexError::UnexpectedAfterQuote { ch: 'b', line: 1 });
-        // 闭引号后 #（无空白间隔）同样报错；有空白间隔则正常注释
+        // a # right after the closing quote (no whitespace gap) also errors; with a gap it is a normal comment
         tokenize(r##"foo "bar"#c"##).unwrap_err();
         let toks = tokenize(r##"foo "bar" # ok"##).unwrap();
-        assert_eq!(toks.len(), 2); // foo / bar（# 后注释不产生 token）
+        assert_eq!(toks.len(), 2); // foo / bar (the # comment produces no token)
     }
 
     #[test]

@@ -65,41 +65,41 @@ pub enum NormalizeError {
 /// ));
 /// ```
 pub fn normalize(uri: &[u8], flags: UriFlags) -> Result<Cow<'_, [u8]>, NormalizeError> {
-    // 零拷贝快路径（对照 nginx：无 complex/quoted 标记时借用原 buffer）
+    // zero-copy fast path (cf. nginx: borrow the original buffer when no complex/quoted flag)
     if !flags.complex && !flags.quoted {
         return Ok(Cow::Borrowed(uri));
     }
 
-    // 1. fragment 截断（仅字面 '#' 触发；'%23' 解码产物不截断——
-    //    对照 nginx goto done 只在 p 读到字面 '#'）
+    // 1. fragment truncation (only a literal '#' triggers it; a '%23' decode product does not —
+    //    cf. nginx goto done reads a literal '#' at p)
     let uri = match uri.iter().position(|&b| b == b'#') {
         Some(pos) => &uri[..pos],
         None => uri,
     };
 
-    // 2. 第一遍：%XX 解码。
-    //    解码必须先于分段折叠——`%2f` 产物 '/' 要参与后续段处理，
-    //    否则 "/a%2f..%2f..%2fetc" 类路径可穿越（对照 nginx 单遍状态机
-    //    中解码字符经 quoted_state 重入 sw_dot/sw_dot_dot 逻辑的语义；
-    //    两遍处理与之等价）。
+    // 2. first pass: %XX decoding.
+    //    decoding must precede segment folding — a '/' produced by '%2f' must participate in
+    //    the later segment handling, otherwise paths like "/a%2f..%2f..%2fetc" can traverse
+    //    (cf. the nginx single-pass state machine where decoded characters re-enter the
+    //    sw_dot/sw_dot_dot logic via quoted_state; the two-pass form is equivalent).
     let decoded = decode_percent(uri)?;
 
     let has_leading_slash = decoded.first() == Some(&b'/');
     let trailing_slash = decoded.len() > 1 && decoded.ends_with(b"/");
 
-    // 3. 第二遍：按 '/' 分段 + "." / ".." 折叠 + merge_slashes
+    // 3. second pass: split on '/' + "." / ".." folding + merge_slashes
     let mut parts: Vec<Vec<u8>> = Vec::new();
     for raw_seg in decoded.split(|&b| b == b'/') {
         if raw_seg.is_empty() {
-            // 空段：merge_slashes on → 丢弃（前导 '/' 由 has_leading_slash 表达）
+            // empty segment: merge_slashes on → drop (the leading '/' is expressed by has_leading_slash)
             continue;
         }
         if raw_seg == b"." {
-            continue; // /./ → 移除该段（对照 sw_dot 的 u-- 回退）
+            continue; // /./ → remove the segment (cf. the sw_dot u-- back-up)
         }
         if raw_seg == b".." {
             if parts.is_empty() {
-                // 对照 sw_dot_dot：u-=4 回退越过 URI 头 → INVALID_REQUEST
+                // cf. sw_dot_dot: u-=4 backing past the URI head → INVALID_REQUEST
                 return Err(NormalizeError::DotDotOverflow);
             }
             parts.pop();
@@ -108,7 +108,7 @@ pub fn normalize(uri: &[u8], flags: UriFlags) -> Result<Cow<'_, [u8]>, Normalize
         parts.push(raw_seg.to_vec());
     }
 
-    // 4. 重组：/seg1/seg2/...（保留前导与结尾斜杠语义）
+    // 4. reassemble: /seg1/seg2/... (leading and trailing slash semantics kept)
     let mut out = Vec::with_capacity(decoded.len() + 8);
     if has_leading_slash || parts.is_empty() {
         out.push(b'/');
@@ -152,7 +152,7 @@ fn decode_percent(seg: &[u8]) -> Result<Vec<u8>, NormalizeError> {
                 i += 3;
                 continue;
             }
-            // 非法 % 序列：落到下方原样保留 '%'
+            // illegal % sequence: fall through to keep '%' verbatim below
         }
         out.push(seg[i]);
         i += 1;
@@ -183,7 +183,7 @@ mod tests {
 
     #[test]
     fn zero_copy_fast_path() {
-        // 无标记 → 借用原切片（对照 nginx 零拷贝语义）
+        // no flag → borrow the original slice (cf. the nginx zero-copy semantics)
         let uri = b"/simple/path";
         let out = normalize(uri, flags(false, false)).unwrap();
         assert!(matches!(out, Cow::Borrowed(_)));
@@ -194,30 +194,30 @@ mod tests {
     fn percent_decoding() {
         let out = normalize(b"/a%20b%2F", flags(false, true)).unwrap();
         assert_eq!(&out[..], b"/a b/");
-        // 非法序列原样
+        // illegal sequence kept verbatim
         let out = normalize(b"/x%zz/y%2", flags(false, true)).unwrap();
         assert_eq!(&out[..], b"/x%zz/y%2");
     }
 
     #[test]
     fn decoded_percent_not_redecoded() {
-        // %25 解码出 '%'：写单个字符且输出不重扫（对照 nginx
-        // sw_quoted_second ch=='%' → *u++ 单字符，不二次解码）
+        // '%25' decodes to '%': write a single character without rescanning the output (cf. nginx
+        // sw_quoted_second ch=='%' → *u++ single character, no second decode)
         let out = normalize(b"/%252e%252e/x", flags(false, true)).unwrap();
         assert_eq!(&out[..], b"/%2e%2e/x");
     }
 
     #[test]
     fn decoded_hash_not_truncate() {
-        // %23 解码出 '#'：保留字符，不触发 fragment 截断
-        // （对照 nginx：goto done 只在 p 读到字面 '#'）
+        // '%23' decodes to '#': keep the character, no fragment truncation
+        // (cf. nginx: goto done reads a literal '#' at p only)
         let out = normalize(b"/a%23b#c", flags(true, true)).unwrap();
         assert_eq!(&out[..], b"/a#b");
     }
 
     #[test]
     fn null_byte_rejected() {
-        // 对照 sw_quoted_second ch=='\0' → INVALID_REQUEST
+        // cf. sw_quoted_second ch=='\0' → INVALID_REQUEST
         assert_eq!(
             normalize(b"/a%00b", flags(false, true)),
             Err(NormalizeError::NullByte)
@@ -226,7 +226,7 @@ mod tests {
 
     #[test]
     fn decoded_dot_participates_in_folding() {
-        // %2e%2e 解码为 ".." 参与折叠（对照 research 文档提醒 3）
+        // '%2e%2e' decodes to ".." and participates in folding (cf. research note 3)
         let out = normalize(b"/a/%2e%2e/b", flags(false, true)).unwrap();
         assert_eq!(&out[..], b"/b");
         let out = normalize(b"/%2e/a", flags(false, true)).unwrap();
@@ -247,7 +247,7 @@ mod tests {
 
     #[test]
     fn dotdot_overflow_rejected() {
-        // 对照 sw_dot_dot：回退越过 URI 头 → INVALID_REQUEST（400）
+        // cf. sw_dot_dot: backing past the URI head → INVALID_REQUEST (400)
         assert_eq!(
             normalize(b"/../x", flags(true, false)),
             Err(NormalizeError::DotDotOverflow)
@@ -284,7 +284,7 @@ mod tests {
         assert_eq!(&out[..], b"/");
         let out = normalize(b"/.", flags(true, false)).unwrap();
         assert_eq!(&out[..], b"/");
-        // "/.." 越界 → 错误（对照 nginx u-=4 越界）
+        // "/.." out of bounds → error (cf. the nginx u-=4 overrun)
         assert_eq!(
             normalize(b"/..", flags(true, false)),
             Err(NormalizeError::DotDotOverflow)
@@ -293,16 +293,16 @@ mod tests {
 
     #[test]
     fn complex_combined() {
-        // 解码 + 折叠 + 合并 + 截断同时出现
+        // decoding + folding + merging + truncation all at once
         let out = normalize(b"/a%2f..//b/./c#x", flags(true, true)).unwrap();
-        // %2f 解码为 '/' → 段 "/a"、".."、""、"b"、"."、"c"
-        // 处理：a → ..(pop a) → b → c
+        // '%2f' decodes to '/' → segments "/a", "..", "", "b", ".", "c"
+        // processing: a → ..(pop a) → b → c
         assert_eq!(&out[..], b"/b/c");
     }
 
     #[test]
     fn plus_preserved_as_is() {
-        // plus 标记不触发处理（对照 nginx：URI 中 + 原样保留）
+        // the plus flag does not trigger processing (cf. nginx: '+' kept verbatim in the URI)
         let uri = b"/a+b";
         let out = normalize(
             uri,

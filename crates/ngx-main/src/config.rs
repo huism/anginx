@@ -72,8 +72,8 @@ pub fn load(path: &Path) -> Result<LoadedConfig, ConfigError> {
 /// directive (e.g. two http blocks) makes nginx report "directive is
 /// duplicate", while here the `-g` block is ignored (first hit).
 pub fn load_with_param(path: &Path, param: Option<&str>) -> Result<LoadedConfig, ConfigError> {
-    // -g 串先行解析（对照 ngx_conf_param 前置——语法错误先于文件
-    // 错误浮现）
+    // the -g string is parsed first (cf. ngx_conf_param running upfront — syntax
+    // errors surface before file errors)
     let g_directives = match param {
         Some(p) if !p.trim().is_empty() => {
             let tokens = tokenize(p).map_err(ConfigError::Lex)?;
@@ -86,9 +86,9 @@ pub fn load_with_param(path: &Path, param: Option<&str>) -> Result<LoadedConfig,
     Ok(cfg)
 }
 
-// 以下三个函数仅被 Linux 运行路径（run_http / signal_process）调用；
-// 非 Linux 平台只有单元测试引用它们，按平台静默 dead_code，保持
-// 跨平台零警告（函数本身平台无关，测试跨平台有效）。
+// the following three functions are only called from the Linux run path (run_http / signal_process);
+// on non-Linux platforms only unit tests reference them — dead_code is silenced per platform to
+// keep zero cross-platform warnings (the functions are platform-independent; tests work everywhere).
 
 /// First argument of a main-context directive (cf. the
 /// worker_processes/pid entries of ngx_core_module — process-model
@@ -312,30 +312,30 @@ mod tests {
             "gparam",
             "worker_processes 2;\nevents { worker_connections 512; }\n",
         );
-        // -g 补充指令 + 同名覆盖尝试
+        // -g supplementary directives + same-name override attempt
         let cfg = load_with_param(
             &path,
             Some("worker_processes 99; error_log /tmp/x.log notice;"),
         )
         .unwrap();
-        // 文件指令在前 → 首命中 = 文件值（对照 nginx 文件后解析胜）
+        // file directives first → first hit = file value (cf. nginx: later parse wins)
         assert_eq!(
             main_directive(&cfg.directives, "worker_processes"),
             Some("2")
         );
-        // -g 独有指令并入
+        // -g-only directives merged in
         assert_eq!(
             main_directive(&cfg.directives, "error_log"),
             Some("/tmp/x.log")
         );
-        // 指令总数 = 文件 2 + -g 2
+        // total directive count = 2 file + 2 -g
         assert_eq!(cfg.directives.len(), 4);
 
-        // 空串/None → 等同 load
+        // empty string / None → equivalent to load
         let cfg2 = load_with_param(&path, Some("  ")).unwrap();
         assert_eq!(cfg2.directives.len(), 2);
 
-        // -g 串语法错误（先于文件解析浮现——对照 ngx_conf_param 前置）
+        // -g string syntax error (surfaces before file parsing — cf. ngx_conf_param upfront)
         let err = load_with_param(&path, Some("worker_processes 2")).unwrap_err();
         assert!(matches!(err, ConfigError::Parse(_)));
         fs::remove_file(&path).ok();
@@ -399,7 +399,7 @@ mod tests {
         assert_eq!(parse_worker_connections(&cfg.directives).unwrap(), 64);
         fs::remove_file(&path).ok();
 
-        // 缺省：无 events 块 / 无 worker_connections → 1024
+        // default: no events block / no worker_connections → 1024
         let path2 = tmp_config("wconn2", "worker_processes 1;\n");
         let cfg2 = load(&path2).unwrap();
         assert_eq!(
@@ -408,7 +408,7 @@ mod tests {
         );
         fs::remove_file(&path2).ok();
 
-        // 非法值 / 0
+        // illegal value / 0
         let path3 = tmp_config("wconn3", "events { worker_connections 0; }\n");
         let cfg3 = load(&path3).unwrap();
         assert!(parse_worker_connections(&cfg3.directives).is_err());
@@ -431,7 +431,7 @@ mod tests {
             resolve_pid_path(&cfg2.directives, Some("/opt/pfx")),
             PathBuf::from("/opt/pfx/run/nginx.pid")
         );
-        // 缺省：logs/nginx.pid（对照 ngx_core_module）
+        // default: logs/nginx.pid (cf. ngx_core_module)
         let path3 = tmp_config("pidpath3", "events { }\n");
         let cfg3 = load(&path3).unwrap();
         assert_eq!(

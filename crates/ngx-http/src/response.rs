@@ -184,7 +184,7 @@ impl HttpResponse {
     pub fn serialize(&self, now_secs: u64) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.body.len() + 256);
 
-        // 状态行：HTTP/major.minor status reason
+        // status line: HTTP/major.minor status reason
         out.extend_from_slice(
             format!(
                 "HTTP/{}.{} {} {}\r\n",
@@ -196,28 +196,28 @@ impl HttpResponse {
             .as_bytes(),
         );
 
-        // Server（对照 ngx_http_server_string）
+        // Server (cf. ngx_http_server_string)
         if !self.has_header("Server") {
             out.extend_from_slice(format!("Server: {}\r\n", server_string()).as_bytes());
         }
-        // Date（对照 ngx_http_header_filter 的 Date 生成；RFC 7231 IMF-fixdate）
+        // Date (cf. ngx_http_header_filter Date generation; RFC 7231 IMF-fixdate)
         if !self.has_header("Date") {
             out.extend_from_slice(format!("Date: {}\r\n", format_http_date(now_secs)).as_bytes());
         }
-        // 用户头
+        // user headers
         for (n, v) in &self.headers {
             out.extend_from_slice(format!("{}: {}\r\n", n, v).as_bytes());
         }
-        // Content-Length（对照 header filter：未显式设置时按 body 长度；
-        // 304 例外——对照 ngx_http_clear_content_length：Not Modified
-        // 不发 Content-Length；HEAD 的原始长度由 http 层显式设置）
+        // Content-Length (cf. header filter: body length when not explicitly set;
+        // 304 exception — cf. ngx_http_clear_content_length: Not Modified
+        // sends no Content-Length; HEAD's original length is set explicitly by the http layer)
         if !self.has_header("Content-Length")
             && !self.has_header("Transfer-Encoding")
             && self.status != 304
         {
             out.extend_from_slice(format!("Content-Length: {}\r\n", self.body.len()).as_bytes());
         }
-        // Connection（对照 nginx keepalive 决策：keep-alive / close）
+        // Connection (cf. nginx keepalive decision: keep-alive / close)
         if !self.has_header("Connection") {
             let conn = if self.keep_alive {
                 "keep-alive"
@@ -226,7 +226,7 @@ impl HttpResponse {
             };
             out.extend_from_slice(format!("Connection: {}\r\n", conn).as_bytes());
         }
-        // 空行
+        // blank line
         out.extend_from_slice(b"\r\n");
         // body
         out.extend_from_slice(&self.body);
@@ -370,7 +370,7 @@ mod tests {
         let resp = error_page(HttpVersion::HTTP_1_1, 404, false);
         assert_eq!(resp.status, 404);
         let s = String::from_utf8(resp.body.clone()).unwrap();
-        // 对照 nginx special_response HTML 结构
+        // cf. nginx special_response HTML structure
         assert!(s.starts_with("<!DOCTYPE html>\r\n<html>\r\n"));
         assert!(s.contains("<head><title>404 Not Found</title></head>"));
         assert!(s.contains("<center><h1>404 Not Found</h1></center>"));
@@ -380,8 +380,8 @@ mod tests {
 
     #[test]
     fn http09_version_serialization() {
-        // HTTP/0.9 响应只有 body（对照 nginx：0.9 无头输出）——
-        // 简化：仍走完整序列化，由 http 层决定（0.9 请求不发送头）。
+        // HTTP/0.9 response carries body only (cf. nginx: 0.9 emits no headers) —
+        // simplified: still goes through full serialization, decided by the http layer (0.9 requests send no headers).
         let resp = HttpResponse::new(HttpVersion::HTTP_0_9, 200).with_body(b"data".to_vec());
         assert_eq!(&resp.body[..], b"data");
     }

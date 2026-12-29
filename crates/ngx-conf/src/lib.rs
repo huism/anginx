@@ -79,7 +79,7 @@ mod tests {
 
         let http = &dirs[3];
         assert_eq!(http.name, "http");
-        // http 块内：include(0) default_type(1) sendfile(2) keepalive_timeout(3) server(4)
+        // inside the http block: include(0) default_type(1) sendfile(2) keepalive_timeout(3) server(4)
         let server = &http.block.as_ref().unwrap()[4];
         assert_eq!(server.name, "server");
         let location = &server.block.as_ref().unwrap()[2];

@@ -11,19 +11,22 @@
   匹配、HTTP/1.1 pipelining）。架构性遗留项（流式三件套、h2
   proxy_pass 等）移入长期 backlog——依据见基准报告（缓冲架构无
   功能缺口，吞吐达 nginx 84%–98%）
-- **最后更新**：2026-12-28（会话 14：**候选任务池全部完成——
-  P0 #1–#6、P1 #7–#11、P2 #12–#16、P3 #17–#18 全数落地**，逐项
+- **最后更新**：2026-12-28（会话 15：**示例站更新至当前功能特性
+  集；h2 失败切换 diff 代码评审——P2 fd 双重关闭 + 三项 P3 修复
+  （带回归测试）；全仓库代码注释英文化（~2450 行）；注释语言
+  规则扩展至全部代码注释**。会话 14：候选任务池全部完成——
+  P0 #1–#6、P1 #7–#11、P2 #12–#16、P3 #17–#18 全数落地，逐项
   独立 commit。会话 13：双语文档、英文默认。会话 12：程序统一
   命名 `anginx`。会话 11：rustdoc 全量英文化。会话 10：测试
-  补强 + 压测 + 环境解构——覆盖率 91.64%→92.34%；**脚本/测试/
-  压测改为 Linux 直接运行，本地辅助不入 git**）
+  补强 + 压测 + 环境解构——覆盖率 91.64%→92.34%；脚本/测试/
+  压测改为 Linux 直接运行，本地辅助不入 git）
 - **crate 命名**：内部 crate 统一 `ngx-*` 功能域命名——
   原 `crates/ioring-nginx` 已更名 `crates/ngx-main`；产物二进制名即
   统一程序名 **`anginx`**（2026-12-28 用户定名；版本横幅 /
   Server 头 / 文档一致；仓库目录名不变。沿革：`ioring-nginx` →
   `iouring-nginx`（12-27）→ `anginx`（12-28））
-- **测试基线**：Linux 内 **639 测试全过**（workspace 单元 + 集成 +
-  doctest，会话 14 计数）；宿主机纯逻辑子集跨平台；clippy
+- **测试基线**：Linux 内 **649 测试全过**（workspace 单元 + 集成 +
+  doctest，会话 15 计数，含四项评审回归测试）；宿主机纯逻辑子集跨平台；clippy
   --all-targets 零警告；cargo fmt 通过；**区域覆盖率 91.71% /
   行 92.31%（会话 14 复测；master.rs 经 fork/收割故障注入强化至
   83.61% 区域——会话 10 基线行 92.34%）**
@@ -197,6 +200,44 @@
     ngx_http_keepalive_handler）；e2e x2（同段双 GET、POST(CL)+GET
     上游 body 纯净断言）；偏差：chunked 终止块后超出字节仍丢弃
 - 测试增长：Linux 326 → 336（http 230 → 240）；宿主机纯逻辑 179
+
+## 会话 15 记录（2026-12-28：示例刷新、评审修复、注释全量英文化）
+
+分支状态：`main` 承载示例刷新（a9d8569 词法修复 + 23cd235 示例
+更新）；分支 `review/h2-failover-fd-double-close`（自 main 开出）
+承载评审修复与注释英文化——由 15 个细粒度 commit 合并为
+**3 个 commit**（fix / refactor / docs）并**已推送 origin**；
+合并回 `main` 待用户决定。
+
+1. **示例站刷新**（main）：词法引号规则对齐 nginx
+   `ngx_conf_read_token`（a9d8569）；随后 `example/` 更新至当前
+   功能特性集——upstream 健康标记/调度算法、max_ranges、
+   sub_filter、concat、重试策略、keepalive 池统计、TLS-h2 代理
+   演示；`example/test.sh` 冒烟套件扩展（23cd235）
+2. **h2 失败切换 diff 代码评审**（`/rust-code-review`，合并为
+   fix commit 0e61800）：
+   - **P2 已修**：h2 DNS 地址级失败切换双重关闭上游
+     fd——`ProxySession::close_fd()` 改为 close + 复位 -1（幂等），
+     Drop 经其路由；回归测试
+     `proxy_session_close_fd_idempotent_no_double_close` /
+     `proxy_session_drop_closes_fd_once`
+   - **P3 已修**：DNS 失败切换尊重 `proxy_next_upstream` 策略门禁
+     （`h2_failover_error_allowed`）；三处上游 socket
+     创建统一 `make_upstream_socket`——fcntl 失败不再遗留阻塞
+     fd；`ci.sh` fmt 并行失败诊断可达；
+     user-guide h2 失败切换策略条款双语同步
+3. **注释语言清理**（合并为 refactor commit cd66ade）：仓库内
+   全部代码注释译成英文——`crates/`
+   （五个 crate）、`scripts/`、`example/`（shell/python/conf）
+   共 ~2450 行，逐行核对必要性与准确性；字符串 / 日志文案 /
+   断言消息刻意保持中文（范围划分）。每 crate 译后验证
+   测试 + clippy + fmt；最终 workspace 测试 649/649、clippy
+   `-D warnings` 零警告、fmt 通过、示例部署 + 冒烟 64/64
+4. **规则更新**：`CLAUDE.md` 第 6 条示例改英文 `cf.` 形式；第 7
+   条由"仅 rustdoc"扩展为**全部代码注释英文**（自查 grep 同步
+   放宽）；`docs/development.md` / `.zh.md` 同 commit 双语同步
+5. **待办 / 下一步**：评审分支已推送 origin（合并回 `main` 待
+   用户决定）；外部依赖项不变（CI remote 化、wrk 基准）
 
 ## 会话 14 记录（2026-12-28：候选任务池全部完成）
 
