@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>anginx vs nginx 可视化压测</title>
+<link rel="stylesheet" href="css/bench.css">
+</head>
+<body>
+<header>
+  <h1>anginx vs nginx 可视化压测</h1>
+  <p class="sub">Rust + io_uring 复刻 nginx —— ab 压测对比仪表盘（方法学对齐 <code>scripts/bench-m9.sh</code>：预热 / 钉核 / 中位数 / CV%）</p>
+  <div id="status-badges"></div>
+</header>
+
+<main>
+  <!-- parameter panel -->
+  <section id="params">
+    <h2>压测参数</h2>
+    <div class="scenario-list" id="scenario-list">
+      <!-- scenario checkboxes rendered by bench.js from /api/status -->
+    </div>
+    <div class="param-row">
+      <label>并发 <code>-c</code>
+        <input type="number" id="p-concurrency" min="1" max="1000" value="50">
+      </label>
+      <label>请求数 <code>-n</code>
+        <input type="number" id="p-requests" min="100" max="2000000" step="1000" value="20000">
+      </label>
+      <label>轮数
+        <input type="number" id="p-rounds" min="1" max="5" value="1">
+      </label>
+      <label class="check"><input type="checkbox" id="p-warmup" checked> 预热</label>
+      <label class="check"><input type="checkbox" id="p-pin" checked> CPU 钉核（taskset）</label>
+    </div>
+    <div class="param-row">
+      <button id="run-btn" class="primary">开始压测</button>
+      <button id="stop-btn">停止被测服务器</button>
+      <span id="run-error"></span>
+    </div>
+    <p class="hint">被测：nginx <code>:18091</code> vs anginx <code>:18092</code>（代理场景经静态 origin <code>:18093</code>）；负载器 ab 钉于 <code>8-11</code>。多轮时取中位数对比。</p>
+  </section>
+
+  <!-- live progress -->
+  <section id="progress" class="hidden">
+    <h2>压测过程</h2>
+    <div id="progress-track"><div id="progress-fill"></div></div>
+    <div id="progress-text"></div>
+  </section>
+
+  <!-- results -->
+  <section id="results" class="hidden">
+    <h2>压测结果 <span id="results-meta" class="meta"></span></h2>
+    <div id="results-notes"></div>
+    <div id="ratio-summary"></div>
+    <h3>RPS 对比</h3>
+    <div class="chart-wrap"><canvas id="rps-chart"></canvas></div>
+    <h3>时延对比（mean，ms，越低越好）</h3>
+    <div class="chart-wrap"><canvas id="lat-chart"></canvas></div>
+    <h3>明细</h3>
+    <div class="table-wrap"><table id="results-table"></table></div>
+    <div id="tooltip" class="hidden"></div>
+  </section>
+</main>
+
+<script src="js/bench.js"></script>
+</body>
+</html>

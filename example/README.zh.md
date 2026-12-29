@@ -12,11 +12,14 @@ curl/openssl，见 `docs/development.md`）。
 
 ```bash
 example/deploy.sh    # 一键：构建 → 证书/大文件 → 启动后端 → 启动服务 → 自检
-example/test.sh      # 功能测试套件（64 项断言）
+example/test.sh      # 功能测试套件（70 项断言）
 example/stop.sh      # 停止
 ```
 
 部署完成后浏览器直接访问：**http://127.0.0.1:18080/**
+
+独立的可视化压测组件（仪表盘 + 控制面，anginx vs nginx）位于
+[`example/bench/`](bench/README.zh.md)——与演示站部署相互独立。
 
 ## 目录结构
 
@@ -28,6 +31,7 @@ example/
 ├── conf/nginx.conf    演示配置（逐条注释对应特性）
 ├── backend/api.py     演示后端 API（Python 标准库，无依赖）
 ├── www/               静态站点（首页/样式/脚本/错误页/目录/头像）
+├── bench/             可视化压测组件（仪表盘 + 控制面；见 bench/README.zh.md）
 ├── run/               运行时产物（pid/日志；gitignored）
 └── certs/             自签证书（deploy.sh 生成；gitignored）
 ```
@@ -76,6 +80,7 @@ example/
 | USR1 日志轮转 | `mv run/access.log run/access.log.old && kill -USR1 $(cat run/nginx.pid)` | 新日志文件重建 |
 | HUP reload | `kill -HUP $(cat run/nginx.pid)` 后再请求 | 服务照常（error.log 见 reconfiguring） |
 | 优雅停止 | `example/stop.sh` | TERM → worker 退出 → master 删 pid |
+| 可视化压测 | http://127.0.0.1:18080/bench/ | 仪表盘——调参/实时过程/anginx vs nginx 图形对比（控制面 :18090 由 deploy.sh 启动；API 经 `/bench/api/` 代理） |
 
 ## 端口一览
 
@@ -85,6 +90,7 @@ example/
 | 18081 | 第二 listener（多端口监听演示） |
 | 18082 | 后端 API（python3，仅本机 127.0.0.1） |
 | 18085 | keepalive_timeout 2s 演示 |
+| 18090 | 压测控制面（python3，仅本机；仪表盘亦可独立经 `/bench/` 访问） |
 | 18443 | TLS（自签证书；ALPN 协商 h2） |
 
 ## 已知偏差（演示中可能观察到）

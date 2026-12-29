@@ -32,7 +32,9 @@
   per-request CPU (+68%: 12.6 vs 7.5µs measured) with identified
   targets, dedicated follow-up queued. Two new open issues logged
   (timeout-SQE accumulation; B/D hot-path gap). Workspace
-  661 → 663 tests, all pass; clippy zero warnings**. Session 21: **http_429 class gap
+  661 → 663 tests, all pass; clippy zero warnings; visual load-test
+  component added under `example/bench` (dashboard + control plane,
+  bilingual READMEs)**. Session 21: **http_429 class gap
   fixed — FT_HTTP_429 (0x400, the nginx value) + parse token +
   status arm; the `updating` token deliberately not accepted
   (cache-only — inert without proxy_cache, noted at the constants);
@@ -433,6 +435,37 @@ constants, proxy machinery); logged as open issues (including the
 discovered timeout-SQE accumulation — per-request `Timeout` SQEs never
 cancelled, pending kernel timers grow with rate × window) and queued
 as the priority follow-up session.
+
+### Visual benchmark component (`example/bench`)
+
+Added on the same branch at user request: a self-contained benchmark
+dashboard — browser-side parameter tuning (scenario / `-c` / `-n` /
+rounds / warmup / pinning), a live progress panel, progressively
+rendered canvas charts (grouped RPS + latency bars, ratio chips
+against the 99% target, hover tooltips, detail table with per-round
+samples), results persisted to `run/results.json`. Architecture
+follows the demo-backend pattern: Python-stdlib control plane
+(`serve.py`, 127.0.0.1:18090) orchestrating ab against two subject
+servers (nginx-test :18091 / anginx-test :18092 + static origin
+:18093 for the proxy scenario); methodology mirrors bench-m9.sh
+(warmup / pinning / sanity retry / cooldown / median + CV). Verified
+end-to-end (API flow, run completion, subject cleanup); bilingual
+READMEs + example/README pointers; `run/` and `__pycache__`
+gitignored.
+
+Demo-site integration (same branch, user request): the dashboard
+assets live under `example/www/bench/` (anginx serves them statically
+at /bench/); the control plane keeps its standalone mode
+(:18090/bench/) and additionally accepts the embedded shape
+(`/bench/api/*` aliased to `/api/*`); the dashboard JS uses relative
+API paths, so one page works on both mounts with no injection.
+`example/conf/nginx.conf` proxies `/bench/api/` → :18090/api/
+(prefix replacement, cf. the /v1/ demo); deploy.sh starts the control
+plane best-effort; stop.sh stops it (plus leftover bench subject
+servers); the demo homepage gained section 6 (可视化压测); test.sh
+group I asserts the static pages + the proxied API (65 → 70
+assertions); READMEs updated (integration section, port tables,
+assertion count).
 
 ## Session 21 record (2026-12-29: the http_429 class gap fixed — ISSUES open section empty)
 

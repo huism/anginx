@@ -37,7 +37,7 @@ fi
 echo "== [3/6] 停旧实例（幂等重部署）=="
 "$HERE/stop.sh" >/dev/null 2>&1 || true
 
-echo "== [4/6] 启动后端 API（python3，127.0.0.1:18082）=="
+echo "== [4/6] 启动后端 API + 压测控制面（python3，:18082 / :18090）=="
 # backgrounding: nohup as a standalone statement + stdin/stdout/stderr fully redirected (detached from session)
 cd "$HERE"
 nohup python3 backend/api.py 18082 > run/backend.log 2>&1 < /dev/null &
@@ -55,6 +55,19 @@ if [ "$backend_ready" != "1" ]; then
     echo "!! 后端 18082 未就绪——查看 run/backend.log"
     exit 1
 fi
+# visual bench control plane (example/bench/serve.py) — best-effort: the demo
+# site itself works without it (the dashboard reports the control plane down)
+nohup python3 bench/serve.py 18090 > run/bench-ui.log 2>&1 < /dev/null &
+echo $! > run/bench-ui.pid
+bench_ready=0
+for _ in $(seq 1 20); do
+    if curl -sf -m 1 -o /dev/null http://127.0.0.1:18090/api/status; then
+        bench_ready=1
+        break
+    fi
+    sleep 0.2
+done
+[ "$bench_ready" = "1" ] || echo "?? 压测控制面 18090 未就绪——查看 run/bench-ui.log（不影响主站）"
 cd "$ROOT"
 
 echo "== [5/6] 配置检查 + 启动 anginx（-d daemon）=="
@@ -99,6 +112,7 @@ cat <<EOF
  TLS + h2:    https://127.0.0.1:18443/  （curl -k --http2）
  h2c:         curl --http2-prior-knowledge http://127.0.0.1:18080/
  后端计数:    http://127.0.0.1:18080/api/stats
+ 可视化压测:  http://127.0.0.1:18080/bench/  （控制面 :18090，deploy.sh 已启动）
 
  功能测试:    example/test.sh
  停止服务:    example/stop.sh
