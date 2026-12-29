@@ -43,7 +43,11 @@ bash scripts/bench-m9.sh           # benchmark (needs the nginx vendor build + a
 
 **Git discipline**:
 
-- One commit per feature / bug fix / doc update; message format
+- **Commit hygiene** (user rule, 2026-12-29): one coherent change
+  (a feature / bug fix together with its tests and docs) lands as
+  **one commit**; after completing changes, review the commit log
+  and merge/squash redundant commits — ideally leaving one; the
+  message must be **accurate and concise**. Format
   `<type>: <summary>`, type ∈ {feat, fix, docs, refactor, test,
   build, chore}, ending with
   `Co-Authored-By: Claude Code <noreply@anthropic.com>`
@@ -85,6 +89,13 @@ bash scripts/bench-m9.sh           # benchmark (needs the nginx vendor build + a
    `grep -rnP "(//|///|//!).*[一-鿿]" crates/` and
    `grep -rnP "#.*[一-鿿]" scripts/ example/ --include='*.sh'
    --include='*.py' --include='*.conf'`.
+
+**Issue ledger** (user rule, 2026-12-29): every issue discovered
+during development — **fixed or unfixed** — must be recorded in
+`docs/ISSUES.md` (bilingual; Chinese in `ISSUES.zh.md`). Each entry:
+date, one-line description, status (fixed → landing branch/session;
+unfixed → reason/scope), and a link to the detailed `PROGRESS.md`
+session record.
 
 ## Platform limitations (important)
 

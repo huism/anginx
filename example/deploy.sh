@@ -23,12 +23,14 @@ cargo build --release
 echo "== [2/6] 准备运行目录 / 自签证书 / 演示大文件 =="
 mkdir -p "$HERE/run" "$HERE/certs" "$HERE/www/downloads"
 if [ ! -f "$HERE/certs/server.crt" ] || [ ! -f "$HERE/certs/server.key" ]; then
+    # $HERE-based paths (CWD is repo root here; relative certs/ would not exist)
     openssl req -x509 -newkey rsa:2048 \
-        -keyout certs/server.key -out certs/server.crt -days 365 -nodes \
-        -subj '/CN=localhost' -addext 'subjectAltName=DNS:localhost,IP:127.0.0.1' 2>/dev/null
+        -keyout "$HERE/certs/server.key" -out "$HERE/certs/server.crt" -days 365 -nodes \
+        -subj '/CN=localhost' -addext 'subjectAltName=DNS:localhost,IP:127.0.0.1' 2>/dev/null || {
+        echo "!! 自签证书生成失败（openssl 不可用?）"; exit 1; }
 fi
 if [ ! -f "$HERE/www/downloads/large.bin" ]; then
-    head -c 1048576 /dev/urandom > www/downloads/large.bin
+    head -c 1048576 /dev/urandom > "$HERE/www/downloads/large.bin"
     echo "   已生成 www/downloads/large.bin（1 MiB 随机内容）"
 fi
 

@@ -39,10 +39,12 @@ bash scripts/bench-m9.sh           # 基准压测（需 nginx vendor 构建 + ab
 
 **Git 纪律**：
 
-- 每个功能特性 / bug 修复 / 文档更新单独 commit；提交信息格式
-  `<type>: <简述>`，type ∈ {feat, fix, docs, refactor, test, build,
-  chore}，结尾加 `Co-Authored-By: Claude Code
-  <noreply@anthropic.com>`
+- **commit 卫生**（用户定，2026-12-29）：一个完整改动（功能特性 /
+  bug 修复连同其测试与文档）合为**一个 commit**；完成改动后审视
+  commit 日志、合并/压缩冗余 commit——最好只留 1 个；提交信息
+  必须**准确精简**。格式 `<type>: <简述>`，type ∈ {feat, fix,
+  docs, refactor, test, build, chore}，结尾加 `Co-Authored-By:
+  Claude Code <noreply@anthropic.com>`
 - **本地提交后不自动推送远程**（用户定，2026-12-28）：停在本地
   commit，`git push` 须等用户明确确认
 - **分支纪律**（用户定，2026-12-29）：新特性 / bug 修复的改动
@@ -73,6 +75,12 @@ bash scripts/bench-m9.sh           # 基准压测（需 nginx vendor 构建 + ab
    `grep -rnP "(//|///|//!).*[一-鿿]" crates/` 与
    `grep -rnP "#.*[一-鿿]" scripts/ example/ --include='*.sh'
    --include='*.py' --include='*.conf'`。
+
+**问题台账**（用户定，2026-12-29）：开发中发现的问题——**无论已
+修复还是未修复**——都必须记录到 `docs/ISSUES.zh.md`（中英双版，
+英文规范路径 `ISSUES.md`）。每条：日期、一行描述、状态（已修复 →
+落地分支/会话；未修复 → 原因/范畴），并链接到 `PROGRESS.zh.md`
+会话记录中的详细叙述。
 
 ## 平台限制（重要）
 

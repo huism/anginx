@@ -15,12 +15,24 @@
   to the long-term backlog — rationale in the benchmark report
   (no functional gap under the buffered architecture, throughput
   reaches 84%–98% of nginx)
-- **Last updated**: 2026-12-28 (session 16: **branch discipline
-  codified; example first-deploy test failures root-caused to a
-  worker SIGSEGV — io_uring armed-read delayed-copy heap
-  corruption — fixed with shutdown-before-close; daemon-mode bind
-  failures made visible (bind moved before daemonize, mirroring
-  ngx_init_cycle → ngx_daemon)**; each with a regression test.
+- **Last updated**: 2026-12-29 (session 17: **example demo
+  inspection — three fixes with regression coverage: deploy.sh
+  wrote certs/large file outside example/ (relative paths vs the
+  repo-root CWD); proxy_pass variable-URI templates leaked the
+  location tail into the last query parameter (nginx uses the
+  evaluated URI verbatim); the upstream retry cached-connection
+  bump applied to every class (nginx gates it on FT_ERROR —
+  single-server groups no longer retry read timeouts**; demo suite
+  64 → 65 assertions, workspace 651 → 653 tests, all pass. Also
+  codified the **issue-record + commit-hygiene discipline** (new
+  bilingual issue ledger `docs/ISSUES.md`; this branch's commits
+  reviewed and squashed to one per the new rule).
+  Session 16: **branch discipline codified; example first-deploy
+  test failures root-caused to a worker SIGSEGV — io_uring
+  armed-read delayed-copy heap corruption — fixed with
+  shutdown-before-close; daemon-mode bind failures made visible
+  (bind moved before daemonize, mirroring ngx_init_cycle →
+  ngx_daemon)**; each with a regression test.
   Session 15: example site updated to the current feature set; rust
   code review on the h2 failover diff — P2 fd double-close + three
   P3s fixed with regression tests; ALL code comments translated to
@@ -40,9 +52,9 @@
   name **`anginx`** (user-decided 2026-12-28; version banner / Server
   header / docs consistent; repo directory name unchanged. History:
   `ioring-nginx` → `iouring-nginx` (12-27) → `anginx` (12-28))
-- **Test baseline**: all **651 tests pass** on Linux (workspace
-  unit + integration + doctests, session-16 count incl. the two
-  new bug regression tests); host-side
+- **Test baseline**: all **653 tests pass** on Linux (workspace
+  unit + integration + doctests, session-17 count incl. the two
+  demo-inspection regression tests); host-side
   pure-logic subset cross-platform; clippy --all-targets zero
   warnings; cargo fmt passes; **region coverage 91.71% / line
   92.31% (session-14 re-measure; master.rs reinforced to 83.61%
@@ -269,6 +281,88 @@ Below are historical "next steps" records (all completed/closed):
     still dropped
 - Test growth: Linux 326 → 336 (http 230 → 240); host-side pure
   logic 179
+
+## Session 17 record (2026-12-29: example demo inspection — deploy paths, proxy variable-URI tail, retry bump class gate)
+
+Branch state (local, **not pushed** — awaiting user confirmation):
+`fix/example-demo-issues` (off main) — per the new commit-hygiene
+discipline, all of this session's work lands as a **single
+commit**.
+
+Ran the example demo end-to-end (`deploy.sh` → `test.sh` →
+`stop.sh`) and inspected the runtime logs against vendor
+nginx-1.27.4 (`scripts/fetch-nginx.sh`); three issues found, all
+fixed with regression coverage:
+
+1. **deploy.sh relative paths** — the script `cd`s to the repo
+   root, but the cert generation (`openssl req -keyout certs/…`)
+   and the large-file generation (`> www/downloads/large.bin`)
+   used paths relative to that CWD → they resolved outside
+   `example/` (directories don't exist there) → openssl failed
+   and `set -e` aborted silently (stderr swallowed by
+   `2>/dev/null`). Fixed: `$HERE`-based paths + an explicit
+   failure message.
+2. **proxy_pass variable-URI location tail leak** — the template
+   `…?u=$uri&tag=demo` + location `/var-uri/` produced
+   `tag=demox`: anginx appended the location tail after the
+   evaluated proxy_pass URI even when the template carried
+   variables. Vendor check (`ngx_http_proxy_create_request`,
+   ngx_http_proxy_module.c): the variables branch
+   (`plcf->proxy_lengths && ctx->vars.uri.len`) copies the
+   evaluated URI **verbatim** — no tail, no original args; only
+   the no-variables branch appends the tail + args. Fixed: tail
+   append gated on the template carrying no variables; demo
+   assertion tightened to `tag=demo"` (exact termination).
+3. **Upstream retry cached-bump class gate** — a `/slow/x` read
+   timeout on the single-server group hit the backend **twice**
+   (error.log `upstream retry: attempt 2`): the keepalive-pool
+   reuse bump (`peer_tries + reused`) applied to every retry
+   class. Vendor check (`ngx_http_upstream_next`): the bump is
+   `if (u->peer.cached && ft_type == NGX_HTTP_UPSTREAM_FT_ERROR)
+   u->peer.tries++` — **error class only** (stale-keepalive
+   silent reconnect); the single-server free branch zeroes
+   `tries` and no bump applies to timeout/status → no retry (504
+   after one attempt). Fixed: the failure class threaded through
+   the budget check + retry carry-over; bump gated on FT_ERROR.
+   Demo suite +1 assertion (backend request count = 1 after a
+   read timeout).
+
+Verification: both server behaviors reproduced and root-caused
+via instrumented builds before fixing; workspace 651 → **653
+tests all pass** (+2 regression: integration
+`proxy_pass_variable_uri_location_tail_not_appended`, unit
+`proxy_retry_cached_bump_error_class_only`); demo suite 64 →
+**65 assertions all pass**; clippy --all-targets zero warnings;
+cargo fmt clean.
+
+Findings reported but **not fixed** (multi-server scope, invisible
+in the single-server demo):
+
+- Status-class retry decision lives only on the buffered
+  `Complete` path — responses that start streaming (headers +
+  body split across reads — the common case) skip it; nginx
+  decides at header-parse completion (`process_header` →
+  `test_next`) before body relay
+- Variables template without `?`: anginx passes the original args
+  through (existing test `proxy_pass_variable_uri_args_passthrough`
+  encodes this); nginx's variables branch drops the original args
+  unconditionally
+- Multi-server cached-error case: anginx's budget allows N+1
+  attempts vs nginx's N (the round-robin tried mask gives each
+  peer at most one try per request; anginx retry selection has no
+  tried mask)
+
+All six findings above (three fixed, three open) are the first
+entries of the new issue ledger [`docs/ISSUES.md`](ISSUES.md).
+
+**Development discipline codified** (user directive, this session):
+discovered issues — fixed and unfixed — must be recorded in the
+dedicated ledger `docs/ISSUES.md` (new, bilingual); and commit
+hygiene formalized — after completing changes, review the commit
+log, merge/squash redundant commits (ideally one per change set),
+message accurate and concise. Codified in CLAUDE.md rule 1 + rule
+3 and `docs/development.md`/`.zh.md`; this branch is its first
+application (the three fix commits + docs squashed to one).
 
 ## Session 16 record (2026-12-28: branch discipline, example first-deploy SIGSEGV root cause + fixes)
 
