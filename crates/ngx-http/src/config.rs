@@ -392,6 +392,11 @@ pub const FT_HTTP_503: u32 = 0x40;
 pub const FT_HTTP_504: u32 = 0x80;
 pub const FT_HTTP_403: u32 = 0x100;
 pub const FT_HTTP_404: u32 = 0x200;
+pub const FT_HTTP_429: u32 = 0x400;
+// cf. the remaining nginx FT bits: UPDATING (0x800) serves the
+// proxy_cache stale paths — with no cache module the token would be
+// inert, so it is deliberately not accepted; BUSY_LOCK / MAX_WAITING /
+// NOLIVE / OFF are internal or directive-level (off = 0)
 pub const FT_NON_IDEMPOTENT: u32 = 0x4000;
 
 /// `proxy_next_upstream` default (nginx: `error timeout`).
@@ -432,6 +437,7 @@ pub(crate) fn parse_next_upstream_flag(tok: &str) -> Result<u32, ConfigError> {
         "http_504" => Ok(FT_HTTP_504),
         "http_403" => Ok(FT_HTTP_403),
         "http_404" => Ok(FT_HTTP_404),
+        "http_429" => Ok(FT_HTTP_429),
         "non_idempotent" => Ok(FT_NON_IDEMPOTENT),
         "off" => Ok(0),
         other => Err(ConfigError::UpstreamInvalid(format!(
@@ -2656,6 +2662,15 @@ mod tests {
         assert_eq!(
             cfg.effective_next_upstream(s, None).flags,
             FT_ERROR | FT_TIMEOUT | FT_HTTP_502
+        );
+
+        // http_429 token (cf. the ngx_http_proxy_next_upstream_masks table)
+        let block = http_block("proxy_next_upstream http_429; server { listen 80; }");
+        let cfg = parse_http(&block).unwrap();
+        let s = &cfg.servers[0];
+        assert_eq!(
+            cfg.effective_next_upstream(s, None).flags,
+            FT_ERROR | FT_TIMEOUT | FT_HTTP_429
         );
 
         // off → cleared (cf. the ngx_http_upstream off branch)

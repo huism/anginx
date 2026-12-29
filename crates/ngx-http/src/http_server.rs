@@ -5259,6 +5259,7 @@ impl HttpServer {
             504 => config::FT_HTTP_504,
             403 => config::FT_HTTP_403,
             404 => config::FT_HTTP_404,
+            429 => config::FT_HTTP_429,
             _ => return false,
         };
         // status classes never get the cached-connection bump (the bump
@@ -11477,6 +11478,76 @@ mod tests {
         s.write_all(b"GET /a HTTP/1.1\r\nHost: t\r\n\r\n").unwrap();
         let resp3 = read_message(&mut r);
         assert_eq!(resp3.status, 200, "off 时连接失败仍应计入 max_fails");
+        handle.stop();
+        jh.join().unwrap();
+    }
+
+    /// 429 status-class retry (cf. the ngx_http_upstream_next_errors
+    /// `{429}` entry): with the http_429 flag the retried 429 counts
+    /// toward max_fails like any other non-403/404 class (the free
+    /// state is NGX_PEER_FAILED)
+    #[test]
+    fn proxy_status_retry_429_counts_toward_max_fails() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let hits_a = Arc::new(AtomicUsize::new(0));
+        let ha = Arc::clone(&hits_a);
+        let ba = spawn_backend_n(
+            move |_| {
+                ha.fetch_add(1, Ordering::SeqCst);
+                b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 3\r\n\r\n429".to_vec()
+            },
+            2,
+        );
+        let bb = spawn_backend_n(
+            |_| b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec(),
+            2,
+        );
+        let grp = |port_a: u16, port_b: u16| crate::config::UpstreamConfig {
+            name: "grp".into(),
+            servers: vec![
+                crate::config::UpstreamServer {
+                    host: "127.0.0.1".into(),
+                    port: port_a,
+                    weight: 1,
+                    max_fails: 1,
+                    fail_timeout: std::time::Duration::from_secs(10),
+                    down: false,
+                },
+                crate::config::UpstreamServer {
+                    host: "127.0.0.1".into(),
+                    port: port_b,
+                    weight: 1,
+                    max_fails: 1,
+                    fail_timeout: std::time::Duration::from_secs(10),
+                    down: false,
+                },
+            ],
+            keepalive: 0,
+            algorithm: Default::default(),
+        };
+        let mut cfg = proxy_config_up(
+            vec![grp(ba.port(), bb.port())],
+            None,
+            vec![("/".to_string(), Some(pp("grp", 0, None)))],
+        );
+        Arc::get_mut(&mut cfg).unwrap().next_upstream |= crate::config::FT_HTTP_429;
+        let (jh, handle, addr) = spawn_config(cfg);
+        let mut s = connect(addr);
+        let mut r = BufReader::new(s.try_clone().unwrap());
+        // request 1: A's 429 retried to B → the client gets B's 200
+        s.write_all(b"GET /a HTTP/1.1\r\nHost: t\r\n\r\n").unwrap();
+        let resp1 = read_message(&mut r);
+        assert_eq!(resp1.status, 200);
+        assert_eq!(resp1.body, b"ok");
+        // request 2: A excluded (the retried 429 counted) → B directly
+        s.write_all(b"GET /a HTTP/1.1\r\nHost: t\r\n\r\n").unwrap();
+        let resp2 = read_message(&mut r);
+        assert_eq!(resp2.status, 200);
+        assert_eq!(
+            hits_a.load(Ordering::SeqCst),
+            1,
+            "429 重试应计入 max_fails（A 被窗口剔除）"
+        );
         handle.stop();
         jh.join().unwrap();
     }

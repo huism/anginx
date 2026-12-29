@@ -10,14 +10,13 @@
 
 ## 未修复
 
-| 日期 | 问题 | 暂缓原因 | 详情 |
-|------|------|----------|------|
-| 2026-12-29 | `proxy_next_upstream` 缺 http_429 类：nginx FT 表含 429（`NGX_HTTP_UPSTREAM_FT_HTTP_429` = 0x400；`ngx_http_upstream_next_errors` 有 `{429}` 条目），anginx 常量/解析/状态映射止于 404——配置 `proxy_next_upstream http_429` 被判未知值拒绝 | 会话 20 vendor 核对时发现；修复量小（0x400 在 anginx 位空间空闲；解析 token + 状态臂；按类标记已经 5xx 臂覆盖 429），但扩大用户可见指令面——待用户决策 | [会话 20](PROGRESS.zh.md) |
+_截至会话 21（2026-12-29）无开放问题。_
 
 ## 已修复
 
 | 日期 | 问题 | 落地 | 详情 |
 |------|------|------|------|
+| 2026-12-29 | `proxy_next_upstream` 缺 http_429 类：nginx FT 表含 429（`NGX_HTTP_UPSTREAM_FT_HTTP_429` = 0x400；`ngx_http_upstream_next_errors` 有 `{429}` 条目），anginx 常量/解析/状态映射止于 404——配置 `proxy_next_upstream http_429` 被判未知值拒绝 | 分支 `fix/issues-roadmap-followup`（会话 21）——FT_HTTP_429 = 0x400（nginx 值；位空间空闲）+ 解析 token + 状态臂（会话 20 的按类标记已经非 403/404 失败臂覆盖 429，对照 free 状态 NGX_PEER_FAILED）；`updating` token 有意不接纳——服务 proxy_cache stale 路径，无 cache 模块时为空转（常量处注记）；directive-group 测试扩展 + 集成测试 `proxy_status_retry_429_counts_toward_max_fails` | [会话 21](PROGRESS.zh.md) |
 | 2026-12-29 | 状态码类重试的上游健康计数：nginx 对除 403/404 外的所有类以 `NGX_PEER_FAILED` 释放对等（→ round-robin `fails++`——5xx 计入 `max_fails`），anginx 状态类重试路径对所有状态码类均 mark success（fails 清零） | 分支 `fix/issues-roadmap-followup`（会话 20）——两条重试路径按类标记（5xx → fails++；403/404 → 不计）；连接级失败现于无重试 follow 时也计数（对照 next()：free(FAILED) 先于预算/标志检查）；送达复位改条件化（仅重探测——对照 `accessed < checked` 机制；余留：nginx 于选择时刷新 `checked`，anginx 以复位时失败龄近似）；回归测试 ×4 | [会话 20](PROGRESS.zh.md) |
 | 2026-12-29 | Complete 路径状态重试检查为死代码：`proxy_parse` 将状态行 take 进 Complete 产品（match 臂处 `sess.status` 为 None），缓冲路径重试决策从未触发——状态类重试端到端失效（会话 17/18 分析曾以为 Complete 路径检查存活） | 分支 `fix/issues-roadmap-followup`（会话 20）——检查改读 `pc.status`；由新健康计数测试暴露（客户端收到上游 502/404 而非重试）；`proxy_status_retry_5xx_counts_toward_max_fails` / `proxy_status_retry_403_404_not_counted` 锁定 | [会话 20](PROGRESS.zh.md) |
 | 2026-12-29 | 流式回传部分写分支重提交时丢失已 take 的 `ProxySession`——上游 fd 流中被关，下一次写 CQE 在会话 expect 处 panic（worker 死亡；`proxy_streamed_large_response` 负载易感的根因——当前宿主机负载下 ~50%，A/B 证实先于本分支存在） | 分支 `fix/issues-roadmap-followup`（会话 19）——一行修复：重提交前恢复 `conn.proxy`（对照 ngx_writev_chain 拷贝循环跨短写保持上游状态）；回归测试 `proxy_stream_write_partial_keeps_session`（修复前失败） | [会话 19](PROGRESS.zh.md) |

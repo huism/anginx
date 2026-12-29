@@ -11,7 +11,11 @@
   匹配、HTTP/1.1 pipelining）。架构性遗留项（流式三件套、h2
   proxy_pass 等）移入长期 backlog——依据见基准报告（缓冲架构无
   功能缺口，吞吐达 nginx 84%–98%）
-- **最后更新**：2026-12-29（会话 20：**上游健康计数修复（用户
+- **最后更新**：2026-12-29（会话 21：**http_429 类缺口修复——
+  FT_HTTP_429（0x400，nginx 值）+ 解析 token + 状态臂；`updating`
+  token 有意不接纳（cache 专属——无 proxy_cache 时空转，常量处
+  注记）；directive-group 测试扩展 + 429 重试集成测试。ISSUES
+  开放区现空**。workspace 660→661 测试全过。会话 20：**上游健康计数修复（用户
   确认继续）——状态码类重试按类标记（5xx 计入 max_fails；403/404
   不计）、连接级失败无重试 follow 时也计数、送达复位条件化（仅
   重探测）；Complete 路径状态重试死代码发现并修复（parse 将状态
@@ -59,8 +63,8 @@
   统一程序名 **`anginx`**（2026-12-28 用户定名；版本横幅 /
   Server 头 / 文档一致；仓库目录名不变。沿革：`ioring-nginx` →
   `iouring-nginx`（12-27）→ `anginx`（12-28））
-- **测试基线**：Linux 内 **660 测试全过**（workspace 单元 + 集成 +
-  doctest，会话 20 计数，含四项健康计数回归测试）；宿主机纯逻辑子集跨平台；clippy
+- **测试基线**：Linux 内 **661 测试全过**（workspace 单元 + 集成 +
+  doctest，会话 21 计数，含 429 重试集成测试）；宿主机纯逻辑子集跨平台；clippy
   --all-targets 零警告；cargo fmt 通过；**区域覆盖率 91.71% /
   行 92.31%（会话 14 复测；master.rs 经 fork/收割故障注入强化至
   83.61% 区域——会话 10 基线行 92.34%）**
@@ -72,7 +76,7 @@
 > 与下方会话 14 记录。余项仅剩外部依赖项：CI remote 验证（remote
 > 已经 SSH 配置——确认 Actions 启用 + ci.yml 运行）与 wrk/wrk2
 > 基准（外部仓库构建受限）；开放代码/文档问题跟踪于 ISSUES.zh.md
-> （一项暂缓——http_429 类缺口）。HTTP/3 待重评估；动态模块/kqueue
+> （截至会话 21 无开放）。HTTP/3 待重评估；动态模块/kqueue
 > 不做；PQ 已排除。
 
 以下为历史"下一步"记录（均已完成/了结）：
@@ -236,6 +240,33 @@
     ngx_http_keepalive_handler）；e2e x2（同段双 GET、POST(CL)+GET
     上游 body 纯净断言）；偏差：chunked 终止块后超出字节仍丢弃
 - 测试增长：Linux 326 → 336（http 230 → 240）；宿主机纯逻辑 179
+
+## 会话 21 记录（2026-12-29：http_429 类缺口修复——ISSUES 开放区清空）
+
+分支：`fix/issues-roadmap-followup`（本地，**未推送**）——修复
+commit 落在会话 20 commit 之上。
+
+按用户确认（"继续修复开放问题，若有新发现问题可直接修复"），修复
+台账最后一条开放问题：
+
+- **http_429 类**：`FT_HTTP_429 = 0x400`（nginx 值——anginx 位空间
+  空闲）+ `http_429` 解析 token + `proxy_status_retry_ok` 状态臂；
+  会话 20 的按类标记已经非 403/404 失败臂覆盖 429（对照 free 状态
+  NGX_PEER_FAILED）
+- **token 表对照 vendor**（`ngx_http_proxy_next_upstream_masks`）：
+  anginx 现与 nginx 一致，唯独 `updating`——有意不接纳：其服务
+  proxy_cache stale 路径（cache_use_stale & FT_UPDATING），无 cache
+  模块时为空转（常量处注记）
+- 测试：directive-group 测试扩展（http_429 累积）；集成测试
+  `proxy_status_retry_429_counts_toward_max_fails`（429 重试 →
+  下一请求剔除窗口跳过 A；无状态臂时客户端收到上游 429）
+
+文档同 commit 双语同步：ISSUES.md/.zh（开放→已修复；开放区现
+空）、ROADMAP.md/.zh（backlog intro）、本文件（会话 21 记录 +
+状态 bullet）。user-guide 无需改动（§8 指令组行仍准确）。
+
+验证：workspace **661 测试**全过（660→661：一项新集成测试），
+clippy --all-targets 零警告，cargo fmt 通过，注释语言自查 0/0。
 
 ## 会话 20 记录（2026-12-29：上游健康计数——按类状态标记、无条件失败计数、条件化送达复位、Complete 路径死代码修复）
 

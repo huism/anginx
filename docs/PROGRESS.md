@@ -15,7 +15,13 @@
   to the long-term backlog — rationale in the benchmark report
   (no functional gap under the buffered architecture, throughput
   reaches 84%–98% of nginx)
-- **Last updated**: 2026-12-29 (session 20: **upstream health
+- **Last updated**: 2026-12-29 (session 21: **http_429 class gap
+  fixed — FT_HTTP_429 (0x400, the nginx value) + parse token +
+  status arm; the `updating` token deliberately not accepted
+  (cache-only — inert without proxy_cache, noted at the constants);
+  directive-group test extended + 429-retry integration test.
+  ISSUES open section now empty**. Workspace 660 → 661 tests, all
+  pass. Session 20: **upstream health
   accounting fixed per user go-ahead — class-dependent status-retry
   marking (5xx counts toward max_fails; 403/404 don't), connection
   failures count even when no retry follows, delivery reset made
@@ -83,9 +89,9 @@
   name **`anginx`** (user-decided 2026-12-28; version banner / Server
   header / docs consistent; repo directory name unchanged. History:
   `ioring-nginx` → `iouring-nginx` (12-27) → `anginx` (12-28))
-- **Test baseline**: all **660 tests pass** on Linux (workspace
-  unit + integration + doctests, session-20 count incl. the four
-  health-accounting regression tests); host-side
+- **Test baseline**: all **661 tests pass** on Linux (workspace
+  unit + integration + doctests, session-21 count incl. the
+  429-retry integration test); host-side
   pure-logic subset cross-platform; clippy --all-targets zero
   warnings; cargo fmt passes; **region coverage 91.71% / line
   92.31% (session-14 re-measure; master.rs reinforced to 83.61%
@@ -101,7 +107,7 @@
 > verification (remote configured via SSH — confirm Actions
 > enabled + ci.yml runs on PR/push) and wrk/wrk2 benchmarking
 > (external repo builds restricted); open code/doc issues are
-> tracked in ISSUES.md (one deferred — the http_429 class gap).
+> tracked in ISSUES.md (none open as of session 21).
 > HTTP/3 awaits re-evaluation; dynamic modules/kqueue declined;
 > PQ excluded.
 
@@ -315,6 +321,38 @@ Below are historical "next steps" records (all completed/closed):
     still dropped
 - Test growth: Linux 326 → 336 (http 230 → 240); host-side pure
   logic 179
+
+## Session 21 record (2026-12-29: the http_429 class gap fixed — ISSUES open section empty)
+
+Branch: `fix/issues-roadmap-followup` (local, **not pushed**) — the
+fix commit lands here on top of the session-20 commit.
+
+Per user go-ahead ("继续修复开放问题，若有新发现问题可直接修复"),
+the last open ledger issue was fixed:
+
+- **http_429 class**: `FT_HTTP_429 = 0x400` (the nginx value — the
+  bit was free in anginx's space) + the `http_429` parse token +
+  the status arm in `proxy_status_retry_ok`; the session-20
+  class-dependent marking already covers 429 via the non-403/404
+  failure branch (cf. the free state NGX_PEER_FAILED)
+- **Token-table comparison vs vendor**
+  (`ngx_http_proxy_next_upstream_masks`): anginx now matches nginx
+  except `updating` — deliberately not accepted: it serves the
+  proxy_cache stale paths (cache_use_stale & FT_UPDATING) and
+  would be inert without a cache module (noted at the constants)
+- Tests: the directive-group test extended (http_429 accumulation);
+  integration test `proxy_status_retry_429_counts_toward_max_fails`
+  (retried 429 → the exclusion window skips A on the follow-up;
+  without the status arm the client receives the upstream 429)
+
+Docs synced bilingually in the same commit: ISSUES.md/.zh (open →
+fixed; the open section is now empty), ROADMAP.md/.zh (backlog
+intro), this file (session-21 record + status bullets). user-guide
+needs no change (§8's directive-group row stays accurate).
+
+Verification: workspace **661 tests** all pass (660 → 661: the one
+new integration test), clippy --all-targets zero warnings, cargo
+fmt clean, comment-language greps 0/0.
 
 ## Session 20 record (2026-12-29: upstream health accounting — class-dependent status marking, unconditional failure counting, conditional delivery reset, Complete-path dead-check fix)
 
