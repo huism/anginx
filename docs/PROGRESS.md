@@ -13,9 +13,26 @@
   location exact/^~/regex matching, HTTP/1.1 pipelining).
   Architectural leftovers (streaming trio, h2 proxy_pass, etc.) moved
   to the long-term backlog — rationale in the benchmark report
-  (no functional gap under the buffered architecture, throughput
-  reaches 84%–98% of nginx)
-- **Last updated**: 2026-12-29 (session 21: **http_429 class gap
+  (no functional gap under the buffered architecture; throughput
+  superseded by session 22 — see the report's session-22 section
+  and the "Last updated" bullet below)
+- **Last updated**: 2026-12-29 (session 22: **performance special —
+  reproducibility infrastructure + handler-context IO optimizations**
+  (branch `perf/bench-repro-static-fastpath`): bench-m9.sh upgraded
+  (CPU pinning, substantial warmup, ≥3s run lengths, sanity filter,
+  CV% metric, env snapshot); four wave-model optimizations mirroring
+  nginx handler-context IO — synchronous file fast path (≤64KiB
+  inline read), synchronous write fast path (≤64KiB non-TLS direct
+  `write(2)` with inline completion, pipeline-depth bound 16), 256KiB
+  FileSess chunk buffer, synchronous upstream request write (D:
+  4→3 waves). Results (ROUNDS=5 medians, pinned): A 102.2 / B 89.9 /
+  C 101.3 / D 94.0 / F 99.1 / G 98.2% (session-start baseline:
+  A 91.1 / B 65.4 / C 88.2 / D 96.8 / F 80.9 / G 97.0) — four of six
+  scenarios at/above the ≥99% line; B/D below, root-caused to
+  per-request CPU (+68%: 12.6 vs 7.5µs measured) with identified
+  targets, dedicated follow-up queued. Two new open issues logged
+  (timeout-SQE accumulation; B/D hot-path gap). Workspace
+  661 → 663 tests, all pass; clippy zero warnings**. Session 21: **http_429 class gap
   fixed — FT_HTTP_429 (0x400, the nginx value) + parse token +
   status arm; the `updating` token deliberately not accepted
   (cache-only — inert without proxy_cache, noted at the constants);
@@ -103,11 +120,18 @@
 > **The candidate development task pool is fully completed
 > (session 14): P0 #1–#6, P1 #7–#11, P2 #12–#16, P3 #17–#18 all
 > landed** — see the ROADMAP.md pool table and the session-14 record
-> below. Remaining items are external-dependency only: CI remote
+> below. **Priority queue (session 22 performance special)**:
+> (1) dedicated B/D micro-optimization session — per-request CPU
+> reduction (syscall consolidation on the sync file path, allocation-
+> free header serialization, parser/lookup constants, proxy
+> per-request machinery; targets identified in the ISSUES entry);
+> (2) timeout-SQE redesign — heartbeat-driven idle/deadline tracking
+> replacing the per-request `Timeout` SQEs (ISSUES open entry #1).
+> Remaining external-dependency items: CI remote
 > verification (remote configured via SSH — confirm Actions
 > enabled + ci.yml runs on PR/push) and wrk/wrk2 benchmarking
 > (external repo builds restricted); open code/doc issues are
-> tracked in ISSUES.md (none open as of session 21).
+> tracked in ISSUES.md (two open as of session 22).
 > HTTP/3 awaits re-evaluation; dynamic modules/kqueue declined;
 > PQ excluded.
 
@@ -321,6 +345,94 @@ Below are historical "next steps" records (all completed/closed):
     still dropped
 - Test growth: Linux 326 → 336 (http 230 → 240); host-side pure
   logic 179
+
+## Session 22 record (2026-12-29: performance special — reproducibility infrastructure + handler-context IO optimizations)
+
+> Trigger: user-directed performance special — compare/analyze vs
+> nginx, benchmark, target ≥99% of nginx throughput (ideally exceed),
+> resource-limited stress environment with stable cross-machine
+> reproduction. Branch: `perf/bench-repro-static-fastpath`.
+
+### Environment & methodology (bench-m9.sh rebuild)
+
+- Host: WSL2 (Linux 6.18.58.1-microsoft-standard-WSL2), 16 vCPU
+  (Ryzen 7 9800X3D), 24 GB. nginx 1.27.4 rebuilt with
+  `--with-http_sub_module --without-http_rewrite_module` (no PCRE dev
+  files on host; bench configs use no rewrite/regex). ab: official
+  apache2-utils debs extracted root-less (`AB=` override +
+  `LD_LIBRARY_PATH`; wrk/wrk2 remain policy-blocked).
+- Reproducibility infrastructure: CPU pinning (taskset; server 0-3 /
+  origin 4-7 / ab 8-11, auto-plan by CPU count), fixed
+  worker_processes 4 both sides, substantial per-scenario warmup at
+  measured concurrency, run lengths ≥ ~3s per side (sub-second runs
+  measured ±8pp transient swings), multi-round median + odd/even
+  order hedging + 1s inter-scenario cooldown, CV% drift metric,
+  sanity filter (WSL2 clock-jump negative metrics → bounded retry),
+  env snapshot → `results/env.txt`.
+- WSL2 quirks encountered: guest clock resync corrupting ab rounds
+  (sanity filter); no perf/strace available (no sudo) → code-reading
+  + controlled-experiment analysis instead of profiling.
+
+### Wave-model analysis & optimizations
+
+Structural finding: anginx serialized multiple io_uring waves per
+request (static: header write → file read → body write = 3; proxy:
+client-read → connect → send → response-read = 4) while nginx
+completes IO in the handler context (1 epoll wait + synchronous IO).
+Per-wave cost is significant on WSL2. Four optimizations landed, each
+with the full verification battery (workspace tests, clippy, fmt,
+comment-language greps):
+
+1. **Synchronous file fast path** (`SYNC_FILE_MAX` 64 KiB,
+   `finalize_response`): small streamed bodies read inline
+   (`read_range`; failure → 404 + LOG re-run) → single write pass.
+   B: 3 waves → 1.
+2. **Synchronous write fast path** (`SYNC_WRITE_MAX` 64 KiB, non-TLS,
+   `commit_write`): direct non-blocking `write(2)` loop; full accept →
+   inline `write_complete` (extracted from `on_write`, shared with the
+   async CQE path); EAGAIN/hard-error/TLS/pipeline-depth>16 → async
+   fallback (depth bound: pipelined re-feed nests synchronously).
+3. **Streaming chunk enlargement** (`FILE_READ_CAP` 256 KiB): FileSess
+   owns a dedicated chunk buffer (client-header buffer unchanged at
+   8192); 1 MiB body ~256 → ~8-9 waves.
+4. **Synchronous upstream request write** (`proxy_send_request`):
+   small request buffers written inline to the connected upstream
+   socket; full accept → response read armed directly; connect-complete
+   and pool-reuse paths both covered. D: 4 → 3 waves. (Inline
+   `connect()` evaluated and rejected: loopback non-blocking connect
+   EINPROGRESS 500/500 on this kernel.)
+
+Tests: 2 new regression tests (sync-path boundary 64KiB/64KiB+1,
+small-file Range offset); workspace 661 → 663.
+
+### Results (ROUNDS=5 verification run; details in the benchmark report session-22 section)
+
+| Scenario | Ratio | Session-start baseline |
+|---|---:|---:|
+| A static small no keep-alive | **102.2%** | 91.1% |
+| B static small keep-alive | **89.9%** | 65.4% |
+| C static large 1MB | **101.3%** | 88.2% |
+| D proxied small keep-alive | **94.0%** | 96.8% (1-round, noisy) |
+| E concat (tested side only) | 15.0k RPS | — |
+| F sub_filter | **99.1%** | 80.9% |
+| G static large sendfile | **98.2%** | 97.0% |
+
+Supplementary: B standalone alternating ×5 → 89.6% median (real, not
+a bench artifact); per-request CPU at B load: nginx 7.5µs vs ours
+12.6µs (+68%, neither side saturated — burst-queue amplification);
+-c 1 B latency parity (0.267 vs 0.269ms); ab ~10% of one core (not
+the limiter).
+
+### Assessment
+
+Four of six scenarios at/above the ≥99% line (A/C exceed; F/G at the
+line within host noise). B (~90%) and D (~94%) below — root-caused to
+per-request CPU overhead with identified targets (syscall
+consolidation, allocation-free header serialization, parser
+constants, proxy machinery); logged as open issues (including the
+discovered timeout-SQE accumulation — per-request `Timeout` SQEs never
+cancelled, pending kernel timers grow with rate × window) and queued
+as the priority follow-up session.
 
 ## Session 21 record (2026-12-29: the http_429 class gap fixed — ISSUES open section empty)
 

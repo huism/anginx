@@ -215,7 +215,9 @@ Against `src/os/unix/ngx_process_cycle.c`, `src/core/nginx.c`:
 - [x] benchmarks: comparison with nginx 1.27.4 — ab load test (wrk/
       wrk2 blocked by the external-repo build security policy, the
       official-repo ab substituted and recorded); same-machine loopback
-      84%–98% throughput; report docs/benchmarks/m9-report.md
+      84%–98% throughput (M9-era figures — superseded by the
+      session-22 measurement, current ratios in the report's
+      session-22 section); report docs/benchmarks/m9-report.md
       (a3fbea6)
 - [x] documentation: user manual docs/user-guide.md (directive
       reference / ops / deviation table; 5cae1bf); developer docs =

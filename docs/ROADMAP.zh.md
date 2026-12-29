@@ -163,7 +163,8 @@
       步骤——scripts/ci.sh 五步 + workflow 镜像；77054d2）
 - [x] 基准测试：与 nginx 1.27.4 对比——ab 压测（wrk/wrk2 因外部
       仓库构建安全策略受阻，官方仓库 ab 替代并记录）；同机回环
-      84%–98% 吞吐；报告 docs/benchmarks/m9-report.md（a3fbea6）
+      84%–98% 吞吐（M9 时期数据——已被会话 22 测量取代，现行比值
+      见报告会话 22 节）；报告 docs/benchmarks/m9-report.md（a3fbea6）
 - [x] 文档完善：用户手册 docs/user-guide.md（指令参考/运维/偏差
       表；5cae1bf）；开发者文档 = architecture.md/PROGRESS 同步
 - [x] 附加功能：TLS close_notify（5318676）、location 精确/^~/正则

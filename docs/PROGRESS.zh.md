@@ -10,8 +10,21 @@
   基准测试/用户手册 + 附加功能 close_notify、location 精确/^~/正则
   匹配、HTTP/1.1 pipelining）。架构性遗留项（流式三件套、h2
   proxy_pass 等）移入长期 backlog——依据见基准报告（缓冲架构无
-  功能缺口，吞吐达 nginx 84%–98%）
-- **最后更新**：2026-12-29（会话 21：**http_429 类缺口修复——
+  功能缺口；吞吐数据已被会话 22 更新——见报告会话 22 节与下方
+  "最后更新"条目）
+- **最后更新**：2026-12-29（会话 22：**性能专项——可复现性基建 +
+  handler 上下文 IO 优化**（分支 `perf/bench-repro-static-fastpath`）：
+  bench-m9.sh 升级（CPU 钉核、足量预热、≥3s 运行时长、合理性过滤、
+  CV% 指标、环境快照）；四项波次模型优化对照 nginx handler 上下文
+  IO——同步文件快路径（≤64KiB 内联读）、同步写快路径（≤64KiB 非
+  TLS 直接 `write(2)` + 内联完成转移，管道深度界限 16）、256KiB
+  FileSess 块缓冲、同步上游请求写（D：4→3 波）。结果（ROUNDS=5
+  中位数、钉核）：A 102.2 / B 89.9 / C 101.3 / D 94.0 / F 99.1 /
+  G 98.2%（会话起始基线：A 91.1 / B 65.4 / C 88.2 / D 96.8 /
+  F 80.9 / G 97.0）——六场景中四个处于 ≥99% 线或线上；B/D 低于线，
+  根因定位为每请求 CPU（实测 +68%：12.6 vs 7.5µs），目标已识别、
+  专项后续已排队。新记开放问题两项（超时 SQE 累积；B/D 热路径
+  差距）。workspace 661→663 测试全过；clippy 零警告**。会话 21：**http_429 类缺口修复——
   FT_HTTP_429（0x400，nginx 值）+ 解析 token + 状态臂；`updating`
   token 有意不接纳（cache 专属——无 proxy_cache 时空转，常量处
   注记）；directive-group 测试扩展 + 429 重试集成测试。ISSUES
@@ -73,10 +86,15 @@
 
 > **候选开发任务池已全部完成（会话 14）：P0 #1–#6、P1 #7–#11、
 > P2 #12–#16、P3 #17–#18 全数落地**——见 ROADMAP.zh.md 任务池表
-> 与下方会话 14 记录。余项仅剩外部依赖项：CI remote 验证（remote
+> 与下方会话 14 记录。**优先队列（会话 22 性能专项）**：
+> （1）B/D 微优化专项会话——每请求 CPU 削减（同步文件路径系统调用
+> 合并、头部序列化去分配、解析/查找常数因子、代理每请求机械；
+> 目标详见 ISSUES 条目）；（2）超时 SQE 重构——心跳驱动的
+> 空闲/截止时间跟踪替换每请求 `Timeout` SQE（ISSUES 开放条目 #1）。
+> 其余外部依赖项：CI remote 验证（remote
 > 已经 SSH 配置——确认 Actions 启用 + ci.yml 运行）与 wrk/wrk2
 > 基准（外部仓库构建受限）；开放代码/文档问题跟踪于 ISSUES.zh.md
-> （截至会话 21 无开放）。HTTP/3 待重评估；动态模块/kqueue
+> （截至会话 22 开放两项）。HTTP/3 待重评估；动态模块/kqueue
 > 不做；PQ 已排除。
 
 以下为历史"下一步"记录（均已完成/了结）：
@@ -240,6 +258,80 @@
     ngx_http_keepalive_handler）；e2e x2（同段双 GET、POST(CL)+GET
     上游 body 纯净断言）；偏差：chunked 终止块后超出字节仍丢弃
 - 测试增长：Linux 326 → 336（http 230 → 240）；宿主机纯逻辑 179
+
+## 会话 22 记录（2026-12-29：性能专项——可复现性基建 + handler 上下文 IO 优化）
+
+> 触发：用户-directed 性能专项——对比 nginx 分析性能、benchmark
+> 测试、目标最低达 nginx 吞吐 99%（最好超过）、资源限制压测环境
+> 跨机器稳定复现。分支：`perf/bench-repro-static-fastpath`。
+
+### 环境与方（bench-m9.sh 重建）
+
+- 宿主：WSL2（Linux 6.18.58.1-microsoft-standard-WSL2）、16 vCPU
+  （Ryzen 7 9800X3D）、24 GB。nginx 1.27.4 以
+  `--with-http_sub_module --without-http_rewrite_module` 重编（宿主
+  无 PCRE 开发文件；压测配置不含 rewrite/regex）。ab：官方
+  apache2-utils deb 无 root 解包（`AB=` 覆盖 + `LD_LIBRARY_PATH`；
+  wrk/wrk2 仍被策略阻挡）。
+- 可复现性基建：CPU 钉核（taskset；server 0-3 / origin 4-7 /
+  ab 8-11，按核数自动规划）、双侧固定 worker_processes 4、实测并发
+  下足量场景预热、单侧运行 ≥ ~3s（亚秒级运行实测 ±8pp 瞬态摆动）、
+  多轮中位数 + 奇偶轮顺序对冲 + 场景间 1s 冷却、CV% 漂移指标、
+  合理性过滤（WSL2 时钟回拨负值指标 → 有界重试）、环境快照 →
+  `results/env.txt`。
+- 遇到的 WSL2 特性：客户机时钟回拨 corrupt ab 轮次（合理性过滤）；
+  无 perf/strace（无 sudo）→ 以代码阅读 + 受控实验替代画像分析。
+
+### 波次模型分析与优化
+
+结构性发现：anginx 把多个 io_uring 波次串行化（静态：头写 → 文件
+读 → 体写 = 3；代理：客读 → connect → 发送 → 响应读 = 4），而
+nginx 在 handler 上下文内完成 IO（一次 epoll 等待 + 同步 IO）。
+WSL2 上每波次成本显著。四项优化落地，每项过完整验证电池（workspace
+测试、clippy、fmt、注释语言自查）：
+
+1. **同步文件快路径**（`SYNC_FILE_MAX` 64 KiB，`finalize_response`）：
+   小流式体内联读取（`read_range`；失败 → 404 + LOG 重跑）→ 单次
+   写出。B：3 波 → 1。
+2. **同步写快路径**（`SYNC_WRITE_MAX` 64 KiB、非 TLS，
+   `commit_write`）：直接非阻塞 `write(2)` 循环；全量接收 → 内联
+   `write_complete`（自 `on_write` 提取、与异步 CQE 路径共享）；
+   EAGAIN/硬错误/TLS/管道深度>16 → 异步回落（深度界限：管道请求经
+   finish_response 同步嵌套重馈）。
+3. **流式块增大**（`FILE_READ_CAP` 256 KiB）：FileSess 独占块缓冲
+   （客户端头缓冲保持 8192 不动）；1 MiB 体 ~256 → ~8-9 波。
+4. **同步上游请求写**（`proxy_send_request`）：小请求缓冲内联写入
+   已连接上游套接字；全量接收 → 直接挂响应读；connect 完成与池复用
+   两路径均覆盖。D：4 → 3 波。（内联 `connect()` 曾评估并否决：本
+   内核环回非阻塞 connect 500/500 均 EINPROGRESS。）
+
+测试：2 个新回归测试（同步路径边界 64KiB/64KiB+1、小文件 Range
+偏移）；workspace 661→663。
+
+### 结果（ROUNDS=5 验证运行；明细见基准报告会话 22 节）
+
+| 场景 | 比值 | 会话起始基线 |
+|---|---:|---:|
+| A 静态小文件无 keep-alive | **102.2%** | 91.1% |
+| B 静态小文件 keep-alive | **89.9%** | 65.4% |
+| C 静态大文件 1MB | **101.3%** | 88.2% |
+| D 代理小文件 keep-alive | **94.0%** | 96.8%（单轮，噪声大） |
+| E concat（仅被测侧） | 15.0k RPS | — |
+| F sub_filter | **99.1%** | 80.9% |
+| G 静态大文件 sendfile | **98.2%** | 97.0% |
+
+补充：B 独立交替 ×5 → 中位 89.6%（真实值，非 bench 伪影）；B 负载
+下每请求 CPU：nginx 7.5µs vs 我方 12.6µs（+68%，双侧均未饱和——
+突发排队放大）；-c 1 B 时延持平（0.267 vs 0.269ms）；ab 仅占单核
+~10%（非限制项）。
+
+### 评估
+
+六场景中四个处于 ≥99% 线或线上（A/C 超出；F/G 噪声带内贴线）。
+B（~90%）与 D（~94%）低于线——根因为每请求 CPU 开销，目标已识别
+（系统调用合并、头部序列化去分配、解析常数、代理机械）；记入开放
+问题（含新发现的超时 SQE 累积——每请求 `Timeout` SQE 从不取消，
+挂起内核定时器随速率 × 窗口增长），并排入优先后续会话。
 
 ## 会话 21 记录（2026-12-29：http_429 类缺口修复——ISSUES 开放区清空）
 

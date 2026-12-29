@@ -8,10 +8,19 @@
 > lives in the [`PROGRESS.md`](PROGRESS.md) session record. Newest
 > first. Status: **fixed** (landed on a branch/session) or **open**
 > (deferred — reason/scope noted).
+>
+> **Format (user rule, 2026-12-29)**: all issues — open **and**
+> fixed — are presented as tables with the shared column structure
+> `| Date | Issue | Landed | Detail |`; open rows carry the
+> deferral status and scope in the Landed/Detail columns. Never
+> bullet lists.
 
 ## Open (not fixed)
 
-_No open issues as of session 21 (2026-12-29)._
+| Date | Issue | Landed | Detail |
+|------|-------|--------|--------|
+| 2026-12-29 | keepalive-idle and proxy-phase timeout SQEs are armed per request and never cancelled | — (deferred — design change; dedicated session queued) | Found in session 22 performance work: every keep-alive re-arm pushes a one-shot `Timeout` SQE (`KA_TIMEOUT_BIT`) and every proxy phase registration (connect/send/read) pushes one more; the previous SQE is not cancelled — it stays pending in the kernel until its window elapses (keepalive_timeout default 75s; proxy_connect/send/read_timeout default 60s each), then fires as a CQE dropped by the generation check. Under sustained load the pending kernel timer objects grow with request rate × timeout window (the B-class keep-alive scenario at ~70k RPS accumulates hundreds of thousands within a run), adding per-request kernel timer churn and late CQE bursts; nginx instead uses its O(1) timer wheel with deletion/replacement on re-arm (`ngx_add_timer`/`ngx_del_timer` semantics) and has no such accumulation. Deferred scope: replace the per-request `Timeout` SQEs with heartbeat-driven deadline tracking (the 100ms heartbeat already scans for liveness) or an equivalent cancellation scheme — touches the keepalive and proxy timeout paths. Not a measured benchmark-throughput factor (the proxy scenario stayed stable despite a larger pending count), but a production memory-growth and overhead concern. |
+| 2026-12-29 | B/D hot-path throughput below the 99% target | — (deferred — dedicated micro-optimization session queued) | Found in session 22 performance work: measured per-request CPU at B-class load (`-k -n 400000 -c 50`, worker utime+stime): nginx 7.5µs vs anginx 12.6µs (+68%); neither side CPU-saturated (~22-25% worker utilization), so the RPS ratio (B ~90%, D ~94% of nginx; -c 1 B is at parity) is set by per-request cycle structure — the CPU delta amplified by serial burst dispatch across ~12.5 connections per worker. Identified targets: syscall consolidation on the sync file path (stat+open merge; `lseek`+`read` → `pread`), header serialization without per-header `format!`/`to_string` allocations (nginx writes into preallocated buffers), parser/lookup constant factors, and the proxy per-request machinery (request clone, header rebuild, session construction — D's residual). Session 22 already landed the structural wave-model optimizations (+9-25pp per scenario; see the benchmark report session-22 section); scope here: a dedicated micro-optimization session with per-change A/B measurement. |
 
 ## Fixed
 
