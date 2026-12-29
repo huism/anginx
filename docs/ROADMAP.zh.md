@@ -177,13 +177,18 @@
 ## 远期 backlog（不承诺时间）
 
 已完成项不再列出（状态见上方里程碑注记与 docs/PROGRESS.md）。
-余留：
+开放的代码/文档问题跟踪于 [`ISSUES.zh.md`](ISSUES.zh.md)（三项
+会话 17 代理保真项 + 一项 user-guide §8 文档准确性 bug）。
+余留 backlog：
 
-- **外部依赖项**：CI remote 化（GitHub Actions 生效——待配置
-  git remote）；基准换 wrk/wrk2（外部仓库构建受安全策略限制，
-  维持 ab）
+- **外部依赖项**：CI remote 化——**已解锁**（git remote 经 SSH
+  配置；`.github/workflows/ci.yml` 在位；PR #1–#4 已合并）；
+  剩余步骤：确认 GitHub Actions 已启用且 ci.yml 在 PR/push 时运行。
+  基准换 wrk/wrk2（外部仓库构建受安全策略限制，维持 ab）
 - ~~h2 PRIORITY 调度~~（**scoped 已完成——远期 backlog 批次**：
-  串行队列依赖满足 + 权重大优先；优先级树带宽分配余留）；
+  串行队列依赖满足 + 权重大优先 + `priority_limit` DoS 限速；
+  余留 = 并发帧权重调度——nginx 按 rank/rel_weight 对输出帧队列
+  与等待队列排序，anginx 串行 h2 仅键控等待队列，§8 h2×代理偏差）；
   ~~h2 流级窗口~~（**已完成——远期 backlog 批次**：连接/流双层
   窗口 + INITIAL_WINDOW_SIZE 设置生效）
 - ~~正则捕获变量~~（alias `$1..$9` **已完成——远期 backlog 批次**；

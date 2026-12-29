@@ -15,7 +15,16 @@
   to the long-term backlog — rationale in the benchmark report
   (no functional gap under the buffered architecture, throughput
   reaches 84%–98% of nginx)
-- **Last updated**: 2026-12-29 (session 17: **example demo
+- **Last updated**: 2026-12-29 (session 18: **ROADMAP/ISSUES
+  organization pass — organized the current open issues + follow-up
+  tasks across both docs; logged a new open doc-accuracy bug
+  (user-guide §8 claims priority_limit unimplemented — it is,
+  verified against code + test) and clarified the ROADMAP h2 PRIORITY
+  pool-vs-backlog contradiction against vendor (priority_limit +
+  serialized-waiting-queue weight ordering landed; nginx orders
+  output-frame AND waiting queues by rel_weight); CI remote unblocked
+  (SSH remote + ci.yml + PRs #1–#4). Code fixes await user
+  confirmation**. Session 17: **example demo
   inspection — three fixes with regression coverage: deploy.sh
   wrote certs/large file outside example/ (relative paths vs the
   repo-root CWD); proxy_pass variable-URI templates leaked the
@@ -281,6 +290,50 @@ Below are historical "next steps" records (all completed/closed):
     still dropped
 - Test growth: Linux 326 → 336 (http 230 → 240); host-side pure
   logic 179
+
+## Session 18 record (2026-12-29: ROADMAP/ISSUES organization — open issues + follow-up tasks)
+
+Branch state (local, **not pushed**): `fix/issues-roadmap-followup`
+(off main) — the doc-organization commit lands here; **code fixes
+await user confirmation** (recorded when done).
+
+Analyzed `docs/ROADMAP.md` + `docs/ISSUES.md` per user request and
+organized the current open issues and follow-up tasks into both
+documents (bilingual). Findings and changes:
+
+- **Session 17's three proxy-fidelity items remain open** (status-class
+  retry on the streaming path; proxy_pass variable-args passthrough;
+  multi-server tried-mask N+1) — unchanged, still multi-server scope /
+  pending a semantics decision
+- **New open issue (doc accuracy)**: the user-guide §8 deviations
+  table (EN + ZH) states "no priority_limit throttling" / "无
+  priority_limit 限速", but the priority_limit DoS throttle **is
+  implemented** — §7 body text, code (`priority_budget`
+  init/decrement/replenish mirroring ngx_http_v2.c:250/1990/3099) and
+  test `priority_limit_dos_throttle` all confirm it. Logged in
+  ISSUES.md (open); user-guide is outside this pass's two named docs,
+  so the fix is queued for confirmation
+- **ROADMAP h2 PRIORITY contradiction clarified against vendor**: task
+  pool P2 #15 labeled "bandwidth allocation + priority_limit" landed
+  while the long-term backlog said "priority-tree bandwidth allocation
+  remains". Vendor check (`ngx_http_v2_queue_frame` in ngx_http_v2.h +
+  `ngx_http_v2_waiting_queue` in ngx_http_v2_filter_module.c): nginx
+  orders BOTH the output-frame and waiting queues by rank/rel_weight
+  (no byte-level bandwidth allocation — rel_weight keys queue order
+  only). anginx implements priority_limit + serialized-waiting-queue
+  weight ordering; concurrent-frame weight scheduling is not
+  replicated (serialized h2 proxy, §8 h2×proxy deviation). ROADMAP
+  backlog item reworded; logged in ISSUES.md (fixed)
+- **CI remote unblocked**: the ROADMAP external-dependency item is
+  updated — git remote configured via SSH, `.github/workflows/ci.yml`
+  present, PRs #1–#4 merged; remaining step = confirm Actions enabled
+  + ci.yml runs on PR/push (was "awaiting git remote configuration")
+
+Follow-up tasks consolidated in the ROADMAP.md backlog (open issues →
+ISSUES.md; `${name}` letter-named variables remain; CI remote
+verification; wrk restricted; HTTP/3 / dynamic modules / kqueue
+deferred). **No code changed this session** — fixes gated on user
+confirmation.
 
 ## Session 17 record (2026-12-29: example demo inspection — deploy paths, proxy variable-URI tail, retry bump class gate)
 

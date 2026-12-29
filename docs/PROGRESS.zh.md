@@ -11,7 +11,14 @@
   匹配、HTTP/1.1 pipelining）。架构性遗留项（流式三件套、h2
   proxy_pass 等）移入长期 backlog——依据见基准报告（缓冲架构无
   功能缺口，吞吐达 nginx 84%–98%）
-- **最后更新**：2026-12-29（会话 17：**example demo 检视——三处
+- **最后更新**：2026-12-29（会话 18：**ROADMAP/ISSUES 整理——
+  梳理两份文档的当前开放问题与后续任务；记录一项新开放文档准确性
+  bug（user-guide §8 称 priority_limit 未实现——实已实现，经代码+
+  测试证实），对照 vendor 澄清 ROADMAP h2 PRIORITY 任务池与
+  backlog 矛盾（priority_limit + 串行等待队列权重排序已落地；nginx
+  对输出帧队列与等待队列均按 rel_weight 排序）；CI remote 解锁
+  （SSH remote + ci.yml + PR #1–#4）。代码修复待用户确认**。
+  会话 17：**example demo 检视——三处
   修复（带回归覆盖）：deploy.sh 相对路径致证书/演示大文件写出
   example/ 外；proxy_pass 变量模板泄漏 location 尾部进末位查询
   参数（nginx 原样使用求值后 URI）；upstream 重试 cached 连接
@@ -211,6 +218,42 @@
     ngx_http_keepalive_handler）；e2e x2（同段双 GET、POST(CL)+GET
     上游 body 纯净断言）；偏差：chunked 终止块后超出字节仍丢弃
 - 测试增长：Linux 326 → 336（http 230 → 240）；宿主机纯逻辑 179
+
+## 会话 18 记录（2026-12-29：ROADMAP/ISSUES 整理——开放问题与后续任务）
+
+分支状态（本地，**未推送**）：`fix/issues-roadmap-followup`
+（基于 main）——文档整理 commit 落于此；**代码修复待用户确认**
+（完成后补记）。
+
+按用户要求分析 ROADMAP 与 ISSUES 两份文档，将当前开放问题与后续
+任务整理进对应文档（双语）。发现与改动：
+
+- **会话 17 的三项代理保真项仍开放**（流式路径上的状态码类重试；
+  proxy_pass 变量 args 透传；多服务器 tried 掩码 N+1）——不变，
+  仍属多服务器范畴 / 待语义决策
+- **新开放问题（文档准确性）**：user-guide §8 偏差表（中英）称
+  "无 priority_limit 限速 / no priority_limit throttling"，但
+  priority_limit DoS 限速**已实现**——§7 正文、代码
+  （`priority_budget` 初始化/递减/补充对照 ngx_http_v2.c:250/1990/3099）
+  与测试 `priority_limit_dos_throttle` 均证实。已记入问题台账
+  （开放）；user-guide 不在本次两份指定文档内，修复待确认排队
+- **对照 vendor 澄清 ROADMAP h2 PRIORITY 矛盾**：任务池 P2 #15 标
+  "bandwidth allocation + priority_limit"已落地，远期 backlog 又称
+  "优先级树带宽分配余留"。vendor 核对（ngx_http_v2.h
+  `ngx_http_v2_queue_frame` + ngx_http_v2_filter_module.c
+  `ngx_http_v2_waiting_queue`）：nginx 对输出帧队列与等待队列均按
+  rank/rel_weight 排序（无字节级带宽分配——rel_weight 仅键控队列
+  顺序）。anginx 实现 priority_limit + 串行等待队列权重排序；并发
+  帧权重调度未复刻（串行 h2 代理，§8 h2×代理偏差）。ROADMAP
+  backlog 条目已改写；记入问题台账（已修复）
+- **CI remote 解锁**：ROADMAP 外部依赖项更新——git remote 经 SSH
+  配置、`.github/workflows/ci.yml` 在位、PR #1–#4 已合并；剩余
+  步骤 = 确认 Actions 启用 + ci.yml 在 PR/push 运行（原"待配置
+  git remote"）
+
+后续任务已整合进 ROADMAP backlog（开放问题 → 问题台账；`${name}`
+字母命名变量余留；CI remote 验证；wrk 受限；HTTP/3 / 动态模块 /
+kqueue 延后）。**本会话未改代码**——修复以用户确认为门槛。
 
 ## 会话 17 记录（2026-12-29：example demo 检视——部署路径、proxy 变量 URI 尾部、重试 bump 类门控）
 
