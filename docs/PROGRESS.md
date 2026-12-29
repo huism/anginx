@@ -15,12 +15,18 @@
   to the long-term backlog — rationale in the benchmark report
   (no functional gap under the buffered architecture, throughput
   reaches 84%–98% of nginx)
-- **Last updated**: 2026-12-28 (session 15: **example site updated
-  to the current feature set; rust code review on the h2 failover
-  diff — P2 fd double-close + three P3s fixed with regression
-  tests; ALL code comments translated to English (~2450 lines
-  repo-wide); comment-language rule broadened to every code
-  comment**. Session 14: candidate task pool fully completed — P0
+- **Last updated**: 2026-12-28 (session 16: **branch discipline
+  codified; example first-deploy test failures root-caused to a
+  worker SIGSEGV — io_uring armed-read delayed-copy heap
+  corruption — fixed with shutdown-before-close; daemon-mode bind
+  failures made visible (bind moved before daemonize, mirroring
+  ngx_init_cycle → ngx_daemon)**; each with a regression test.
+  Session 15: example site updated to the current feature set; rust
+  code review on the h2 failover diff — P2 fd double-close + three
+  P3s fixed with regression tests; ALL code comments translated to
+  English (~2450 lines repo-wide); comment-language rule broadened
+  to every code comment. Session 14: candidate task pool fully
+  completed — P0
   #1–#6, P1 #7–#11, P2 #12–#16, P3 #17–#18 all landed, one commit
   per item. Session 13: bilingual documentation, English default.
   Session 12: program unified under the name `anginx`. Session 11:
@@ -34,9 +40,9 @@
   name **`anginx`** (user-decided 2026-12-28; version banner / Server
   header / docs consistent; repo directory name unchanged. History:
   `ioring-nginx` → `iouring-nginx` (12-27) → `anginx` (12-28))
-- **Test baseline**: all **649 tests pass** on Linux (workspace
-  unit + integration + doctests, session-15 count incl. the four
-  review regression tests); host-side
+- **Test baseline**: all **651 tests pass** on Linux (workspace
+  unit + integration + doctests, session-16 count incl. the two
+  new bug regression tests); host-side
   pure-logic subset cross-platform; clippy --all-targets zero
   warnings; cargo fmt passes; **region coverage 91.71% / line
   92.31% (session-14 re-measure; master.rs reinforced to 83.61%
@@ -263,6 +269,75 @@ Below are historical "next steps" records (all completed/closed):
     still dropped
 - Test growth: Linux 326 → 336 (http 230 → 240); host-side pure
   logic 179
+
+## Session 16 record (2026-12-28: branch discipline, example first-deploy SIGSEGV root cause + fixes)
+
+Branch state (all local, **not pushed** — awaiting user confirmation):
+`docs/branch-discipline` (9ff7bb6, off main) codifies the branch
+discipline; `fix/example-first-deploy-smoke` (off main) carries the
+two bug fixes + this record.
+
+1. **Branch discipline codified** (user rule, `docs/branch-discipline`):
+   new feature / bug-fix work must start on an accurately named
+   branch (`feat/`, `fix/`, `refactor/`, `docs/`, `review/<topic>`);
+   `main` is ruleset-protected — every change (docs included) lands
+   via PR, direct pushes rejected, admins/owner may bypass-merge.
+   CLAUDE.md rule 1 + `docs/development.md`/`.zh.md` synced
+2. **GitHub infrastructure** (session work, no repo changes): remote
+   `origin` (github.com:huism/anginx) connected; main pushed
+   (f3f1058..23cd235) with CI green (the earlier ::1-order 502 Test
+   failures were already fixed by 793e479); PR #1 (review branch,
+   15 commits squashed to 3) created and squash-merged as 6796d6c;
+   ruleset investigated — self-approval is impossible platform-wide
+   (docs-confirmed), the admin bypass actor already covers the solo
+   workflow; required-approvals restored to 1 per user decision
+3. **Example first-deploy test failures — root-caused and fixed**
+   (user report: 并发 50x/30x → 000, USR1 log reopen failed):
+   - Reproduced intermittently (~1/5 full-suite rounds) in the colima
+     VM; captured a core dump: **worker SIGSEGV (status 0xb) inside
+     glibc `unlink_chunk`** — heap corruption, triggered by a later
+     `Slab::insert` malloc; master logged "not respawning" (signal
+     death), leaving a live master with a full accept backlog → all
+     three test failures shared this single root cause
+   - **Root cause**: `register_proxy_read` arms a Read SQE on the
+     upstream fd targeting the client conn's `read_buf`; on
+     proxy_read_timeout teardown (`close_fd` = close only) the armed
+     read survives in the kernel (io_uring holds the socket file);
+     when the slow backend finally responds (~3s later) the kernel
+     copies the response into the **already-freed** `read_buf` →
+     heap corruption. The existing `proxy_read_timeout_504` unit
+     test walked this UAF on every run — silently
+   - **Fix** (80b60bf): `ProxySession::close_fd` now `shutdown(SHUT_RDWR)`
+     before close — the armed read wakes immediately (completes with
+     EOF, no late copy), mirroring the established keepalive-idle
+     shutdown-first pattern; nginx's epoll model has no equivalent
+     issue (deviation noted in the code comment)
+   - **Regression test**: `proxy_session_close_fd_wakes_armed_read`
+     (socketpair + real io_uring armed read + bounded heartbeat wait;
+     RED pre-fix at 3.07s timeout, GREEN post-fix); post-fix e2e:
+     **10/10 deploy+test rounds, 64/64 each** (pre-fix ~1/5 failure)
+4. **Daemon-mode bind failures made visible** (b43ad5e): the listen
+   bind used to happen inside `master::run` (after the daemonize
+   double fork) — a port conflict made the spawning process exit 0
+   while the daemon child died silently (single "starting" line in
+   error.log), and deploy.sh's readiness check could pass through a
+   stale same-port instance (false green). Now the bind (and the
+   USR2 NGINX-env fd inheritance) lives in `master::init_listeners`,
+   called **before daemonize** — mirroring ngx_init_cycle →
+   ngx_daemon; failures log via ngx_error and exit non-zero with the
+   message on stderr. `MasterParams` carries pre-bound `listeners`
+   (the `listen_addrs` field removed; MasterState derives the reload
+   rebind list from the listeners)
+   - **Regression test**: `daemon_bind_conflict_is_visible` (e2e;
+     RED pre-fix — spawning process exited 0)
+5. **Verification**: workspace **651/651** (incl. both new regression
+   tests); clippy `-D warnings` clean; fmt clean; example fresh
+   deploy + smoke 64/64; `cargo clean` + full rebuild cycle exercised
+   during reproduction
+6. **Pending / next**: push/PR decisions for `docs/branch-discipline`
+   and `fix/example-first-deploy-smoke` await the user; external-
+   dependency items unchanged (CI remote activation done this
+   session — remaining: wrk benchmarking)
 
 ## Session 15 record (2026-12-28: example refresh, code review fixes, full comment translation)
 

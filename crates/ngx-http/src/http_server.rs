@@ -671,8 +671,23 @@ impl ProxySession {
     /// a fd number later reused by another open/socket.
     fn close_fd(&mut self) {
         if self.fd >= 0 {
-            // cf. ngx_close_connection (upstream connection)
+            // shutdown(SHUT_RDWR) before close (cf. ngx_close_connection
+            // for the upstream close). The shutdown precedes it because of
+            // the io_uring deviation: an armed Read SQE on this fd may
+            // still be in flight — the kernel keeps the socket file alive
+            // and completes the read when the backend finally responds,
+            // possibly seconds after the owning HttpConn (and its
+            // read_buf) was freed, copying response data into freed heap
+            // memory (heap corruption → SIGSEGV on a later malloc;
+            // observed via the example smoke suite: proxy_read_timeout
+            // 504 teardown + slow backend answering ~3s later). Shutdown
+            // wakes the blocked read immediately (completes with EOF
+            // instead of a late data copy) — the same shutdown-first
+            // pattern as the keepalive idle-close path; nginx's epoll
+            // model has no armed-kernel-op buffer lifetime issue, so
+            // ngx_close_connection closes directly.
             unsafe {
+                libc::shutdown(self.fd, libc::SHUT_RDWR);
                 libc::close(self.fd);
             }
             self.fd = -1;
@@ -7219,6 +7234,74 @@ mod tests {
             unsafe { libc::fcntl(fd, libc::F_GETFD) },
             -1,
             "drop 后 fd 应已关闭"
+        );
+    }
+
+    // Regression (worker SIGSEGV / heap corruption): tearing down an
+    // upstream session while its Read SQE is still armed must wake the
+    // read (shutdown before close). Otherwise the kernel keeps the
+    // blocked read alive on the orphaned socket file and — when the
+    // backend finally responds (e.g. ~3s after a proxy_read_timeout 504
+    // teardown) — copies the response into read_buf, which the HttpConn
+    // has already freed → heap corruption → SIGSEGV in a later malloc
+    // (observed via the example smoke suite: "worker failed
+    // (status 0xb), not respawning"). Bounded heartbeat wait: without
+    // the shutdown-wakeup the armed read never completes (peer stays
+    // open, no data) and the loop times out.
+    #[test]
+    fn proxy_session_close_fd_wakes_armed_read() {
+        let mut sv = [0 as libc::c_int; 2];
+        assert_eq!(
+            unsafe {
+                libc::socketpair(
+                    libc::AF_UNIX,
+                    libc::SOCK_STREAM | libc::SOCK_CLOEXEC,
+                    0,
+                    sv.as_mut_ptr(),
+                )
+            },
+            0
+        );
+        let (a, b) = (sv[0], sv[1]);
+
+        let mut ring = EventLoop::new().unwrap();
+        let mut buf = [0u8; 16];
+        // arm the read on `a` and issue it (the in-flight state at teardown)
+        let sqe = opcode::Read::new(Fd(a), buf.as_mut_ptr(), buf.len() as u32)
+            .build()
+            .user_data(1);
+        unsafe { ring.push(sqe) };
+        ring.flush().unwrap();
+
+        // teardown: close_fd must wake the armed read before closing
+        let mut sess = ProxySession::dummy();
+        sess.fd = a;
+        sess.close_fd();
+
+        let start = std::time::Instant::now();
+        // one_shot holds a *const Timespec until processing — heap-box the
+        // timespecs so their addresses stay stable across loop iterations
+        let mut heartbeats: Vec<Box<Timespec>> = Vec::new();
+        let mut read_res: Option<i32> = None;
+        while read_res.is_none() && start.elapsed() < Duration::from_secs(3) {
+            let hb = Box::new(timespec(Duration::from_millis(150)));
+            unsafe { ring.push(one_shot(hb.as_ref(), 2)) };
+            heartbeats.push(hb);
+            for (res, ud) in ring.poll(1).unwrap() {
+                if ud == 1 {
+                    read_res = Some(res);
+                }
+            }
+        }
+        unsafe { libc::close(b) };
+        assert!(
+            read_res.is_some(),
+            "close_fd 必须先 shutdown 唤醒在途 read——否则 read 阻塞至对端写入（延迟拷贝 UAF 根因）"
+        );
+        assert!(
+            read_res.unwrap() <= 0,
+            "唤醒后的 read 应以无数据完成（res <= 0），实际 {}",
+            read_res.unwrap()
         );
     }
 

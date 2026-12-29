@@ -165,17 +165,21 @@ fn run_http(opts: &Options, cfg: &config::LoadedConfig) -> Result<i32, String> {
     let max_conns = config::parse_worker_connections(&cfg.directives)?;
     let pid_path = config::resolve_pid_path(&cfg.directives, opts.prefix.as_deref());
     let built = master::build_config(cfg, opts.prefix.as_deref())?;
+    // bind the listen sockets before daemonize (cf. nginx main: the
+    // ngx_init_cycle → ngx_open_listening_sockets completion precedes
+    // ngx_daemon — bind errors surface in the foreground with a non-zero
+    // exit instead of dying silently inside the daemon; the USR2
+    // NGINX-env fd inheritance is handled inside init_listeners)
+    let listeners = master::init_listeners(&built.listen_addrs, &built.listen_reuseport)?;
     // daemonize (cf. nginx main: ngx_daemon after init_cycle/signals, before the
-    // master cycle; the -t/-s paths already returned earlier — timing matches).
-    // Deviation: nginx binds listen before daemonize (errors visible in the
-    // foreground) — this project binds inside the daemon; failures exit silently)
+    // master cycle; the -t/-s paths already returned earlier — timing matches)
     if opts.daemon {
         daemonize()?;
     }
     master::run(master::MasterParams {
         config: built.config,
-        listen_addrs: built.listen_addrs,
         listen_reuseport: built.listen_reuseport,
+        listeners,
         pid_path,
         worker_processes: n,
         worker_connections: max_conns,

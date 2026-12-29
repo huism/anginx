@@ -1018,4 +1018,71 @@ mod e2e {
         }
         let _ = fs::remove_dir_all(&dir);
     }
+
+    /// Daemon-mode bind failure must be visible (cf. nginx: listen
+    /// sockets are opened inside ngx_init_cycle, before ngx_daemon —
+    /// a bind error surfaces in the foreground with a non-zero exit).
+    /// Regression: the bind used to happen inside the daemon (after
+    /// the double fork), so a port conflict made the spawning process
+    /// exit 0 immediately and the failure died silently in the
+    /// daemon child — deploy scripts then reported false success.
+    #[test]
+    fn daemon_bind_conflict_is_visible() {
+        let dir =
+            std::env::temp_dir().join(format!("ioring-master-e2e-{}-bindconf", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let www = dir.join("www");
+        fs::create_dir_all(&www).unwrap();
+        fs::write(www.join("hello.txt"), b"hello world").unwrap();
+        let pid_path = dir.join("nginx.pid");
+        let port = free_port();
+        let conf = dir.join("nginx.conf");
+        write_conf_events(&conf, &www, port, "1", None, &pid_path, "events { }\n");
+
+        // instance A occupies the port (foreground master)
+        let mut a = Command::new(BIN)
+            .arg("-c")
+            .arg(&conf)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn A");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if pid_path.exists() && TcpStream::connect(("127.0.0.1", port)).is_ok() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "instance A not ready");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+
+        // instance B: same conf/port, daemon mode — the bind conflict
+        // must fail the spawning process visibly (non-zero + stderr)
+        let stderr_path = dir.join("stderr-b.log");
+        let err_file = fs::File::create(&stderr_path).unwrap();
+        let mut b = Command::new(BIN)
+            .args(["-d", "-c", conf.to_str().unwrap()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::from(err_file))
+            .spawn()
+            .expect("spawn B -d");
+        let status = b.wait().expect("wait B");
+        let stderr_text = fs::read_to_string(&stderr_path).unwrap_or_default();
+        assert!(
+            !status.success(),
+            "daemon bind conflict must exit non-zero; stderr: {}",
+            stderr_text
+        );
+        assert!(
+            stderr_text.contains("listen error"),
+            "stderr should carry the listen error, got: {}",
+            stderr_text
+        );
+
+        let _ = Command::new("kill")
+            .args(["-TERM", &a.id().to_string()])
+            .output();
+        let _ = a.wait();
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
