@@ -11,22 +11,26 @@
   匹配、HTTP/1.1 pipelining）。架构性遗留项（流式三件套、h2
   proxy_pass 等）移入长期 backlog——依据见基准报告（缓冲架构无
   功能缺口，吞吐达 nginx 84%–98%）
-- **最后更新**：2026-12-28（会话 15：**示例站更新至当前功能特性
-  集；h2 失败切换 diff 代码评审——P2 fd 双重关闭 + 三项 P3 修复
-  （带回归测试）；全仓库代码注释英文化（~2450 行）；注释语言
-  规则扩展至全部代码注释**。会话 14：候选任务池全部完成——
-  P0 #1–#6、P1 #7–#11、P2 #12–#16、P3 #17–#18 全数落地，逐项
-  独立 commit。会话 13：双语文档、英文默认。会话 12：程序统一
-  命名 `anginx`。会话 11：rustdoc 全量英文化。会话 10：测试
-  补强 + 压测 + 环境解构——覆盖率 91.64%→92.34%；脚本/测试/
-  压测改为 Linux 直接运行，本地辅助不入 git）
+- **最后更新**：2026-12-28（会话 16：**分支纪律成文；example 初次
+  部署测试失败根因定位——worker SIGSEGV：io_uring 武装 read 延迟
+  拷贝堆损坏——shutdown-first 修复；daemon 模式 bind 失败改为前台
+  可见（bind 前置 daemonize，对照 ngx_init_cycle→ngx_daemon）**，
+  各带回归测试。会话 15：示例站更新至当前功能特性集；h2 失败切换
+  diff 代码评审——P2 fd 双重关闭 + 三项 P3 修复（带回归测试）；
+  全仓库代码注释英文化（~2450 行）；注释语言规则扩展至全部代码
+  注释。会话 14：候选任务池全部完成——P0 #1–#6、P1 #7–#11、
+  P2 #12–#16、P3 #17–#18 全数落地，逐项独立 commit。会话 13：
+  双语文档、英文默认。会话 12：程序统一命名 `anginx`。会话 11：
+  rustdoc 全量英文化。会话 10：测试补强 + 压测 + 环境解构——
+  覆盖率 91.64%→92.34%；脚本/测试/压测改为 Linux 直接运行，
+  本地辅助不入 git）
 - **crate 命名**：内部 crate 统一 `ngx-*` 功能域命名——
   原 `crates/ioring-nginx` 已更名 `crates/ngx-main`；产物二进制名即
   统一程序名 **`anginx`**（2026-12-28 用户定名；版本横幅 /
   Server 头 / 文档一致；仓库目录名不变。沿革：`ioring-nginx` →
   `iouring-nginx`（12-27）→ `anginx`（12-28））
-- **测试基线**：Linux 内 **649 测试全过**（workspace 单元 + 集成 +
-  doctest，会话 15 计数，含四项评审回归测试）；宿主机纯逻辑子集跨平台；clippy
+- **测试基线**：Linux 内 **651 测试全过**（workspace 单元 + 集成 +
+  doctest，会话 16 计数，含两项新 bug 回归测试）；宿主机纯逻辑子集跨平台；clippy
   --all-targets 零警告；cargo fmt 通过；**区域覆盖率 91.71% /
   行 92.31%（会话 14 复测；master.rs 经 fork/收割故障注入强化至
   83.61% 区域——会话 10 基线行 92.34%）**
@@ -200,6 +204,65 @@
     ngx_http_keepalive_handler）；e2e x2（同段双 GET、POST(CL)+GET
     上游 body 纯净断言）；偏差：chunked 终止块后超出字节仍丢弃
 - 测试增长：Linux 326 → 336（http 230 → 240）；宿主机纯逻辑 179
+
+## 会话 16 记录（2026-12-28：分支纪律、example 初次部署 SIGSEGV 根因与修复）
+
+分支状态（均仅本地，**未推送**——待用户确认）：`docs/branch-discipline`
+（9ff7bb6，自 main 开出）承载分支纪律成文；
+`fix/example-first-deploy-smoke`（自 main 开出）承载两项 bug 修复 +
+本记录。
+
+1. **分支纪律成文**（用户定，`docs/branch-discipline`）：新特性 /
+   bug 修复必须新建命名准确的分支（`feat/`、`fix/`、`refactor/`、
+   `docs/`、`review/<主题>`）；`main` 受 ruleset 保护——一切改动
+   （含文档）经 PR 合入，直推拒绝，管理员/创建者可 bypass 合并。
+   CLAUDE.md 第 1 条 + `docs/development.md`/`.zh.md` 同 commit 同步
+2. **GitHub 基础设施**（会话工作，无仓库改动）：接入 remote
+   `origin`（github.com:huism/anginx）；main 已推送
+   （f3f1058..23cd235）且 CI 全绿（此前 ::1 序 502 的 Test 失败已由
+   793e479 修复）；PR #1（评审分支，15 commit 合并为 3）创建并
+   squash 合入为 6796d6c；ruleset 勘察——平台层面不存在"自批自己的
+   PR"开关（官方文档确认），管理员 bypass actor 已覆盖单人工作流；
+   必需审批数按用户决定恢复为 1
+3. **example 初次部署测试失败——根因定位并修复**（用户报告：并发
+   50x/30x → 000、USR1 日志重开失败）：
+   - colima VM 内间歇复现（完整套件约 1/5 命中率）；抓到 core dump：
+     **worker SIGSEGV（status 0xb）死于 glibc `unlink_chunk`**——堆
+     损坏，由后续 `Slab::insert` 的 malloc 触发；master 记录
+     "not respawning"（信号死亡不重生），留下活着但 accept 积压
+     满的 master → 三个测试失败项同一根因
+   - **根因**：`register_proxy_read` 在上游 fd 上武装 Read SQE、目标
+     缓冲为客户端 conn 的 `read_buf`；proxy_read_timeout 拆除路径
+     （`close_fd` 仅 close）后武装 read 仍存活于内核（io_uring 持有
+     socket 文件引用）——slow 后端 ~3s 后响应时，内核把响应数据
+     拷贝进**已释放**的 `read_buf` → 堆损坏。既有
+     `proxy_read_timeout_504` 单元测试每次运行都在踩此 UAF（静默）
+   - **修复**（80b60bf）：`ProxySession::close_fd` close 前先
+     `shutdown(SHUT_RDWR)`——武装 read 立即被唤醒（以 EOF 完成，
+     无延迟拷贝），与 keepalive-idle 路径既有 shutdown-first 模式
+     一致；nginx epoll 模型无对应问题（偏差已在代码注释注明）
+   - **回归测试**：`proxy_session_close_fd_wakes_armed_read`
+     （socketpair + 真实 io_uring 武装 read + 心跳限时等待；未修复
+     RED 3.07s 超时，修复后 GREEN）；修复后 e2e：**10/10 轮
+     deploy+test 全 64/64**（修复前命中率 ~1/5 失败）
+4. **daemon 模式 bind 失败改为前台可见**（b43ad5e）：listen bind
+     原先在 `master::run` 内部（daemonize 双 fork 之后）——端口冲突
+     时原始进程按 daemon 语义以 0 退出、daemon 子进程静默死亡
+     （error.log 仅一条 starting），deploy.sh 就绪检查还会穿透同
+     端口旧实例产生假绿。现 bind（含 USR2 NGINX-env fd 继承）提取
+     为 `master::init_listeners`，在 **daemonize 之前**调用——对照
+     ngx_init_cycle → ngx_daemon 顺序；失败经 ngx_error 记日志并
+     非零退出 + stderr 消息。`MasterParams` 改传预绑定 `listeners`
+     （`listen_addrs` 字段移除；MasterState 从 listeners 派生 reload
+     重绑地址列表）
+   - **回归测试**：`daemon_bind_conflict_is_visible`（e2e；未修复
+     RED——原始进程以 0 退出）
+5. **验证**：workspace **651/651**（含两项新回归测试）；clippy
+   `-D warnings` 零警告；fmt 通过；example 全新部署 + 冒烟 64/64；
+   复现过程中完整走过 `cargo clean` + 全量重build 周期
+6. **待办 / 下一步**：`docs/branch-discipline` 与
+   `fix/example-first-deploy-smoke` 的推送/PR 决策待用户；外部依赖
+   项仅剩 wrk 基准（CI remote 化本会话已完成）
 
 ## 会话 15 记录（2026-12-28：示例刷新、评审修复、注释全量英文化）
 
