@@ -10,10 +10,14 @@
 *.swp
 .idea/
 .vscode/
+__pycache__/
 # 演示站运行时产物（deploy.sh 生成）
 /example/run/
 /example/certs/
 /example/www/downloads/large.bin
+
+# 可视化压测组件运行时产物（bench/serve.py 生成：配置/资产/pid/日志/results.json）
+/example/bench/run/
 
 # 仓库根运行时产物（默认配置 quick-start 生成：pid/日志/静态根——
 # conf/nginx.conf 的 logs/ 与 root html；测试/冒烟亦会生成）

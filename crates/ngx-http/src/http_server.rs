@@ -79,6 +79,37 @@ use crate::uri::normalize;
 /// matches the large_client_header_buffers default).
 const READ_BUF_CAP: usize = 8192;
 
+/// Synchronous file fast-path bound: a streamed body at or below this
+/// size is read inline during the request cycle instead of going
+/// through the chunked io_uring read/write waves (cf. the nginx
+/// sendfile-off static handler, which performs its file IO in the
+/// handler context — one write wave per request). Larger bodies keep
+/// the async streaming path so the event loop never blocks on them.
+const SYNC_FILE_MAX: u64 = 64 * 1024;
+
+/// Synchronous write fast-path bound: responses at or below this size
+/// are attempted as a direct non-blocking socket write during the
+/// commit (cf. the nginx sendfile-off handler-context writev) — a
+/// fully accepted response skips its write wave entirely. Larger
+/// writes and all TLS ciphertext go through the async Write SQE path.
+const SYNC_WRITE_MAX: usize = 64 * 1024;
+
+/// Synchronous write fast-path nesting bound: pipelined requests
+/// re-feed synchronously through finish_response (feed → dispatch →
+/// finalize → commit_write → sync write → finish → re-feed), so an
+/// unbounded pipeline would grow the stack proportionally; beyond the
+/// bound the write falls back to the async Write SQE path (flat — each
+/// completion arrives as a fresh CQE).
+const SYNC_WRITE_DEPTH_MAX: u32 = 16;
+
+/// Streaming file chunk capacity: the dedicated read-buffer size of a
+/// file session (bodies above the sync fast-path bound). Larger than
+/// READ_BUF_CAP so big files cost fewer io_uring waves per request —
+/// each wave is one submit_and_wait cycle; the buffer lives in
+/// [`FileSess`] (heap allocation, address stable until the session
+/// ends — the Read SQE target discipline).
+const FILE_READ_CAP: usize = 256 * 1024;
+
 /// Heartbeat period (stop check + ring liveness probe).
 const HEARTBEAT_MS: u64 = 100;
 
@@ -954,6 +985,12 @@ struct FileSess {
     offset: u64,
     /// Remaining unsent bytes
     remaining: u64,
+    /// Dedicated chunk read buffer (FILE_READ_CAP; heap allocation —
+    /// the address stays stable until the session ends, the Read SQE
+    /// target discipline). Separate from the client read buffer so the
+    /// request-header buffer size (READ_BUF_CAP, nginx
+    /// large_client_header_buffers semantics) is untouched.
+    read_buf: Box<[u8]>,
     /// Streaming gzip encoder (mirrors ngx_http_gzip_filter's chunked
     /// compression chain — constant memory; when Some, output goes
     /// through chunked framing)
@@ -1358,6 +1395,9 @@ pub struct HttpServer {
     /// that stops accepting + closes idle keepalive connections + waits
     /// for in-flight connections to finish before exiting)
     draining: bool,
+    /// Synchronous write fast-path nesting depth (pipelined re-feed
+    /// recursion bound — see commit_write / SYNC_WRITE_DEPTH_MAX)
+    sync_write_depth: u32,
     /// WINCH noaccept (mirrors ngx_noaccepting: stop accepting new
     /// connections while serving in-flight ones as usual — the old
     /// worker yields to the new generation during the USR2 upgrade
@@ -1672,6 +1712,7 @@ impl HttpServer {
             stop: Arc::new(AtomicBool::new(false)),
             running: false,
             draining: false,
+            sync_write_depth: 0,
             noaccept: false,
             max_connections: 0,
             dns_tx,
@@ -1843,7 +1884,7 @@ impl HttpServer {
         // and they live until the server drops.
         assert!(
             unsafe { self.ring.push(sqe) },
-            "accept SQE push 失败（SQ 满？）"
+            "accept SQE push 失败（ring 不可用——push 自带满队恢复）"
         );
     }
 
@@ -3151,26 +3192,7 @@ impl HttpServer {
         if res >= 0 {
             conn.write_off += res as usize;
             if conn.write_off >= conn.write_buf.len() {
-                // streaming file continued read (cf. the ngx_http output filter chain
-                // read loop: write complete → next file chunk read)
-                if let Some(f) = &conn.file_sess {
-                    // after remaining is exhausted, one more EOF read is needed to trigger the gzip trailer
-                    // (cf. the deflate finish timing)
-                    if f.remaining > 0 || (f.gzip.is_some() && !f.gz_done) {
-                        if f.splice.is_some() {
-                            // splice chain start (file → pipe first chunk)
-                            conn.state = ConnState::SpliceFile;
-                            let nc = self.slab.insert(Task::Conn(conn));
-                            self.register_splice_file(nc);
-                        } else {
-                            conn.state = ConnState::FileReading;
-                            let nc = self.slab.insert(Task::Conn(conn));
-                            self.register_file_read(nc);
-                        }
-                        return;
-                    }
-                }
-                self.finish_response(conn);
+                self.write_complete(conn);
             } else {
                 // partial write: resubmit the remainder (cf. the ngx_writev_chain loop)
                 let nc = self.slab.insert(Task::Conn(conn));
@@ -3399,8 +3421,7 @@ impl HttpServer {
         if res > 0 {
             let n = res as usize;
             // SAFETY: the Read CQE completed (kernel finished writing) — the buffer is readable.
-            let chunk: &[u8] =
-                unsafe { std::slice::from_raw_parts(conn.read_buf.get() as *const u8, n) };
+            let chunk: &[u8] = unsafe { std::slice::from_raw_parts(f.read_buf.as_ptr(), n) };
             f.offset += n as u64;
             f.remaining -= n as u64;
             let out = match f.gzip.as_mut() {
@@ -3641,9 +3662,9 @@ impl HttpServer {
                 // read length cap = min(buffer, remaining) — Range scenario file tail bound
                 Some(f) => (
                     f.fd,
-                    c.read_buf.get() as *mut u8,
+                    f.read_buf.as_ptr() as *mut u8,
                     f.offset,
-                    (READ_BUF_CAP as u64).min(f.remaining),
+                    (FILE_READ_CAP as u64).min(f.remaining),
                 ),
                 None => return,
             },
@@ -3654,7 +3675,8 @@ impl HttpServer {
             .offset(offset)
             .build()
             .user_data(cookie);
-        // SAFETY: buf is conn.read_buf (Box heap object, alive until the task ends).
+        // SAFETY: buf is the FileSess chunk buffer (Box heap object, alive
+        // until the session ends — the conn task outlives every file read).
         unsafe {
             assert!(self.ring.push(sqe), "file read SQE push 失败");
         }
@@ -4890,9 +4912,7 @@ impl HttpServer {
                 meta,
                 reused: true,
             }));
-            conn.state = ConnState::ProxySending;
-            let nc = self.slab.insert(Task::Conn(conn));
-            self.register_proxy_write(nc);
+            self.proxy_send_request(conn);
             return;
         }
         self.proxy_begin(conn, req_buf, pool_key, timeouts, meta);
@@ -5398,9 +5418,7 @@ impl HttpServer {
             sess.phase = ProxyPhase::Sending;
             sess.req_off = 0;
             conn.proxy = Some(sess);
-            conn.state = ConnState::ProxySending;
-            let nc = self.slab.insert(Task::Conn(conn));
-            self.register_proxy_write(nc);
+            self.proxy_send_request(conn);
         } else if res == -libc::ETIME {
             // connect timeout (cf. proxy_connect_timeout → FT_TIMEOUT
             // retryable; budget exhausted → 504)
@@ -5425,6 +5443,46 @@ impl HttpServer {
             drop(sess); // close the upstream fd (cf. ngx_close_connection)
             self.proxy_upstream_failed(conn, 502);
         }
+    }
+
+    /// Upstream request send with a synchronous fast path (cf. the
+    /// nginx send-request handler writing straight to the connected
+    /// peer): a small request buffer is written inline to the upstream
+    /// socket; when fully accepted the response read is armed directly
+    /// — the write wave is skipped. Partial acceptance (EAGAIN) or
+    /// oversized buffers fall back to the async Write SQE for the
+    /// remainder.
+    fn proxy_send_request(&mut self, mut conn: HttpConn) {
+        let sync = match &conn.proxy {
+            Some(s) if s.req_off == 0 && s.req_buf.len() <= SYNC_WRITE_MAX => {
+                let (off, done) = Self::try_write_sync(s.fd, &s.req_buf);
+                Some((off, done))
+            }
+            _ => None,
+        };
+        if let Some((off, done)) = sync {
+            if let Some(s) = conn.proxy.as_mut() {
+                s.req_off = off;
+                if done {
+                    s.phase = ProxyPhase::Receiving;
+                }
+            }
+            conn.state = if done {
+                ConnState::ProxyReceiving
+            } else {
+                ConnState::ProxySending
+            };
+            let nc = self.slab.insert(Task::Conn(conn));
+            if done {
+                self.register_proxy_read(nc);
+            } else {
+                self.register_proxy_write(nc);
+            }
+            return;
+        }
+        conn.state = ConnState::ProxySending;
+        let nc = self.slab.insert(Task::Conn(conn));
+        self.register_proxy_write(nc);
     }
 
     /// Upstream-write CQE (partial-write remainder resubmission,
@@ -6153,8 +6211,94 @@ impl HttpServer {
         // via the write_buf mechanism (the Writing-state dispatch key unchanged)
         self.encrypt_write_buf(&mut conn);
         conn.state = ConnState::Writing;
+        // synchronous fast path (cf. the nginx sendfile-off handler-context
+        // writev): small responses are written straight to the non-blocking
+        // socket; when fully accepted the completion transition runs inline —
+        // the write wave is skipped. Partial acceptance (EAGAIN), hard errors,
+        // TLS ciphertext and depth overflow (pipelined re-feed nesting) fall
+        // through to the async Write SQE path.
+        if conn.write_buf.len() <= SYNC_WRITE_MAX
+            && conn.tls.is_none()
+            && self.sync_write_depth < SYNC_WRITE_DEPTH_MAX
+        {
+            self.sync_write_depth += 1;
+            if Self::try_sync_write(&mut conn) {
+                self.write_complete(conn);
+                self.sync_write_depth -= 1;
+                return;
+            }
+            self.sync_write_depth -= 1;
+        }
         let nc = self.slab.insert(Task::Conn(conn));
         self.register_write(nc);
+    }
+
+    /// Synchronous socket-write attempt (cf. the nginx sendfile-off
+    /// handler-context writev): loops write(2) on the non-blocking socket
+    /// until the buffer is fully accepted or the socket buffer fills.
+    /// EINTR is retried inline; EAGAIN / hard errors / peer close break out
+    /// and let the async Write SQE surface the outcome identically (CQE
+    /// res < 0 → close). Returns true iff the whole buffer was written
+    /// synchronously; on partial writes `conn.write_off` reflects the
+    /// accepted byte count for the async resubmission.
+    fn try_sync_write(conn: &mut HttpConn) -> bool {
+        let (off, done) = Self::try_write_sync(conn.fd, &conn.write_buf);
+        conn.write_off = off;
+        done
+    }
+
+    /// Synchronous write loop on a non-blocking fd (cf. the nginx
+    /// handler-context writev): write(2) until the buffer is fully
+    /// accepted or the socket buffer fills; EINTR is retried inline.
+    /// Returns (accepted_bytes, fully_written) — the caller falls back
+    /// to the async Write SQE for any remainder.
+    fn try_write_sync(fd: RawFd, buf: &[u8]) -> (usize, bool) {
+        let mut off = 0usize;
+        while off < buf.len() {
+            let n = unsafe {
+                libc::write(
+                    fd,
+                    buf.as_ptr().add(off) as *const libc::c_void,
+                    buf.len() - off,
+                )
+            };
+            if n > 0 {
+                off += n as usize;
+                continue;
+            }
+            match std::io::Error::last_os_error().raw_os_error() {
+                Some(libc::EINTR) => continue,
+                _ => break,
+            }
+        }
+        (off, off >= buf.len())
+    }
+
+    /// Write-completion transition (shared by the async Write CQE and the
+    /// synchronous fast path in commit_write): streaming-file continuation
+    /// (next chunk read / splice chain start) or response finalization.
+    /// cf. the ngx_http output filter chain completion.
+    fn write_complete(&mut self, mut conn: HttpConn) {
+        // streaming file continued read (cf. the ngx_http output filter chain
+        // read loop: write complete → next file chunk read)
+        if let Some(f) = &conn.file_sess {
+            // after remaining is exhausted, one more EOF read is needed to trigger the gzip trailer
+            // (cf. the deflate finish timing)
+            if f.remaining > 0 || (f.gzip.is_some() && !f.gz_done) {
+                if f.splice.is_some() {
+                    // splice chain start (file → pipe first chunk)
+                    conn.state = ConnState::SpliceFile;
+                    let nc = self.slab.insert(Task::Conn(conn));
+                    self.register_splice_file(nc);
+                } else {
+                    conn.state = ConnState::FileReading;
+                    let nc = self.slab.insert(Task::Conn(conn));
+                    self.register_file_read(nc);
+                }
+                return;
+            }
+        }
+        self.finish_response(conn);
     }
 
     /// write_buf plaintext → TLS encryption (mirrors ngx_ssl_write;
@@ -6354,6 +6498,34 @@ impl HttpServer {
                 self.apply_response(conn, &r, body_only, log_line);
                 return;
             }
+            // synchronous fast path for small bodies (cf. the nginx sendfile-off
+            // static handler doing its file IO in the handler context): the body
+            // is read inline here, so the response leaves as a single write wave
+            // instead of the chunked read/write waves of the streaming path.
+            // Read failure → 404 (mirrors the streaming path's open-failure
+            // semantics, log phase re-run on the error response).
+            if f.len <= SYNC_FILE_MAX && f.gzip_level.is_none() && !f.sendfile {
+                match static_mod::read_range(&f.path, f.offset, f.len) {
+                    Ok(data) => {
+                        let mut r = resp;
+                        r.file = None;
+                        r.body = data;
+                        self.apply_response(conn, &r, body_only, log_line);
+                    }
+                    Err(e) => {
+                        ngx_core::ngx_warn!(
+                            "static fast-path read {} failed: {}",
+                            f.path.display(),
+                            e
+                        );
+                        let mut r = error_page(req.line.version, 404, resp.keep_alive);
+                        let ll = self.run_log_phase(&conn, req, &r);
+                        r.keep_alive = resp.keep_alive;
+                        self.apply_response(conn, &r, body_only, ll);
+                    }
+                }
+                return;
+            }
             self.start_file_stream(conn, resp, body_only, log_line, f, req);
             return;
         }
@@ -6437,6 +6609,7 @@ impl HttpServer {
             fd,
             offset: f.offset,
             remaining: f.len,
+            read_buf: vec![0u8; FILE_READ_CAP].into_boxed_slice(),
             gzip: gz_stream,
             gz_done: false,
             splice,
@@ -8337,6 +8510,70 @@ mod tests {
         handle.stop();
         jh.join().unwrap();
         let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Synchronous fast path: bodies ≤ SYNC_FILE_MAX are delivered inline
+    /// within the request cycle (one write wave); boundary +1 falls back to
+    /// the async streaming path. Content / CL / keep-alive reuse must be
+    /// identical on both sides.
+    #[test]
+    fn sync_fastpath_small_file_boundary() {
+        let root = test_root("sync-fast");
+        let small: Vec<u8> = (0..SYNC_FILE_MAX as u32).map(|i| (i % 251) as u8).collect();
+        fs::write(root.join("small.bin"), &small).unwrap();
+        let mut big = small.clone();
+        big.push(99); // SYNC_FILE_MAX + 1 → streaming path
+        fs::write(root.join("big.bin"), &big).unwrap();
+        let (jh, handle, addr) = spawn(&root);
+        let mut s = connect(addr);
+
+        // small file (sync fast path): full body, keep-alive connection kept open
+        s.write_all(b"GET /small.bin HTTP/1.1\r\nHost: t\r\n\r\n")
+            .unwrap();
+        let mut r = BufReader::new(s.try_clone().unwrap());
+        let resp = read_message(&mut r);
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body.len(), SYNC_FILE_MAX as usize);
+        assert_eq!(resp.body, small, "小文件快路径内容应完整有序");
+        assert_eq!(
+            resp.header("Content-Length"),
+            Some(SYNC_FILE_MAX.to_string()).as_deref()
+        );
+
+        // keep-alive reuse after a sync-path response, then boundary +1 (streaming)
+        s.write_all(b"GET /big.bin HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let resp = read_message(&mut r);
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body.len(), big.len());
+        assert_eq!(resp.body, big, "边界+1 流式内容应完整有序");
+
+        handle.stop();
+        jh.join().unwrap();
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// Mid-offset Range on a small file goes through the sync fast path
+    /// (offset read): 206 + exact sub-slice + CL.
+    #[test]
+    fn sync_fastpath_small_file_range_offset() {
+        let root = test_root("sync-fast-range");
+        fs::write(root.join("data.txt"), b"0123456789").unwrap();
+        let (jh, handle, addr) = spawn(&root);
+        let mut s = connect(addr);
+        s.write_all(
+            b"GET /data.txt HTTP/1.1\r\nHost: t\r\nRange: bytes=2-5\r\nConnection: close\r\n\r\n",
+        )
+        .unwrap();
+        let mut r = BufReader::new(s);
+        let resp = read_message(&mut r);
+        assert_eq!(resp.status, 206);
+        assert_eq!(resp.body, b"2345");
+        assert_eq!(resp.header("Content-Range"), Some("bytes 2-5/10"));
+        assert_eq!(resp.header("Content-Length"), Some("4"));
+        handle.stop();
+        jh.join().unwrap();
+        let _ = fs::remove_dir_all(root);
     }
 
     /// Multi-range Range → 206 multipart/byteranges e2e (mirrors

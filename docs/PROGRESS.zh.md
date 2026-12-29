@@ -10,8 +10,22 @@
   基准测试/用户手册 + 附加功能 close_notify、location 精确/^~/正则
   匹配、HTTP/1.1 pipelining）。架构性遗留项（流式三件套、h2
   proxy_pass 等）移入长期 backlog——依据见基准报告（缓冲架构无
-  功能缺口，吞吐达 nginx 84%–98%）
-- **最后更新**：2026-12-29（会话 21：**http_429 类缺口修复——
+  功能缺口；吞吐数据已被会话 22 更新——见报告会话 22 节与下方
+  "最后更新"条目）
+- **最后更新**：2026-12-29（会话 23：**io_uring 突发语义核验 + 突发流量应对方案起草**——仅文档会话；方案见 `docs/burst-handling.zh.md`，实施按用户决定排队；详情见下方会话 23 记录）。会话 22：**性能专项——可复现性基建 +
+  handler 上下文 IO 优化**（分支 `perf/bench-repro-static-fastpath`）：
+  bench-m9.sh 升级（CPU 钉核、足量预热、≥3s 运行时长、合理性过滤、
+  CV% 指标、环境快照）；四项波次模型优化对照 nginx handler 上下文
+  IO——同步文件快路径（≤64KiB 内联读）、同步写快路径（≤64KiB 非
+  TLS 直接 `write(2)` + 内联完成转移，管道深度界限 16）、256KiB
+  FileSess 块缓冲、同步上游请求写（D：4→3 波）。结果（ROUNDS=5
+  中位数、钉核）：A 102.2 / B 89.9 / C 101.3 / D 94.0 / F 99.1 /
+  G 98.2%（会话起始基线：A 91.1 / B 65.4 / C 88.2 / D 96.8 /
+  F 80.9 / G 97.0）——六场景中四个处于 ≥99% 线或线上；B/D 低于线，
+  根因定位为每请求 CPU（实测 +68%：12.6 vs 7.5µs），目标已识别、
+  专项后续已排队。新记开放问题两项（超时 SQE 累积；B/D 热路径
+  差距）。workspace 661→663 测试全过；clippy 零警告；可视化压测组件
+  追加于 `example/bench`（仪表盘 + 控制面，双语 README）。会话 21：**http_429 类缺口修复——
   FT_HTTP_429（0x400，nginx 值）+ 解析 token + 状态臂；`updating`
   token 有意不接纳（cache 专属——无 proxy_cache 时空转，常量处
   注记）；directive-group 测试扩展 + 429 重试集成测试。ISSUES
@@ -73,10 +87,20 @@
 
 > **候选开发任务池已全部完成（会话 14）：P0 #1–#6、P1 #7–#11、
 > P2 #12–#16、P3 #17–#18 全数落地**——见 ROADMAP.zh.md 任务池表
-> 与下方会话 14 记录。余项仅剩外部依赖项：CI remote 验证（remote
+> 与下方会话 14 记录。**优先队列**：（1）B/D 微优化专项会话——每请求
+> CPU 削减（同步文件路径系统调用合并、头部序列化去分配、解析/查找
+> 常数因子、代理每请求机械；目标详见 ISSUES 条目）；（2）**突发流量
+> 应对方案**（会话 23 起草——[`burst-handling.zh.md`](burst-handling.zh.md)；
+> 实施按用户决定排队）：P0 统一 ring push 失败策略（panic/停摆 →
+> 干净退出 + master 重启）、P1 超时 SQE 重构——心跳驱动的空闲/截止
+> 时间跟踪替换每请求 `Timeout` SQE（ISSUES 开放条目 #1）、P2
+> reuseport 每 worker accept 分发（可选——重评估已记录的共享 fd
+> 偏差）、P3 防御项。
+> 其余外部依赖项：CI remote 验证（remote
 > 已经 SSH 配置——确认 Actions 启用 + ci.yml 运行）与 wrk/wrk2
 > 基准（外部仓库构建受限）；开放代码/文档问题跟踪于 ISSUES.zh.md
-> （截至会话 21 无开放）。HTTP/3 待重评估；动态模块/kqueue
+> （截至会话 23 开放三项：超时 SQE 累积、B/D 热路径差距、listener.rs
+> reuseport 注释过时）。HTTP/3 待重评估；动态模块/kqueue
 > 不做；PQ 已排除。
 
 以下为历史"下一步"记录（均已完成/了结）：
@@ -240,6 +264,163 @@
     ngx_http_keepalive_handler）；e2e x2（同段双 GET、POST(CL)+GET
     上游 body 纯净断言）；偏差：chunked 终止块后超出字节仍丢弃
 - 测试增长：Linux 326 → 336（http 230 → 240）；宿主机纯逻辑 179
+
+## 会话 23 记录（2026-12-29：io_uring 突发语义核验 + 突发流量应对方案起草）
+
+> 触发：用户问题——"io_uring 必须配置 SQ/CQ 深度，突然大量请求怎么办？
+> nginx 是如何处理的？有这种问题吗？"——随后对外部参考资料进行事实
+> 核查分析。**仅文档会话**（无代码改动；workspace 维持 664 测试）。
+> 分支：`perf/bench-repro-static-fastpath`。
+
+### 已核验发现（vendor nginx 1.27.4 + 本地内核 uapi 头文件）
+
+- **nginx 零 io_uring**：`src/` 全树 grep 零命中；事件模块为
+  epoll/kqueue/poll/devpoll/eventport/select/iocp/win32。参考资料
+  "nginx 1.21+ 实验性支持 io_uring"与整段"nginx SQE 饥饿"叙事系虚构；
+  网络搜索无可用返回，结论以 vendor 源码为准。
+- nginx 唯一固定深度 I/O 队列 = **libaio** 上下文（`io_setup(worker_aio_requests)`，
+  默认 32——`ngx_epoll_module.c:168-172`/`:278`）；队满时该请求降级
+  同步读（`ngx_linux_aio_read.c:121-123`：EAGAIN → `ngx_read_file`）。
+- io_uring 语义纠正：SQ 槽位释放绑定**提交**而非完成收割（资料"等
+  CQE 再提交"会把管线串行化）；CQ 溢出 → 内核溢出链表 +
+  `IORING_SQ_CQ_OVERFLOW` 标志（uapi `io_uring.h:460`），无 `-EBUSY`
+  路径。
+- anginx 环不变量确认：SQ 2048 / CQ 4096（`IoUring::new` 默认 2×）；
+  单 pass 提交突发 ≤ 2048 < CQ → CQ 溢出结构性排除；`poll(1)` 每唤醒
+  全收割 CQE（`http_server.rs:1797-1808`）。
+- reuseport 状态厘清：指令已落地（`Listener::bind_reuseport`，由
+  `init_listeners` 应用；测试 `listener.rs:302`），但 worker 共享
+  master fd——per-worker 克隆为已记录偏差（user-guide）；
+  `listener.rs:6-7` 模块注释过时（"留待 later"）→ 新记 ISSUES 开放
+  条目。
+
+### 方案起草——`docs/burst-handling.zh.md`（+ 英文版）
+
+5 条设计原则 + 已核验现状表 + 优先级项：**P0** 统一 push 失败策略
+（两处 assert `http_server.rs:1885`/`:3681` + 16 处未检查裸
+`ring.push` → 干净退出 + master 重启；panic = 非正常退出 = 不重启 =
+永久容量损失）、**P1** 心跳 deadline 消除超时 SQE（= ISSUES 开放条目
+#1 暂缓范畴；100ms MULTISHOT 心跳基建已在，`http_server.rs:114`/
+`:1891-1897`）、**P2** reuseport 每 worker accept 分发（可选——重评估
+已记录共享 fd 偏差；现模型 c=1000 已验证）、**P3** 防御/对齐项。
+明确不做（4 条）+ 验证计划（c=1000 复跑、c=2000 突发 vs
+worker_connections、故障注入、B 类 RSS 稳定、bench-m9 回归）已写入
+文档。
+
+**实施按用户决定延后**（2026-12-29）：方案先存档，确认后在新分支
+开始开发。分支按用户要求推送远程（会话 22 commit `40bfe68`/
+`ea8da4f`/`0ab9c36` + 本文档 commit）。
+
+## 会话 22 记录（2026-12-29：性能专项——可复现性基建 + handler 上下文 IO 优化）
+
+> 触发：用户-directed 性能专项——对比 nginx 分析性能、benchmark
+> 测试、目标最低达 nginx 吞吐 99%（最好超过）、资源限制压测环境
+> 跨机器稳定复现。分支：`perf/bench-repro-static-fastpath`。
+
+### 环境与方（bench-m9.sh 重建）
+
+- 宿主：WSL2（Linux 6.18.58.1-microsoft-standard-WSL2）、16 vCPU
+  （Ryzen 7 9800X3D）、24 GB。nginx 1.27.4 以
+  `--with-http_sub_module --without-http_rewrite_module` 重编（宿主
+  无 PCRE 开发文件；压测配置不含 rewrite/regex）。ab：官方
+  apache2-utils deb 无 root 解包（`AB=` 覆盖 + `LD_LIBRARY_PATH`；
+  wrk/wrk2 仍被策略阻挡）。
+- 可复现性基建：CPU 钉核（taskset；server 0-3 / origin 4-7 /
+  ab 8-11，按核数自动规划）、双侧固定 worker_processes 4、实测并发
+  下足量场景预热、单侧运行 ≥ ~3s（亚秒级运行实测 ±8pp 瞬态摆动）、
+  多轮中位数 + 奇偶轮顺序对冲 + 场景间 1s 冷却、CV% 漂移指标、
+  合理性过滤（WSL2 时钟回拨负值指标 → 有界重试）、环境快照 →
+  `results/env.txt`。
+- 遇到的 WSL2 特性：客户机时钟回拨 corrupt ab 轮次（合理性过滤）；
+  无 perf/strace（无 sudo）→ 以代码阅读 + 受控实验替代画像分析。
+
+### 波次模型分析与优化
+
+结构性发现：anginx 把多个 io_uring 波次串行化（静态：头写 → 文件
+读 → 体写 = 3；代理：客读 → connect → 发送 → 响应读 = 4），而
+nginx 在 handler 上下文内完成 IO（一次 epoll 等待 + 同步 IO）。
+WSL2 上每波次成本显著。四项优化落地，每项过完整验证电池（workspace
+测试、clippy、fmt、注释语言自查）：
+
+1. **同步文件快路径**（`SYNC_FILE_MAX` 64 KiB，`finalize_response`）：
+   小流式体内联读取（`read_range`；失败 → 404 + LOG 重跑）→ 单次
+   写出。B：3 波 → 1。
+2. **同步写快路径**（`SYNC_WRITE_MAX` 64 KiB、非 TLS，
+   `commit_write`）：直接非阻塞 `write(2)` 循环；全量接收 → 内联
+   `write_complete`（自 `on_write` 提取、与异步 CQE 路径共享）；
+   EAGAIN/硬错误/TLS/管道深度>16 → 异步回落（深度界限：管道请求经
+   finish_response 同步嵌套重馈）。
+3. **流式块增大**（`FILE_READ_CAP` 256 KiB）：FileSess 独占块缓冲
+   （客户端头缓冲保持 8192 不动）；1 MiB 体 ~256 → ~8-9 波。
+4. **同步上游请求写**（`proxy_send_request`）：小请求缓冲内联写入
+   已连接上游套接字；全量接收 → 直接挂响应读；connect 完成与池复用
+   两路径均覆盖。D：4 → 3 波。（内联 `connect()` 曾评估并否决：本
+   内核环回非阻塞 connect 500/500 均 EINPROGRESS。）
+
+测试：2 个新回归测试（同步路径边界 64KiB/64KiB+1、小文件 Range
+偏移）；workspace 661→663。
+
+### 结果（ROUNDS=5 验证运行；明细见基准报告会话 22 节）
+
+| 场景 | 比值 | 会话起始基线 |
+|---|---:|---:|
+| A 静态小文件无 keep-alive | **102.2%** | 91.1% |
+| B 静态小文件 keep-alive | **89.9%** | 65.4% |
+| C 静态大文件 1MB | **101.3%** | 88.2% |
+| D 代理小文件 keep-alive | **94.0%** | 96.8%（单轮，噪声大） |
+| E concat（仅被测侧） | 15.0k RPS | — |
+| F sub_filter | **99.1%** | 80.9% |
+| G 静态大文件 sendfile | **98.2%** | 97.0% |
+
+补充：B 独立交替 ×5 → 中位 89.6%（真实值，非 bench 伪影）；B 负载
+下每请求 CPU：nginx 7.5µs vs 我方 12.6µs（+68%，双侧均未饱和——
+突发排队放大）；-c 1 B 时延持平（0.267 vs 0.269ms）；ab 仅占单核
+~10%（非限制项）。
+
+### 评估
+
+六场景中四个处于 ≥99% 线或线上（A/C 超出；F/G 噪声带内贴线）。
+B（~90%）与 D（~94%）低于线——根因为每请求 CPU 开销，目标已识别
+（系统调用合并、头部序列化去分配、解析常数、代理机械）；记入开放
+问题（含新发现的超时 SQE 累积——每请求 `Timeout` SQE 从不取消，
+挂起内核定时器随速率 × 窗口增长），并排入优先后续会话。
+
+### 可视化压测组件（`example/bench`）
+
+同分支应用户要求追加：自包含压测仪表盘——浏览器内调参（场景 /
+`-c` / `-n` / 轮数 / 预热 / 钉核）、实时过程面板、渐进渲染的
+canvas 图表（RPS + 时延分组柱状、对照 99% 目标的比值徽章、悬停
+tooltip、含逐轮样本的明细表），结果持久化 `run/results.json`。
+架构沿用演示后端模式：Python 标准库控制面（`serve.py`，
+127.0.0.1:18090）编排 ab 对两个被测服务器施压（nginx-test
+:18091 / anginx-test :18092 + 代理场景静态 origin :18093）；方法学
+对齐 bench-m9.sh（预热/钉核/合理性重试/冷却/中位数 + CV）。端到端
+验证（API 流程、运行完成、被测清理）；双语 README + example/README
+指引；`run/` 与 `__pycache__` 已 gitignore。
+
+### 高并发崩溃修复 + 压测可中止（用户报告）
+
+用户报告：并发 1000 的压测无法结束（"一直在跑"）。受控复现（被测
+stderr 落盘——引擎此前将其丢弃）：c=1000 的 accept 突发在单个派发
+pass 推送 ~1000 个重武装 SQE，256 项 SQ 环溢出 → accept 路径 assert
+worker panic → master 对非干净退出不重启（有记录的防崩溃循环偏差，
+master.rs:49-50）→ 连接 RST → ab 中止（exit 104）→ 引擎 600s×3 重试
+循环使运行看似无法结束。修复：`EventLoop::push` 满队自愈（submit +
+retry，任何 push 点不再静默丢弃）、`DEFAULT_ENTRIES` 2048、引擎中止
+（`POST /api/abort` + 仪表盘按钮；Popen 等待循环立即杀 ab；部分结果
+保留；阶段 `aborted`）、被测 stderr 落盘、畸形轮日志附退出码 +
+stderr。验证：崩溃负载 20000/20000 完成 0 失败、worker 全存活零
+panic；中止 ~1s 生效；workspace 663 → 664（ring 恢复测试新增）。
+
+演示站集成（同分支，用户要求）：仪表盘资产迁至 `example/www/bench/`
+（anginx 静态托管 /bench/）；控制面保留独立模式（:18090/bench/）并
+额外接受集成形状（`/bench/api/*` 别名至 `/api/*`）；仪表盘 JS 用
+相对 API 路径，同一页面两种挂载通用、零注入。
+`example/conf/nginx.conf` 代理 `/bench/api/` → :18090/api/（前缀替换，
+对照 /v1/ 演示）；deploy.sh 尽力启动控制面；stop.sh 停止控制面（及
+残留被测服务器）；演示主页新增第 6 节（可视化压测）；test.sh I 组
+断言静态页 + 代理 API（65 → 70 项）；README 更新（集成节、端口表、
+断言数）。
 
 ## 会话 21 记录（2026-12-29：http_429 类缺口修复——ISSUES 开放区清空）
 

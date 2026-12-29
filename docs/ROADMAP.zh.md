@@ -163,7 +163,8 @@
       步骤——scripts/ci.sh 五步 + workflow 镜像；77054d2）
 - [x] 基准测试：与 nginx 1.27.4 对比——ab 压测（wrk/wrk2 因外部
       仓库构建安全策略受阻，官方仓库 ab 替代并记录）；同机回环
-      84%–98% 吞吐；报告 docs/benchmarks/m9-report.md（a3fbea6）
+      84%–98% 吞吐（M9 时期数据——已被会话 22 测量取代，现行比值
+      见报告会话 22 节）；报告 docs/benchmarks/m9-report.md（a3fbea6）
 - [x] 文档完善：用户手册 docs/user-guide.md（指令参考/运维/偏差
       表；5cae1bf）；开发者文档 = architecture.md/PROGRESS 同步
 - [x] 附加功能：TLS close_notify（5318676）、location 精确/^~/正则
@@ -177,10 +178,17 @@
 ## 远期 backlog（不承诺时间）
 
 已完成项不再列出（状态见上方里程碑注记与 docs/PROGRESS.md）。
-开放的代码/文档问题跟踪于 [`ISSUES.zh.md`](ISSUES.zh.md)（会话
-21：无开放——http_429 类缺口已修复）。
+开放的代码/文档问题跟踪于 [`ISSUES.zh.md`](ISSUES.zh.md)（截至会话
+23 开放三项：超时 SQE 累积、B/D 热路径差距、listener.rs reuseport
+注释过时；首项的重构范畴见下方突发流量应对方案）。
 余留 backlog：
 
+- **突发流量应对方案**（2026-12-29 起草，会话 23——
+  [`burst-handling.zh.md`](burst-handling.zh.md)；实施按用户决定
+  排队）：P0 统一 ring push 失败策略（panic/停摆 → 干净退出 + master
+  重启）、P1 心跳 deadline 消除超时 SQE（= ISSUES 开放条目 #1）、P2
+  reuseport 每 worker accept 分发（可选——重评估已记录的共享 fd
+  偏差）、P3 防御项
 - **外部依赖项**：CI remote 化——**已解锁**（git remote 经 SSH
   配置；`.github/workflows/ci.yml` 在位；PR #1–#4 已合并）；
   剩余步骤：确认 GitHub Actions 已启用且 ci.yml 在 PR/push 时运行。

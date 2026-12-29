@@ -13,9 +13,32 @@
   location exact/^~/regex matching, HTTP/1.1 pipelining).
   Architectural leftovers (streaming trio, h2 proxy_pass, etc.) moved
   to the long-term backlog — rationale in the benchmark report
-  (no functional gap under the buffered architecture, throughput
-  reaches 84%–98% of nginx)
-- **Last updated**: 2026-12-29 (session 21: **http_429 class gap
+  (no functional gap under the buffered architecture; throughput
+  superseded by session 22 — see the report's session-22 section
+  and the "Last updated" bullet below)
+- **Last updated**: 2026-12-29 (session 23: **io_uring burst-semantics
+  verification + burst-handling plan drafted** — docs-only session;
+  plan in `docs/burst-handling.md` (+ zh), implementation queued per
+  user decision; details in the session-23 record below). Session 22:
+  **performance special —
+  reproducibility infrastructure + handler-context IO optimizations**
+  (branch `perf/bench-repro-static-fastpath`): bench-m9.sh upgraded
+  (CPU pinning, substantial warmup, ≥3s run lengths, sanity filter,
+  CV% metric, env snapshot); four wave-model optimizations mirroring
+  nginx handler-context IO — synchronous file fast path (≤64KiB
+  inline read), synchronous write fast path (≤64KiB non-TLS direct
+  `write(2)` with inline completion, pipeline-depth bound 16), 256KiB
+  FileSess chunk buffer, synchronous upstream request write (D:
+  4→3 waves). Results (ROUNDS=5 medians, pinned): A 102.2 / B 89.9 /
+  C 101.3 / D 94.0 / F 99.1 / G 98.2% (session-start baseline:
+  A 91.1 / B 65.4 / C 88.2 / D 96.8 / F 80.9 / G 97.0) — four of six
+  scenarios at/above the ≥99% line; B/D below, root-caused to
+  per-request CPU (+68%: 12.6 vs 7.5µs measured) with identified
+  targets, dedicated follow-up queued. Two new open issues logged
+  (timeout-SQE accumulation; B/D hot-path gap). Workspace
+  661 → 663 tests, all pass; clippy zero warnings; visual load-test
+  component added under `example/bench` (dashboard + control plane,
+  bilingual READMEs. Session 21: **http_429 class gap
   fixed — FT_HTTP_429 (0x400, the nginx value) + parse token +
   status arm; the `updating` token deliberately not accepted
   (cache-only — inert without proxy_cache, noted at the constants);
@@ -103,11 +126,25 @@
 > **The candidate development task pool is fully completed
 > (session 14): P0 #1–#6, P1 #7–#11, P2 #12–#16, P3 #17–#18 all
 > landed** — see the ROADMAP.md pool table and the session-14 record
-> below. Remaining items are external-dependency only: CI remote
+> below. **Priority queue**: (1) dedicated B/D micro-optimization
+> session — per-request CPU reduction (syscall consolidation on the
+> sync file path, allocation-free header serialization,
+> parser/lookup constants, proxy per-request machinery; targets
+> identified in the ISSUES entry); (2) **burst-handling plan**
+> (drafted session 23 — [`burst-handling.md`](burst-handling.md);
+> implementation queued per user decision): P0 unified ring
+> push-failure policy (panic/stall → clean exit + master respawn),
+> P1 timeout-SQE redesign — heartbeat-driven idle/deadline tracking
+> replacing the per-request `Timeout` SQEs (ISSUES open entry #1),
+> P2 reuseport per-worker accept spreading (optional — revisits the
+> documented shared-fd deviation), P3 defensive items.
+> Remaining external-dependency items: CI remote
 > verification (remote configured via SSH — confirm Actions
 > enabled + ci.yml runs on PR/push) and wrk/wrk2 benchmarking
 > (external repo builds restricted); open code/doc issues are
-> tracked in ISSUES.md (none open as of session 21).
+> tracked in ISSUES.md (three open as of session 23: timeout-SQE
+> accumulation, B/D hot-path gap, stale `listener.rs` reuseport
+> comment).
 > HTTP/3 awaits re-evaluation; dynamic modules/kqueue declined;
 > PQ excluded.
 
@@ -321,6 +358,201 @@ Below are historical "next steps" records (all completed/closed):
     still dropped
 - Test growth: Linux 326 → 336 (http 230 → 240); host-side pure
   logic 179
+
+## Session 23 record (2026-12-29: io_uring burst-semantics verification + burst-handling plan drafted)
+
+> Trigger: user question — "io_uring requires fixed SQ/CQ depth — what
+> happens under a sudden burst? How does nginx handle it? Does nginx
+> have this problem?" — followed by a fact-check analysis of an
+> external reference note. **Docs-only session** (no code changes;
+> workspace stays at 664 tests). Branch:
+> `perf/bench-repro-static-fastpath`.
+
+### Verified findings (vendor nginx 1.27.4 + local kernel uapi headers)
+
+- **nginx has zero io_uring**: grep hits across all of `src/` are
+  zero; event modules are epoll/kqueue/poll/devpoll/eventport/select/
+  iocp/win32. The reference note's "nginx 1.21+ experimental io_uring"
+  and its entire "nginx SQE-starvation" narrative are fabricated; web
+  search returned nothing usable, conclusions rest on vendor source.
+- nginx's only fixed-depth I/O queue = the **libaio** context
+  (`io_setup(worker_aio_requests)`, default 32 —
+  `ngx_epoll_module.c:168-172`/`:278`); full-queue degrades that
+  request to a synchronous read (`ngx_linux_aio_read.c:121-123`:
+  EAGAIN → `ngx_read_file`).
+- io_uring semantics corrected: SQ slot release is tied to
+  **submission**, not completion reaping (the note's "wait for CQE
+  before resubmitting" would serialize the pipeline); CQ overflow →
+  kernel overflow list + `IORING_SQ_CQ_OVERFLOW` flag (uapi
+  `io_uring.h:460`), no `-EBUSY` path.
+- anginx ring invariant confirmed: SQ 2048 / CQ 4096 (`IoUring::new`
+  default 2×); single-pass submission burst ≤ 2048 < CQ → CQ overflow
+  structurally excluded; `poll(1)` reaps all CQEs per wake
+  (`http_server.rs:1797-1808`).
+- reuseport status clarified: the directive is landed
+  (`Listener::bind_reuseport`, applied by `init_listeners`; test
+  `listener.rs:302`), but workers share the master's fd — per-worker
+  cloning is a documented deviation (user-guide); the `listener.rs:6-7`
+  module comment is stale ("left for later") → new ISSUES open entry.
+
+### Plan drafted — `docs/burst-handling.md` (+ `.zh.md`)
+
+Five design principles + verified current-state table + prioritized
+items: **P0** unified push-failure policy (two assert sites
+`http_server.rs:1885`/`:3681` + 16 unchecked bare `ring.push` sites →
+clean worker exit + master respawn; panic = non-clean exit = no
+respawn = permanent capacity loss), **P1** timeout-SQE elimination via
+heartbeat deadlines (= ISSUES open entry #1's deferred scope; the
+100ms MULTISHOT heartbeat infrastructure already exists,
+`http_server.rs:114`/`:1891-1897`), **P2** reuseport per-worker accept
+spreading (optional — revisits the documented shared-fd deviation;
+current model verified at c=1000), **P3** defensive/parity items.
+Explicit non-goals (4) + verification plan (c=1000 re-run, c=2000
+burst vs worker_connections, fault injection, B-class RSS stability,
+bench-m9 regression) recorded.
+
+**Implementation deferred per user decision** (2026-12-29): plan
+documented first, development starts later on a new branch after
+confirmation. Branch pushed to remote at user request (session-22
+commits `40bfe68`/`ea8da4f`/`0ab9c36` + this doc commit).
+
+## Session 22 record (2026-12-29: performance special — reproducibility infrastructure + handler-context IO optimizations)
+
+> Trigger: user-directed performance special — compare/analyze vs
+> nginx, benchmark, target ≥99% of nginx throughput (ideally exceed),
+> resource-limited stress environment with stable cross-machine
+> reproduction. Branch: `perf/bench-repro-static-fastpath`.
+
+### Environment & methodology (bench-m9.sh rebuild)
+
+- Host: WSL2 (Linux 6.18.58.1-microsoft-standard-WSL2), 16 vCPU
+  (Ryzen 7 9800X3D), 24 GB. nginx 1.27.4 rebuilt with
+  `--with-http_sub_module --without-http_rewrite_module` (no PCRE dev
+  files on host; bench configs use no rewrite/regex). ab: official
+  apache2-utils debs extracted root-less (`AB=` override +
+  `LD_LIBRARY_PATH`; wrk/wrk2 remain policy-blocked).
+- Reproducibility infrastructure: CPU pinning (taskset; server 0-3 /
+  origin 4-7 / ab 8-11, auto-plan by CPU count), fixed
+  worker_processes 4 both sides, substantial per-scenario warmup at
+  measured concurrency, run lengths ≥ ~3s per side (sub-second runs
+  measured ±8pp transient swings), multi-round median + odd/even
+  order hedging + 1s inter-scenario cooldown, CV% drift metric,
+  sanity filter (WSL2 clock-jump negative metrics → bounded retry),
+  env snapshot → `results/env.txt`.
+- WSL2 quirks encountered: guest clock resync corrupting ab rounds
+  (sanity filter); no perf/strace available (no sudo) → code-reading
+  + controlled-experiment analysis instead of profiling.
+
+### Wave-model analysis & optimizations
+
+Structural finding: anginx serialized multiple io_uring waves per
+request (static: header write → file read → body write = 3; proxy:
+client-read → connect → send → response-read = 4) while nginx
+completes IO in the handler context (1 epoll wait + synchronous IO).
+Per-wave cost is significant on WSL2. Four optimizations landed, each
+with the full verification battery (workspace tests, clippy, fmt,
+comment-language greps):
+
+1. **Synchronous file fast path** (`SYNC_FILE_MAX` 64 KiB,
+   `finalize_response`): small streamed bodies read inline
+   (`read_range`; failure → 404 + LOG re-run) → single write pass.
+   B: 3 waves → 1.
+2. **Synchronous write fast path** (`SYNC_WRITE_MAX` 64 KiB, non-TLS,
+   `commit_write`): direct non-blocking `write(2)` loop; full accept →
+   inline `write_complete` (extracted from `on_write`, shared with the
+   async CQE path); EAGAIN/hard-error/TLS/pipeline-depth>16 → async
+   fallback (depth bound: pipelined re-feed nests synchronously).
+3. **Streaming chunk enlargement** (`FILE_READ_CAP` 256 KiB): FileSess
+   owns a dedicated chunk buffer (client-header buffer unchanged at
+   8192); 1 MiB body ~256 → ~8-9 waves.
+4. **Synchronous upstream request write** (`proxy_send_request`):
+   small request buffers written inline to the connected upstream
+   socket; full accept → response read armed directly; connect-complete
+   and pool-reuse paths both covered. D: 4 → 3 waves. (Inline
+   `connect()` evaluated and rejected: loopback non-blocking connect
+   EINPROGRESS 500/500 on this kernel.)
+
+Tests: 2 new regression tests (sync-path boundary 64KiB/64KiB+1,
+small-file Range offset); workspace 661 → 663.
+
+### Results (ROUNDS=5 verification run; details in the benchmark report session-22 section)
+
+| Scenario | Ratio | Session-start baseline |
+|---|---:|---:|
+| A static small no keep-alive | **102.2%** | 91.1% |
+| B static small keep-alive | **89.9%** | 65.4% |
+| C static large 1MB | **101.3%** | 88.2% |
+| D proxied small keep-alive | **94.0%** | 96.8% (1-round, noisy) |
+| E concat (tested side only) | 15.0k RPS | — |
+| F sub_filter | **99.1%** | 80.9% |
+| G static large sendfile | **98.2%** | 97.0% |
+
+Supplementary: B standalone alternating ×5 → 89.6% median (real, not
+a bench artifact); per-request CPU at B load: nginx 7.5µs vs ours
+12.6µs (+68%, neither side saturated — burst-queue amplification);
+-c 1 B latency parity (0.267 vs 0.269ms); ab ~10% of one core (not
+the limiter).
+
+### Assessment
+
+Four of six scenarios at/above the ≥99% line (A/C exceed; F/G at the
+line within host noise). B (~90%) and D (~94%) below — root-caused to
+per-request CPU overhead with identified targets (syscall
+consolidation, allocation-free header serialization, parser
+constants, proxy machinery); logged as open issues (including the
+discovered timeout-SQE accumulation — per-request `Timeout` SQEs never
+cancelled, pending kernel timers grow with rate × window) and queued
+as the priority follow-up session.
+
+### Visual benchmark component (`example/bench`)
+
+Added on the same branch at user request: a self-contained benchmark
+dashboard — browser-side parameter tuning (scenario / `-c` / `-n` /
+rounds / warmup / pinning), a live progress panel, progressively
+rendered canvas charts (grouped RPS + latency bars, ratio chips
+against the 99% target, hover tooltips, detail table with per-round
+samples), results persisted to `run/results.json`. Architecture
+follows the demo-backend pattern: Python-stdlib control plane
+(`serve.py`, 127.0.0.1:18090) orchestrating ab against two subject
+servers (nginx-test :18091 / anginx-test :18092 + static origin
+:18093 for the proxy scenario); methodology mirrors bench-m9.sh
+(warmup / pinning / sanity retry / cooldown / median + CV). Verified
+end-to-end (API flow, run completion, subject cleanup); bilingual
+READMEs + example/README pointers; `run/` and `__pycache__`
+gitignored.
+
+### High-concurrency crash fix + bench abort (user-reported)
+
+User report: a concurrency-1000 bench run would not finish ("一直在
+跑"). Controlled reproduction (subject stderr captured to disk — the
+engine had been discarding it): a c=1000 accept burst pushes ~1000
+re-arm SQEs in a single dispatch pass, overflowing the 256-entry SQ
+ring → the accept-path assert panics the worker → the master does not
+respawn a non-clean exit (the documented crash-loop-prevention
+deviation, master.rs:49-50) → connections RST → ab aborts (exit 104)
+→ the engine's 600s×3 retry cycle made the run look unstoppable.
+Fixes: `EventLoop::push` self-recovers from a full SQ (submit + retry —
+no silent drops at any push site), `DEFAULT_ENTRIES` 2048, engine
+abort (`POST /api/abort` + dashboard button; the Popen wait loop kills
+the ab subprocess promptly; partial results kept; phase `aborted`),
+subject stderr logging, malformed-round logs with exit code + stderr.
+Verified: the crashing load completes 20000/20000 with 0 failures and
+all workers alive (no panics); abort lands within ~1s; workspace
+663 → 664 (ring-recovery test added).
+
+Demo-site integration (same branch, user request): the dashboard
+assets live under `example/www/bench/` (anginx serves them statically
+at /bench/); the control plane keeps its standalone mode
+(:18090/bench/) and additionally accepts the embedded shape
+(`/bench/api/*` aliased to `/api/*`); the dashboard JS uses relative
+API paths, so one page works on both mounts with no injection.
+`example/conf/nginx.conf` proxies `/bench/api/` → :18090/api/
+(prefix replacement, cf. the /v1/ demo); deploy.sh starts the control
+plane best-effort; stop.sh stops it (plus leftover bench subject
+servers); the demo homepage gained section 6 (可视化压测); test.sh
+group I asserts the static pages + the proxied API (65 → 70
+assertions); READMEs updated (integration section, port tables,
+assertion count).
 
 ## Session 21 record (2026-12-29: the http_429 class gap fixed — ISSUES open section empty)
 

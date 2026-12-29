@@ -67,6 +67,15 @@
     <li>chunked 请求体：<code>curl -H 'Transfer-Encoding: chunked' -d data http://127.0.0.1:18080/api/echo</code></li>
   </ul>
 </section>
+
+<section>
+  <h2>6. 可视化压测</h2>
+  <ul>
+    <li><a href="/bench/">压测仪表盘</a>——浏览器调参（场景/并发/请求数/轮数/预热/钉核）、实时过程展示、图形化对比 anginx vs nginx（RPS/时延/比值/逐轮明细，悬停 tooltip）</li>
+    <li>本页静态托管仪表盘（<code>www/bench/</code>），API 经 <code>/bench/api/</code> 前缀替换代理至压测控制面（<code>bench/serve.py</code>，:18090——deploy.sh 已启动）</li>
+    <li>独立使用（不经演示站）：<a href="http://127.0.0.1:18090/bench/">http://127.0.0.1:18090/bench/</a>，或 <code>python3 example/bench/serve.py</code></li>
+  </ul>
+</section>
 </main>
 
 <footer>

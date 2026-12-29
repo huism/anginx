@@ -22,9 +22,11 @@
 //!
 //! # Simplification decisions
 //!
-//! - **Synchronous file reads** (io_uring async reads came later for
-//!   the streaming path; blocking on large files in a single-threaded
-//!   event loop is a known limitation of the fallback)
+//! - **File delivery split by size**: bodies up to the http layer's
+//!   synchronous bound are read inline during the request cycle (cf.
+//!   the nginx sendfile-off handler doing IO in the handler context);
+//!   larger bodies stream through io_uring async chunked reads so the
+//!   event loop never blocks on them
 //! - Range multi-interval multipart/byteranges implemented (boundary
 //!   segmentation + per-part Content-Type/Content-Range) with the
 //!   `max_ranges` limit (0 disables range processing; over-limit
@@ -131,7 +133,8 @@ pub fn map_uri_to_path(root: &Path, uri_path: &[u8]) -> Option<PathBuf> {
 
 /// Main static-serving entry point (streamed file mode): returns an
 /// HttpResponse — 200/206 carry a [`StreamedFile`] (empty body,
-/// explicit CL; http_server sends it in io_uring async chunks), other
+/// explicit CL; http_server delivers small bodies inline during the
+/// request cycle and larger ones in io_uring async chunks), other
 /// statuses (301/304/403/404/412/416) are complete responses. HEAD
 /// body clearing is handled uniformly by the http layer.
 pub fn serve_file(

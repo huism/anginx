@@ -308,6 +308,22 @@ if [ -n "$npid" ]; then
 fi
 
 # ============================================================
+head2 "I. 可视化压测组件（example/bench）"
+# ============================================================
+# dashboard pages are served statically by anginx (www/bench/) — no control
+# plane needed for these; the API assertions go through the /bench/api/ proxy
+c=$(code "$BASE/bench/"); expect_eq "仪表盘页 200（anginx 静态托管）" "$c" "200"
+expect "仪表盘标题" "$(body "$BASE/bench/")" "可视化压测"
+c=$(code "$BASE/bench/css/bench.css"); expect_eq "仪表盘样式 200" "$c" "200"
+c=$(code "$BASE/bench/js/bench.js"); expect_eq "仪表盘脚本 200" "$c" "200"
+c=$(code "$BASE/bench/api/status")
+if [ "$c" = "200" ]; then
+    expect "代理前缀替换 → 控制面 /api/status" "$(body "$BASE/bench/api/status")" '"phase"'
+else
+    bad "代理前缀替换 → 控制面 /api/status" "非 200（$c）——压测控制面未运行？（deploy.sh 应已启动）"
+fi
+
+# ============================================================
 printf '\n============================================================\n'
 printf ' 结果：%d 通过，%d 失败\n' "$PASS" "$FAIL"
 if [ "$FAIL" -gt 0 ]; then
