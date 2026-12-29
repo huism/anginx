@@ -16,10 +16,26 @@
   (no functional gap under the buffered architecture; throughput
   superseded by session 22 — see the report's session-22 section
   and the "Last updated" bullet below)
-- **Last updated**: 2026-12-29 (session 23: **io_uring burst-semantics
-  verification + burst-handling plan drafted** — docs-only session;
-  plan in `docs/burst-handling.md` (+ zh), implementation queued per
-  user decision; details in the session-23 record below). Session 22:
+- **Last updated**: 2026-12-29 (session 26: **B/D special — remaining
+  targets landed (parser/lookup constants + proxy per-request
+  machinery, one zero-allocation hot-path bundle); the server-bound
+  (parallel-ab) measurement protocol removes the pacing-churn
+  artifact — B ut −13.4% / total −5.8%, D ut −13.3% / total −2.6%,
+  consistent across all pairs; branch commits squashed + pushed** —
+  branch `perf/bd-hotpath-microopt`; workspace 665/665; details in
+  the session-26 record below). Session 25: **B/D micro-optimization
+  special opened — syscall consolidation landed (`serve_path` single
+  probe + `read_range` pread: 6 → 3 file syscalls per request,
+  B-class CPU/req −16.5%) + construction-side allocation cleanup
+  landed (measured neutral, kept on mechanism); the allocation-free
+  serialize rewrite was investigated and reverted (net regression —
+  perf follow-up identified the mechanism candidate: pacing churn
+  under the ab-paced load)** — branch `perf/bd-hotpath-microopt`;
+  workspace 664/664; details in the session-25 record below). Session 23:
+  **io_uring burst-semantics verification + burst-handling plan
+  drafted** — docs-only session; plan in `docs/burst-handling.md`
+  (+ zh), implementation queued per user decision; details in the
+  session-23 record below). Session 22:
   **performance special —
   reproducibility infrastructure + handler-context IO optimizations**
   (branch `perf/bench-repro-static-fastpath`): bench-m9.sh upgraded
@@ -112,9 +128,9 @@
   name **`anginx`** (user-decided 2026-12-28; version banner / Server
   header / docs consistent; repo directory name unchanged. History:
   `ioring-nginx` → `iouring-nginx` (12-27) → `anginx` (12-28))
-- **Test baseline**: all **661 tests pass** on Linux (workspace
-  unit + integration + doctests, session-21 count incl. the
-  429-retry integration test); host-side
+- **Test baseline**: all **664 tests pass** on Linux (workspace
+  unit + integration + doctests, session-25 count — main base; change
+  #1 is behavior-preserving and adds no tests); host-side
   pure-logic subset cross-platform; clippy --all-targets zero
   warnings; cargo fmt passes; **region coverage 91.71% / line
   92.31% (session-14 re-measure; master.rs reinforced to 83.61%
@@ -126,11 +142,22 @@
 > **The candidate development task pool is fully completed
 > (session 14): P0 #1–#6, P1 #7–#11, P2 #12–#16, P3 #17–#18 all
 > landed** — see the ROADMAP.md pool table and the session-14 record
-> below. **Priority queue**: (1) dedicated B/D micro-optimization
-> session — per-request CPU reduction (syscall consolidation on the
-> sync file path, allocation-free header serialization,
-> parser/lookup constants, proxy per-request machinery; targets
-> identified in the ISSUES entry); (2) **burst-handling plan**
+> below. **Priority queue**: (1) B/D micro-optimization special —
+> **essentially complete** (sessions 25–26, branch
+> `perf/bd-hotpath-microopt`): target 1 (syscall consolidation on the
+> sync file path) landed (6 → 3 file syscalls per request, B-class
+> CPU/req −16.5%); the construction-side allocation cleanup landed
+> (measured neutral, kept on mechanism); targets 3+4 (parser/lookup
+> constants, proxy per-request machinery) landed in session 26 as a
+> zero-allocation hot-path bundle — measured under the new
+> server-bound protocol: B ut −13.4% / total −5.8%, D ut −13.3% /
+> total −2.6% (all pairs consistent); the allocation-free serialize
+> attempt was reverted (net regression under ab pacing — pacing
+> churn; the server-bound retry protocol became available in session
+> 26, ISSUES open entry — the serialize-side retry is the only
+> queued item, plus the ~1.3µs kernel-side residual (io_uring
+> structure — architectural, not a micro-optimization target);
+> (2) **burst-handling plan**
 > (drafted session 23 — [`burst-handling.md`](burst-handling.md);
 > implementation queued per user decision): P0 unified ring
 > push-failure policy (panic/stall → clean exit + master respawn),
@@ -142,9 +169,10 @@
 > verification (remote configured via SSH — confirm Actions
 > enabled + ci.yml runs on PR/push) and wrk/wrk2 benchmarking
 > (external repo builds restricted); open code/doc issues are
-> tracked in ISSUES.md (three open as of session 23: timeout-SQE
-> accumulation, B/D hot-path gap, stale `listener.rs` reuseport
-> comment).
+> tracked in ISSUES.md (four open as of session 26: serialize-rewrite
+> retry (server-bound protocol now available), B/D hot-path gap
+> (essentially complete — serialize side + kernel residual remain),
+> timeout-SQE accumulation, stale `listener.rs` reuseport comment).
 > HTTP/3 awaits re-evaluation; dynamic modules/kqueue declined;
 > PQ excluded.
 
@@ -358,6 +386,230 @@ Below are historical "next steps" records (all completed/closed):
     still dropped
 - Test growth: Linux 326 → 336 (http 230 → 240); host-side pure
   logic 179
+
+## Session 26 record (2026-12-29: B/D special — parser/lookup constants + proxy per-request machinery landed; the server-bound measurement protocol closes the pacing-churn question)
+
+> Trigger: user directive — finish the remaining B/D targets, then
+> merge the branch commits and push. Branch:
+> `perf/bd-hotpath-microopt` (continued).
+
+### Targets 3+4 — the zero-allocation hot-path bundle (LANDED)
+
+Survey first: the per-request allocation inventory — ~19–20
+malloc/free pairs on the B path (parser rebuild at the keepalive
+transition, per-header name/value clones, the path/host strings, two
+`remote_addr` formats, the `decide_keep_alive` lowercase copy, the
+`find_server_for` lowercase + refs Vec, the effective root/index
+clones) and ~30 on the D path (the same plus the whole-request clone
+in `start_proxy`). Changes (all behavior-preserving):
+
+- **Parser buffer reuse**: `RequestParser::reset()` (+ the
+  `RequestLineParser`/`HeadersParser` sub-reset) — the keepalive
+  transition rebuilds the pipeline state like a fresh parser but
+  keeps the internal buffer capacity (~6–7 allocations per request
+  avoided; the `ngx_http_set_keepalive` rebuild semantics are
+  unchanged — `is_idle` and the parse state reset identically; a
+  regression test covers partial/completed/args cycles).
+- **Zero-copy UTF-8 views**: the `utf8_view` helper (valid input
+  borrows the parsed bytes; malformed input falls back to the lossy
+  conversion — same product as before) replaces the
+  `from_utf8_lossy().into_owned()` copies for the path/host strings
+  in the header-phase derivation and `postprocess_response` (~4
+  allocations).
+- **Per-connection peer-address cache**: `HttpConn::peer_str`
+  (formatted once at accept) feeds `PhaseCtx.remote_addr` and the
+  LOG phase instead of two per-request `to_string()` calls; the h2
+  shared state takes it from the cache.
+- **Zero-allocation case-insensitive scans**: `ci_contains` replaces
+  the lowercase-then-contains pattern in `decide_keep_alive` and the
+  three upstream-close checks; `find_server_for` /
+  `match_wildcard_names` rewritten as a single-pass ASCII
+  case-insensitive direct comparison (no `to_lowercase`, no
+  `format!`, no refs Vec — mirroring the ngx_strlow A-Z range; the
+  regex branch keeps its lowercase copy as the cold path).
+- **Borrowed PhaseCtx config**: `effective_root` / `effective_index`
+  return references (unified-lifetime, cf. `effective_proxy_pass`);
+  `PhaseCtx.root/index` borrowed (~3 allocations).
+- **Proxy per-request machinery (D)**: `start_proxy` no longer clones
+  the whole `ParsedRequest` — the method is extracted up front and
+  the borrows are scoped to the hash-key and request-build sites
+  (~10 deep allocations avoided); the streaming finalize moves the
+  header list into the synthesized log response instead of cloning
+  it (keep_alive pre-copied); `build_proxy_request` writes the Host
+  header directly into the output buffer (no `format!` temp).
+
+### Measurement — the server-bound protocol closes the churn question
+
+The session-25 single-instance ab harness first showed the bundle at
+**ut −13.8% but net +6.6% (st +24.4%)** — the exact pacing-churn
+signature of the reverted serialize rewrite (the faster user phase
+makes workers reach their io_uring wait earlier under ab's pacing →
+more block/wake cycles → scheduler/wake kernel time). Telling detail:
+the four low-churn windows of that run (pairs 8/11/12/14) had the new
+total clearly below base (9.3–10.5 vs 10.5–12µs).
+
+**Server-bound variant** (K parallel ab instances saturating the
+server — the retry condition recorded in the ISSUES serialize entry,
+approximated on this VM with no new tooling):
+
+- B class (K=4, 12 pairs, 400k reqs): ut −13.44% / st +0.59% /
+  **total −5.81%** (11.400 → 10.738µs/req; the new total lower in
+  12/12 pairs, ut lower in 12/12 — zero overlap).
+- D class (K=2 — the vendor-nginx upstream stays off the critical
+  path, 12 pairs, 400k reqs): ut −13.31% / st +1.24% / **total
+  −2.64%** (32.175 → 31.325µs/req; the new total lower in 11/12, ut
+  lower in 12/12).
+- The ut win matches the allocation arithmetic (~19–20 allocs ≈
+  0.66µs on B; D adds the request-clone removal ≈ 1.19µs) — the
+  mechanism is confirmed and the st penalty is fully accounted for
+  by the pacing artifact (st flat under server-bound load).
+
+### Verification
+
+- Workspace **665/665** (the parser reset test added); demo site
+  **70/70**; clippy --all-targets zero warnings; fmt clean.
+- Smoke before measurement: both binaries serve B (200 hello world)
+  and D (200 via the vendor-nginx upstream on :8081).
+
+### Status & next
+
+- B/D special: targets 1 (syscalls), 3 (construction side) and 4
+  (parser/lookup + proxy machinery) landed; the serialize-side retry
+  is the only queued item (open ISSUES entry — the protocol is now
+  available). The ~1.3µs kernel-side residual (io_uring structure vs
+  epoll) is architectural — not a micro-optimization target.
+- Measurement caveat superseded: on this VM the CPU/req metric is
+  reliable **under server-bound load** (parallel ab); single-instance
+  ab pacing systematically penalizes the faster subject via st churn
+  — record the load mode with every result.
+- Branch hygiene: the four session-25/26 commits squashed into one
+  `perf:` commit per the commit-hygiene rule; pushed
+  (user-authorized).
+
+## Session 25 record (2026-12-29: B/D micro-optimization special — syscall consolidation landed; serialize rewrite investigated and reverted)
+
+> Trigger: user directive — after the ledger fixes were pushed and
+> PR'd (PR #7, the timeout-SQE session), open the B/D
+> micro-optimization special. Branch: `perf/bd-hotpath-microopt`
+> (from main `7c895a8`).
+
+### Measurement infrastructure (throwaway, VM /tmp — not in the repo)
+
+- **Interleaved A/B harness**: pair-alternating binaries (order
+  hedged), per-run metrics = RPS + **CPU/req** (worker utime+stime
+  delta from /proc over the ab measurement window / complete
+  requests); B-class load `-k -n 400000 -c 50`. Extended during the
+  session: utime/stime split, minflt counters, master-process
+  exclusion.
+- **Noise floor** (self-vs-self, 12 pairs): median swing ±3.6%,
+  per-sample σ ≈ 1µs. **RPS is unusable on this VM** (guest clock
+  jumps: outliers up to 1.47M RPS) — CPU/req is the metric of record.
+- **Same-VM nginx reference**: 7.78µs/req (B-class, samples
+  7.67/9.15/7.78) vs the anginx main baseline ~13.8µs (+77% —
+  consistent with the session-22 WSL2 finding of 12.6 vs 7.5).
+
+### Change #1 — syscall consolidation (LANDED, commit `23ef381`)
+
+- `serve_path`: the triple probe (is_dir + is_file + metadata — three
+  stats) consolidated into one `std::fs::metadata` (type/size/mtime
+  from the single probe; a failing probe folds into the 404 arm —
+  semantics equivalent to the former triple; the index-candidate cold
+  path re-probes the resolved file).
+- `read_range`: lseek+read → `FileExt::read_at` (pread; the short-read
+  loop preserves the read_exact semantics incl. the UnexpectedEof
+  message).
+- File syscalls per request: **6 → 3** (stat/open/pread; nginx's
+  open+fstat is 2).
+- Measured: B-class CPU/req median **14.1 → 11.78µs (−16.5%, 6/6
+  pairs)**; re-confirmed across later runs (10.0–11.8µs).
+- Verified: ngx-http 378/378, workspace **664/664**; clippy
+  --all-targets zero warnings; fmt clean.
+
+### Change #2 attempt — allocation-free serialize (INVESTIGATED, REVERTED → ISSUES open entry)
+
+- The rewrite: per-line `format!` → direct byte writes + buffer-writing
+  `write_http_date` + compile-time `SERVER_STR` constant.
+- Microbench (standalone; with and without per-iteration allocation
+  churn): new 73–160ns vs old 674–688ns per op — **4–9× faster**.
+- Server level: utime/req −1.3µs (win confirmed, matches the
+  microbench) **but stime/req +1.9–2.3µs → net CPU/req regressed
+  +5.6–22% across 6 independent runs (46 pairs; every run favored the
+  old serialize)**.
+- Diagnostics (all ruled out as the cause): syscall inventory
+  identical (strace -c -f over 200k requests: totals 1,016,472 vs
+  1,016,461; per-request write/openat/statx/pread64/close identical;
+  io_uring_enter 16090 vs 16075); page faults zero both sides
+  (minflt/req 0.000); master-process exclusion — no change; the huge
+  wait4 count in the strace summary identified as a tracer artifact
+  (targeted trace: 14 real calls); codegen clean (no hardware
+  divisions — umulh magic multiplications; serialize ~3KB in both
+  binaries; sizes equal within 56B).
+- **Reverted** (tree = change-#1 state); the design + all measurement
+  data are recorded in the ISSUES open entry for a retry with better
+  tooling (perf / context-switch counters on a PMU-capable machine,
+  or the WSL2 x86_64 host where the session-22 protocol runs).
+- Bug caught during the attempt: the first `push_dec_padded` had an
+  unbounded padding loop (`while buf.len() - i < width` — neither
+  operand changes) → infinite Vec growth → **OOM SIGKILL** during test
+  runs (deterministic, with free memory — initially misread as
+  transient). Diagnosed by standalone bisection (minimal-repro
+  variants) in minutes; fixed to a counted `for _ in digits..width`
+  before the measurement campaign (the reverted design carried the
+  fix). Lesson: "deterministic SIGKILL with free memory" = unbounded
+  allocation.
+- **Perf follow-up (mechanism candidate)**: software-event comparison
+  under the identical load (perf stat attached to the server pids, 3
+  samples per side; tools installed via apt): **context-switches
+  opt2b ≈ 2.5–3× opt1** (medians ~28k vs ~10k per 400k-request run;
+  3/3 directional agreement), page-faults and cpu-migrations flat.
+  Candidate mechanism: the faster user phase makes the worker reach
+  its io_uring wait earlier — under the ab-paced load (single-threaded
+  ab caps at ~230–260k RPS on this VM) the next CQE is not yet ready,
+  so the worker blocks/wakes more often; the extra scheduler/wake
+  cycles account for part — not all, quantitatively (~+0.1–0.4µs/req
+  converted vs the observed +2µs stime) — of the stime rise.
+  Implication: **an ab-paced platform systematically penalizes a
+  faster subject via pacing churn** — a server-bound load generator is
+  required to re-adjudicate the rewrite fairly; the utime win stands
+  independently. The ISSUES entry was upgraded from "mechanism
+  unidentified" accordingly.
+
+### Change #3 — construction-side allocation cleanup (LANDED, commit `35ea9e7`)
+
+- Hot-path `StreamedFile.path` move-not-clone (`serve_path`);
+  `finalize_response` take-not-clone (`resp.file`); `HttpResponse::new`
+  headers pre-sized (capacity 8 — a typical static/proxy response
+  pushes 4–8 headers; the 1→2→4→8 growth reallocs are pure overhead).
+- Measured (interleaved A/B, 12 pairs): cpu/req median 10.97 →
+  10.89µs (−0.2µs mean, 7/12 pairs negative) — the expected effect
+  (~200ns) sits **below the harness noise floor** (self-comparison
+  ±3.6%); **no regression signal, no stime anomaly recurrence**. Kept
+  on mechanism (strictly fewer allocations per file response) +
+  no-regression measurement. Verified: ngx-http 378/378 (behavior
+  unchanged — pure allocation-path cleanup).
+
+### Status & next
+
+- Branch state: `23ef381` (change #1) + `9d32687` (docs) + `35ea9e7`
+  (change #3) + this record's updates.
+- **Same-VM nginx ut/st split** (measured this session, 3 samples):
+  nginx ut ~2.55 / st ~4.83 / total 7.38µs vs the anginx change-#1
+  state ut ~5.2 / st ~6.2 / total ~11.4µs — the residual gap splits
+  ~2.6µs user-side + ~1.3µs kernel-side (io_uring structure vs
+  epoll).
+- Remaining identified targets (ISSUES B/D entry): parser/lookup
+  constants (the largest identifiable user-side chunk once the
+  blocked serialize fat ~500ns is set aside); proxy per-request
+  machinery (D's residual). The construction side is done (change
+  #3); the serialize side stays blocked by the pacing-churn entry.
+- Measurement caveat learned this session: CPU/req deltas below ~5%
+  are not resolvable on this ab-paced VM (pacing churn penalizes the
+  faster subject; noise floor ±3.6%) — sub-noise items are kept on
+  mechanism + regression-guard only.
+- Note: the session-22 baseline ratios were measured on a different
+  machine (WSL2 16 vCPU pinned) — not comparable to this VM;
+  per-change acceptance here = the interleaved A/B CPU/req protocol
+  (this session's harness).
 
 ## Session 23 record (2026-12-29: io_uring burst-semantics verification + burst-handling plan drafted)
 

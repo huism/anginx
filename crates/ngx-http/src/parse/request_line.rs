@@ -275,6 +275,28 @@ impl RequestLineParser {
         self.line_len == 0 && !self.done
     }
 
+    /// Reset to the initial state for the next request cycle while
+    /// keeping the buffer capacity (cf. the per-request-cycle rebuild
+    /// of `ngx_http_set_keepalive`: the state resets like a fresh
+    /// parser, but the internal buffers are reused across cycles
+    /// instead of being reallocated).
+    pub fn reset(&mut self) {
+        self.state = State::Start;
+        self.method.clear();
+        self.method_enum = None;
+        self.uri.clear();
+        // the args buffer drops to None (a retained empty `Some` would
+        // misreport the no-args requests of the next cycle)
+        self.args = None;
+        self.uri_flags = UriFlags::default();
+        self.after_slash = false;
+        self.major = 0;
+        self.minor = 0;
+        self.is_09 = false;
+        self.line_len = 0;
+        self.done = false;
+    }
+
     /// Create a fresh parser.
     ///
     /// ```

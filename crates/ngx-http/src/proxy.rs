@@ -150,8 +150,11 @@ pub fn build_proxy_request(
     }
     out.extend_from_slice(b" HTTP/1.1\r\n");
 
-    // Host (cf. the first entry of the default header list)
-    out.extend_from_slice(format!("Host: {}\r\n", proxy_host).as_bytes());
+    // Host (cf. the first entry of the default header list) — written
+    // directly into the output buffer (no intermediate format! copy)
+    out.extend_from_slice(b"Host: ");
+    out.extend_from_slice(proxy_host.as_bytes());
+    out.extend_from_slice(b"\r\n");
 
     // forwarded client headers (exclusion set)
     for h in client_headers {

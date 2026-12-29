@@ -147,6 +147,20 @@ impl HeadersParser {
         }
     }
 
+    /// Reset to the initial state for the next request cycle while
+    /// keeping the name/value buffer capacity (cf. the
+    /// per-request-cycle rebuild of `ngx_http_set_keepalive` — the
+    /// buffers are reused across cycles instead of reallocated).
+    pub fn reset(&mut self) {
+        self.state = State::Start;
+        self.name.clear();
+        self.value.clear();
+        self.invalid = false;
+        self.line_len = 0;
+        self.done = false;
+        self.pending_line = None;
+    }
+
     /// Feed data incrementally; one feed may produce multiple lines
     /// (when the data contains several headers).
     pub fn feed(&mut self, data: &[u8]) -> HeadersFeed {

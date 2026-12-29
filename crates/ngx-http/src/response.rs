@@ -149,7 +149,10 @@ impl HttpResponse {
         HttpResponse {
             version,
             status,
-            headers: Vec::new(),
+            // capacity 8: a typical static/proxy response pushes 4-8
+            // headers — the growth reallocs (1→2→4→8) are pure overhead
+            // on the hot path
+            headers: Vec::with_capacity(8),
             body: Vec::new(),
             keep_alive: true,
             file: None,

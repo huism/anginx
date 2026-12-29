@@ -183,11 +183,24 @@ pub fn materialize(resp: HttpResponse) -> HttpResponse {
 /// assert!(read_range(Path::new("/nonexistent-file"), 0, 1).is_err());
 /// ```
 pub fn read_range(path: &Path, offset: u64, len: u64) -> std::io::Result<Vec<u8>> {
-    use std::io::{Read, Seek};
-    let mut fh = std::fs::File::open(path)?;
-    fh.seek(std::io::SeekFrom::Start(offset))?;
+    use std::os::unix::fs::FileExt;
+    let fh = std::fs::File::open(path)?;
     let mut buf = vec![0u8; len as usize];
-    fh.read_exact(&mut buf)?;
+    // pread at the offset (consolidates the former lseek+read pair into
+    // one syscall — cf. the ngx_open_cached_file + ngx_read_file
+    // single-fd model); short reads are looped to preserve the
+    // read_exact semantics (EOF before len → UnexpectedEof)
+    let mut done = 0usize;
+    while done < buf.len() {
+        let n = fh.read_at(&mut buf[done..], offset + done as u64)?;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "failed to fill whole buffer",
+            ));
+        }
+        done += n;
+    }
     Ok(buf)
 }
 
@@ -304,9 +317,19 @@ pub fn serve_path(
 ) -> HttpResponse {
     let path = fs_path.to_path_buf();
 
+    // single metadata probe (consolidates the former is_dir + is_file +
+    // metadata triple into one stat — cf. the ngx_open_cached_file
+    // single-probe model; type, size and mtime all come from it). A
+    // failing probe folds into the 404 branch (the former probes all
+    // failed the same way on unstatable paths).
+    let meta = match std::fs::metadata(&path) {
+        Ok(m) => m,
+        Err(_) => return error_page(req.version, 404, req.keep_alive),
+    };
+
     // directory branch (cf. the static module: no trailing slash → 301; with trailing slash →
     // index lookup → autoindex → 403)
-    let file_path = if path.is_dir() {
+    let file_path = if meta.is_dir() {
         if !uri_path.ends_with(b"/") {
             return redirect_dir(req, uri_path);
         }
@@ -327,7 +350,7 @@ pub fn serve_path(
                 return error_page(req.version, 403, req.keep_alive); // autoindex off by default
             }
         }
-    } else if !path.is_file() {
+    } else if !meta.is_file() {
         return error_page(req.version, 404, req.keep_alive);
     } else {
         path
@@ -339,10 +362,17 @@ pub fn serve_path(
         return error_page(req.version, 405, false);
     }
 
-    // file metadata (cf. of.size / of.mtime)
-    let meta = match std::fs::metadata(&file_path) {
-        Ok(m) => m,
-        Err(_) => return error_page(req.version, 404, req.keep_alive),
+    // file metadata (cf. of.size / of.mtime) — the consolidated probe
+    // above described the directory itself when the index branch
+    // resolved a different candidate, so re-probe the resolved file
+    // there (cold path; the direct-file case reuses the probe)
+    let meta = if file_path.as_path() != fs_path {
+        match std::fs::metadata(&file_path) {
+            Ok(m) => m,
+            Err(_) => return error_page(req.version, 404, req.keep_alive),
+        }
+    } else {
+        meta
     };
     let size = meta.len();
     let mtime = meta
@@ -541,7 +571,9 @@ pub fn serve_path(
     resp.headers
         .push(("Content-Length".into(), size.to_string()));
     resp.file = Some(StreamedFile {
-        path: file_path.clone(),
+        // moved, not cloned: file_path is dead after this point on the
+        // hot (no-range) path — one less PathBuf allocation per request
+        path: file_path,
         offset: 0,
         len: size,
         gzip_level: None,

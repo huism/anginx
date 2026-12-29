@@ -12,7 +12,7 @@
   proxy_pass 等）移入长期 backlog——依据见基准报告（缓冲架构无
   功能缺口；吞吐数据已被会话 22 更新——见报告会话 22 节与下方
   "最后更新"条目）
-- **最后更新**：2026-12-29（会话 23：**io_uring 突发语义核验 + 突发流量应对方案起草**——仅文档会话；方案见 `docs/burst-handling.zh.md`，实施按用户决定排队；详情见下方会话 23 记录）。会话 22：**性能专项——可复现性基建 +
+- **最后更新**：2026-12-29（会话 26：**B/D 专项——余留目标全部落地（解析/查找常数因子 + 代理每请求机械，一组零分配热路径改动）；server-bound（并行 ab）计量协议消除配给搅动伪影——B ut −13.4% / total −5.8%、D ut −13.3% / total −2.6%，全对一致；分支 commit 已合并并推送**——分支 `perf/bd-hotpath-microopt`；workspace 665/665；详情见下方会话 26 记录）。会话 25：**B/D 微优化专项开启——系统调用合并落地（每请求文件调用 6 → 3，B 类 CPU/req −16.5%）+ 构造侧分配清理落地（计量中性、按机械保留）；无分配 serialize 重写经调查回退（净回归——perf 后续定位机制候选：ab 配给负载下的配给搅动）**——分支 `perf/bd-hotpath-microopt`；workspace 664/664；详情见下方会话 25 记录）。会话 23：**io_uring 突发语义核验 + 突发流量应对方案起草**——仅文档会话；方案见 `docs/burst-handling.zh.md`，实施按用户决定排队；详情见下方会话 23 记录）。会话 22：**性能专项——可复现性基建 +
   handler 上下文 IO 优化**（分支 `perf/bench-repro-static-fastpath`）：
   bench-m9.sh 升级（CPU 钉核、足量预热、≥3s 运行时长、合理性过滤、
   CV% 指标、环境快照）；四项波次模型优化对照 nginx handler 上下文
@@ -77,8 +77,8 @@
   统一程序名 **`anginx`**（2026-12-28 用户定名；版本横幅 /
   Server 头 / 文档一致；仓库目录名不变。沿革：`ioring-nginx` →
   `iouring-nginx`（12-27）→ `anginx`（12-28））
-- **测试基线**：Linux 内 **661 测试全过**（workspace 单元 + 集成 +
-  doctest，会话 21 计数，含 429 重试集成测试）；宿主机纯逻辑子集跨平台；clippy
+- **测试基线**：Linux 内 **664 测试全过**（workspace 单元 + 集成 +
+  doctest，会话 25 计数——main 基；改动 #1 为行为保持优化，不增测试）；宿主机纯逻辑子集跨平台；clippy
   --all-targets 零警告；cargo fmt 通过；**区域覆盖率 91.71% /
   行 92.31%（会话 14 复测；master.rs 经 fork/收割故障注入强化至
   83.61% 区域——会话 10 基线行 92.34%）**
@@ -87,9 +87,16 @@
 
 > **候选开发任务池已全部完成（会话 14）：P0 #1–#6、P1 #7–#11、
 > P2 #12–#16、P3 #17–#18 全数落地**——见 ROADMAP.zh.md 任务池表
-> 与下方会话 14 记录。**优先队列**：（1）B/D 微优化专项会话——每请求
-> CPU 削减（同步文件路径系统调用合并、头部序列化去分配、解析/查找
-> 常数因子、代理每请求机械；目标详见 ISSUES 条目）；（2）**突发流量
+> 与下方会话 14 记录。**优先队列**：（1）B/D 微优化专项——**基本完成**
+> （会话 25–26，分支 `perf/bd-hotpath-microopt`）：目标 1（同步文件
+> 路径系统调用合并）落地——每请求文件调用 6 → 3，B 类 CPU/req
+> −16.5%；构造侧分配清理落地（计量中性、按机械保留）；目标 3+4
+> （解析/查找常数因子、代理每请求机械）会话 26 以一组零分配热路径
+> 改动落地——server-bound 协议计量：B ut −13.4% / total −5.8%、D ut
+> −13.3% / total −2.6%（全对一致）；无分配 serialize 尝试已回退（ab
+> 配给下净回归——配给搅动；server-bound 重试协议会话 26 已可用，
+> ISSUES 开放条目——serialize 重试为唯一排队项，另有 ~1.3µs 内核侧
+> 余差（io_uring 结构——架构性，非微优化目标）；（2）**突发流量
 > 应对方案**（会话 23 起草——[`burst-handling.zh.md`](burst-handling.zh.md)；
 > 实施按用户决定排队）：P0 统一 ring push 失败策略（panic/停摆 →
 > 干净退出 + master 重启）、P1 超时 SQE 重构——心跳驱动的空闲/截止
@@ -99,8 +106,9 @@
 > 其余外部依赖项：CI remote 验证（remote
 > 已经 SSH 配置——确认 Actions 启用 + ci.yml 运行）与 wrk/wrk2
 > 基准（外部仓库构建受限）；开放代码/文档问题跟踪于 ISSUES.zh.md
-> （截至会话 23 开放三项：超时 SQE 累积、B/D 热路径差距、listener.rs
-> reuseport 注释过时）。HTTP/3 待重评估；动态模块/kqueue
+> （截至会话 26 开放四项：serialize 重写重试（server-bound 协议已
+> 可用）、B/D 热路径差距（基本完成——余 serialize 侧 + 内核余差）、
+> 超时 SQE 累积、listener.rs reuseport 注释过时）。HTTP/3 待重评估；动态模块/kqueue
 > 不做；PQ 已排除。
 
 以下为历史"下一步"记录（均已完成/了结）：
@@ -264,6 +272,184 @@
     ngx_http_keepalive_handler）；e2e x2（同段双 GET、POST(CL)+GET
     上游 body 纯净断言）；偏差：chunked 终止块后超出字节仍丢弃
 - 测试增长：Linux 326 → 336（http 230 → 240）；宿主机纯逻辑 179
+
+## 会话 26 记录（2026-12-29：B/D 专项——解析/查找常数因子 + 代理每请求机械落地；server-bound 计量协议了结配给搅动问题）
+
+> 触发：用户指示——完成 B/D 余留目标，随后合并分支 commit 并推送。
+> 分支：`perf/bd-hotpath-microopt`（续作）。
+
+### 目标 3+4——零分配热路径改动组（已落地）
+
+先行摸底：每请求分配清单——B 路径 ~19–20 对 malloc/free（keepalive
+转换处的解析器重建、每请求头 name/value 克隆、path/host 字符串、两
+次 `remote_addr` 格式化、`decide_keep_alive` 小写副本、
+`find_server_for` 小写 + refs Vec、effective root/index 克隆）；D
+路径 ~30（同前另加 `start_proxy` 整请求克隆）。改动（全部行为保持）：
+
+- **解析器缓冲复用**：`RequestParser::reset()`（含
+  `RequestLineParser`/`HeadersParser` 子 reset）——keepalive 转换按
+  新解析器语义重建管线状态，但保留内部缓冲容量（每请求免 ~6–7 次
+  分配；`ngx_http_set_keepalive` 重建语义不变——`is_idle` 与解析
+  状态复位一致；回归测试覆盖部分/完成/带 args 周期）。
+- **零拷贝 UTF-8 视图**：`utf8_view` 辅助函数（合法输入直接借用已
+  解析字节；非法输入回退 lossy 转换——产物与之前一致）替换请求行
+  派生与 `postprocess_response` 中 path/host 字符串的
+  `from_utf8_lossy().into_owned()` 拷贝（~4 次分配）。
+- **每连接对端地址缓存**：`HttpConn::peer_str`（accept 时一次性
+  格式化）供给 `PhaseCtx.remote_addr` 与 LOG 阶段，替代每请求两次
+  `to_string()`；h2 共享状态取自缓存。
+- **零分配大小写不敏感扫描**：`ci_contains` 替换
+  `decide_keep_alive` 与三处 upstream-close 检查的"小写再 contains"
+  模式；`find_server_for` / `match_wildcard_names` 重写为单遍 ASCII
+  大小写不敏感直比（无 `to_lowercase`、无 `format!`、无 refs Vec——
+  对照 ngx_strlow 的 A-Z 范围；regex 分支保留小写副本作为冷路径）。
+- **PhaseCtx 配置借用化**：`effective_root` / `effective_index` 返回
+  引用（统一生命周期，对照 `effective_proxy_pass`）；
+  `PhaseCtx.root/index` 借用（~3 次分配）。
+- **代理每请求机械（D）**：`start_proxy` 不再克隆整个
+  `ParsedRequest`——method 前置提取、借用限定于 hash-key 与请求
+  构建两处（免 ~10 次深度分配）；流式收尾把头列表 move 进合成日志
+  响应而非克隆（keep_alive 前置拷贝）；`build_proxy_request` 将
+  Host 头直接写入输出缓冲（免 `format!` 临时量）。
+
+### 计量——server-bound 协议了结搅动问题
+
+会话 25 的单实例 ab 台架先显示改动组 **ut −13.8% 但净 +6.6%（st
++24.4%）**——与已回退 serialize 重写完全一致的配给搅动签名（更快的
+用户相使 worker 在 ab 配给下更早到达 io_uring 等待 → 更多阻塞/唤醒
+周期 → 调度器/唤醒内核时间）。佐证：该轮四个低搅动窗口（第
+8/11/12/14 对）new 总量已明显低于 base（9.3–10.5 对 10.5–12µs）。
+
+**server-bound 变体**（K 个并行 ab 实例打满服务器——ISSUES serialize
+条目记录的重试条件，在本机以无新工具方式近似）：
+
+- B 类（K=4，12 对，40 万请求）：ut −13.44% / st +0.59% /
+  **total −5.81%**（11.400 → 10.738µs/请求；new 总量 12/12 对更低，
+  ut 12/12 对更低——零重叠）。
+- D 类（K=2——vendor nginx 上游不致成为瓶颈，12 对，40 万请求）：ut
+  −13.31% / st +1.24% / **total −2.64%**（32.175 → 31.325µs/请求；
+  new 总量 11/12 对更低，ut 12/12 对更低）。
+- ut 收益与分配算术吻合（~19–20 次分配 ≈ B 0.66µs；D 另加请求克隆
+  移除 ≈ 1.19µs）——机制得到确认，st 惩罚完全由配给伪影解释
+  （server-bound 负载下 st 持平）。
+
+### 验证
+
+- workspace **665/665**（新增解析器 reset 测试）；演示站 **70/70**；
+  clippy --all-targets 零警告；fmt 干净。
+- 计量前冒烟：两二进制 B（200 hello world）与 D（经 ：8081
+  vendor-nginx 上游 200）均正常。
+
+### 状态与下一步
+
+- B/D 专项：目标 1（系统调用）、3（构造侧）、4（解析/查找 + 代理
+  机械）已落地；serialize 重试为唯一排队项（ISSUES 开放条目——协议
+  已可用）。~1.3µs 内核侧余差（io_uring 结构 vs epoll）属架构性——
+  非微优化目标。
+- 计量注意事项更新：本 VM 上 CPU/req 指标在 **server-bound 负载**
+  （并行 ab）下可靠；单实例 ab 配给通过 st 搅动系统性惩罚更快一方
+  ——每次结果须记录负载模式。
+- 分支卫生：会话 25/26 的四个 commit 按提交卫生规则合并为一个
+  `perf:` commit；已推送（用户授权）。
+
+## 会话 25 记录（2026-12-29：B/D 微优化专项——系统调用合并落地；serialize 重写经调查回退）
+
+> 触发：用户指示——台账修复推送并创建 PR（PR #7，超时 SQE 会话）后，
+> 开启 B/D 微优化专项。分支：`perf/bd-hotpath-microopt`（自 main
+> `7c895a8`）。
+
+### 计量基建（一次性，VM /tmp——不入库）
+
+- **交错 A/B 工具**：逐对交替二进制（顺序对冲），每运行指标 = RPS +
+  **CPU/req**（ab 计量窗口内 /proc worker utime+stime 增量 / 完成
+  请求数）；B 类负载 `-k -n 400000 -c 50`。会话中途扩展：utime/stime
+  拆分、minflt 计数、master 进程排除。
+- **噪声底**（自比对 12 对）：中位摆动 ±3.6%，单样本 σ ≈ 1µs。
+  **本 VM 上 RPS 不可用**（客户机时钟跳变：离群值高达 1.47M RPS）
+  ——CPU/req 为记录指标。
+- **同机 nginx 参考**：7.78µs/req（B 类，样本 7.67/9.15/7.78）vs
+  anginx main 基线 ~13.8µs（+77%——与会话 22 WSL2 的 12.6 vs 7.5
+  一致）。
+
+### 改动 #1——系统调用合并（已落地，commit `23ef381`）
+
+- `serve_path`：三探测（is_dir + is_file + metadata——三次 stat）
+  归一为单次 `std::fs::metadata`（type/size/mtime 同源；探测失败归一
+  404 臂——与旧三探测语义等价；index 候选冷路径重探测解析后文件）。
+- `read_range`：lseek+read → `FileExt::read_at`（pread；短读循环保持
+  read_exact 语义含 UnexpectedEof 文案）。
+- 每请求文件系统调用：**6 → 3**（stat/open/pread；nginx open+fstat
+  为 2）。
+- 计量：B 类 CPU/req 中位 **14.1 → 11.78µs（−16.5%，6/6 对）**；
+  后续运行复证（10.0–11.8µs）。
+- 验证：ngx-http 378/378、workspace **664/664**；clippy
+  --all-targets 零警告；fmt 干净。
+
+### 改动 #2 尝试——无分配 serialize（已调查，回退 → ISSUES 开放条目）
+
+- 重写：逐行 `format!` → 直接字节写入 + 缓冲写 `write_http_date` +
+  编译期 `SERVER_STR` 常量。
+- 微基准（独立程序；含/不含逐次分配 churn 两版）：新 73–160ns vs
+  旧 674–688ns/op——**快 4–9 倍**。
+- 服务器级：utime/req −1.3µs（收益确认，与微基准一致）**但
+  stime/req +1.9–2.3µs → 净 CPU/req 在 6 次独立运行（46 对）中回归
+  +5.6–22%，每次均为旧版 serialize 占优**。
+- 诊断（全部排除归因）：系统调用清单一致（strace -c -f，20 万请求：
+  总量 1,016,472 vs 1,016,461；每请求 write/openat/statx/pread64/close
+  相同；io_uring_enter 16090 vs 16075）；双侧缺页为零（minflt/req
+  0.000）；master 排除——无变化；strace 汇总巨量 wait4 判定为 tracer
+  伪影（定向 trace：真实 14 次）；codegen 干净（无硬件除法——umulh
+  magic 乘法；serialize 双侧 ~3KB；二进制大小差 ≤56B）。
+- **已回退**（树 = 改动 #1 状态）；设计与全部计量数据记录于 ISSUES
+  开放条目，供更好工具（PMU 机器上的 perf/上下文切换计数，或会话 22
+  协议所在的 WSL2 x86_64 主机）重试。
+- 尝试期间抓到的 bug：首版 `push_dec_padded` 的补零循环无上界
+  （`while buf.len() - i < width`——两操作数均不变）→ Vec 无限增长
+  → 测试运行 **OOM SIGKILL**（确定性、内存充足——起初误读为瞬态）。
+  独立最小复现二分法数分钟定位；计量campaign前已修为计数式
+  `for _ in digits..width`（回退的设计携带修复版）。教训：
+  “确定性 SIGKILL + 内存充足” = 无界分配。
+- **perf 后续（机制候选）**：相同负载下软件事件对照（perf stat 挂
+  服务器进程组，每侧 3 样本；apt 装好工具）：**context-switches
+  opt2b ≈ opt1 的 2.5–3 倍**（中位 ~28k vs ~10k / 40 万请求运行；
+  3/3 方向一致），page-faults 与 cpu-migrations 持平。机制候选：更快
+  的用户态阶段使 worker 更早到达 io_uring 等待点——ab 配给负载下
+  （单线程 ab 在本 VM 封顶 ~230–260k RPS）下一 CQE 尚未到达，worker
+  更多睡眠/唤醒轮次；多出的调度/唤醒开销解释了 stime 上升的一部
+  分——非全部（换算 ~+0.1–0.4µs/req vs 实测 +2µs）。含义：**ab 配给
+  平台经配给搅动系统性惩罚更快的一侧**——需服务器绑定负载发生器
+  才能公允重判该重写；utime 收益独立成立。ISSUES 条目已按此从
+  “机制未明”升级。
+
+### 改动 #3——构造侧分配清理（已落地，commit `35ea9e7`）
+
+- 热路径 `StreamedFile.path` 移动代替 clone（`serve_path`）；
+  `finalize_response` take 代替 clone（`resp.file`）；
+  `HttpResponse::new` headers 预置容量 8（典型静态/代理响应 4–8 个
+  头——消除 1→2→4→8 增长 realloc）。
+- 计量（交错 A/B，12 对）：cpu/req 中位 10.97 → 10.89µs（−0.2µs
+  均值、7/12 对为负）——预期效应（~200ns）**低于工具噪声底**（自
+  比对 ±3.6%）；**无回归信号、无 stime 异常再现**。按机械（每文件
+  响应严格更少分配）+ 无回归计量保留。验证：ngx-http 378/378（行为
+  不变——纯分配路径清理）。
+
+### 状态与下一步
+
+- 分支状态：`23ef381`（改动 #1）+ `9d32687`（文档）+ `35ea9e7`
+  （改动 #3）+ 本记录更新。
+- **同机 nginx ut/st 拆分**（本会话实测，3 样本）：nginx ut ~2.55 /
+  st ~4.83 / 总 7.38µs vs anginx 改动 #1 态 ut ~5.2 / st ~6.2 /
+  总 ~11.4µs——余差拆 ~2.6µs 用户侧 + ~1.3µs 内核侧（io_uring 结构
+  vs epoll）。
+- 余留已识别目标（ISSUES B/D 条目）：解析/查找常数因子（被阻塞的
+  serialize 肥 ~500ns 之外最大的可识别用户侧项）；代理每请求机械
+  （D 的余差）。构造侧已完成（改动 #3）；serialize 侧受配给搅动
+  条目阻塞。
+- 本会话习得的计量告诫：本 ab 配给 VM 上 ~5% 以下的 CPU/req 差异
+  不可分辨（配给搅动惩罚更快一侧；噪声底 ±3.6%）——噪声底以下条目
+  仅按机械 + 无回归守护保留。
+- 注：会话 22 基线比值测自另一台机器（WSL2 16 vCPU 钉核）——与本
+  VM 不可比；本会话逐项验收 = 交错 A/B CPU/req 协议（本会话工具）。
 
 ## 会话 23 记录（2026-12-29：io_uring 突发语义核验 + 突发流量应对方案起草）
 
