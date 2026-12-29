@@ -50,6 +50,14 @@ bash scripts/bench-m9.sh           # benchmark (needs the nginx vendor build + a
 - **Never auto-push after a local commit** (user rule,
   2026-12-28): stop at the local commit; `git push` only after
   explicit user confirmation
+- **Branch discipline** (user rule, 2026-12-29): new feature /
+  bug-fix work **must start on a new branch**, named accurately
+  after the change (`feat/<topic>`, `fix/<topic>`,
+  `refactor/<topic>`, `docs/<topic>`, `review/<topic>` — lowercase
+  hyphenated English topic). `main` is protected by a ruleset:
+  every change (docs included) lands via pull request, direct
+  pushes are rejected; repository admins / the owner may bypass
+  the review requirement and merge directly
 
 **Documentation discipline** (two layers):
 
