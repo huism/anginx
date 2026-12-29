@@ -33,8 +33,11 @@ SKIP_PACKAGE=0
 T0=$(date +%s)
 elapsed() { echo "(+$(( $(date +%s) - T0 ))s)"; }
 
-# fmt 后台并行（第 2 步启动，末步收口）
+# fmt 后台并行（第 2 步启动，末步收口）。set +e：fmt 失败时子 shell
+# 不得被继承的 -e 提前终止——rc 文件必须落盘，主脚本 wait 后才能
+# 打出诊断（否则 set -eu 下 wait 非零直接静默退出）
 fmt_bg() {
+    set +e
     cargo fmt --all -- --check > /tmp/anginx-ci-fmt.log 2>&1
     echo $? > /tmp/anginx-ci-fmt.rc
 }
@@ -59,11 +62,12 @@ cargo build --release --workspace
 
 echo "== [6/6] deliver: fmt 收口 + 打包 ∥ release 冒烟 $(elapsed) =="
 
-wait $FMT_PID
+wait $FMT_PID || true # 子 shell 已自收口（rc 落盘）；退出码在此判定
 FMT_RC=$(cat /tmp/anginx-ci-fmt.rc 2>/dev/null || echo 1)
 if [ "$FMT_RC" != "0" ]; then
     echo "fmt check FAILED:"
     cat /tmp/anginx-ci-fmt.log
+    rm -f /tmp/anginx-ci-fmt.log /tmp/anginx-ci-fmt.rc
     exit 1
 fi
 echo "fmt: ok"

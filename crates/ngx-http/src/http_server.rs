@@ -238,6 +238,9 @@ enum H2ReqOutcome {
         pass: ProxyPassConfig,
         upstream_uri: Vec<u8>,
         timeouts: ProxyTimeouts,
+        /// Retry policy (cf. ngx_http_upstream_next classes — gates
+        /// connect-level address failover on the DNS path)
+        retry: config::NextUpstreamPolicy,
         req: ParsedRequest,
         body: Vec<u8>,
     },
@@ -250,6 +253,9 @@ struct H2Queued {
     pass: ProxyPassConfig,
     upstream_uri: Vec<u8>,
     timeouts: ProxyTimeouts,
+    /// Retry policy (cf. ngx_http_upstream_next classes — gates
+    /// connect-level address failover on the DNS path)
+    retry: config::NextUpstreamPolicy,
     body: Vec<u8>,
     /// Stream priority (mirrors ngx_http_v2_node_t weight/dependency —
     /// queue scheduling input; default = root / weight 1)
@@ -285,6 +291,9 @@ struct H2ProxyStream {
     /// round_robin's naddrs peer budget — multi-address = multi-peer;
     /// a connect failure retries the next address before 502)
     dns_candidates: Vec<SocketAddr>,
+    /// Retry policy (cf. ngx_http_upstream_next — the `error` class
+    /// gate for connect-level address failover; `off` disables it)
+    retry: config::NextUpstreamPolicy,
     op: H2Op,
     /// HEADERS frame already sent (error-path criterion: not sent →
     /// 502 frame; sent → RST)
@@ -655,14 +664,25 @@ struct ProxySession {
     reused: bool,
 }
 
-impl Drop for ProxySession {
-    fn drop(&mut self) {
+impl ProxySession {
+    /// Close the upstream fd and reset the field to -1 (cf.
+    /// ngx_close_connection). Idempotent: a second call is a no-op,
+    /// so a manual close at a phase transition can never double-close
+    /// a fd number later reused by another open/socket.
+    fn close_fd(&mut self) {
         if self.fd >= 0 {
             // 对照 ngx_close_connection（上游连接）
             unsafe {
                 libc::close(self.fd);
             }
+            self.fd = -1;
         }
+    }
+}
+
+impl Drop for ProxySession {
+    fn drop(&mut self) {
+        self.close_fd();
     }
 }
 
@@ -1153,6 +1173,9 @@ struct H2DnsWait {
     timeouts: ProxyTimeouts,
     upstream_uri: Vec<u8>,
     body: Vec<u8>,
+    /// Retry policy (cf. ngx_http_upstream_next classes — gates
+    /// connect-level address failover on the DNS path)
+    retry: config::NextUpstreamPolicy,
     /// Original proxy_pass host/port (Host header / pool semantics —
     /// cf. $proxy_host)
     pass_host: String,
@@ -2854,6 +2877,7 @@ impl HttpServer {
                             pass,
                             upstream_uri,
                             timeouts,
+                            retry,
                             req,
                             body,
                         } => {
@@ -2874,6 +2898,7 @@ impl HttpServer {
                                     pass,
                                     upstream_uri,
                                     timeouts,
+                                    retry,
                                     body,
                                     priority,
                                 },
@@ -3045,6 +3070,7 @@ impl HttpServer {
                     pass: plan.pass,
                     upstream_uri: plan.upstream_uri,
                     timeouts: plan.timeouts,
+                    retry: plan.retry,
                     req,
                     body: body.to_vec(),
                 };
@@ -3668,6 +3694,7 @@ impl HttpServer {
             pass,
             upstream_uri,
             timeouts,
+            retry,
             body,
             priority: _, // 调度已在 take_next_queued 消费
         } = q;
@@ -3707,6 +3734,7 @@ impl HttpServer {
                     target_port,
                     sa,
                     candidates,
+                    retry,
                 );
                 return;
             }
@@ -3732,6 +3760,7 @@ impl HttpServer {
                     H2Op::ClientWrite,
                     Self::h2_error_frames(stream_id, 502),
                     Vec::new(),
+                    config::NextUpstreamPolicy::default(),
                 );
                 return;
             }
@@ -3744,6 +3773,7 @@ impl HttpServer {
                     timeouts,
                     upstream_uri,
                     body,
+                    retry,
                     pass_host: pass.host.clone(),
                     pass_port: pass.port,
                     target_host,
@@ -3769,6 +3799,7 @@ impl HttpServer {
             target_port,
             sa,
             Vec::new(),
+            retry,
         );
     }
 
@@ -3787,6 +3818,7 @@ impl HttpServer {
         target_port: u16,
         target: SocketAddr,
         candidates: Vec<SocketAddr>,
+        retry: config::NextUpstreamPolicy,
     ) {
         // $proxy_host（命名 upstream → 组名；字面 → host[:port]）
         let host_header = if self.config.find_upstream(&pass_host).is_some() {
@@ -3822,129 +3854,124 @@ impl HttpServer {
             pool_key.is_some(),
         );
         // socket/addr 失败 → 预置 502 帧任务（DNS 已由调用方解析）
-        let (op, out_pending, upstream, dead, dead_status) = match to_sockaddr(target)
-            .map(|(d, sa, l)| (target, d, sa, l))
-        {
-            Ok((_t, domain, sa, sa_len)) => {
-                // 复用池连接：跳过 socket/connect（对照 upstream
-                // init 复用分支——直接 Sending）
-                if let Some(fd) = idle {
-                    let method = req.line.method;
-                    return self.spawn_h2_stream_ready(
-                        shared,
-                        stream_id,
-                        req,
-                        Box::new(ProxySession {
-                            sockaddr: sa,
-                            sa_len,
-                            fd,
-                            phase: ProxyPhase::Sending,
-                            req_buf,
-                            req_off: 0,
-                            resp_buf: Vec::new(),
-                            hdr_parser: HeadersParser::default(),
-                            sl_parser: StatusLineParser::new(),
-                            sl_fed: 0,
-                            status: None,
-                            status_consumed: 0,
-                            headers: Vec::new(),
-                            hdr_done: false,
-                            hdr_end: 0,
-                            body_expect: None,
-                            method,
-                            pool_key: pool_key.clone(),
-                            timeouts,
-                            timeout_ts: UnsafeCell::new(unsafe { mem::zeroed() }),
-                            stream: None,
-                            meta: PeerMeta {
-                                upstream_idx: None,
-                                peer_tries: 1,
-                                attempts: 1,
-                                target: (target_host.clone(), target_port),
-                                retry: Default::default(),
-                                server_idx: None,
-                                retry_start: None,
-                                hash_key: None,
-                                remote_ip: None,
-                            },
-                            reused: true,
-                        }),
-                        false,
-                        0,
-                        H2Op::UpstreamWrite,
-                        Vec::new(),
-                        candidates,
-                    );
-                }
-                let fd = unsafe { libc::socket(domain, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
-                if fd < 0 {
-                    ngx_core::ngx_warn!("h2 proxy socket failed: {}", io::Error::last_os_error());
-                    (
-                        H2Op::ClientWrite,
-                        Self::h2_error_frames(stream_id, 502),
-                        ProxySession::dummy(),
-                        true,
-                        502u16,
-                    )
-                } else {
-                    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL, 0) };
-                    if flags >= 0 {
-                        unsafe {
-                            libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
-                        }
+        let (op, out_pending, upstream, dead, dead_status) =
+            match to_sockaddr(target).map(|(d, sa, l)| (target, d, sa, l)) {
+                Ok((_t, domain, sa, sa_len)) => {
+                    // 复用池连接：跳过 socket/connect（对照 upstream
+                    // init 复用分支——直接 Sending）
+                    if let Some(fd) = idle {
+                        let method = req.line.method;
+                        return self.spawn_h2_stream_ready(
+                            shared,
+                            stream_id,
+                            req,
+                            Box::new(ProxySession {
+                                sockaddr: sa,
+                                sa_len,
+                                fd,
+                                phase: ProxyPhase::Sending,
+                                req_buf,
+                                req_off: 0,
+                                resp_buf: Vec::new(),
+                                hdr_parser: HeadersParser::default(),
+                                sl_parser: StatusLineParser::new(),
+                                sl_fed: 0,
+                                status: None,
+                                status_consumed: 0,
+                                headers: Vec::new(),
+                                hdr_done: false,
+                                hdr_end: 0,
+                                body_expect: None,
+                                method,
+                                pool_key: pool_key.clone(),
+                                timeouts,
+                                timeout_ts: UnsafeCell::new(unsafe { mem::zeroed() }),
+                                stream: None,
+                                meta: PeerMeta {
+                                    upstream_idx: None,
+                                    peer_tries: 1,
+                                    attempts: 1,
+                                    target: (target_host.clone(), target_port),
+                                    retry: Default::default(),
+                                    server_idx: None,
+                                    retry_start: None,
+                                    hash_key: None,
+                                    remote_ip: None,
+                                },
+                                reused: true,
+                            }),
+                            false,
+                            0,
+                            H2Op::UpstreamWrite,
+                            Vec::new(),
+                            candidates,
+                            retry,
+                        );
                     }
-                    set_nodelay(fd);
-                    (
-                        H2Op::Connect,
-                        Vec::new(),
-                        Box::new(ProxySession {
-                            sockaddr: sa,
-                            sa_len,
-                            fd,
-                            phase: ProxyPhase::Connecting,
-                            req_buf,
-                            req_off: 0,
-                            resp_buf: Vec::new(),
-                            hdr_parser: HeadersParser::default(),
-                            sl_parser: StatusLineParser::new(),
-                            sl_fed: 0,
-                            status: None,
-                            status_consumed: 0,
-                            headers: Vec::new(),
-                            hdr_done: false,
-                            hdr_end: 0,
-                            body_expect: None,
-                            method: req.line.method,
-                            pool_key: pool_key.clone(),
-                            timeouts,
-                            timeout_ts: UnsafeCell::new(unsafe { mem::zeroed() }),
-                            stream: None,
-                            meta: PeerMeta {
-                                upstream_idx: None,
-                                peer_tries: 1,
-                                attempts: 1,
-                                target: (target_host.clone(), target_port),
-                                retry: Default::default(),
-                                server_idx: None,
-                                retry_start: None,
-                                hash_key: None,
-                                remote_ip: None,
-                            },
-                            reused: false,
-                        }),
-                        false,
-                        0,
-                    )
+                    // make_upstream_socket：socket/fcntl 失败统一 -1
+                    // （内部已关 fd）——阻塞 fd 不入 io_uring 路径
+                    let fd = make_upstream_socket(domain);
+                    if fd < 0 {
+                        ngx_core::ngx_warn!("h2 proxy socket failed");
+                        (
+                            H2Op::ClientWrite,
+                            Self::h2_error_frames(stream_id, 502),
+                            ProxySession::dummy(),
+                            true,
+                            502u16,
+                        )
+                    } else {
+                        (
+                            H2Op::Connect,
+                            Vec::new(),
+                            Box::new(ProxySession {
+                                sockaddr: sa,
+                                sa_len,
+                                fd,
+                                phase: ProxyPhase::Connecting,
+                                req_buf,
+                                req_off: 0,
+                                resp_buf: Vec::new(),
+                                hdr_parser: HeadersParser::default(),
+                                sl_parser: StatusLineParser::new(),
+                                sl_fed: 0,
+                                status: None,
+                                status_consumed: 0,
+                                headers: Vec::new(),
+                                hdr_done: false,
+                                hdr_end: 0,
+                                body_expect: None,
+                                method: req.line.method,
+                                pool_key: pool_key.clone(),
+                                timeouts,
+                                timeout_ts: UnsafeCell::new(unsafe { mem::zeroed() }),
+                                stream: None,
+                                meta: PeerMeta {
+                                    upstream_idx: None,
+                                    peer_tries: 1,
+                                    attempts: 1,
+                                    target: (target_host.clone(), target_port),
+                                    retry: Default::default(),
+                                    server_idx: None,
+                                    retry_start: None,
+                                    hash_key: None,
+                                    remote_ip: None,
+                                },
+                                reused: false,
+                            }),
+                            false,
+                            0,
+                        )
+                    }
                 }
-            }
-            Err(_) => (
-                H2Op::ClientWrite,
-                Self::h2_error_frames(stream_id, 502),
-                ProxySession::dummy(),
-                true,
-                502,
-            ),
-        };
+                Err(_) => (
+                    H2Op::ClientWrite,
+                    Self::h2_error_frames(stream_id, 502),
+                    ProxySession::dummy(),
+                    true,
+                    502,
+                ),
+            };
         self.spawn_h2_stream_ready(
             shared,
             stream_id,
@@ -3955,6 +3982,7 @@ impl HttpServer {
             op,
             out_pending,
             candidates,
+            retry,
         );
     }
 
@@ -3973,6 +4001,7 @@ impl HttpServer {
         op: H2Op,
         out_pending: Vec<u8>,
         dns_candidates: Vec<SocketAddr>,
+        retry: config::NextUpstreamPolicy,
     ) {
         let mut task = H2ProxyStream {
             shared,
@@ -3980,6 +4009,7 @@ impl HttpServer {
             req,
             upstream,
             dns_candidates,
+            retry,
             op,
             hdr_sent: false,
             dead,
@@ -4277,27 +4307,26 @@ impl HttpServer {
                     t.op = H2Op::UpstreamWrite;
                     let nc = self.slab.insert(Task::H2Stream(Box::new(t)));
                     self.register_h2_upstream_write(nc);
-                } else if res != -libc::ETIME && !t.dns_candidates.is_empty() {
+                } else if res != -libc::ETIME
+                    && Self::h2_failover_error_allowed(&t.retry)
+                    && !t.dns_candidates.is_empty()
+                {
                     // 地址级失败切换（对照 round_robin naddrs 对等预算
                     // ——多地址 = 多对等；connect 失败 → 下一地址重试，
-                    // 候选尽才 502）
+                    // 候选尽才 502）。策略门禁对照 ngx_http_upstream_next
+                    // 的 next_upstream 类检查：`error` 类关闭（off）时
+                    // 不做地址切换。偏差记录：tries/timeout 预算未在
+                    // DNS 地址列表路径强制（留后续）
                     let next = t.dns_candidates.remove(0);
-                    unsafe {
-                        libc::close(t.upstream.fd);
-                    }
+                    // close_fd：关闭并复位 -1——后续 socket() 失败时
+                    // Drop 不会对已释放编号二次 close（review P2）
+                    t.upstream.close_fd();
                     let mut reconnected = false;
                     if let Ok((domain, sa, sa_len)) = to_sockaddr(next) {
-                        let fd = unsafe {
-                            libc::socket(domain, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0)
-                        };
+                        // make_upstream_socket：fcntl 失败即弃（关 fd
+                        // 返 -1）——不让阻塞 fd 进入 io_uring 路径
+                        let fd = make_upstream_socket(domain);
                         if fd >= 0 {
-                            let flags = unsafe { libc::fcntl(fd, libc::F_GETFL, 0) };
-                            if flags >= 0 {
-                                unsafe {
-                                    libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
-                                }
-                            }
-                            set_nodelay(fd);
                             t.upstream.sockaddr = sa;
                             t.upstream.sa_len = sa_len;
                             t.upstream.fd = fd;
@@ -4938,6 +4967,7 @@ impl HttpServer {
                     timeouts,
                     upstream_uri,
                     body,
+                    retry,
                     pass_host,
                     pass_port,
                     target_host,
@@ -4968,6 +4998,7 @@ impl HttpServer {
                                     target_port,
                                     sa,
                                     candidates,
+                                    retry,
                                 );
                             }
                             None => {
@@ -4982,6 +5013,7 @@ impl HttpServer {
                                     H2Op::ClientWrite,
                                     Self::h2_error_frames(stream_id, 502),
                                     Vec::new(),
+                                    config::NextUpstreamPolicy::default(),
                                 );
                             }
                         }
@@ -4998,6 +5030,7 @@ impl HttpServer {
                             H2Op::ClientWrite,
                             Self::h2_error_frames(stream_id, 502),
                             Vec::new(),
+                            config::NextUpstreamPolicy::default(),
                         );
                     }
                 }
@@ -5062,18 +5095,13 @@ impl HttpServer {
             SocketAddr::V4(_) => libc::AF_INET,
             SocketAddr::V6(_) => libc::AF_INET6,
         };
-        let fd = unsafe { libc::socket(domain, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+        // make_upstream_socket：socket/fcntl 失败统一 -1（内部已关
+        // fd）——阻塞 fd 不入 io_uring 路径（对照 ngx_nonblocking）
+        let fd = make_upstream_socket(domain);
         if fd < 0 {
-            ngx_core::ngx_warn!("proxy socket failed: {}", io::Error::last_os_error());
+            ngx_core::ngx_warn!("proxy socket failed");
             self.proxy_upstream_failed(conn, 502);
             return;
-        }
-        // 非阻塞（io_uring 语义要求；对照 ngx_nonblocking）
-        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL, 0) };
-        if flags >= 0 {
-            unsafe {
-                libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
-            }
         }
         let (sa_domain, sa, sa_len) = match to_sockaddr(target) {
             Ok(v) => v,
@@ -5087,7 +5115,8 @@ impl HttpServer {
             }
         };
         debug_assert_eq!(sa_domain, domain);
-        set_nodelay(fd); // 对照 nginx tcp_nodelay 默认 on（上游连接）
+        // TCP_NODELAY 已由 make_upstream_socket 设置（对照 nginx
+        // tcp_nodelay 默认 on——上游连接）
         conn.proxy = Some(Box::new(ProxySession {
             sockaddr: sa,
             sa_len,
@@ -5116,6 +5145,15 @@ impl HttpServer {
         conn.state = ConnState::ProxyConnecting;
         let nc = self.slab.insert(Task::Conn(conn));
         self.register_proxy_connect(nc);
+    }
+
+    /// Connect-level failover gate for the h2 DNS path (cf.
+    /// ngx_http_upstream_next's next_upstream class check): the
+    /// `error` class must be enabled — `proxy_next_upstream off`
+    /// (flags 0) disables address failover, mirroring the HTTP/1
+    /// peer-retry gate.
+    fn h2_failover_error_allowed(retry: &config::NextUpstreamPolicy) -> bool {
+        retry.flags & config::FT_ERROR != 0
     }
 
     /// Dead-connection/failed-peer retry predicate (mirrors the
@@ -7059,6 +7097,26 @@ fn set_nodelay(fd: RawFd) {
     }
 }
 
+/// Create a non-blocking, nodelay TCP socket (cf. ngx_event_connect_peer
+/// 的 nonblock + TCP_NODELAY 设置). Returns -1 on any failure
+/// (socket / fcntl) — the fd is closed before returning, so callers
+/// never see a blocking fd that could stall the io_uring worker.
+fn make_upstream_socket(domain: libc::c_int) -> libc::c_int {
+    let fd = unsafe { libc::socket(domain, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+    if fd < 0 {
+        return -1;
+    }
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL, 0) };
+    if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        unsafe {
+            libc::close(fd);
+        }
+        return -1;
+    }
+    set_nodelay(fd);
+    fd
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7067,6 +7125,102 @@ mod tests {
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpStream;
     use std::path::{Path, PathBuf};
+
+    // make_upstream_socket：成功 fd 必须非阻塞；socket 失败返 -1
+    // （fcntl 失败路径无法注入——防御分支经代码审查保障）
+    #[test]
+    fn make_upstream_socket_nonblock_or_minus_one() {
+        let fd = make_upstream_socket(libc::AF_INET);
+        assert!(fd >= 0);
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL, 0) };
+        assert!(flags >= 0 && flags & libc::O_NONBLOCK != 0, "fd 应为非阻塞");
+        unsafe {
+            libc::close(fd);
+        }
+        // 无效协议族 → socket 失败 → -1（不泄漏 fd）
+        assert_eq!(make_upstream_socket(9999), -1);
+    }
+
+    // h2 DNS 地址级失败切换的策略门禁（对照 ngx_http_upstream_next
+    // 的 next_upstream 类检查）：error 类开启才允许切换；off 关闭。
+    #[test]
+    fn h2_failover_error_gate() {
+        use crate::config::{NextUpstreamPolicy, FT_ERROR, FT_HTTP_502, FT_TIMEOUT};
+        // 缺省（error|timeout）→ 允许
+        assert!(HttpServer::h2_failover_error_allowed(
+            &NextUpstreamPolicy::default()
+        ));
+        // off（flags 0）→ 禁止
+        assert!(!HttpServer::h2_failover_error_allowed(
+            &NextUpstreamPolicy {
+                flags: 0,
+                tries: 0,
+                timeout: std::time::Duration::ZERO,
+            }
+        ));
+        // 仅状态类（无 error 位）→ 禁止（connect 失败不属于状态类）
+        assert!(!HttpServer::h2_failover_error_allowed(
+            &NextUpstreamPolicy {
+                flags: FT_HTTP_502 | FT_TIMEOUT,
+                tries: 0,
+                timeout: std::time::Duration::ZERO,
+            }
+        ));
+        // 仅 error → 允许
+        assert!(HttpServer::h2_failover_error_allowed(&NextUpstreamPolicy {
+            flags: FT_ERROR,
+            tries: 0,
+            timeout: std::time::Duration::ZERO,
+        }));
+    }
+
+    // 回归测试（review P2——h2 DNS 失败切换 fd 双重关闭）：
+    // close_fd 关闭后必须复位 fd 为 -1 且幂等——否则 Drop 会对
+    // 已释放（可能已被复用）的 fd 数值二次 close。
+    #[test]
+    fn proxy_session_close_fd_idempotent_no_double_close() {
+        let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+        assert!(fd >= 0);
+        let mut sess = ProxySession::dummy();
+        sess.fd = fd;
+
+        sess.close_fd();
+        assert_eq!(sess.fd, -1, "close_fd 后 fd 必须复位为 -1");
+        assert_eq!(
+            unsafe { libc::fcntl(fd, libc::F_GETFD) },
+            -1,
+            "原 fd 应已关闭（EBADF）"
+        );
+
+        // 模拟 fd 数值复用：新 open 拿回刚释放的编号后，再次
+        // close_fd（fd 已 -1）必须是 no-op，不得误关新 fd
+        use std::os::unix::io::AsRawFd;
+        let reuse = std::fs::File::open("/dev/null").expect("open /dev/null");
+        let reuse_fd = reuse.as_raw_fd();
+        sess.close_fd();
+        assert!(
+            unsafe { libc::fcntl(reuse_fd, libc::F_GETFD) } >= 0,
+            "二次 close_fd 不得关闭复用了同一编号的新 fd"
+        );
+    }
+
+    // Drop 路径同一不变量：携带真实 fd 的会话 drop 后 fd 已关闭，
+    // 且内部复位保证不会重复关闭。
+    #[test]
+    fn proxy_session_drop_closes_fd_once() {
+        let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+        assert!(fd >= 0);
+        {
+            let mut sess = ProxySession::dummy();
+            sess.fd = fd;
+            assert_eq!(sess.fd, fd);
+        } // drop → close_fd
+        assert_eq!(
+            unsafe { libc::fcntl(fd, libc::F_GETFD) },
+            -1,
+            "drop 后 fd 应已关闭"
+        );
+    }
 
     /// Test root directory (unique per-test name to avoid
     /// interference between parallel tests).
@@ -12402,6 +12556,7 @@ mod tests {
                 },
                 upstream_uri: Vec::new(),
                 timeouts: Default::default(),
+                retry: Default::default(),
                 body: Vec::new(),
                 priority: StreamPriority {
                     dependency: dep,
