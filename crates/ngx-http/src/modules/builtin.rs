@@ -1184,8 +1184,15 @@ fn proxy_content_handler(ctx: &PhaseCtx<'_>) -> PhaseOutcome {
                 u.as_bytes().to_vec()
             };
             let mut v = expanded;
-            if let Some(l) = l {
-                v.extend_from_slice(ctx.normalized.get(l.prefix.len()..).unwrap_or(b""));
+            // cf. ngx_http_proxy_create_request (vendor ngx_http_proxy_module.c):
+            // the variables branch (plcf->proxy_lengths && ctx->vars.uri.len)
+            // copies the evaluated URI verbatim — the location tail is NOT
+            // appended; only the no-variables branch appends the tail
+            // (r->uri[location.len..]) after the static URI
+            if !u.contains('$') {
+                if let Some(l) = l {
+                    v.extend_from_slice(ctx.normalized.get(l.prefix.len()..).unwrap_or(b""));
+                }
             }
             v
         }

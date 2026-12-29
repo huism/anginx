@@ -11,11 +11,18 @@
   匹配、HTTP/1.1 pipelining）。架构性遗留项（流式三件套、h2
   proxy_pass 等）移入长期 backlog——依据见基准报告（缓冲架构无
   功能缺口，吞吐达 nginx 84%–98%）
-- **最后更新**：2026-12-28（会话 16：**分支纪律成文；example 初次
-  部署测试失败根因定位——worker SIGSEGV：io_uring 武装 read 延迟
-  拷贝堆损坏——shutdown-first 修复；daemon 模式 bind 失败改为前台
-  可见（bind 前置 daemonize，对照 ngx_init_cycle→ngx_daemon）**，
-  各带回归测试。会话 15：示例站更新至当前功能特性集；h2 失败切换
+- **最后更新**：2026-12-29（会话 17：**example demo 检视——三处
+  修复（带回归覆盖）：deploy.sh 相对路径致证书/演示大文件写出
+  example/ 外；proxy_pass 变量模板泄漏 location 尾部进末位查询
+  参数（nginx 原样使用求值后 URI）；upstream 重试 cached 连接
+  bump 应用于所有类（nginx 仅 FT_ERROR——单服务器组读超时不再
+  重试**；demo 套件 64→65 断言、workspace 651→653 测试全过。
+  另将**问题记录与 commit 卫生纪律**成文（新增双语文问题台账
+  `docs/ISSUES.zh.md`；本分支 commit 按新规审视并合并为 1 个）。
+  会话 16：**分支纪律成文；example 初次部署测试失败根因定位——
+  worker SIGSEGV：io_uring 武装 read 延迟拷贝堆损坏——shutdown-
+  first 修复；daemon 模式 bind 失败改为前台可见（bind 前置
+  daemonize，对照 ngx_init_cycle→ngx_daemon）**，各带回归测试。会话 15：示例站更新至当前功能特性集；h2 失败切换
   diff 代码评审——P2 fd 双重关闭 + 三项 P3 修复（带回归测试）；
   全仓库代码注释英文化（~2450 行）；注释语言规则扩展至全部代码
   注释。会话 14：候选任务池全部完成——P0 #1–#6、P1 #7–#11、
@@ -29,8 +36,8 @@
   统一程序名 **`anginx`**（2026-12-28 用户定名；版本横幅 /
   Server 头 / 文档一致；仓库目录名不变。沿革：`ioring-nginx` →
   `iouring-nginx`（12-27）→ `anginx`（12-28））
-- **测试基线**：Linux 内 **651 测试全过**（workspace 单元 + 集成 +
-  doctest，会话 16 计数，含两项新 bug 回归测试）；宿主机纯逻辑子集跨平台；clippy
+- **测试基线**：Linux 内 **653 测试全过**（workspace 单元 + 集成 +
+  doctest，会话 17 计数，含两项 demo 检视回归测试）；宿主机纯逻辑子集跨平台；clippy
   --all-targets 零警告；cargo fmt 通过；**区域覆盖率 91.71% /
   行 92.31%（会话 14 复测；master.rs 经 fork/收割故障注入强化至
   83.61% 区域——会话 10 基线行 92.34%）**
@@ -204,6 +211,69 @@
     ngx_http_keepalive_handler）；e2e x2（同段双 GET、POST(CL)+GET
     上游 body 纯净断言）；偏差：chunked 终止块后超出字节仍丢弃
 - 测试增长：Linux 326 → 336（http 230 → 240）；宿主机纯逻辑 179
+
+## 会话 17 记录（2026-12-29：example demo 检视——部署路径、proxy 变量 URI 尾部、重试 bump 类门控）
+
+分支状态（本地，**未推送**——待用户确认）：
+`fix/example-demo-issues`（基于 main）——按新 commit 卫生纪律，
+本会话全部工作合为**一个 commit**。
+
+端到端运行 example demo（`deploy.sh` → `test.sh` → `stop.sh`），
+并对照 vendor nginx-1.27.4（`scripts/fetch-nginx.sh`）检视运行
+日志；发现三处问题，全部修复并带回归覆盖：
+
+1. **deploy.sh 相对路径**——脚本 `cd` 到仓库根目录，但证书生成
+   （`openssl req -keyout certs/…`）与演示大文件生成
+   （`> www/downloads/large.bin`）使用相对该 CWD 的路径 → 解析
+   到 `example/` 之外（该处目录不存在）→ openssl 失败且 `set -e`
+   静默中止（stderr 被 `2>/dev/null` 吞掉）。修复：改为 `$HERE`
+   基准路径 + 显式失败提示。
+2. **proxy_pass 变量 URI 泄漏 location 尾部**——模板
+   `…?u=$uri&tag=demo` + location `/var-uri/` 产生 `tag=demox`：
+   anginx 在模板含变量时仍把 location 尾部追加到求值后的
+   proxy_pass URI 之后。vendor 对照（`ngx_http_proxy_create_request`，
+   ngx_http_proxy_module.c）：变量分支（`plcf->proxy_lengths &&
+   ctx->vars.uri.len`）**原样**拷贝求值后 URI——无尾部、无原始
+   args；仅无变量分支追加尾部 + args。修复：尾部追加按"模板无
+   变量"门控；demo 断言收紧为 `tag=demo"`（精确终结）。
+3. **upstream 重试 cached bump 类门控**——单服务器组 `/slow/x`
+   读超时使后端收到**两次**请求（error.log `upstream retry:
+   attempt 2`）：keepalive 池复用 bump（`peer_tries + reused`）
+   应用于所有重试类。vendor 对照（`ngx_http_upstream_next`）：
+   bump 为 `if (u->peer.cached && ft_type ==
+   NGX_HTTP_UPSTREAM_FT_ERROR) u->peer.tries++`——**仅 error 类**
+   （stale-keepalive 静默重连）；单服务器 free 分支置零 `tries`
+   且 timeout/status 类无 bump → 不重试（一次尝试后 504）。
+   修复：失败类别贯穿预算检查 + 重试 carry-over；bump 按
+   FT_ERROR 门控。demo 套件 +1 断言（读超时后后端请求数 = 1）。
+
+验证：两处服务端行为修复前均经插桩构建复现并定位根因；workspace
+651 → **653 测试全过**（+2 回归：集成
+`proxy_pass_variable_uri_location_tail_not_appended`、单元
+`proxy_retry_cached_bump_error_class_only`）；demo 套件 64 →
+**65 断言全过**；clippy --all-targets 零警告；cargo fmt 通过。
+
+发现但**未修复**的事项（多服务器范畴，单服务器 demo 不可见）：
+
+- 状态码类重试决策仅存在于缓冲 `Complete` 路径——开始流式转发
+  的响应（头/体分次到达——常见情形）跳过该决策；nginx 在头解析
+  完成时（`process_header` → `test_next`）、体转发前决策
+- 变量模板无 `?` 时：anginx 透传原始 args（既有测试
+  `proxy_pass_variable_uri_args_passthrough` 编码了该行为）；
+  nginx 变量分支无条件丢弃原始 args
+- 多服务器 cached-error 情形：anginx 预算允许 N+1 次尝试，nginx
+  为 N 次（round-robin tried 掩码使每服务器每请求至多尝试一次；
+  anginx 重试选择无 tried 掩码）
+
+以上六项发现（三修复、三未修复）为新问题台账
+[`docs/ISSUES.zh.md`](ISSUES.zh.md) 的首批条目。
+
+**开发纪律成文**（用户指示，本会话）：已发现问题（修改与未修改）
+必须记录到专门台账 `docs/ISSUES.zh.md`（新建、双语）；commit 卫生
+形式化——完成改动后审视 commit 日志、合并/压缩冗余 commit（最好
+每个改动集 1 个），提交信息准确精简。载于 CLAUDE.md 规则 1 + 规则
+3 及 `docs/development.zh.md`/`.md`；本分支为其首次应用（三个修复
+commit + 文档合并为 1 个）。
 
 ## 会话 16 记录（2026-12-28：分支纪律、example 初次部署 SIGSEGV 根因与修复）
 

@@ -43,9 +43,13 @@
 
 ## 开发约定（必须遵守）
 
-1. **Git 提交**：每个功能特性 / bug 修复 / 文档更新单独 commit。
-   - 提交信息格式：`<type>: <简述>`，type ∈ {feat, fix, docs, refactor, test, build, chore}
-   - 结尾加 `Co-Authored-By: Claude Code <noreply@anthropic.com>`
+1. **Git 提交**：提交信息格式 `<type>: <简述>`，type ∈ {feat, fix,
+   docs, refactor, test, build, chore}；结尾加 `Co-Authored-By:
+   Claude Code <noreply@anthropic.com>`。
+   - **commit 卫生**（用户定，2026-12-29）：一个完整改动（功能
+     特性 / bug 修复连同其测试与文档）合为一个 commit；完成改动
+     后审视 commit 日志、合并冗余 commit，最好只留 1 个；提交
+     信息必须准确精简。
    - **提交后不自动推送远程**（用户定，2026-12-28）：本地 commit
      完成后停在本地，推送（`git push`）须等用户明确确认
    - **分支纪律**（用户定，2026-12-29）：新特性 / bug 修复的改动
@@ -59,7 +63,9 @@
    - 集成测试：`crates/*/tests/` 或 workspace 级 `tests/`
    - 所有测试必须在 Linux 内通过；非 Linux 平台无法运行 io_uring 相关测试
 3. **文档**：随开发同步完善。改动公共 API / 架构决策时更新 `docs/architecture.md`；
-   每个会话结束更新 `docs/PROGRESS.md`。
+   每个会话结束更新 `docs/PROGRESS.md`；**已发现问题（含修改与未
+   修改）必须记录到问题台账 `docs/ISSUES.md`**（双语，用户定，
+   2026-12-29）。
 4. **文档中英双版同步**（用户定，2026-12-28）：所有文档均有中英文
    两版——英文占规范路径（默认）、中文 `<name>.zh.md` 同级并存
    （文首语言横幅互链）。**任何文档更新必须在同一 commit 内同步

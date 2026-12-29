@@ -143,10 +143,11 @@ cj=$(curl -s -m 10 -H 'Transfer-Encoding: chunked' -d 'chunked-body-demo' "$BASE
 expect "chunked 请求体解码回显" "$cj" "chunked-body-demo"
 vj=$(body "$BASE/v1/echo")
 expect "前缀替换（/v1/echo → 后端 /api/echo）" "$vj" '"/api/echo"'
-# proxy_pass variable URI (template carries ? — original query string not passed through, variables injected)
+# proxy_pass variable URI (template carries ? — original query string not passed through, variables injected;
+# the evaluated URI is used verbatim — the location tail is not appended, cf. the nginx variables branch)
 vv=$(body "$BASE/var-uri/x")
 expect '变量 URI（$uri 求值）' "$vv" "u=/var-uri/x"
-expect "变量 URI（模板常量 tag）" "$vv" "tag=demo"
+expect "变量 URI（模板常量 tag）" "$vv" 'tag=demo"'
 # proxy_next_upstream (http_502 retry; single-server group → 502 still passed through)
 expect "retry-demo 路由（前缀替换到 /api/）" "$(body "$BASE/retry-demo/echo")" '"method": "GET"'
 c=$(code "$BASE/retry-demo/status/502"); expect_eq "proxy_next_upstream http_502（单服务器组透传 502）" "$c" "502"
@@ -166,7 +167,13 @@ else
     bad "upstream keepalive 池复用" "连接增量=${dc}（期望 0）请求增量=${dr}（期望 2）"
 fi
 
+# read timeout: single-server group must not retry — nginx gates the
+# cached-connection budget bump on the error class only (one backend attempt)
+body "$BASE/api/echo" >/dev/null  # warm up: a pooled connection exists for /slow/x to reuse
+curl -s -X POST "$BASE/api/stats/reset" -o /dev/null
 c=$(code -m 10 "$BASE/slow/x"); expect_eq "代理读超时 1s → 504" "$c" "504"
+sr=$(statval requests)
+expect_eq "读超时不重试（单服务器组后端请求数 = 1）" "$sr" "1"
 
 dd if=/dev/zero of=/tmp/ngx-demo-big-body.bin bs=1024 count=128 2>/dev/null
 c=$(code -X POST --data-binary @/tmp/ngx-demo-big-body.bin "$BASE/upload/x"); expect_eq "client_max_body_size 64k → 413" "$c" "413"
