@@ -15,7 +15,21 @@
   to the long-term backlog — rationale in the benchmark report
   (no functional gap under the buffered architecture, throughput
   reaches 84%–98% of nginx)
-- **Last updated**: 2026-12-29 (session 18: **ROADMAP/ISSUES
+- **Last updated**: 2026-12-29 (session 19: **all four organized
+  issues fixed on `fix/issues-roadmap-followup` — streaming-path
+  status-class retry (the decision now runs at streaming start,
+  before the body reaches the client; >8KB streamed-502 regression
+  test); cached-retry bump gated to single-server groups
+  (multi-server budget stays N — the tried-mask equivalent);
+  proxy_pass variable-args passthrough kept as an intentional
+  deviation per user decision (documented in code + user-guide
+  §8); user-guide §8 priority_limit row corrected (EN + ZH) + a
+  proxy_pass URI deviation row added; streaming partial-write
+  session drop fixed (worker-panic flake root cause — regression
+  test added). New open issue logged: 5xx health counting (nginx
+  counts 5xx toward max_fails; anginx resets fails)**; workspace
+  653 → 656 tests, all pass. Session
+  18: **ROADMAP/ISSUES
   organization pass — organized the current open issues + follow-up
   tasks across both docs; logged a new open doc-accuracy bug
   (user-guide §8 claims priority_limit unimplemented — it is,
@@ -61,9 +75,9 @@
   name **`anginx`** (user-decided 2026-12-28; version banner / Server
   header / docs consistent; repo directory name unchanged. History:
   `ioring-nginx` → `iouring-nginx` (12-27) → `anginx` (12-28))
-- **Test baseline**: all **653 tests pass** on Linux (workspace
-  unit + integration + doctests, session-17 count incl. the two
-  demo-inspection regression tests); host-side
+- **Test baseline**: all **656 tests pass** on Linux (workspace
+  unit + integration + doctests, session-19 count incl. the three
+  issue-fix regression tests); host-side
   pure-logic subset cross-platform; clippy --all-targets zero
   warnings; cargo fmt passes; **region coverage 91.71% / line
   92.31% (session-14 re-measure; master.rs reinforced to 83.61%
@@ -76,9 +90,12 @@
 > (session 14): P0 #1–#6, P1 #7–#11, P2 #12–#16, P3 #17–#18 all
 > landed** — see the ROADMAP.md pool table and the session-14 record
 > below. Remaining items are external-dependency only: CI remote
-> activation (awaits git remote configuration) and wrk/wrk2
-> benchmarking (external repo builds restricted). HTTP/3 awaits
-> re-evaluation; dynamic modules/kqueue declined; PQ excluded.
+> verification (remote configured via SSH — confirm Actions
+> enabled + ci.yml runs on PR/push) and wrk/wrk2 benchmarking
+> (external repo builds restricted); open code/doc issues are
+> tracked in ISSUES.md (one deferred — 5xx health counting).
+> HTTP/3 awaits re-evaluation; dynamic modules/kqueue declined;
+> PQ excluded.
 
 Below are historical "next steps" records (all completed/closed):
 
@@ -290,6 +307,95 @@ Below are historical "next steps" records (all completed/closed):
     still dropped
 - Test growth: Linux 326 → 336 (http 230 → 240); host-side pure
   logic 179
+
+## Session 19 record (2026-12-29: the four organized issues fixed — streaming status retry, cached-bump gate, args deviation, user-guide §8)
+
+Branch: `fix/issues-roadmap-followup` (local, **not pushed**) — the
+fix commit lands here on top of the session-18 doc-organization
+commit (one commit for the whole change per the commit-hygiene
+rule).
+
+All four issues organized in session 18 fixed per user confirmation
+("fix all issues; keep issue 2's passthrough and record the
+deviation"):
+
+- **Streaming-path status-class retry** (issue 1): the retry
+  decision now also runs where a response starts streaming (the
+  `NeedMore`/eligible branch — before the body reaches the
+  client), mirroring nginx's header-parse-completion decision
+  (`ngx_http_upstream_process_header`: status ≥ 300 → `test_next`
+  → `next`, before body relay). Previously only the buffered
+  `Complete` path decided; streamed ≥300 responses (headers +
+  body split across reads — the common case) went straight to the
+  client. Regression test `proxy_streamed_status_retry`: group
+  [A: 502 with a 16KB body (> READ_BUF_CAP 8192 → deterministic
+  streaming), B: small 200] + the `http_502` class → the client
+  gets B's 200; verified to fail with the fix disabled (the test
+  genuinely exercises the streaming path, not a vacuous pass)
+- **Cached-retry bump gated to single-server groups** (issue 3):
+  vendor re-verification — `ngx_http_upstream_next` bumps
+  `u->peer.tries` on `cached && FT_ERROR` only; the round-robin
+  free branch zeroes `pc->tries` for single-server groups (the
+  bump = the stale-reconnect allowance), while multi-server
+  groups rely on the tried mask (each peer ≤ one try per
+  request). The bump now additionally requires `peer_tries == 1`
+  (new `proxy_cached_bump` helper — used by both the budget check
+  and the retry carry-over): multi-server budgets stay N
+  (rotation ≈ tried mask — N distinct servers for N attempts)
+  instead of N+1 (the extra attempt wrapped onto a tried peer).
+  The session-17 test assertions are all preserved; new
+  regression test `proxy_retry_cached_bump_multi_server_never`
+- **proxy_pass variable-args passthrough** (issue 2): kept per
+  user decision and recorded as an intentional deviation — nginx's
+  variables branch (`ngx_http_proxy_create_request`: the evaluated
+  URI is used verbatim, the original args dropped unconditionally)
+  vs anginx's passthrough. Documented in the `proxy.rs`
+  build_proxy_request comment + the
+  `proxy_pass_variable_uri_args_passthrough` test comment + a new
+  user-guide §8 row (EN + ZH). No behavior change
+- **user-guide §8 priority_limit row** (issue 4): the wrong "no
+  priority_limit throttling" / "无 priority_limit 限速" claims
+  removed (EN + ZH) — the row now states priority_limit is
+  implemented (§7) and restates the PRIORITY deviation as the
+  output-frame-queue-ordering residual (nginx orders the
+  output-frame queue by rank/rel_weight too — ngx_http_v2.h
+  queue_frame; anginx's serialized h2 keys the waiting queue
+  only; no byte-level bandwidth allocation on either side)
+- **Streaming partial-write session drop fixed** (discovered while
+  validating the suite — `proxy_streamed_large_response` flaked
+  ~50% under the current host load; A/B-ran it 10× with and 10×
+  without this branch's code changes — ~5/10 both ways, so
+  pre-existing; the session-17 note had logged a single
+  occurrence): the streaming-relay write-CQE handler's
+  partial-write branch resubmitted the remainder **without
+  restoring the taken `ProxySession`** — the session dropped,
+  closing the upstream fd mid-stream, and the next write CQE
+  panicked on the session expect (worker thread death → the
+  client saw EOF). One-line fix (restore `conn.proxy` before
+  resubmitting — cf. the ngx_writev_chain copy loop keeping the
+  upstream state across short writes); regression test
+  `proxy_stream_write_partial_keeps_session` (fails pre-fix,
+  passes post-fix); the flaky test then ran 8/8 green.
+- **New open issue logged** (discovered during the vendor
+  verification for issue 1): nginx frees the peer with
+  `NGX_PEER_FAILED` for every status class except 403/404 (→
+  round-robin `fails++` — 5xx counts toward `max_fails`), while
+  anginx's status-retry paths mark success (fails reset) for
+  every status class. Deferred (ISSUES.md open): full fidelity
+  needs class-dependent health marking on both retry paths + a
+  review of the delivery-path accounting against nginx's
+  finalize/keepalive free semantics; observable only with
+  multi-server + status flag + `max_fails` configs
+
+Docs synced bilingually in the same commit: ISSUES.md/.zh (the four
+organized issues fixed + the partial-write fix logged; one new open
+row), ROADMAP.md/.zh (backlog intro refreshed), this file
+(session-19 record + status bullets), user-guide.md/.zh (§8
+corrections + new proxy_pass URI row).
+
+Verification: workspace **656 tests** all pass (653 → 656: the three
+new regression tests), clippy --all-targets zero warnings, cargo
+fmt clean, comment-language greps 0/0.
 
 ## Session 18 record (2026-12-29: ROADMAP/ISSUES organization — open issues + follow-up tasks)
 

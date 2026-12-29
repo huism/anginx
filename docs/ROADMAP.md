@@ -233,8 +233,9 @@ Against `src/os/unix/ngx_process_cycle.c`, `src/core/nginx.c`:
 
 Completed items are not listed (status: milestone notes above and
 docs/PROGRESS.md). Open code/doc issues are tracked in
-[`ISSUES.md`](ISSUES.md) (three session-17 proxy-fidelity items +
-one user-guide §8 doc-accuracy bug). Remaining backlog:
+[`ISSUES.md`](ISSUES.md) (session 19: one open — 5xx health
+counting; the four previously organized items are fixed).
+Remaining backlog:
 
 - **External dependencies**: CI remote-ization — **unblocked** (git
   remote configured via SSH; `.github/workflows/ci.yml` present;

@@ -177,8 +177,8 @@
 ## 远期 backlog（不承诺时间）
 
 已完成项不再列出（状态见上方里程碑注记与 docs/PROGRESS.md）。
-开放的代码/文档问题跟踪于 [`ISSUES.zh.md`](ISSUES.zh.md)（三项
-会话 17 代理保真项 + 一项 user-guide §8 文档准确性 bug）。
+开放的代码/文档问题跟踪于 [`ISSUES.zh.md`](ISSUES.zh.md)（会话
+19：一项开放——5xx 健康计数；此前整理的四项已修复）。
 余留 backlog：
 
 - **外部依赖项**：CI remote 化——**已解锁**（git remote 经 SSH
