@@ -178,7 +178,7 @@
 
 已完成项不再列出（状态见上方里程碑注记与 docs/PROGRESS.md）。
 开放的代码/文档问题跟踪于 [`ISSUES.zh.md`](ISSUES.zh.md)（会话
-19：一项开放——5xx 健康计数；此前整理的四项已修复）。
+20：一项开放——http_429 类缺口；会话 19 的 5xx 健康计数项已修复）。
 余留 backlog：
 
 - **外部依赖项**：CI remote 化——**已解锁**（git remote 经 SSH

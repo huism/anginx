@@ -233,8 +233,8 @@ Against `src/os/unix/ngx_process_cycle.c`, `src/core/nginx.c`:
 
 Completed items are not listed (status: milestone notes above and
 docs/PROGRESS.md). Open code/doc issues are tracked in
-[`ISSUES.md`](ISSUES.md) (session 19: one open — 5xx health
-counting; the four previously organized items are fixed).
+[`ISSUES.md`](ISSUES.md) (session 20: one open — the http_429
+class gap; the session-19 5xx health-counting item is fixed).
 Remaining backlog:
 
 - **External dependencies**: CI remote-ization — **unblocked** (git

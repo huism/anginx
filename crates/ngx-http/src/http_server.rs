@@ -5273,8 +5273,11 @@ impl HttpServer {
     /// fail_timeout (get_peer)). **Single-server groups never count
     /// failures** (mirrors the single branch's constant fails reset
     /// — stale-keepalive retries are unaffected by health marking).
-    /// http_xxx status classes do not count failures (the server is
-    /// alive).
+    /// Connection-level failures count even when no retry follows
+    /// (cf. ngx_http_upstream_next: free(NGX_PEER_FAILED) runs before
+    /// the budget/flag checks); status-class retries count per the
+    /// free state — 5xx → NGX_PEER_FAILED (fails++), 403/404 →
+    /// NGX_PEER_NEXT (no count — cf. proxy_mark_success).
     fn proxy_mark_failure(&mut self, sess: &ProxySession) {
         if let (Some(ui), Some(si)) = (sess.meta.upstream_idx, sess.meta.server_idx) {
             if self.config.upstreams[ui].servers.len() <= 1 {
@@ -5287,14 +5290,29 @@ impl HttpServer {
         }
     }
 
-    /// Health reset on success/non-failure outcomes (mirrors
-    /// free_round_robin_peer's else branch: fails = 0 + available
-    /// restored).
+    /// Health reset on success/non-failure outcomes (mirrors the
+    /// free_round_robin_peer else branch — `if (peer->accessed <
+    /// peer->checked) peer->fails = 0`: the reset applies when the peer
+    /// was re-selected after its failure window expired (nginx
+    /// refreshes `checked` at selection while `accessed` keeps the
+    /// last-failure instant, so accessed < checked exactly on a
+    /// post-expiry re-selection). A within-window success (selectable
+    /// because fails < max_fails) keeps the accumulated fails — the
+    /// approximation here tests the failure age against fail_timeout
+    /// at reset time; nginx 1.27 has no byte-level availability model
+    /// beyond this.
     fn proxy_mark_success(&mut self, sess: &ProxySession) {
         if let (Some(ui), Some(si)) = (sess.meta.upstream_idx, sess.meta.server_idx) {
+            let srv = &self.config.upstreams[ui].servers[si];
             let h = &mut self.peer_health[ui][si];
-            h.fails = 0;
-            h.down_since = None;
+            let reselected_after_expiry = match h.down_since {
+                None => true, // never failed — the reset is a no-op anyway
+                Some(t0) => t0.elapsed() >= srv.fail_timeout,
+            };
+            if reselected_after_expiry {
+                h.fails = 0;
+                h.down_since = None;
+            }
         }
     }
 
@@ -5386,8 +5404,9 @@ impl HttpServer {
             // connect timeout (cf. proxy_connect_timeout → FT_TIMEOUT
             // retryable; budget exhausted → 504)
             ngx_core::ngx_warn!("proxy connect timeout");
+            // cf. next(): free(FAILED) precedes the retry gate — always counts
+            self.proxy_mark_failure(&sess);
             if Self::proxy_can_retry(&sess, config::FT_TIMEOUT) {
-                self.proxy_mark_failure(&sess);
                 self.proxy_retry_next(conn, sess, config::FT_TIMEOUT);
                 return;
             }
@@ -5396,8 +5415,9 @@ impl HttpServer {
         } else {
             // connect failure (cf. FT_ERROR retryable; budget exhausted → 502)
             ngx_core::ngx_warn!("proxy connect failed: {}", res);
+            // cf. next(): free(FAILED) precedes the retry gate — always counts
+            self.proxy_mark_failure(&sess);
             if Self::proxy_can_retry(&sess, config::FT_ERROR) {
-                self.proxy_mark_failure(&sess);
                 self.proxy_retry_next(conn, sess, config::FT_ERROR);
                 return;
             }
@@ -5442,8 +5462,9 @@ impl HttpServer {
             // write timeout (cf. proxy_send_timeout → FT_TIMEOUT retryable;
             // budget exhausted → 504)
             ngx_core::ngx_warn!("proxy send timeout");
+            // cf. next(): free(FAILED) precedes the retry gate — always counts
+            self.proxy_mark_failure(&sess);
             if Self::proxy_can_retry(&sess, config::FT_TIMEOUT) {
-                self.proxy_mark_failure(&sess);
                 self.proxy_retry_next(conn, sess, config::FT_TIMEOUT);
                 return;
             }
@@ -5453,8 +5474,9 @@ impl HttpServer {
             // write error (cf. FT_ERROR — incl. RST/EPIPE on reused dead connections;
             // budget exhausted → 502)
             ngx_core::ngx_warn!("proxy write error: {}", res);
+            // cf. next(): free(FAILED) precedes the retry gate — always counts
+            self.proxy_mark_failure(&sess);
             if Self::proxy_can_retry(&sess, config::FT_ERROR) {
-                self.proxy_mark_failure(&sess);
                 self.proxy_retry_next(conn, sess, config::FT_ERROR);
                 return;
             }
@@ -5609,8 +5631,9 @@ impl HttpServer {
             } else {
                 config::FT_ERROR
             };
+            // cf. next(): free(FAILED) precedes the retry gate — always counts
+            self.proxy_mark_failure(&sess);
             if Self::proxy_can_retry(&sess, class) {
-                self.proxy_mark_failure(&sess);
                 self.proxy_retry_next(conn, sess, class);
                 return;
             }
@@ -5621,9 +5644,17 @@ impl HttpServer {
         // eof (res==0) and response headers not reached → upstream premature close (cf.
         // process_header "upstream prematurely closed connection" →
         // FT_ERROR; the typical stale race on reused dead connections — retryable → silent reconnect)
-        if res == 0 && sess.status.is_none() && Self::proxy_can_retry(&sess, config::FT_ERROR) {
+        if res == 0 && sess.status.is_none() {
+            // cf. next(): free(FAILED) precedes the budget/flag checks — the
+            // failure counts even when no retry follows (and the outcome is
+            // final: 502 — no INVALID_HEADER-class retry on an eof)
             self.proxy_mark_failure(&sess);
-            self.proxy_retry_next(conn, sess, config::FT_ERROR);
+            if Self::proxy_can_retry(&sess, config::FT_ERROR) {
+                self.proxy_retry_next(conn, sess, config::FT_ERROR);
+                return;
+            }
+            drop(sess);
+            self.proxy_upstream_failed(conn, 502);
             return;
         }
         // eof (res==0) or new data → advance parsing
@@ -5655,14 +5686,17 @@ impl HttpServer {
                     // buffered Complete path)
                     if let Some(st) = sess.status.as_ref() {
                         if Self::proxy_status_retry_ok(&sess, st.status) {
-                            self.proxy_mark_success(&sess);
+                            match st.status {
+                                403 | 404 => self.proxy_mark_success(&sess),
+                                _ => self.proxy_mark_failure(&sess),
+                            }
                             // class 0: status classes never get the cached bump
                             self.proxy_retry_next(conn, sess, 0);
                             return;
                         }
                     }
-                    // streaming delivery start = upstream healthy (cf. the free_round_robin
-                    // success branch fails reset)
+                    // streaming delivery start: no failure count — the reset
+                    // follows the conditional semantics (cf. proxy_mark_success)
                     self.proxy_mark_success(&sess);
                     let sl = sess.status.as_ref().expect("状态行已解析");
                     let framing = match sess.body_expect {
@@ -5749,18 +5783,23 @@ impl HttpServer {
             ProxyParseOutcome::Complete(pc) => {
                 // status-class retry (cf. the ngx_http_upstream_next
                 // FT_HTTP_xxx path: response not delivered to client → switch peer and retry;
-                // http_xxx does not count failure — health reset cf. the free_round_robin
-                // else branch)
-                if let Some(st) = sess.status.as_ref() {
-                    if Self::proxy_status_retry_ok(&sess, st.status) {
-                        self.proxy_mark_success(&sess);
-                        // class 0: status classes never get the cached bump
-                        self.proxy_retry_next(conn, sess, 0);
-                        return;
+                // health marking per the free state: 403/404 → NGX_PEER_NEXT
+                // (no failure count), 5xx → NGX_PEER_FAILED (fails++)).
+                // The status comes from the parse product `pc` — the parse
+                // takes the status line out of the session when assembling
+                // the Complete product (sess.status is None here)
+                if Self::proxy_status_retry_ok(&sess, pc.status) {
+                    match pc.status {
+                        403 | 404 => self.proxy_mark_success(&sess),
+                        _ => self.proxy_mark_failure(&sess),
                     }
+                    // class 0: status classes never get the cached bump
+                    self.proxy_retry_next(conn, sess, 0);
+                    return;
                 }
-                // response fully delivered = upstream healthy (cf. the free_round_robin
-                // success branch fails reset)
+                // response delivered: no failure count — the reset follows
+                // the free_round_robin else branch's conditional semantics
+                // (cf. proxy_mark_success)
                 self.proxy_mark_success(&sess);
                 // upstream keepalive pool insert (cf. the keepalive module: poolable
                 // conditions = frames complete (not UntilClose) + upstream not closed +
@@ -5787,8 +5826,15 @@ impl HttpServer {
             ProxyParseOutcome::BadGateway => {
                 // malformed response headers (cf. FT_INVALID_HEADER — not in the default
                 // error|timeout set; retried only when the flag is on)
-                if Self::proxy_can_retry(&sess, config::FT_INVALID_HEADER) {
+                // cf. next(): the header-parse failure counts (free FAILED) even
+                // when the flag is off; a body truncation after complete headers
+                // goes through the copy loop's finalize branch instead — the
+                // status-is-none gate already prevents its retry, and no failure
+                // counts there (free(state 0) at finalize)
+                if !sess.hdr_done {
                     self.proxy_mark_failure(&sess);
+                }
+                if Self::proxy_can_retry(&sess, config::FT_INVALID_HEADER) {
                     self.proxy_retry_next(conn, sess, config::FT_INVALID_HEADER);
                     return;
                 }
@@ -11172,6 +11218,267 @@ mod tests {
             unsafe { libc::fcntl(up_fd, libc::F_GETFD) } >= 0,
             "部分写重提交不得关闭上游 fd（会话丢失 → 下一次写 CQE panic）"
         );
+    }
+
+    /// Status-class health accounting (cf. ngx_http_upstream_next's free
+    /// state): a retried 5xx frees the peer with NGX_PEER_FAILED — it
+    /// counts toward max_fails and the exclusion window skips it on the
+    /// follow-up request. Group [A: 502, B: 200] + http_502.
+    #[test]
+    fn proxy_status_retry_5xx_counts_toward_max_fails() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let hits_a = Arc::new(AtomicUsize::new(0));
+        let ha = Arc::clone(&hits_a);
+        let ba = spawn_backend_n(
+            move |_| {
+                ha.fetch_add(1, Ordering::SeqCst);
+                b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 2\r\n\r\nno".to_vec()
+            },
+            2,
+        );
+        let bb = spawn_backend_n(
+            |_| b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec(),
+            2,
+        );
+        let grp = crate::config::UpstreamConfig {
+            name: "grp".into(),
+            servers: vec![
+                crate::config::UpstreamServer {
+                    host: "127.0.0.1".into(),
+                    port: ba.port(),
+                    weight: 1,
+                    max_fails: 1,
+                    fail_timeout: std::time::Duration::from_secs(10),
+                    down: false,
+                },
+                crate::config::UpstreamServer {
+                    host: "127.0.0.1".into(),
+                    port: bb.port(),
+                    weight: 1,
+                    max_fails: 1,
+                    fail_timeout: std::time::Duration::from_secs(10),
+                    down: false,
+                },
+            ],
+            keepalive: 0,
+            algorithm: Default::default(),
+        };
+        let mut cfg = proxy_config_up(
+            vec![grp],
+            None,
+            vec![("/".to_string(), Some(pp("grp", 0, None)))],
+        );
+        Arc::get_mut(&mut cfg).unwrap().next_upstream |= crate::config::FT_HTTP_502;
+        let (jh, handle, addr) = spawn_config(cfg);
+        let mut s = connect(addr);
+        let mut r = BufReader::new(s.try_clone().unwrap());
+        // request 1: A's 502 retried to B → the client gets B's 200
+        s.write_all(b"GET /a HTTP/1.1\r\nHost: t\r\n\r\n").unwrap();
+        let resp1 = read_message(&mut r);
+        assert_eq!(resp1.status, 200);
+        assert_eq!(resp1.body, b"ok");
+        // request 2: A excluded (fails 1 >= max_fails 1 within the window) →
+        // B directly; the pre-fix success-marking left A selectable and the
+        // rotation reached it again
+        s.write_all(b"GET /a HTTP/1.1\r\nHost: t\r\n\r\n").unwrap();
+        let resp2 = read_message(&mut r);
+        assert_eq!(resp2.status, 200);
+        assert_eq!(
+            hits_a.load(Ordering::SeqCst),
+            1,
+            "5xx 重试应计入 max_fails（A 被窗口剔除，不再被选）"
+        );
+        handle.stop();
+        jh.join().unwrap();
+    }
+
+    /// 403/404 retries free the peer with NGX_PEER_NEXT — the else branch
+    /// keeps the failure count at zero: A stays selectable and the strict
+    /// alternation reaches it again on the follow-up request.
+    #[test]
+    fn proxy_status_retry_403_404_not_counted() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let hits_a = Arc::new(AtomicUsize::new(0));
+        let ha = Arc::clone(&hits_a);
+        let ba = spawn_backend_n(
+            move |_| {
+                ha.fetch_add(1, Ordering::SeqCst);
+                b"HTTP/1.1 404 Not Found\r\nContent-Length: 3\r\n\r\n404".to_vec()
+            },
+            2,
+        );
+        let bb = spawn_backend_n(
+            |_| b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec(),
+            2,
+        );
+        let grp = crate::config::UpstreamConfig {
+            name: "grp".into(),
+            servers: vec![
+                crate::config::UpstreamServer {
+                    host: "127.0.0.1".into(),
+                    port: ba.port(),
+                    weight: 1,
+                    max_fails: 1,
+                    fail_timeout: std::time::Duration::from_secs(10),
+                    down: false,
+                },
+                crate::config::UpstreamServer {
+                    host: "127.0.0.1".into(),
+                    port: bb.port(),
+                    weight: 1,
+                    max_fails: 1,
+                    fail_timeout: std::time::Duration::from_secs(10),
+                    down: false,
+                },
+            ],
+            keepalive: 0,
+            algorithm: Default::default(),
+        };
+        let mut cfg = proxy_config_up(
+            vec![grp],
+            None,
+            vec![("/".to_string(), Some(pp("grp", 0, None)))],
+        );
+        Arc::get_mut(&mut cfg).unwrap().next_upstream |= crate::config::FT_HTTP_404;
+        let (jh, handle, addr) = spawn_config(cfg);
+        let mut s = connect(addr);
+        let mut r = BufReader::new(s.try_clone().unwrap());
+        for _ in 0..2 {
+            s.write_all(b"GET /a HTTP/1.1\r\nHost: t\r\n\r\n").unwrap();
+            let resp = read_message(&mut r);
+            assert_eq!(resp.status, 200);
+            assert_eq!(resp.body, b"ok");
+        }
+        assert_eq!(
+            hits_a.load(Ordering::SeqCst),
+            2,
+            "404 重试不应计入失败（A 保持可选，轮询再次到达）"
+        );
+        handle.stop();
+        jh.join().unwrap();
+    }
+
+    /// mark_success conditional reset (cf. the free_round_robin else
+    /// branch `if (peer->accessed < peer->checked) peer->fails = 0`): the
+    /// reset applies on a post-expiry re-selection; a within-window
+    /// success (selectable because fails < max_fails) keeps the
+    /// accumulated fails.
+    #[test]
+    fn proxy_mark_success_conditional_reset() {
+        let grp = crate::config::UpstreamConfig {
+            name: "grp".into(),
+            servers: vec![
+                crate::config::UpstreamServer {
+                    host: "127.0.0.1".into(),
+                    port: 1,
+                    weight: 1,
+                    max_fails: 2,
+                    fail_timeout: std::time::Duration::from_secs(1),
+                    down: false,
+                },
+                crate::config::UpstreamServer {
+                    host: "127.0.0.1".into(),
+                    port: 2,
+                    weight: 1,
+                    max_fails: 2,
+                    fail_timeout: std::time::Duration::from_secs(1),
+                    down: false,
+                },
+            ],
+            keepalive: 0,
+            algorithm: Default::default(),
+        };
+        let mut server = HttpServer::bind(proxy_config_up(vec![grp], None, vec![])).unwrap();
+        let mut sess = ProxySession::dummy();
+        sess.meta.upstream_idx = Some(0);
+        sess.meta.server_idx = Some(0);
+        // within-window success: the accumulated fails stay
+        server.peer_health[0][0].fails = 1;
+        server.peer_health[0][0].down_since = Some(std::time::Instant::now());
+        server.proxy_mark_success(&sess);
+        assert_eq!(
+            server.peer_health[0][0].fails, 1,
+            "窗口内成功不应清零 fails（对照 accessed == checked）"
+        );
+        // post-expiry re-selection success: the reset applies
+        server.peer_health[0][0].fails = 1;
+        server.peer_health[0][0].down_since = Some(
+            std::time::Instant::now()
+                .checked_sub(std::time::Duration::from_secs(2))
+                .expect("系统运行时间应大于 2 秒"),
+        );
+        server.proxy_mark_success(&sess);
+        assert_eq!(
+            server.peer_health[0][0].fails, 0,
+            "窗口过期后的成功应清零 fails（对照 accessed < checked）"
+        );
+    }
+
+    /// Connection failures count even when no retry follows (cf.
+    /// ngx_http_upstream_next: free(NGX_PEER_FAILED) runs before the
+    /// budget/flag checks): with `proxy_next_upstream off` the connect
+    /// failure to A still marks it — the third request skips A (the
+    /// pre-fix gate-internal marking left it selectable).
+    #[test]
+    fn proxy_connect_failure_counts_with_retry_off() {
+        // unreachable port (bind then discard — connection refused)
+        let dead = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let alive = spawn_backend_n(
+            |_| b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec(),
+            2,
+        );
+        let grp = crate::config::UpstreamConfig {
+            name: "grp".into(),
+            servers: vec![
+                crate::config::UpstreamServer {
+                    host: "127.0.0.1".into(),
+                    port: dead,
+                    weight: 1,
+                    max_fails: 1,
+                    fail_timeout: std::time::Duration::from_secs(10),
+                    down: false,
+                },
+                crate::config::UpstreamServer {
+                    host: "127.0.0.1".into(),
+                    port: alive.port(),
+                    weight: 1,
+                    max_fails: 1,
+                    fail_timeout: std::time::Duration::from_secs(10),
+                    down: false,
+                },
+            ],
+            keepalive: 0,
+            algorithm: Default::default(),
+        };
+        let mut cfg = proxy_config_up(
+            vec![grp],
+            None,
+            vec![("/".to_string(), Some(pp("grp", 0, None)))],
+        );
+        // proxy_next_upstream off — retries disabled, failures still count
+        Arc::get_mut(&mut cfg).unwrap().next_upstream = 0;
+        let (jh, handle, addr) = spawn_config(cfg);
+        let mut s = connect(addr);
+        let mut r = BufReader::new(s.try_clone().unwrap());
+        // request 1: A refused → off → no retry → 502 (A counts the failure)
+        s.write_all(b"GET /a HTTP/1.1\r\nHost: t\r\n\r\n").unwrap();
+        let resp1 = read_message(&mut r);
+        assert_eq!(resp1.status, 502);
+        // request 2: A excluded → B → 200
+        s.write_all(b"GET /a HTTP/1.1\r\nHost: t\r\n\r\n").unwrap();
+        let resp2 = read_message(&mut r);
+        assert_eq!(resp2.status, 200);
+        // request 3: A still excluded → B → 200 (the pre-fix code reached A
+        // again by alternation → 502)
+        s.write_all(b"GET /a HTTP/1.1\r\nHost: t\r\n\r\n").unwrap();
+        let resp3 = read_message(&mut r);
+        assert_eq!(resp3.status, 200, "off 时连接失败仍应计入 max_fails");
+        handle.stop();
+        jh.join().unwrap();
     }
 
     /// DnsCache round-robin + TTL (mirrors ngx_resolver cache

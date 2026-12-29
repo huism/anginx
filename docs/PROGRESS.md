@@ -15,7 +15,15 @@
   to the long-term backlog — rationale in the benchmark report
   (no functional gap under the buffered architecture, throughput
   reaches 84%–98% of nginx)
-- **Last updated**: 2026-12-29 (session 19: **all four organized
+- **Last updated**: 2026-12-29 (session 20: **upstream health
+  accounting fixed per user go-ahead — class-dependent status-retry
+  marking (5xx counts toward max_fails; 403/404 don't), connection
+  failures count even when no retry follows, delivery reset made
+  conditional (re-probe only); discovered + fixed the Complete-path
+  status-retry dead-check (parse takes the status line into the
+  product); new open issue logged: http_429 class gap (directive
+  surface — queued for decision)**. Workspace 656 → 660 tests, all
+  pass. Session 19: **all four organized
   issues fixed on `fix/issues-roadmap-followup` — streaming-path
   status-class retry (the decision now runs at streaming start,
   before the body reaches the client; >8KB streamed-502 regression
@@ -75,9 +83,9 @@
   name **`anginx`** (user-decided 2026-12-28; version banner / Server
   header / docs consistent; repo directory name unchanged. History:
   `ioring-nginx` → `iouring-nginx` (12-27) → `anginx` (12-28))
-- **Test baseline**: all **656 tests pass** on Linux (workspace
-  unit + integration + doctests, session-19 count incl. the three
-  issue-fix regression tests); host-side
+- **Test baseline**: all **660 tests pass** on Linux (workspace
+  unit + integration + doctests, session-20 count incl. the four
+  health-accounting regression tests); host-side
   pure-logic subset cross-platform; clippy --all-targets zero
   warnings; cargo fmt passes; **region coverage 91.71% / line
   92.31% (session-14 re-measure; master.rs reinforced to 83.61%
@@ -93,7 +101,7 @@
 > verification (remote configured via SSH — confirm Actions
 > enabled + ci.yml runs on PR/push) and wrk/wrk2 benchmarking
 > (external repo builds restricted); open code/doc issues are
-> tracked in ISSUES.md (one deferred — 5xx health counting).
+> tracked in ISSUES.md (one deferred — the http_429 class gap).
 > HTTP/3 awaits re-evaluation; dynamic modules/kqueue declined;
 > PQ excluded.
 
@@ -307,6 +315,86 @@ Below are historical "next steps" records (all completed/closed):
     still dropped
 - Test growth: Linux 326 → 336 (http 230 → 240); host-side pure
   logic 179
+
+## Session 20 record (2026-12-29: upstream health accounting — class-dependent status marking, unconditional failure counting, conditional delivery reset, Complete-path dead-check fix)
+
+Branch: `fix/issues-roadmap-followup` (local, **not pushed**) — the
+fix commit lands here on top of the session-19 commit.
+
+Per user go-ahead ("继续处理新开放问题"), the session-19 open
+issue (5xx health counting) was fixed after a complete vendor
+verification of nginx's free-state machine:
+
+- **Vendor verification** (`ngx_http_upstream.c` +
+  `ngx_http_upstream_round_robin.c`): `peer.free` has exactly two
+  call sites — `next()` (the retry path: 403/404 → NGX_PEER_NEXT →
+  else branch, every other class → NGX_PEER_FAILED → fails++) and
+  `finalize_request` (the delivery path: state 0 → else branch —
+  delivery never increments; the reset applies only when
+  `accessed < checked`, i.e. a re-selection after the failure window
+  expired). `next()` runs free(FAILED) **before** the budget/flag
+  checks, and every connection-failure site calls it
+  unconditionally — connection failures count even when no retry
+  follows. Body truncation after complete headers → the copy loop's
+  finalize(502) branch — no retry, no count (anginx's
+  status-is-none gate already prevents that retry); mid-stream
+  failures → no count (anginx marks nothing ✓)
+- **Class-dependent status-retry marking** (both retry paths):
+  5xx → `proxy_mark_failure` (fails++), 403/404 →
+  `proxy_mark_success` (no count — cf. the free state)
+- **Unconditional connection-failure counting**: the seven failure
+  sites (connect timeout/failure, send timeout/error, read timeout/
+  error, premature close, invalid header) now mark before the retry
+  gate (cf. next()'s free-before-checks ordering); the
+  premature-close block became self-contained (finalize 502 — an eof
+  no longer falls through to the INVALID_HEADER retry, matching
+  next(FT_ERROR))
+- **Conditional delivery reset** (`proxy_mark_success`): the fails
+  reset applies on a post-expiry re-selection (re-probe); a
+  within-window success (selectable because fails < max_fails)
+  keeps the accumulated fails — approximating nginx's
+  `accessed < checked` by the failure age at reset time
+  (sequential-flow equivalent; residual: nginx refreshes `checked`
+  at selection — concurrent-probe exclusivity)
+- **BadGateway site**: marks only when `!hdr_done` (header-parse
+  failure — cf. next(INVALID_HEADER)); body truncation stays
+  uncounted (copy-loop finalize semantics)
+- **Complete-path dead-check discovered + fixed**: the buffered
+  path's status-retry check never fired — `proxy_parse` takes the
+  status line into the Complete product (`sess.status` is None at
+  the match arm), so status-class retry was inoperative end-to-end
+  (the session-17/18 analysis had assumed the Complete-path check
+  live; session 19's streaming-path fix works because NeedMore
+  leaves the status in place). The new tests surfaced it (the
+  client received the upstream 502/404 despite the flag); the
+  check now reads `pc.status`
+- **New open issue logged**: `proxy_next_upstream` lacks the
+  http_429 class (nginx FT_HTTP_429 = 0x400 + table entry; anginx
+  stops at 404) — small fix, but a directive-surface expansion,
+  queued for user decision
+
+Regression tests (4): `proxy_status_retry_5xx_counts_toward_max_fails`
+(retried 5xx → the exclusion window skips A on the follow-up),
+`proxy_status_retry_403_404_not_counted` (404 retry keeps A
+selectable — strict alternation reaches it again),
+`proxy_mark_success_conditional_reset` (within-window success keeps
+fails; post-expiry success resets),
+`proxy_connect_failure_counts_with_retry_off` (`proxy_next_upstream
+off` — the connect failure still marks; the third request skips the
+dead server). Negative-verified: the two integration tests were
+observed failing pre-fix (the dead check passed the upstream status
+through); the reset/off tests were verified failing against the
+pre-fix marking behavior.
+
+Docs synced bilingually in the same commit: ISSUES.md/.zh (health
+open → fixed; dead-check fixed row; http_429 open row), ROADMAP.md/.zh
+(backlog intro), this file (session-20 record + status bullets).
+user-guide §8 needs no change (the health-marking row's "mirrors
+nginx" now holds strictly).
+
+Verification: workspace **660 tests** all pass (656 → 660: the four
+new regression tests), clippy --all-targets zero warnings, cargo fmt
+clean, comment-language greps 0/0.
 
 ## Session 19 record (2026-12-29: the four organized issues fixed — streaming status retry, cached-bump gate, args deviation, user-guide §8)
 
