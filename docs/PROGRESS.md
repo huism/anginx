@@ -16,7 +16,11 @@
   (no functional gap under the buffered architecture; throughput
   superseded by session 22 — see the report's session-22 section
   and the "Last updated" bullet below)
-- **Last updated**: 2026-12-29 (session 22: **performance special —
+- **Last updated**: 2026-12-29 (session 23: **io_uring burst-semantics
+  verification + burst-handling plan drafted** — docs-only session;
+  plan in `docs/burst-handling.md` (+ zh), implementation queued per
+  user decision; details in the session-23 record below). Session 22:
+  **performance special —
   reproducibility infrastructure + handler-context IO optimizations**
   (branch `perf/bench-repro-static-fastpath`): bench-m9.sh upgraded
   (CPU pinning, substantial warmup, ≥3s run lengths, sanity filter,
@@ -34,7 +38,7 @@
   (timeout-SQE accumulation; B/D hot-path gap). Workspace
   661 → 663 tests, all pass; clippy zero warnings; visual load-test
   component added under `example/bench` (dashboard + control plane,
-  bilingual READMEs)**. Session 21: **http_429 class gap
+  bilingual READMEs. Session 21: **http_429 class gap
   fixed — FT_HTTP_429 (0x400, the nginx value) + parse token +
   status arm; the `updating` token deliberately not accepted
   (cache-only — inert without proxy_cache, noted at the constants);
@@ -122,18 +126,25 @@
 > **The candidate development task pool is fully completed
 > (session 14): P0 #1–#6, P1 #7–#11, P2 #12–#16, P3 #17–#18 all
 > landed** — see the ROADMAP.md pool table and the session-14 record
-> below. **Priority queue (session 22 performance special)**:
-> (1) dedicated B/D micro-optimization session — per-request CPU
-> reduction (syscall consolidation on the sync file path, allocation-
-> free header serialization, parser/lookup constants, proxy
-> per-request machinery; targets identified in the ISSUES entry);
-> (2) timeout-SQE redesign — heartbeat-driven idle/deadline tracking
-> replacing the per-request `Timeout` SQEs (ISSUES open entry #1).
+> below. **Priority queue**: (1) dedicated B/D micro-optimization
+> session — per-request CPU reduction (syscall consolidation on the
+> sync file path, allocation-free header serialization,
+> parser/lookup constants, proxy per-request machinery; targets
+> identified in the ISSUES entry); (2) **burst-handling plan**
+> (drafted session 23 — [`burst-handling.md`](burst-handling.md);
+> implementation queued per user decision): P0 unified ring
+> push-failure policy (panic/stall → clean exit + master respawn),
+> P1 timeout-SQE redesign — heartbeat-driven idle/deadline tracking
+> replacing the per-request `Timeout` SQEs (ISSUES open entry #1),
+> P2 reuseport per-worker accept spreading (optional — revisits the
+> documented shared-fd deviation), P3 defensive items.
 > Remaining external-dependency items: CI remote
 > verification (remote configured via SSH — confirm Actions
 > enabled + ci.yml runs on PR/push) and wrk/wrk2 benchmarking
 > (external repo builds restricted); open code/doc issues are
-> tracked in ISSUES.md (two open as of session 22).
+> tracked in ISSUES.md (three open as of session 23: timeout-SQE
+> accumulation, B/D hot-path gap, stale `listener.rs` reuseport
+> comment).
 > HTTP/3 awaits re-evaluation; dynamic modules/kqueue declined;
 > PQ excluded.
 
@@ -347,6 +358,63 @@ Below are historical "next steps" records (all completed/closed):
     still dropped
 - Test growth: Linux 326 → 336 (http 230 → 240); host-side pure
   logic 179
+
+## Session 23 record (2026-12-29: io_uring burst-semantics verification + burst-handling plan drafted)
+
+> Trigger: user question — "io_uring requires fixed SQ/CQ depth — what
+> happens under a sudden burst? How does nginx handle it? Does nginx
+> have this problem?" — followed by a fact-check analysis of an
+> external reference note. **Docs-only session** (no code changes;
+> workspace stays at 664 tests). Branch:
+> `perf/bench-repro-static-fastpath`.
+
+### Verified findings (vendor nginx 1.27.4 + local kernel uapi headers)
+
+- **nginx has zero io_uring**: grep hits across all of `src/` are
+  zero; event modules are epoll/kqueue/poll/devpoll/eventport/select/
+  iocp/win32. The reference note's "nginx 1.21+ experimental io_uring"
+  and its entire "nginx SQE-starvation" narrative are fabricated; web
+  search returned nothing usable, conclusions rest on vendor source.
+- nginx's only fixed-depth I/O queue = the **libaio** context
+  (`io_setup(worker_aio_requests)`, default 32 —
+  `ngx_epoll_module.c:168-172`/`:278`); full-queue degrades that
+  request to a synchronous read (`ngx_linux_aio_read.c:121-123`:
+  EAGAIN → `ngx_read_file`).
+- io_uring semantics corrected: SQ slot release is tied to
+  **submission**, not completion reaping (the note's "wait for CQE
+  before resubmitting" would serialize the pipeline); CQ overflow →
+  kernel overflow list + `IORING_SQ_CQ_OVERFLOW` flag (uapi
+  `io_uring.h:460`), no `-EBUSY` path.
+- anginx ring invariant confirmed: SQ 2048 / CQ 4096 (`IoUring::new`
+  default 2×); single-pass submission burst ≤ 2048 < CQ → CQ overflow
+  structurally excluded; `poll(1)` reaps all CQEs per wake
+  (`http_server.rs:1797-1808`).
+- reuseport status clarified: the directive is landed
+  (`Listener::bind_reuseport`, applied by `init_listeners`; test
+  `listener.rs:302`), but workers share the master's fd — per-worker
+  cloning is a documented deviation (user-guide); the `listener.rs:6-7`
+  module comment is stale ("left for later") → new ISSUES open entry.
+
+### Plan drafted — `docs/burst-handling.md` (+ `.zh.md`)
+
+Five design principles + verified current-state table + prioritized
+items: **P0** unified push-failure policy (two assert sites
+`http_server.rs:1885`/`:3681` + 16 unchecked bare `ring.push` sites →
+clean worker exit + master respawn; panic = non-clean exit = no
+respawn = permanent capacity loss), **P1** timeout-SQE elimination via
+heartbeat deadlines (= ISSUES open entry #1's deferred scope; the
+100ms MULTISHOT heartbeat infrastructure already exists,
+`http_server.rs:114`/`:1891-1897`), **P2** reuseport per-worker accept
+spreading (optional — revisits the documented shared-fd deviation;
+current model verified at c=1000), **P3** defensive/parity items.
+Explicit non-goals (4) + verification plan (c=1000 re-run, c=2000
+burst vs worker_connections, fault injection, B-class RSS stability,
+bench-m9 regression) recorded.
+
+**Implementation deferred per user decision** (2026-12-29): plan
+documented first, development starts later on a new branch after
+confirmation. Branch pushed to remote at user request (session-22
+commits `40bfe68`/`ea8da4f`/`0ab9c36` + this doc commit).
 
 ## Session 22 record (2026-12-29: performance special — reproducibility infrastructure + handler-context IO optimizations)
 

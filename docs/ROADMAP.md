@@ -235,9 +235,18 @@ Against `src/os/unix/ngx_process_cycle.c`, `src/core/nginx.c`:
 
 Completed items are not listed (status: milestone notes above and
 docs/PROGRESS.md). Open code/doc issues are tracked in
-[`ISSUES.md`](ISSUES.md) (session 21: none open — the http_429
-class gap is fixed). Remaining backlog:
+[`ISSUES.md`](ISSUES.md) (session 23: three open — timeout-SQE
+accumulation, B/D hot-path gap, stale `listener.rs` reuseport comment;
+the burst-handling plan below scopes the first one's redesign).
+Remaining backlog:
 
+- **Burst-traffic handling plan** (drafted 2026-12-29, session 23 —
+  [`burst-handling.md`](burst-handling.md); implementation queued per
+  user decision): P0 unified ring push-failure policy (panic/stall →
+  clean exit + master respawn), P1 timeout-SQE elimination via
+  heartbeat deadlines (= ISSUES open entry #1), P2 reuseport
+  per-worker accept spreading (optional — revisits the documented
+  shared-fd deviation), P3 defensive items
 - **External dependencies**: CI remote-ization — **unblocked** (git
   remote configured via SSH; `.github/workflows/ci.yml` present;
   PRs #1–#4 merged); remaining step: confirm GitHub Actions is

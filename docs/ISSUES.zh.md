@@ -16,6 +16,7 @@
 
 | 日期 | 问题 | 落地 | 详情 |
 |------|------|------|------|
+| 2026-12-29 | `listener.rs` 模块注释称 reuseport 指令"留待 later"——过时（指令会话 14 已落地） | —（暂缓——琐碎注释同步；并入下次触码 commit） | 会话 23（突发流量方案工作）中发现：`crates/ngx-event/src/listener.rs:6-7` 仍写"`SO_REUSEPORT`/`reuseport` 指令留待 later"，但 `Listener::bind_reuseport`（listener.rs:51）已存在并置位 socket 选项，`master::init_listeners` 在旗标置位时应用之，且有测试覆盖（listener.rs:302 `bind_reuseport_flag`；user-guide 指令表已记录行为 + 共享 fd 偏差）。修复 = 一行注释同步，无行为变化。 |
 | 2026-12-29 | keepalive 空闲与代理阶段超时 SQE 每请求挂载、从不取消 | —（暂缓——设计变更；专项会话已排队） | 会话 22 性能工作中发现：每次 keep-alive 重武装推送一个 one-shot `Timeout` SQE（`KA_TIMEOUT_BIT`），代理每阶段注册（connect/send/read）再各推一个；旧 SQE 不取消——在内核中挂起直至窗口到期（keepalive_timeout 默认 75s；proxy_connect/send/read_timeout 默认各 60s），到期后以 CQE 形式触发、被代际检查丢弃。持续负载下挂起的内核定时器对象随请求速率 × 超时窗口增长（B 类 keep-alive 场景 ~70k RPS 单次运行即累积数十万），带来每请求内核定时器搅动与延迟 CQE 突发；nginx 用 O(1) 时间轮并在重武装时删除/替换（`ngx_add_timer`/`ngx_del_timer` 语义），无此累积。暂缓范畴：以心跳驱动的截止时间跟踪（100ms 心跳已在做存活扫描）或等价取消方案替换每请求 `Timeout` SQE——触及 keepalive 与代理超时路径。非基准吞吐实测因素（代理场景挂起量更大却保持稳定），但属生产内存增长与开销问题。 |
 | 2026-12-29 | B/D 热路径吞吐低于 99% 目标 | —（暂缓——专项微优化会话已排队） | 会话 22 性能工作中发现：B 类负载下实测每请求 CPU（`-k -n 400000 -c 50`，worker utime+stime）：nginx 7.5µs vs anginx 12.6µs（+68%）；双侧均非 CPU 饱和（worker 利用率 ~22-25%），故 RPS 比值（B ~90%、D ~94% of nginx；-c 1 下 B 持平）由每请求周期结构决定——CPU 差经串行突发派发（每 worker ~12.5 连接）放大。已识别目标：同步文件路径系统调用合并（stat+open 合并；`lseek`+`read` → `pread`）、头部序列化去每头 `format!`/`to_string` 分配（nginx 写入预分配缓冲）、解析/查找常数因子、代理每请求机械（请求 clone、头部重建、会话构造——D 的余差）。会话 22 已落地结构性波次优化（每场景 +9-25pp；见基准报告会话 22 节）；此处范畴：专项微优化会话、逐项 A/B 计量。 |
 
