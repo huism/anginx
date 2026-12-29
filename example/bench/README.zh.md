@@ -27,8 +27,9 @@ python3 example/bench/serve.py 19090    # 自定义端口
 ```
 
 打开打印的地址，勾选场景、调节参数、点**开始压测**。过程面板实时
-显示阶段/步骤；图表与表格随轮次完成渐进渲染。Ctrl-C（或 SIGTERM）
-全停——被测服务器自动清理。
+显示阶段/步骤；图表与表格随轮次完成渐进渲染。进行中的压测可随时
+**中止压测**（`POST /api/abort`——ab 子进程立即被杀，部分结果保留，
+阶段转 `aborted`）。Ctrl-C（或 SIGTERM）全停——被测服务器自动清理。
 
 ## 与演示站集成
 
@@ -92,6 +93,7 @@ python3 example/bench/serve.py 19090    # 自定义端口
 | `GET /api/progress` | 实时阶段 / 步骤 / 已用时 |
 | `GET /api/results` | 最近或进行中结果（逐轮、中位数、比值、注记） |
 | `POST /api/stop` | 停被测服务器（结果保留） |
+| `POST /api/abort` | 中止进行中的压测（杀 ab 子进程，保留部分结果） |
 
 ## 清理
 

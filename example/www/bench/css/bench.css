@@ -97,6 +97,8 @@ button {
 button:hover { border-color: var(--muted); }
 button.primary { background: #2ea043; border-color: #2ea043; color: #fff; font-weight: 600; }
 button.primary:hover { background: #3fb950; }
+button.danger { background: #da3633; border-color: #da3633; color: #fff; font-weight: 600; }
+button.danger:hover { background: #f85149; }
 button:disabled { opacity: 0.5; cursor: not-allowed; }
 
 #run-error { color: var(--bad); font-size: 0.85rem; }

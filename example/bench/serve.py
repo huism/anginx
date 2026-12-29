@@ -16,6 +16,7 @@
   GET  /api/progress   实时进度（phase / 步骤 / 已用时）
   GET  /api/results    最近一次（或进行中）结果：逐轮值 + 中位数 + 比值
   POST /api/stop       停被测服务器（结果保留，便于再压测）
+  POST /api/abort      中止进行中的压测（杀 ab 子进程，保留部分结果）
 
 演示站集成：anginx 托管 /bench/ 静态页并经 `location /bench/api/`
 前缀替换代理到本控制面（/bench/api/* → :18090/api/*）——本控制面
@@ -96,8 +97,9 @@ SCENARIO_IDS = [s["id"] for s in SCENARIOS]
 # ---- shared state (engine thread writes, HTTP handlers read) ----
 
 _lock = threading.Lock()
+_ABORT = threading.Event()  # set by POST /api/abort — engine + ab wait loops observe it
 STATE = {
-    "phase": "idle",  # idle | preparing | warming | running | done | error
+    "phase": "idle",  # idle | preparing | warming | running | done | aborted | error
     "message": "",
     "step": 0,
     "step_total": 0,
@@ -106,7 +108,7 @@ STATE = {
     "params": None,
     "results": None,
 }
-SERVERS = {}  # role → (Popen or None, pidfile path or None)
+SERVERS = {}  # role → (Popen or None, pidfile path or None, stderr log handle)
 
 
 def log(msg):
@@ -220,17 +222,22 @@ http {{
 def start_server(role, binary, conf, cpus, daemon):
     """Start one subject server. nginx daemonizes (pidfile kill path);
     anginx runs as a foreground child (Popen kill path) — cf. bench-m9.sh
-    startup (nginx self-detaches; tested side foreground + nohup)."""
+    startup (nginx self-detaches; tested side foreground + nohup).
+    stderr is captured to run/logs/<role>-stderr.log (crash evidence —
+    discarding it hid a worker-panic during the high-concurrency
+    diagnosis)."""
     cmd = [binary]
     if cpus:
         cmd = ["taskset", "-c", cpus] + cmd
     cmd += ["-p", str(RUN), "-c", str(conf)]
     # nginx daemonizes by default (pidfile kill path); anginx stays a
     # foreground child (Popen kill path) — cf. bench-m9.sh startup
-    log("启动 %s: %s" % (role, " ".join(cmd)))
-    proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    err_path = LOGS / ("%s-stderr.log" % role)
+    errf = open(err_path, "w", encoding="utf-8")
+    log("启动 %s: %s (stderr → %s)" % (role, " ".join(cmd), err_path))
+    proc = subprocess.Popen(cmd, stdout=errf, stderr=errf)
     pidfile = RUN / (role + ".pid")
-    SERVERS[role] = (proc if not daemon else None, pidfile if daemon else None)
+    SERVERS[role] = (proc if not daemon else None, pidfile if daemon else None, errf)
     return proc
 
 
@@ -238,7 +245,7 @@ def server_pid(role):
     entry = SERVERS.get(role)
     if not entry:
         return None
-    proc, pidfile = entry
+    proc, pidfile = entry[0], entry[1]
     if proc is not None:
         return proc.pid
     if pidfile is not None and pidfile.exists():
@@ -259,12 +266,19 @@ def stop_servers():
                 os.kill(pid, 15)  # SIGTERM
             except OSError:
                 pass
-    for role, (proc, _pidfile) in SERVERS.items():
+    for role, entry in SERVERS.items():
+        proc = entry[0]
+        errf = entry[2]
         if proc is not None:
             try:
                 proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 proc.kill()
+        if errf is not None:
+            try:
+                errf.close()
+            except OSError:
+                pass
     SERVERS.clear()
     for pf in RUN.glob("*.pid"):
         try:
@@ -295,8 +309,13 @@ _FAILED_RE = re.compile(r"Failed requests:\s+(\d+)")
 
 def run_ab(ab_path, ab_env, url, keepalive, n, c, cpus, timeout=600):
     """One measured ab run → {rps, lat_ms, complete, failed} or None on a
-    malformed round (WSL2 clock resync can produce negative metrics —
-    bounded retry, cf. bench-m9.sh sanity filter)."""
+    malformed/aborted/timed-out round (WSL2 clock resync can produce
+    negative metrics — bounded retry, cf. bench-m9.sh sanity filter).
+
+    Popen-based wait loop so the engine abort flag kills the ab
+    subprocess promptly; malformed rounds log ab's exit code and stderr
+    (discarding stderr hid the worker-panic evidence during the
+    high-concurrency diagnosis)."""
     cmd = [ab_path]
     if cpus:
         cmd = ["taskset", "-c", cpus] + cmd
@@ -304,21 +323,36 @@ def run_ab(ab_path, ab_env, url, keepalive, n, c, cpus, timeout=600):
     if keepalive:
         cmd += ["-k"]
     cmd += [url]
-    last = None
+    deadline = time.time() + timeout
     for attempt in range(3):
-        try:
-            out = subprocess.run(
-                cmd, capture_output=True, text=True, timeout=timeout, env=ab_env
-            ).stdout
-        except subprocess.TimeoutExpired:
-            log("ab 超时（%s）" % url)
-            continue
+        if _ABORT.is_set():
+            return None
+        proc = subprocess.Popen(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=ab_env
+        )
+        timed_out = False
+        while True:
+            if _ABORT.is_set():
+                proc.kill()
+                proc.communicate()
+                log("ab 已中止（%s）" % url)
+                return None
+            try:
+                out, err = proc.communicate(timeout=0.5)
+                break
+            except subprocess.TimeoutExpired:
+                if time.time() > deadline:
+                    proc.kill()
+                    out, err = proc.communicate()
+                    timed_out = True
+                    break
         rps_m = _RPS_RE.search(out)
         comp_m = _COMPLETE_RE.search(out)
         rps = float(rps_m.group(1)) if rps_m else None
         complete = int(comp_m.group(1)) if comp_m else 0
-        # sanity: usable round only when RPS parsed positive and requests completed
-        if rps is not None and rps > 0 and complete > 0:
+        # sanity: usable round only when RPS parsed positive, requests
+        # completed, and the run was not killed on the overall deadline
+        if rps is not None and rps > 0 and complete > 0 and not timed_out:
             lat_m = _LAT_RE.search(out)
             fail_m = _FAILED_RE.search(out)
             return {
@@ -327,10 +361,12 @@ def run_ab(ab_path, ab_env, url, keepalive, n, c, cpus, timeout=600):
                 "complete": complete,
                 "failed": int(fail_m.group(1)) if fail_m else 0,
             }
-        last = out
-        log("ab 轮次畸形（重试 %d/3）: %s" % (attempt + 1, url))
+        log(
+            "ab 轮次畸形（重试 %d/3）: %s (exit %s)\nstderr: %s"
+            % (attempt + 1, url, proc.returncode, (err or "").strip()[:400])
+        )
         time.sleep(0.5)
-    log("ab 连续畸形轮次（放弃）: %s\n%s" % (url, (last or "")[-400:]))
+    log("ab 连续畸形轮次（放弃）: %s" % url)
     return None
 
 
@@ -381,6 +417,7 @@ def engine_run(params):
     measured rounds (results updated incrementally for live rendering) →
     summary. Single run at a time (busy flag gates /api/run)."""
     t0 = time.time()
+    _ABORT.clear()
     scenarios = [s for s in SCENARIOS if s["id"] in params["scenarios"]]
     need_origin = any(s["id"] == "proxy-ka" for s in scenarios)
     notes = []
@@ -436,22 +473,41 @@ def engine_run(params):
         }
 
         # warmup (substantial unmeasured load per side — cf. bench-m9 warmup)
-        if params.get("warmup", True):
+        aborted = False
+        if params.get("warmup", True) and not _ABORT.is_set():
             set_state(phase="warming", message="预热（页缓存/连接/分配器）")
             for s in scenarios:
+                if _ABORT.is_set():
+                    aborted = True
+                    break
                 for port in ([PORT_NGX] if has_nginx else []) + [PORT_OUR]:
+                    if _ABORT.is_set():
+                        aborted = True
+                        break
                     set_state(message="预热 %s" % s["label"])
                     run_ab(ab_path, ab_env, "http://127.0.0.1:%d%s" % (port, s["path"]),
                            s["keepalive"], min(s["warmup_n"], params["requests"]), 10, pin["ab"])
+                if aborted:
+                    break
 
         # measured rounds — results updated incrementally (live UI rendering)
-        set_state(phase="running", message="压测中")
+        if not aborted:
+            set_state(phase="running", message="压测中")
         total_steps = len(scenarios) * params["rounds"] * sides_count
         step = 0
         for rnd in range(1, params["rounds"] + 1):
+            if _ABORT.is_set():
+                aborted = True
+                break
             for s in scenarios:
+                if _ABORT.is_set():
+                    aborted = True
+                    break
                 sides = ([("nginx", PORT_NGX)] if has_nginx else []) + [("our", PORT_OUR)]
                 for side, port in sides:
+                    if _ABORT.is_set():
+                        aborted = True
+                        break
                     step += 1
                     set_state(step=step,
                               message="第 %d 轮 · %s · %s" % (rnd, s["label"], "nginx" if side == "nginx" else "anginx"),
@@ -472,20 +528,24 @@ def engine_run(params):
                         )
                         results["elapsed_s"] = time.time() - t0
                         STATE["results"] = results
-                    if r is None:
+                    if r is None and not _ABORT.is_set():
                         notes.append("%s · %s · 第 %d 轮：ab 轮次畸形（无有效数据）"
                                      % (s["label"], "nginx" if side == "nginx" else "anginx", rnd))
                     time.sleep(1)  # inter-measurement cooldown (cf. bench-m9)
 
         results["finished_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
         results["elapsed_s"] = time.time() - t0
+        if aborted:
+            results["notes"].append("压测被用户中止（保留部分结果）")
         with _lock:
             STATE["results"] = results
         (RUN / "results.json").write_text(
             json.dumps(results, ensure_ascii=False, indent=1), encoding="utf-8"
         )
-        set_state(phase="done", message="完成", elapsed=time.time() - t0, busy=False)
-        log("压测完成（%.1fs）" % (time.time() - t0))
+        set_state(phase="aborted" if aborted else "done",
+                  message="已中止" if aborted else "完成",
+                  elapsed=time.time() - t0, busy=False)
+        log("压测%s（%.1fs）" % ("中止" if aborted else "完成", time.time() - t0))
     except Exception as e:  # engine must never take the server down
         log("引擎异常: %r" % e)
         set_state(phase="error", message="引擎异常: %r" % (e,), busy=False)
@@ -626,6 +686,13 @@ class Handler(BaseHTTPRequestHandler):
                     return
             stop_servers()
             self._json(200, {"ok": True})
+        elif path == "/api/abort":
+            with _lock:
+                if STATE["phase"] not in ("preparing", "warming", "running"):
+                    self._json(409, {"error": "没有进行中的压测"})
+                    return
+            _ABORT.set()
+            self._json(202, {"ok": True})
         else:
             self._send(404, "not found", "text/plain")
 

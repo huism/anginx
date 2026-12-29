@@ -1884,7 +1884,7 @@ impl HttpServer {
         // and they live until the server drops.
         assert!(
             unsafe { self.ring.push(sqe) },
-            "accept SQE push 失败（SQ 满？）"
+            "accept SQE push 失败（ring 不可用——push 自带满队恢复）"
         );
     }
 

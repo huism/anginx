@@ -453,6 +453,25 @@ end-to-end (API flow, run completion, subject cleanup); bilingual
 READMEs + example/README pointers; `run/` and `__pycache__`
 gitignored.
 
+### High-concurrency crash fix + bench abort (user-reported)
+
+User report: a concurrency-1000 bench run would not finish ("一直在
+跑"). Controlled reproduction (subject stderr captured to disk — the
+engine had been discarding it): a c=1000 accept burst pushes ~1000
+re-arm SQEs in a single dispatch pass, overflowing the 256-entry SQ
+ring → the accept-path assert panics the worker → the master does not
+respawn a non-clean exit (the documented crash-loop-prevention
+deviation, master.rs:49-50) → connections RST → ab aborts (exit 104)
+→ the engine's 600s×3 retry cycle made the run look unstoppable.
+Fixes: `EventLoop::push` self-recovers from a full SQ (submit + retry —
+no silent drops at any push site), `DEFAULT_ENTRIES` 2048, engine
+abort (`POST /api/abort` + dashboard button; the Popen wait loop kills
+the ab subprocess promptly; partial results kept; phase `aborted`),
+subject stderr logging, malformed-round logs with exit code + stderr.
+Verified: the crashing load completes 20000/20000 with 0 failures and
+all workers alive (no panics); abort lands within ~1s; workspace
+663 → 664 (ring-recovery test added).
+
 Demo-site integration (same branch, user request): the dashboard
 assets live under `example/www/bench/` (anginx serves them statically
 at /bench/); the control plane keeps its standalone mode

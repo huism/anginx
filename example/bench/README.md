@@ -32,8 +32,11 @@ python3 example/bench/serve.py 19090    # custom port
 
 Open the printed URL, pick scenarios, tune parameters, hit
 **开始压测**. The progress panel shows the live phase/step; charts and
-the table render progressively as rounds complete. Ctrl-C (or SIGTERM)
-stops everything — subject servers are cleaned up automatically.
+the table render progressively as rounds complete. A run in progress can
+be cancelled at any moment with **中止压测** (`POST /api/abort` — the
+ab subprocess is killed promptly, partial results are kept, the phase
+turns `aborted`). Ctrl-C (or SIGTERM) stops everything — subject
+servers are cleaned up automatically.
 
 ## Integration with the demo site
 
@@ -105,6 +108,7 @@ Parameters persist across page reloads (localStorage).
 | `GET /api/progress` | live phase / step / elapsed |
 | `GET /api/results` | last or in-progress results (rounds, medians, ratios, notes) |
 | `POST /api/stop` | stop the subject servers (results kept) |
+| `POST /api/abort` | cancel the in-progress run (kills the ab subprocess, keeps partial results) |
 
 ## Cleanup
 

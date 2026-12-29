@@ -347,6 +347,20 @@ tooltip、含逐轮样本的明细表），结果持久化 `run/results.json`。
 验证（API 流程、运行完成、被测清理）；双语 README + example/README
 指引；`run/` 与 `__pycache__` 已 gitignore。
 
+### 高并发崩溃修复 + 压测可中止（用户报告）
+
+用户报告：并发 1000 的压测无法结束（"一直在跑"）。受控复现（被测
+stderr 落盘——引擎此前将其丢弃）：c=1000 的 accept 突发在单个派发
+pass 推送 ~1000 个重武装 SQE，256 项 SQ 环溢出 → accept 路径 assert
+worker panic → master 对非干净退出不重启（有记录的防崩溃循环偏差，
+master.rs:49-50）→ 连接 RST → ab 中止（exit 104）→ 引擎 600s×3 重试
+循环使运行看似无法结束。修复：`EventLoop::push` 满队自愈（submit +
+retry，任何 push 点不再静默丢弃）、`DEFAULT_ENTRIES` 2048、引擎中止
+（`POST /api/abort` + 仪表盘按钮；Popen 等待循环立即杀 ab；部分结果
+保留；阶段 `aborted`）、被测 stderr 落盘、畸形轮日志附退出码 +
+stderr。验证：崩溃负载 20000/20000 完成 0 失败、worker 全存活零
+panic；中止 ~1s 生效；workspace 663 → 664（ring 恢复测试新增）。
+
 演示站集成（同分支，用户要求）：仪表盘资产迁至 `example/www/bench/`
 （anginx 静态托管 /bench/）；控制面保留独立模式（:18090/bench/）并
 额外接受集成形状（`/bench/api/*` 别名至 `/api/*`）；仪表盘 JS 用

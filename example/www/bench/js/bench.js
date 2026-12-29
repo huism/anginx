@@ -35,6 +35,7 @@ const PHASE_TEXT = {
   warming: "预热",
   running: "压测中",
   done: "完成",
+  aborted: "已中止",
   error: "出错",
 };
 
@@ -185,6 +186,8 @@ async function startRun() {
   }
   state.running = true;
   $("run-btn").disabled = true;
+  $("abort-btn").classList.remove("hidden");
+  $("abort-btn").disabled = false;
   $("progress").classList.remove("hidden");
   $("progress-fill").style.width = "0%";
   startPolling();
@@ -221,11 +224,22 @@ function startPolling() {
     }
     renderProgress(p);
     await loadResults();
-    if (p.phase === "done" || p.phase === "error") {
+    if (p.phase === "done" || p.phase === "error" || p.phase === "aborted") {
       stopPolling();
       state.running = false;
       $("run-btn").disabled = !(state.status && state.status.ab.available && state.status.anginx.available);
-      if (p.phase === "error") $("run-error").textContent = p.message || "压测出错";
+      $("abort-btn").classList.add("hidden");
+      if (p.phase === "error") {
+        $("run-error").textContent = p.message || "压测出错";
+      } else if (p.phase === "aborted") {
+        const el = $("run-error");
+        el.style.color = "var(--accent)";
+        el.textContent = "压测已中止（部分结果保留）";
+        setTimeout(() => {
+          el.textContent = "";
+          el.style.color = "";
+        }, 4000);
+      }
     }
   }, 700);
 }
@@ -517,6 +531,19 @@ function bindTooltip(canvasKey, hitsKey) {
 
 $("run-btn").addEventListener("click", startRun);
 $("stop-btn").addEventListener("click", stopServers);
+$("abort-btn").addEventListener("click", async () => {
+  try {
+    const body = await fetch("api/abort", { method: "POST" }).then((r) => r.json());
+    if (body.error) {
+      $("run-error").textContent = body.error;
+    } else {
+      // one abort per run — the button stays disabled until the engine acknowledges
+      $("abort-btn").disabled = true;
+    }
+  } catch (e) {
+    $("run-error").textContent = "中止失败：" + e.message;
+  }
+});
 bindTooltip("rps-chart", "rps");
 bindTooltip("lat-chart", "lat");
 window.addEventListener("resize", () => {

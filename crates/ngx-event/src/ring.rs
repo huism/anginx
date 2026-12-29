@@ -29,9 +29,14 @@ use std::os::unix::io::AsRawFd;
 
 use io_uring::{squeue, IoUring};
 
-/// Default SQ/CQ depth (nginx epoll has no queue-depth concept; this
-/// value is a common io_uring starting point, tunable per workload).
-pub const DEFAULT_ENTRIES: u32 = 256;
+/// Default SQ/CQ depth. nginx epoll has no queue-depth concept; the
+/// depth must however absorb the worst-case dispatch burst between
+/// submissions — a high-concurrency accept wave (e.g. 1000 simultaneous
+/// connections) pushes one re-arm SQE per accepted connection in a
+/// single dispatch pass. 2048 covers that burst without mid-dispatch
+/// recovery submits; [`EventLoop::push`] additionally recovers from a
+/// full SQ regardless of depth (no silent drops).
+pub const DEFAULT_ENTRIES: u32 = 2048;
 
 /// The event loop: owns one io_uring ring instance.
 pub struct EventLoop {
@@ -51,9 +56,14 @@ impl EventLoop {
         Ok(EventLoop { ring })
     }
 
-    /// Push one SQE into the submission queue. Returns `false` when
-    /// the SQ is full (io_uring-specific backpressure — nginx has no
-    /// equivalent; the caller should retry or grow the ring).
+    /// Push one SQE into the submission queue, with built-in
+    /// backpressure recovery: when the SQ is full, the queued SQEs are
+    /// submitted first (submission frees the ring slots) and the push
+    /// is retried — a dispatch burst larger than the ring depth
+    /// therefore never silently drops an SQE (a dropped re-arm SQE
+    /// would stall that connection forever). Returns `false` only when
+    /// the ring itself is unusable (a failed submit means the ring is
+    /// broken; the next submit/wait surfaces the error).
     ///
     /// # Safety
     ///
@@ -65,6 +75,13 @@ impl EventLoop {
     /// buffers referenced by SQEs, so task lifetime == operation
     /// lifetime.
     pub unsafe fn push(&mut self, entry: squeue::Entry) -> bool {
+        if self.ring.submission().push(&entry).is_ok() {
+            return true;
+        }
+        // SQ full → submit the backlog (frees the ring slots), retry once
+        if self.ring.submit().is_err() {
+            return false;
+        }
         self.ring.submission().push(&entry).is_ok()
     }
 
@@ -207,5 +224,35 @@ mod tests {
         })
         .unwrap();
         assert_eq!(count, 10);
+    }
+
+    #[test]
+    fn push_recovers_when_sq_full() {
+        // push beyond the ring depth without an explicit flush: the
+        // recovery path (submit + retry) must accept every SQE — a
+        // silent drop here would stall the connection forever (cf. the
+        // high-concurrency accept-burst worker panic)
+        let mut l = EventLoop::new().unwrap();
+        let total = (DEFAULT_ENTRIES + 64) as usize;
+        for i in 0..total as u64 {
+            // SAFETY: Nop references no external buffers
+            assert!(
+                unsafe { l.push(opcode::Nop::new().build().user_data(i)) },
+                "push #{} must recover, not fail",
+                i
+            );
+        }
+        // drain in ring-sized chunks — a single wait beyond the CQ depth
+        // would block forever (completions cannot post past the ring)
+        let mut count = 0;
+        while count < total {
+            let chunk = std::cmp::min(total - count, DEFAULT_ENTRIES as usize);
+            l.wait(chunk, |_, ud| {
+                assert!(ud < total as u64);
+                count += 1;
+            })
+            .unwrap();
+        }
+        assert_eq!(count, total);
     }
 }
