@@ -36,7 +36,7 @@
   插件化、流式架构、h2c proxy_pass、USR2 升级链、死连接重试、
   multipart range、h2 双层流控/PRIORITY 等），详见
   `docs/ROADMAP.md`
-- 测试基线：Linux 内 665 测试全过；覆盖率 92.34%
+- 测试基线：Linux 内 669 测试全过；覆盖率 92.34%
 - 进度日志：`docs/PROGRESS.md`（每次开发结束必须更新）
 - 下一步：见 `docs/PROGRESS.md` 顶部"下一步"一节（serialize 重试
   排队——server-bound 协议已可用；其余仅剩外部依赖项：CI remote
@@ -59,6 +59,10 @@
      `docs/<主题>`、`review/<主题>`，主题用小写短横线英文词）；
      `main` 受 ruleset 保护——一切改动（含文档）必须经 PR 合入，
      禁止直推；管理员/仓库创建者可 bypass 审批要求直接合并
+   - **开发起点纪律**（用户定，2026-12-30）：任何更改开始前必须
+     先拉取最新代码（`git fetch --all --prune` / `git pull`），并
+     从**最新的 `main`** 创建新分支再开发——除非用户特别说明，
+     一律按此执行
 2. **测试**：每个功能特性必须有完备测试。
    - 单元测试：`#[cfg(test)]` 模块，跟随源码
    - 集成测试：`crates/*/tests/` 或 workspace 级 `tests/`

@@ -12,7 +12,7 @@
   proxy_pass 等）移入长期 backlog——依据见基准报告（缓冲架构无
   功能缺口；吞吐数据已被会话 22 更新——见报告会话 22 节与下方
   "最后更新"条目）
-- **最后更新**：2026-12-29（会话 26：**B/D 专项——余留目标全部落地（解析/查找常数因子 + 代理每请求机械，一组零分配热路径改动）；server-bound（并行 ab）计量协议消除配给搅动伪影——B ut −13.4% / total −5.8%、D ut −13.3% / total −2.6%，全对一致；分支 commit 已合并并推送**——分支 `perf/bd-hotpath-microopt`；workspace 665/665；详情见下方会话 26 记录）。会话 25：**B/D 微优化专项开启——系统调用合并落地（每请求文件调用 6 → 3，B 类 CPU/req −16.5%）+ 构造侧分配清理落地（计量中性、按机械保留）；无分配 serialize 重写经调查回退（净回归——perf 后续定位机制候选：ab 配给负载下的配给搅动）**——分支 `perf/bd-hotpath-microopt`；workspace 664/664；详情见下方会话 25 记录）。会话 23：**io_uring 突发语义核验 + 突发流量应对方案起草**——仅文档会话；方案见 `docs/burst-handling.zh.md`，实施按用户决定排队；详情见下方会话 23 记录）。会话 22：**性能专项——可复现性基建 +
+- **最后更新**：2026-12-29（会话 26：**B/D 专项——余留目标全部落地（解析/查找常数因子 + 代理每请求机械，一组零分配热路径改动）；server-bound（并行 ab）计量协议消除配给搅动伪影——B ut −13.4% / total −5.8%、D ut −13.3% / total −2.6%，全对一致；分支 commit 已合并并推送**——分支 `perf/bd-hotpath-microopt`；workspace 665/665；详情见下方会话 26 记录）。会话 25：**B/D 微优化专项开启——系统调用合并落地（每请求文件调用 6 → 3，B 类 CPU/req −16.5%）+ 构造侧分配清理落地（计量中性、按机械保留）；无分配 serialize 重写经调查回退（净回归——perf 后续定位机制候选：ab 配给负载下的配给搅动）**——分支 `perf/bd-hotpath-microopt`；workspace 664/664；详情见下方会话 25 记录）。会话 24：**问题台账条目——心跳驱动 deadline 跟踪替换每请求超时 SQE**（分支 `perf/timeout-sqe-heartbeat`）：台账"超时 SQE 累积"与"listener.rs 过期注释"两条目落地；新记开放条目一项（`close_fd` 单元测试易感——fd 复用竞态，先于本改动存在）；workspace 664→668 测试全过；演示套件 70/70；详情见下方会话 24 记录）。会话 23：**io_uring 突发语义核验 + 突发流量应对方案起草**——仅文档会话；方案见 `docs/burst-handling.zh.md`，实施按用户决定排队；详情见下方会话 23 记录）。会话 22：**性能专项——可复现性基建 +
   handler 上下文 IO 优化**（分支 `perf/bench-repro-static-fastpath`）：
   bench-m9.sh 升级（CPU 钉核、足量预热、≥3s 运行时长、合理性过滤、
   CV% 指标、环境快照）；四项波次模型优化对照 nginx handler 上下文
@@ -98,17 +98,18 @@
 > ISSUES 开放条目——serialize 重试为唯一排队项，另有 ~1.3µs 内核侧
 > 余差（io_uring 结构——架构性，非微优化目标）；（2）**突发流量
 > 应对方案**（会话 23 起草——[`burst-handling.zh.md`](burst-handling.zh.md)；
-> 实施按用户决定排队）：P0 统一 ring push 失败策略（panic/停摆 →
-> 干净退出 + master 重启）、P1 超时 SQE 重构——心跳驱动的空闲/截止
-> 时间跟踪替换每请求 `Timeout` SQE（ISSUES 开放条目 #1）、P2
-> reuseport 每 worker accept 分发（可选——重评估已记录的共享 fd
-> 偏差）与 P3 防御项按 2026-12-29 暂缓决定继续排队。
+> 实施按用户决定排队）：**P1 超时 SQE 重构已落地（会话 24，分支
+> `perf/timeout-sqe-heartbeat`——心跳驱动 `DeadlineTable` 替换每请求
+> `Timeout` SQE）**；P0 统一 ring push 失败策略（panic/停摆 →
+> 干净退出 + master 重启）、P2 reuseport 每 worker accept 分发
+> （可选——重评估已记录的共享 fd 偏差）与 P3 防御项按 2026-12-29
+> 暂缓决定继续排队。
 > 其余外部依赖项：CI remote 验证（remote
 > 已经 SSH 配置——确认 Actions 启用 + ci.yml 运行）与 wrk/wrk2
 > 基准（外部仓库构建受限）；开放代码/文档问题跟踪于 ISSUES.zh.md
-> （截至会话 26 开放四项：serialize 重写重试（server-bound 协议已
+> （截至会话 26 开放三项：serialize 重写重试（server-bound 协议已
 > 可用）、B/D 热路径差距（基本完成——余 serialize 侧 + 内核余差）、
-> 超时 SQE 累积、listener.rs reuseport 注释过时）。HTTP/3 待重评估；动态模块/kqueue
+> `close_fd` 单元测试易感——并行测试下 fd 复用竞态，先于本改动存在）。HTTP/3 待重评估；动态模块/kqueue
 > 不做；PQ 已排除。
 
 以下为历史"下一步"记录（均已完成/了结）：
@@ -450,6 +451,74 @@
   仅按机械 + 无回归守护保留。
 - 注：会话 22 基线比值测自另一台机器（WSL2 16 vCPU 钉核）——与本
   VM 不可比；本会话逐项验收 = 交错 A/B CPU/req 协议（本会话工具）。
+
+## 会话 24 记录（2026-12-29：问题台账条目——心跳驱动 deadline 跟踪）
+
+> 触发：用户指示——先解决问题台账的任务。分支：
+> `perf/timeout-sqe-heartbeat`（自 main `7c895a8`）。台账三项开放
+> 条目中两项于本会话落地；第三项（B/D 热路径差距）继续排队为专项
+> 微优化会话。
+
+### 台账条目——超时 SQE 累积（开放 → 已修复）
+
+- **改动**：每臂 one-shot `Timeout` SQE（keepalive 空闲重挂 + 代理
+  connect/send/read 阶段 + h2 流阶段）替换为心跳驱动
+  `DeadlineTable`（HashMap cookie → (Instant, kind)）：每次操作注册
+  即武装（重武装即替换——对照 ngx_add_timer），任务移除经新
+  `remove_task` 包装即清除（覆盖全部 15 处 `slab.remove`——对照
+  ngx_del_timer），批量空闲关闭路径（`close_idle_connections`）
+  清扫，由既有 100ms 心跳按存活任务 state/kind 校验触发
+  （`fire_deadline` 向不变的处理器注入合成 ETIME——504/重试路径
+  完全一致）。
+- **移除**：`KA_TIMEOUT_BIT` 及其派发分支、`HttpConn::ka_ts`、
+  `ProxySession::timeout_ts`（UnsafeCell + 5 处初始化）、
+  `push_proxy_timeout` / `push_h2_timeout`（unsafe 裸指针 SQE 臂）
+  ——超时机械现以*存活*任务为界，不再随请求速率 × 超时窗口累积
+  内核定时器对象。
+- **偏差**：派发延迟 ≤ 心跳周期（100ms）——与 DNS 轮询/停止信号
+  路径同类；对秒级超时指令无实质影响（代码 + burst-handling.zh.md
+  注记）。
+- **验证**：`DeadlineTable` 单元测试 ×4 新增（武装/到期、重武装
+  替换、清除、清扫）；workspace 664→668 全过；clippy --all-targets
+  零警告；fmt 干净；演示套件 70/70（含 `keepalive_timeout 2s` 空闲
+  关闭——真实配置超时路径）。
+- **基准回归核查**：会话 22 基线比值（A 102.2 / B 89.9 / …）测自
+  另一台机器（WSL2、16 vCPU、钉核、ROUNDS=5 中位——见 m9-report
+  环境表），与本 4 CPU colima VM（<8 CPU 自动跳过钉核）**不可比**。
+  同机 sanity：两次 1 轮 bench-m9（main vs 分支二进制）受噪声主导
+  （nginx 侧对照两轮间波动最高 2.3×）；针对 B 场景（受影响最大
+  路径——keepalive 臂每请求执行）的交错 A/B：main 中位 230.0k RPS
+  vs 分支 270.2k（**117.5%**——无回归；双侧波动 204k–274k，即该
+  VM 噪声底）。突发方案 P1 验收项（B 类 70k RPS 长跑 RSS 稳定、
+  bench-m9 全套回归）随排队的 B/D 微优化专项 A/B 协议一并执行。
+
+### 台账条目——listener.rs 过期注释（开放 → 已修复）
+
+- 按台账暂缓备注（"并入下次触码 commit"）折入本分支：模块头注释
+  改为经 `Listener::bind_reuseport` 记录 `SO_REUSEPORT`（由
+  `master::init_listeners` 应用，listener.rs:302 测试覆盖）。无行为
+  变化。
+
+### 新台账条目——`close_fd` 单元测试易感（开放）
+
+- `proxy_session_close_fd_idempotent_no_double_close` /
+  `proxy_session_drop_closes_fd_once` 在 `close_fd` 后立即断言裸 fd
+  编号失效——并行测试线程可在检查窗口内重开刚释放的编号（实测
+  `fcntl(fd, F_GETFD)` 返回 1：重开者置 FD_CLOEXEC）。A/B stash
+  计量证实先于本改动存在：main 5 跑 1 失败 vs 分支 7 跑 2 失败——
+  与本改动无关；生产代码不受影响（`close_fd` 关闭一次并复位 -1；
+  不受竞态影响的幂等半段通过）。仅测试加固暂缓（候选修法已记
+  ISSUES）。
+
+### 文档
+
+- ISSUES.zh.md / ISSUES.md：两条目移入已修复；易感测试条目立项
+  （开放数 3 → 2）。
+- burst-handling.zh.md / burst-handling.md：P1 标记已落地（附形态
+  注记——表承载而非字段承载，语义一致）；P3 listener 注释项标记
+  完成；排队状态更新（按用户"台账优先"指示，P1 先于 P0 落地）。
+- PROGRESS.zh.md / PROGRESS.md：本记录 + 下一步 + 测试基线 668。
+- CLAUDE.md：速查测试计数刷新（480 → 668）。
 
 ## 会话 23 记录（2026-12-29：io_uring 突发语义核验 + 突发流量应对方案起草）
 
