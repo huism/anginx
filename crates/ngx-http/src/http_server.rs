@@ -26,6 +26,7 @@
 //!   mirroring ngx_signal_process semantics); the master/worker
 //!   process model lives in ngx-main
 
+use std::borrow::Cow;
 use std::cell::UnsafeCell;
 use std::collections::{HashMap, VecDeque};
 use std::io;
@@ -874,6 +875,11 @@ enum ChunkedOutcome {
 struct HttpConn {
     fd: RawFd,
     peer: SocketAddr,
+    /// Pre-formatted client address string (the `$remote_addr` /
+    /// LOG-phase remote address — cf. r->connection->addr_text of
+    /// ngx_http_variable_remote_addr; formatted once per connection
+    /// instead of once per request).
+    peer_str: String,
     /// Accepting listener index (multi-listener — default-server
     /// criterion, cf. nginx's per-addr_conf virtual-server default).
     /// Set by on_accept.
@@ -976,6 +982,7 @@ impl HttpConn {
         HttpConn {
             fd,
             peer,
+            peer_str: peer.ip().to_string(),
             listener_idx: 0,
             ka_idle: false,
             ka_timeout: crate::config::DEFAULT_KEEPALIVE_TIMEOUT,
@@ -2583,13 +2590,10 @@ impl HttpServer {
         if done {
             if let Some(name) = sess.sni.as_deref().filter(|n| !n.is_empty()) {
                 let ln = name.to_lowercase();
-                let refs: Vec<&[String]> = self
-                    .config
-                    .servers
-                    .iter()
-                    .map(|s| &s.server_name[..])
-                    .collect();
-                let mut idx = config::match_wildcard_names(&refs, &ln);
+                let mut idx = config::match_wildcard_names(
+                    self.config.servers.iter().map(|s| &s.server_name[..]),
+                    &ln,
+                );
                 if idx.is_none() {
                     // regex server_name (declaration order — cf. the flattening approximation)
                     for (i, s) in self.config.servers.iter().enumerate() {
@@ -2821,14 +2825,15 @@ impl HttpServer {
                         return;
                     }
                 };
-                let path_str = String::from_utf8_lossy(&normalized).into_owned();
-                let host = req
-                    .header("host")
-                    .map(|v| String::from_utf8_lossy(v).into_owned());
+                // zero-copy UTF-8 views (valid input borrows the parsed
+                // bytes; the lossy fallback only fires on malformed input)
+                let path = utf8_view(&normalized);
+                let path_str = path.as_ref();
+                let host = req.header("host").map(utf8_view);
                 let server = self
                     .config
                     .find_server_for(host.as_deref(), self.default_idx_for(&conn));
-                let loc = self.config.find_location(server, &path_str);
+                let loc = self.config.find_location(server, path_str);
 
                 // semantic validation (header processing + handler method)
                 if let Err(mut resp) = self.validate_request(&req, server, loc) {
@@ -2839,7 +2844,7 @@ impl HttpServer {
                             resp,
                             req.line.version,
                             server,
-                            Some(&path_str),
+                            Some(path_str),
                         );
                     }
                     // LOG phase (cf. finalize: validation failures are also logged)
@@ -2858,7 +2863,6 @@ impl HttpServer {
                 let keep_alive = decide_keep_alive(&req)
                     && self.config.effective_keepalive_timeout(server, loc)
                         > std::time::Duration::ZERO;
-                let remote_addr = conn.peer.ip().to_string();
                 let phase_ctx = PhaseCtx {
                     req: &req,
                     normalized: &normalized,
@@ -2866,7 +2870,7 @@ impl HttpServer {
                     server,
                     loc,
                     keep_alive,
-                    remote_addr: &remote_addr,
+                    remote_addr: &conn.peer_str,
                     root: server.effective_root(loc),
                     index: server.effective_index(loc),
                     etag: server.effective_etag(loc),
@@ -3243,7 +3247,6 @@ impl HttpServer {
         // phase engine (cf. the HTTP/1 timing; proxy plan → stream task takes over
         // — carried by an independent slab stream task)
         let keep_alive = decide_keep_alive(&req);
-        let remote_addr = conn.peer.ip().to_string();
         let phase_ctx = PhaseCtx {
             req: &req,
             normalized: &normalized,
@@ -3251,7 +3254,7 @@ impl HttpServer {
             server,
             loc,
             keep_alive,
-            remote_addr: &remote_addr,
+            remote_addr: &conn.peer_str,
             root: server.effective_root(loc),
             index: server.effective_index(loc),
             etag: server.effective_etag(loc),
@@ -3486,8 +3489,10 @@ impl HttpServer {
             }
             conn.state = ConnState::Reading;
             // keepalive next request: reset the parse pipeline
-            // (cf. ngx_http_set_keepalive: per-request-cycle rebuild)
-            conn.parser = RequestParser::new();
+            // (cf. ngx_http_set_keepalive: per-request-cycle rebuild —
+            // the parser state resets like a fresh one while the
+            // internal buffers keep their capacity across cycles)
+            conn.parser.reset();
             // request-cycle residue cleanup (cf. the r rebuild: pending body/proxy
             // state must not cross requests — the proxy no-body path leaves
             // pending_request)
@@ -3826,7 +3831,11 @@ impl HttpServer {
         {
             let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
             sh.client_fd = conn.fd;
-            sh.remote_addr = conn.peer.ip().to_string();
+            // the peer address is constant per connection — set once
+            // (the conn-side formatted string is reused, no per-request copy)
+            if sh.remote_addr.is_empty() {
+                sh.remote_addr = conn.peer_str.clone();
+            }
             // TLS sharing (cf. the ngx_http_v2 ssl session passed along with c —
             // response frames encrypted when the stream task writes on behalf)
             if let Some(t) = conn.tls.as_ref() {
@@ -4413,12 +4422,11 @@ impl HttpServer {
         let mut t = t;
         if let Some((host, port, cap)) = t.upstream.pool_key.clone() {
             let framing_ok = t.upstream.body_expect != Some(BodyFraming::UntilClose);
-            let upstream_close = t.upstream.headers.iter().any(|h| {
-                h.name == b"connection"
-                    && String::from_utf8_lossy(&h.value)
-                        .to_lowercase()
-                        .contains("close")
-            });
+            let upstream_close = t
+                .upstream
+                .headers
+                .iter()
+                .any(|h| h.name == b"connection" && ci_contains(&h.value, b"close"));
             if t.upstream.fd >= 0
                 && framing_ok
                 && !upstream_close
@@ -4889,11 +4897,16 @@ impl HttpServer {
         timeouts: ProxyTimeouts,
         retry: config::NextUpstreamPolicy,
     ) {
-        let req = conn
+        // per-field extraction instead of a whole-request clone: the
+        // request stays owned by the conn and borrows are scoped to
+        // their use sites (a clone duplicates every parsed
+        // header/URI buffer on each proxy request)
+        let method = conn
             .pending_request
             .as_ref()
             .expect("proxy 需暂存请求")
-            .clone();
+            .line
+            .method;
         let body = if conn.proxy_body_store {
             mem::take(&mut conn.body_buf)
         } else {
@@ -4910,7 +4923,8 @@ impl HttpServer {
                 // shared — all unavailable → 502 "no live upstreams")
                 let alg = self.config.upstreams[idx].algorithm.clone();
                 if let config::UpstreamAlgorithm::Hash { key } = &alg {
-                    hash_key = self.hash_key_bytes(key, &req, conn.peer.ip());
+                    let req = conn.pending_request.as_ref().expect("proxy 需暂存请求");
+                    hash_key = self.hash_key_bytes(key, req, conn.peer.ip());
                 }
                 match self.pick_peer(idx, hash_key.as_deref(), Some(conn.peer.ip())) {
                     Some(i) => {
@@ -4974,15 +4988,18 @@ impl HttpServer {
         } else {
             proxy::proxy_host_header(&pp.host, pp.port)
         };
-        let req_buf = proxy::build_proxy_request(
-            req.line.method,
-            &upstream_uri,
-            req.line.args.as_deref(),
-            &req.headers,
-            &host,
-            &body,
-            keepalive,
-        );
+        let req_buf = {
+            let req = conn.pending_request.as_ref().expect("proxy 需暂存请求");
+            proxy::build_proxy_request(
+                method,
+                &upstream_uri,
+                req.line.args.as_deref(),
+                &req.headers,
+                &host,
+                &body,
+                keepalive,
+            )
+        };
         // reuse path: skip connect (cf. the upstream init reuse branch)
         if let Some(fd) = idle {
             conn.proxy = Some(Box::new(ProxySession {
@@ -5002,7 +5019,7 @@ impl HttpServer {
                 hdr_done: false,
                 hdr_end: 0,
                 body_expect: None,
-                method: req.line.method,
+                method,
                 pool_key,
                 timeouts,
                 stream: None,
@@ -5961,12 +5978,10 @@ impl HttpServer {
                 // queue not full); after the fd moves to the pool, sess.fd = -1 (Drop does not close)
                 if let Some((host, port, cap)) = sess.pool_key.clone() {
                     let framing_ok = sess.body_expect != Some(BodyFraming::UntilClose);
-                    let upstream_close = sess.headers.iter().any(|h| {
-                        h.name == b"connection"
-                            && String::from_utf8_lossy(&h.value)
-                                .to_lowercase()
-                                .contains("close")
-                    });
+                    let upstream_close = sess
+                        .headers
+                        .iter()
+                        .any(|h| h.name == b"connection" && ci_contains(&h.value, b"close"));
                     if framing_ok && !upstream_close && self.pool_has_room(cap, &host, port) {
                         self.upstream_pool
                             .entry((host, port))
@@ -6045,12 +6060,10 @@ impl HttpServer {
         // fully sent: upstream fd into the pool (cf. the keepalive module pool conditions — Length
         // framing is never UntilClose; an upstream close header does not enter the pool)
         if let Some((host, port, cap)) = sess.pool_key.clone() {
-            let upstream_close = sess.headers.iter().any(|h| {
-                h.name == b"connection"
-                    && String::from_utf8_lossy(&h.value)
-                        .to_lowercase()
-                        .contains("close")
-            });
+            let upstream_close = sess
+                .headers
+                .iter()
+                .any(|h| h.name == b"connection" && ci_contains(&h.value, b"close"));
             if !upstream_close && self.pool_has_room(cap, &host, port) {
                 self.upstream_pool
                     .entry((host, port))
@@ -6063,17 +6076,20 @@ impl HttpServer {
         drop(sess);
         // client finalization: LOG phase (cf. the finalize logging; r->sent semantics via
         // the sent_bytes hint) + keepalive/close
+        let keep_alive = st.keep_alive;
         let log_line = match conn.pending_request.as_ref() {
             Some(r) => {
                 let mut lr = HttpResponse::new(st.version, st.status);
-                lr.headers = st.headers.clone();
-                lr.keep_alive = st.keep_alive;
+                // the header list moves into the synthesized log response
+                // (keep_alive pre-copied; `st` is not read afterwards)
+                lr.headers = st.headers;
+                lr.keep_alive = keep_alive;
                 lr.sent_bytes = Some(st.sent);
                 self.run_log_phase(&conn, r, &lr)
             }
             None => None,
         };
-        conn.keep_alive = st.keep_alive;
+        conn.keep_alive = keep_alive;
         conn.log_line = log_line;
         self.finish_response(conn);
     }
@@ -6472,12 +6488,12 @@ impl HttpServer {
             // missing resolution product) → 400
             Err(_) => return error_page(version, 400, false),
         };
-        let path_str = String::from_utf8_lossy(&normalized).into_owned();
-        let host = req
-            .header("host")
-            .map(|v| String::from_utf8_lossy(v).into_owned());
+        // zero-copy UTF-8 views (same as the header-phase derivation)
+        let path = utf8_view(&normalized);
+        let path_str = path.as_ref();
+        let host = req.header("host").map(utf8_view);
         let server = self.config.find_server_for(host.as_deref(), default_idx);
-        let loc = self.config.find_location(server, &path_str);
+        let loc = self.config.find_location(server, path_str);
 
         // error_page postprocessing (cf. ngx_http_special_response_handler:
         // status hit in config → internal error page / external redirect; only one
@@ -6485,7 +6501,7 @@ impl HttpServer {
         if resp.status >= 400 {
             let err_pages = self.config.effective_error_pages(server, loc);
             if !err_pages.is_empty() {
-                resp = self.apply_error_page(err_pages, resp, version, server, Some(&path_str));
+                resp = self.apply_error_page(err_pages, resp, version, server, Some(path_str));
             }
         }
 
@@ -6579,14 +6595,17 @@ impl HttpServer {
     /// file writing/buffering is a transport-layer responsibility
     /// (log_file/log_buf).
     fn finalize_response(&mut self, conn: HttpConn, req: &ParsedRequest, resp: HttpResponse) {
-        let resp = self.postprocess_response(req, resp, self.default_idx_for(&conn));
+        let mut resp = self.postprocess_response(req, resp, self.default_idx_for(&conn));
         // LOG phase (cf. NGX_HTTP_LOG_PHASE: ngx_http_log_handler
         // finalize logging)
         let log_line = self.run_log_phase(&conn, req, &resp);
         let body_only = req.line.version.is_09();
         // streaming file (cf. the ngx_http output filter chain file source:
-        // io_uring async reads, chunked send)
-        if let Some(f) = resp.file.clone() {
+        // io_uring async reads, chunked send) — the source is taken out of
+        // the response (no clone: the struct + PathBuf copy per file
+        // response is pure overhead; every arm below clears resp.file
+        // anyway, and the no-file path falls through unchanged)
+        if let Some(f) = resp.file.take() {
             // HEAD / empty file: headers only (CL explicit = len; body not sent)
             if req.line.method == Method::Head || f.len == 0 {
                 let mut r = resp;
@@ -6948,7 +6967,6 @@ impl HttpServer {
         req: &ParsedRequest,
         resp: &HttpResponse,
     ) -> Option<String> {
-        let remote = conn.peer.ip().to_string();
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -6956,7 +6974,8 @@ impl HttpServer {
         let lctx = LogCtx {
             req,
             resp,
-            remote_addr: &remote,
+            // the per-connection formatted address (no per-request copy)
+            remote_addr: &conn.peer_str,
             now_secs: now,
             http: &self.config,
         };
@@ -7108,7 +7127,7 @@ impl HttpServer {
                 if_match: None,
                 if_unmodified_since: None,
             };
-            let served = static_mod::serve_file(&root, &index, orig.as_bytes(), &sreq);
+            let served = static_mod::serve_file(root, index, orig.as_bytes(), &sreq);
             if served.status == 200 {
                 let mut r = served;
                 r.status = final_status;
@@ -7153,7 +7172,7 @@ impl HttpServer {
                 if_match: None,
                 if_unmodified_since: None,
             };
-            let served = static_mod::serve(&root, &index, &normalized, &sreq);
+            let served = static_mod::serve(root, index, &normalized, &sreq);
             if served.status == 200 {
                 let mut r = served;
                 // cf. ngx_http_send_header: err_status always overrides the handler status
@@ -7210,19 +7229,39 @@ fn content_length_of(req: &ParsedRequest) -> Option<u64> {
 
 /// keepalive decision (mirrors nginx: an explicit Connection header
 /// value wins; otherwise 1.1 defaults to keep-alive, 1.0/0.9 to
-/// close).
+/// close). The token scan is zero-allocation ASCII case-insensitive
+/// (equivalent to the lowercase-then-contains check for header tokens).
 fn decide_keep_alive(req: &ParsedRequest) -> bool {
     let version = req.line.version;
     if version.is_09() {
         return false;
     }
-    let conn_header = req
-        .header("connection")
-        .map(|v| String::from_utf8_lossy(v).to_lowercase());
-    match conn_header {
-        Some(h) if h.contains("close") => false,
-        Some(h) if h.contains("keep-alive") => true,
-        _ => version.major == 1 && version.minor >= 1,
+    if let Some(v) = req.header("connection") {
+        if ci_contains(v, b"close") {
+            return false;
+        }
+        if ci_contains(v, b"keep-alive") {
+            return true;
+        }
+    }
+    version.major == 1 && version.minor >= 1
+}
+
+/// Case-insensitive ASCII substring search (zero-allocation — cf.
+/// the nginx case-insensitive token checks; replaces the
+/// lowercase-then-contains pattern on request paths).
+fn ci_contains(hay: &[u8], needle: &[u8]) -> bool {
+    hay.windows(needle.len())
+        .any(|w| w.eq_ignore_ascii_case(needle))
+}
+
+/// UTF-8 view of raw request bytes: valid input borrows zero-copy;
+/// invalid input falls back to the lossy conversion (same product as
+/// `String::from_utf8_lossy` for malformed bytes).
+fn utf8_view(bytes: &[u8]) -> Cow<'_, str> {
+    match std::str::from_utf8(bytes) {
+        Ok(s) => Cow::Borrowed(s),
+        Err(_) => Cow::Owned(String::from_utf8_lossy(bytes).into_owned()),
     }
 }
 
@@ -7291,8 +7330,9 @@ impl rustls::server::ResolvesServerCert for SniResolver {
         let sni: Option<String> = client_hello.server_name().map(|n| n.to_lowercase());
         if let Some(name) = sni.as_deref().filter(|n| !n.is_empty()) {
             // exact/wildcard (longest suffix/prefix first — cf. the wc_head/wc_tail chain)
-            let refs: Vec<&[String]> = self.entries.iter().map(|e| e.plain.as_slice()).collect();
-            if let Some(i) = config::match_wildcard_names(&refs, name) {
+            if let Some(i) =
+                config::match_wildcard_names(self.entries.iter().map(|e| e.plain.as_slice()), name)
+            {
                 return Some(self.entries[i].ck.clone());
             }
             // regex server_name (declaration order)

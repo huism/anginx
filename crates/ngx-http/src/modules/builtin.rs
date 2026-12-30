@@ -934,8 +934,8 @@ fn try_files_handler(ctx: &PhaseCtx<'_>) -> PhaseOutcome {
                         sreq_n.autoindex = ctx.server.effective_autoindex(Some(l));
                         sreq_n.etag_enabled = ctx.server.effective_etag(Some(l));
                         PhaseOutcome::Response(crate::static_mod::serve_file(
-                            &root,
-                            &index,
+                            root,
+                            index,
                             ctx.normalized,
                             &sreq_n,
                         ))
@@ -950,7 +950,7 @@ fn try_files_handler(ctx: &PhaseCtx<'_>) -> PhaseOutcome {
             }
             if item.starts_with('/') {
                 return PhaseOutcome::Response(try_files_fallback(
-                    item, &ctx.root, &ctx.index, &sreq,
+                    item, ctx.root, ctx.index, &sreq,
                 ));
             }
             // trailing $uri/$uri/ form: falls through to the stat below (cf. nginx also stats)
@@ -985,7 +985,7 @@ fn try_files_handler(ctx: &PhaseCtx<'_>) -> PhaseOutcome {
             }
         };
 
-        let cand = match super::map_uri_path(Some(loc), &ctx.root, &cand_uri) {
+        let cand = match super::map_uri_path(Some(loc), ctx.root, &cand_uri) {
             Some(p) => p,
             None => continue, // mapping refused (.. defense) → treated as a miss
         };
@@ -1002,7 +1002,7 @@ fn try_files_handler(ctx: &PhaseCtx<'_>) -> PhaseOutcome {
         return match item.as_str() {
             "$uri" => PhaseOutcome::Next, // uri unchanged → normal flow serves the same file
             _ => PhaseOutcome::Response(crate::static_mod::serve_path(
-                &cand, &cand_uri, &ctx.index, &sreq,
+                &cand, &cand_uri, ctx.index, &sreq,
             )),
         };
     }
@@ -1255,9 +1255,9 @@ fn static_content_handler(ctx: &PhaseCtx<'_>) -> PhaseOutcome {
             } else {
                 crate::static_mod::map_alias_path(alias, ctx.normalized, l.prefix.len())
             };
-            crate::static_mod::serve_path(&fs, ctx.normalized, &ctx.index, &sreq)
+            crate::static_mod::serve_path(&fs, ctx.normalized, ctx.index, &sreq)
         }
-        _ => crate::static_mod::serve_file(&ctx.root, &ctx.index, ctx.normalized, &sreq),
+        _ => crate::static_mod::serve_file(ctx.root, ctx.index, ctx.normalized, &sreq),
     };
     PhaseOutcome::Response(resp)
 }

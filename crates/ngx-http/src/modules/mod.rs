@@ -137,10 +137,12 @@ pub struct PhaseCtx<'a> {
     /// Client address string (variable layer `$remote_addr` — cf.
     /// r->connection->addr_text of ngx_http_variable_remote_addr).
     pub remote_addr: &'a str,
-    /// Effective root (after core inheritance resolution).
-    pub root: PathBuf,
-    /// Effective index.
-    pub index: Vec<String>,
+    /// Effective root (after core inheritance resolution — borrowed
+    /// zero-copy; the config outlives the request cycle, cf. the
+    /// nginx loc_conf pointer semantics).
+    pub root: &'a Path,
+    /// Effective index (borrowed zero-copy).
+    pub index: &'a [String],
     /// Effective etag.
     pub etag: bool,
     /// Effective autoindex.

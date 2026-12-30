@@ -30,7 +30,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
@@ -843,14 +843,18 @@ pub struct LocationConfig {
 
 impl ServerConfig {
     /// Resolve the effective root after location inheritance.
-    pub fn effective_root(&self, loc: Option<&LocationConfig>) -> PathBuf {
-        loc.and_then(|l| l.root.clone())
-            .unwrap_or_else(|| self.root.clone())
+    /// Borrowed zero-copy per request cycle (the config outlives the
+    /// request; cf. the nginx loc_conf pointer semantics).
+    pub fn effective_root<'a>(&'a self, loc: Option<&'a LocationConfig>) -> &'a Path {
+        loc.and_then(|l| l.root.as_deref())
+            .unwrap_or(self.root.as_path())
     }
 
-    pub fn effective_index(&self, loc: Option<&LocationConfig>) -> Vec<String> {
-        loc.and_then(|l| l.index.clone())
-            .unwrap_or_else(|| self.index.clone())
+    /// Effective index list (borrowed zero-copy per request cycle —
+    /// same inheritance order as [`effective_root`]).
+    pub fn effective_index<'a>(&'a self, loc: Option<&'a LocationConfig>) -> &'a [String] {
+        loc.and_then(|l| l.index.as_deref())
+            .unwrap_or(self.index.as_slice())
     }
 
     /// `etag` directive inheritance (mirrors
@@ -906,56 +910,83 @@ impl ServerConfig {
 /// longest-suffix hash chain: for a.b.example.com, `*.b.example.com`
 /// beats `*.example.com`/`*.com`) > trailing wildcard `prefix.*`
 /// (longest prefix wins — mirrors wc_tail chaining). Returns the index
-/// of the first hit; None = no match. Case-insensitive (mirrors
-/// ngx_strlow).
-pub fn match_wildcard_names(names: &[&[String]], host: &str) -> Option<usize> {
-    let h = host.to_lowercase();
-    // 1. exact match
-    for (i, ns) in names.iter().enumerate() {
-        if ns.iter().any(|n| n.to_lowercase() == h) {
-            return Some(i);
-        }
-    }
-    // 2. leading wildcard (longest suffix wins; `*.suffix` matches suffix itself and subdomains)
-    let mut best: Option<(usize, usize)> = None; // (idx, suffix length)
-    for (i, ns) in names.iter().enumerate() {
+/// of the first hit; None = no match. Case-insensitive on ASCII
+/// letters (mirrors the ngx_strlow A-Z range) — direct
+/// zero-allocation comparison, no intermediate lowercase copies on
+/// the request path.
+pub fn match_wildcard_names<'a, I>(names: I, host: &str) -> Option<usize>
+where
+    I: IntoIterator<Item = &'a [String]>,
+{
+    // single pass collecting the three match classes — the priority
+    // order is applied at return time (exact > leading > trailing)
+    let mut exact: Option<usize> = None;
+    let mut lead_best: Option<(usize, usize)> = None; // (idx, suffix length)
+    let mut tail_best: Option<(usize, usize)> = None; // (idx, prefix length)
+    for (i, ns) in names.into_iter().enumerate() {
         for n in ns.iter() {
-            let nl = n.to_lowercase();
-            if let Some(suffix) = nl.strip_prefix("*.") {
-                if suffix.is_empty() {
-                    continue;
-                }
-                if (h == suffix || h.len() > suffix.len() && h.ends_with(&format!(".{suffix}")))
-                    && best.map(|(_, bl)| suffix.len() > bl).unwrap_or(true)
+            // 1. exact match (first hit wins)
+            if exact.is_none() && n.eq_ignore_ascii_case(host) {
+                exact = Some(i);
+            }
+            // 2. leading wildcard (longest suffix wins; `*.suffix` matches
+            // suffix itself and subdomains)
+            if let Some(suffix) = n.strip_prefix("*.") {
+                if !suffix.is_empty()
+                    && (ci_eq(host, suffix) || ci_ends_with_dot(host, suffix))
+                    && lead_best.map(|(_, bl)| suffix.len() > bl).unwrap_or(true)
                 {
-                    best = Some((i, suffix.len()));
+                    lead_best = Some((i, suffix.len()));
+                }
+            }
+            // 3. trailing wildcard (longest prefix wins; requires at least
+            // one trailing label — cf. ngx_hash_find_wc_tail i==len → NULL)
+            if let Some(prefix) = n.strip_suffix(".*") {
+                if !prefix.is_empty()
+                    && ci_starts_with_dot(host, prefix)
+                    && tail_best.map(|(_, bl)| prefix.len() > bl).unwrap_or(true)
+                {
+                    tail_best = Some((i, prefix.len()));
                 }
             }
         }
     }
-    if let Some((i, _)) = best {
+    if exact.is_some() {
+        return exact;
+    }
+    if let Some((i, _)) = lead_best {
         return Some(i);
     }
-    // 3. trailing wildcard (longest prefix wins; requires at least one trailing label — cf.
-    // ngx_hash_find_wc_tail i==len → NULL)
-    let mut best: Option<(usize, usize)> = None;
-    for (i, ns) in names.iter().enumerate() {
-        for n in ns.iter() {
-            let nl = n.to_lowercase();
-            if let Some(prefix) = nl.strip_suffix(".*") {
-                if prefix.is_empty() {
-                    continue;
-                }
-                if h.len() > prefix.len()
-                    && h.starts_with(&format!("{prefix}."))
-                    && best.map(|(_, bl)| prefix.len() > bl).unwrap_or(true)
-                {
-                    best = Some((i, prefix.len()));
-                }
-            }
-        }
+    tail_best.map(|(i, _)| i)
+}
+
+/// ASCII case-insensitive string equality (mirrors the ngx_strlow
+/// A-Z range — zero-allocation comparison).
+fn ci_eq(a: &str, b: &str) -> bool {
+    a.len() == b.len()
+        && a.bytes()
+            .zip(b.bytes())
+            .all(|(x, y)| x.eq_ignore_ascii_case(&y))
+}
+
+/// `hay` ends with `.` + `suffix` (case-insensitive; `.` is the
+/// literal label separator — cf. the lowercase-then-ends_with check
+/// without the intermediate `format!` allocation).
+fn ci_ends_with_dot(hay: &str, suffix: &str) -> bool {
+    if hay.len() <= suffix.len() {
+        return false;
     }
-    best.map(|(i, _)| i)
+    let start = hay.len() - suffix.len() - 1;
+    hay.as_bytes()[start] == b'.' && ci_eq(&hay[start + 1..], suffix)
+}
+
+/// `hay` starts with `prefix` + `.` (case-insensitive — mirror of
+/// [`ci_ends_with_dot`]).
+fn ci_starts_with_dot(hay: &str, prefix: &str) -> bool {
+    if hay.len() <= prefix.len() {
+        return false;
+    }
+    hay.as_bytes()[prefix.len()] == b'.' && ci_eq(&hay[..prefix.len()], prefix)
 }
 
 impl HttpConfig {
@@ -1147,29 +1178,31 @@ impl HttpConfig {
     /// for it — mirroring ngx_http.c's per-addr default_server).
     pub fn find_server_for(&self, host: Option<&str>, default_idx: usize) -> &ServerConfig {
         let default_idx = default_idx.min(self.servers.len() - 1);
-        let h = match host {
-            Some(h) => h.to_lowercase(),
-            None => return &self.servers[default_idx],
+        let Some(h) = host else {
+            return &self.servers[default_idx];
         };
         if h.is_empty() {
             return &self.servers[default_idx];
         }
         // 1-3. exact/wildcard (cf. the ngx_hash_find_combined order + wc_head/
-        // wc_tail semantics — longest suffix/prefix wins, see match_wildcard_names)
-        let refs: Vec<&[String]> = self.servers.iter().map(|s| &s.server_name[..]).collect();
-        if let Some(i) = match_wildcard_names(&refs, &h) {
+        // wc_tail semantics — longest suffix/prefix wins, see match_wildcard_names;
+        // zero-allocation ASCII case-insensitive direct comparison)
+        if let Some(i) = match_wildcard_names(self.servers.iter().map(|s| &s.server_name[..]), h) {
             return &self.servers[i];
         }
         // 4. regex server_name (`~pat`; nginx declaration order — this project approximates by
         // flattening in server declaration order. Casing: pattern contains uppercase → caseless, cf.
-        // the NGX_REGEX_CASELESS decision of ngx_http_core_server_name)
+        // the NGX_REGEX_CASELESS decision of ngx_http_core_server_name).
+        // The lowercase host copy is built here only (cold path — regex
+        // server_names are rare; the hot exact/wildcard path stays zero-alloc)
+        let hl = h.to_lowercase();
         for s in &self.servers {
             for n in &s.server_name {
                 let Some(pat) = n.strip_prefix('~') else {
                     continue;
                 };
                 if let Some(re) = server_name_regex(pat) {
-                    if re.is_match(&h) {
+                    if re.is_match(&hl) {
                         return s;
                     }
                 }
@@ -2348,7 +2381,7 @@ mod tests {
         let cfg = parse_http(&block).unwrap();
         let s = &cfg.servers[0];
         let loc = cfg.find_location(s, "/x/y").unwrap();
-        assert_eq!(s.effective_root(Some(loc)), PathBuf::from("/other"));
+        assert_eq!(s.effective_root(Some(loc)), Path::new("/other"));
         assert_eq!(
             s.effective_index(Some(loc)),
             vec!["a.html", "b.html"],
@@ -2749,34 +2782,72 @@ mod tests {
         let refs: Vec<&[String]> = lists.iter().map(|v| v.as_slice()).collect();
 
         // exact beats wildcard
-        assert_eq!(match_wildcard_names(&refs, "exact.local"), Some(0));
+        assert_eq!(
+            match_wildcard_names(refs.iter().copied(), "exact.local"),
+            Some(0)
+        );
         // longest suffix wins: x.sub.deep.local → *.sub.deep.local(3) rather than
         // a short suffix like *.example.com (cf. the wc_head chain)
-        assert_eq!(match_wildcard_names(&refs, "x.sub.deep.local"), Some(3));
         assert_eq!(
-            match_wildcard_names(&refs, "x.deep.local"),
+            match_wildcard_names(refs.iter().copied(), "x.sub.deep.local"),
+            Some(3)
+        );
+        assert_eq!(
+            match_wildcard_names(refs.iter().copied(), "x.deep.local"),
             None,
             "无通配命中"
         );
-        assert_eq!(match_wildcard_names(&refs, "a.b.c.example.com"), Some(2));
         assert_eq!(
-            match_wildcard_names(&refs, "y.com"),
+            match_wildcard_names(refs.iter().copied(), "a.b.c.example.com"),
+            Some(2)
+        );
+        assert_eq!(
+            match_wildcard_names(refs.iter().copied(), "y.com"),
             Some(1),
             "*.com 匹配裸后缀 y.com"
         );
         // trailing wildcard: longest prefix wins (a.b.* beats tailwild.*? different prefixes match separately)
-        assert_eq!(match_wildcard_names(&refs, "tailwild.example"), Some(4));
-        assert_eq!(match_wildcard_names(&refs, "a.b.c"), Some(5));
+        assert_eq!(
+            match_wildcard_names(refs.iter().copied(), "tailwild.example"),
+            Some(4)
+        );
+        assert_eq!(match_wildcard_names(refs.iter().copied(), "a.b.c"), Some(5));
         // case-insensitive
-        assert_eq!(match_wildcard_names(&refs, "EXACT.LOCAL"), Some(0));
-        assert_eq!(match_wildcard_names(&refs, "X.SUB.DEEP.LOCAL"), Some(3));
+        assert_eq!(
+            match_wildcard_names(refs.iter().copied(), "EXACT.LOCAL"),
+            Some(0)
+        );
+        assert_eq!(
+            match_wildcard_names(refs.iter().copied(), "X.SUB.DEEP.LOCAL"),
+            Some(3)
+        );
         // no hit
-        assert_eq!(match_wildcard_names(&refs, "nope.org"), None);
+        assert_eq!(match_wildcard_names(refs.iter().copied(), "nope.org"), None);
         // trailing wildcard requires at least one trailing label (cf. wc_tail i==len → NULL)
         let only: Vec<Vec<String>> = vec![n(&["prefix.*"])];
         let refs2: Vec<&[String]> = only.iter().map(|v| v.as_slice()).collect();
-        assert_eq!(match_wildcard_names(&refs2, "prefix"), None);
-        assert_eq!(match_wildcard_names(&refs2, "prefix.x"), Some(0));
+        assert_eq!(match_wildcard_names(refs2.iter().copied(), "prefix"), None);
+        assert_eq!(
+            match_wildcard_names(refs2.iter().copied(), "prefix.x"),
+            Some(0)
+        );
+        // mixed-case configured names (ASCII ci comparison — cf. ngx_strlow)
+        let mixed: Vec<Vec<String>> = vec![n(&["*.COM"]), n(&["A.B.*"])];
+        let mrefs: Vec<&[String]> = mixed.iter().map(|v| v.as_slice()).collect();
+        assert_eq!(
+            match_wildcard_names(mrefs.iter().copied(), "y.com"),
+            Some(0),
+            "*.COM 大小写不敏感匹配 y.com"
+        );
+        assert_eq!(
+            match_wildcard_names(mrefs.iter().copied(), "a.b.c"),
+            Some(1),
+            "A.B.* 大小写不敏感匹配 a.b.c"
+        );
+        assert_eq!(
+            match_wildcard_names(mrefs.iter().copied(), "y.COM"),
+            Some(0)
+        );
     }
 
     /// log_format directive (mirrors ngx_http_log_module: name +
@@ -3119,7 +3190,7 @@ mod tests {
 
         let alt = cfg.find_location(s, "/alt/x").unwrap();
         assert_eq!(alt.root, Some(PathBuf::from("/srv/alt")));
-        assert_eq!(s.effective_root(Some(alt)), PathBuf::from("/srv/alt"));
+        assert_eq!(s.effective_root(Some(alt)), Path::new("/srv/alt"));
         assert_eq!(
             alt.index,
             Some(vec!["alt.html".to_string(), "other.html".to_string()])
@@ -3138,7 +3209,7 @@ mod tests {
 
         // not configured → full inheritance (server root / http-level 1m / server-level 30s)
         let plain = cfg.find_location(s, "/plain/x").unwrap();
-        assert_eq!(s.effective_root(Some(plain)), PathBuf::from("/srv/base"));
+        assert_eq!(s.effective_root(Some(plain)), Path::new("/srv/base"));
         assert_eq!(s.effective_index(Some(plain)), vec!["index.html"]);
         assert_eq!(
             s.effective_client_max_body_size(Some(plain), 1024),

@@ -132,6 +132,19 @@ impl RequestParser {
         }
     }
 
+    /// Reset the pipeline for the next request cycle while keeping the
+    /// internal buffer capacity (cf. the per-request-cycle rebuild of
+    /// `ngx_http_set_keepalive`: semantically a fresh parser, but the
+    /// line/header buffers are reused across cycles instead of being
+    /// reallocated per request).
+    pub fn reset(&mut self) {
+        self.rl.reset();
+        self.hdr.reset();
+        self.line = None;
+        self.headers.clear();
+        self.phase = Phase::Line;
+    }
+
     /// Feed data incrementally (mirrors the nginx request handling
     /// driver loop).
     pub fn feed(&mut self, data: &[u8]) -> RequestFeed {
@@ -376,5 +389,48 @@ mod tests {
         // idle restored after the keepalive transition rebuild
         let r = RequestParser::new();
         assert!(r.is_idle());
+    }
+
+    /// reset: the keepalive transition rebuild — state resets like a
+    /// fresh parser (partial and completed cycles alike), so the next
+    /// request parses identically.
+    #[test]
+    fn reset_after_partial_and_completed_cycles() {
+        // partial cycle: mid-request-line bytes are discarded
+        let mut p = RequestParser::new();
+        p.feed(b"GET /a HT");
+        p.reset();
+        assert!(p.is_idle(), "reset 后应空闲");
+        match p.feed(b"GET /x HTTP/1.1\r\nHost: h\r\n\r\n") {
+            RequestFeed::Done(r) => {
+                assert_eq!(r.line.uri, b"/x");
+                assert_eq!(r.header("host").unwrap(), b"h");
+                assert_eq!(r.headers.len(), 1);
+            }
+            other => panic!("意外: {:?}", other),
+        }
+
+        // completed cycle: the pipeline returns to idle (the next
+        // request on the same connection parses cleanly)
+        let mut q = RequestParser::new();
+        let _ = q.feed(b"GET /a HTTP/1.1\r\nHost: h\r\n\r\n");
+        q.reset();
+        assert!(q.is_idle(), "完成请求后 reset 应恢复空闲");
+        match q.feed(b"GET /b HTTP/1.1\r\nA: 1\r\n\r\n") {
+            RequestFeed::Done(r) => {
+                assert_eq!(r.line.uri, b"/b");
+                assert_eq!(r.headers.len(), 1);
+            }
+            other => panic!("意外: {:?}", other),
+        }
+
+        // args do not leak across cycles (a no-args request reports None)
+        let mut s = RequestParser::new();
+        let _ = s.feed(b"GET /a?x=1 HTTP/1.1\r\n\r\n");
+        s.reset();
+        match s.feed(b"GET /b HTTP/1.1\r\n\r\n") {
+            RequestFeed::Done(r) => assert_eq!(r.line.args, None),
+            other => panic!("意外: {:?}", other),
+        }
     }
 }
