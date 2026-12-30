@@ -295,6 +295,26 @@ struct H2Shared {
     /// ServerConnection concurrently, mutex contention is minimal
     /// under the busy single-writer discipline)
     tls: Option<Arc<Mutex<rustls::ServerConnection>>>,
+    /// Send-window mirror for the relay gating (bytes of credit —
+    /// cf. the ngx_http_v2_filter_module limit =
+    /// min(h2c->send_window, stream->send_window)): the conn task
+    /// overwrites both from the H2Conn truth at every feed (after
+    /// absorbing the relay's consumption); the stream task decrements
+    /// them as it emits DATA. 0 credit → the stream task parks
+    /// (win_blocked) and the conn task wakes it on the next
+    /// increase (a NOP SQE on wake_cookie)
+    win_conn: i32,
+    win_stream: i32,
+    /// Relay consumption since the last conn-task absorption (the
+    /// truth accounting — the H2Conn lives in the conn task): the
+    /// spent connection-window bytes, the spent stream-window bytes
+    /// and the stream they belong to
+    relay_spent_conn: i32,
+    relay_spent_stream: i32,
+    relay_spent_sid: u32,
+    /// The stream task is parked on an exhausted window
+    win_blocked: bool,
+    wake_cookie: Option<Cookie>,
 }
 
 impl H2Shared {
@@ -311,6 +331,13 @@ impl H2Shared {
             pending_frames: Vec::new(),
             lead_frames: Vec::new(),
             tls: None,
+            win_conn: 0,
+            win_stream: 0,
+            relay_spent_conn: 0,
+            relay_spent_stream: 0,
+            relay_spent_sid: 0,
+            win_blocked: false,
+            wake_cookie: None,
         }
     }
 
@@ -407,6 +434,9 @@ enum H2Op {
     UpstreamWrite,
     UpstreamRead,
     ClientWrite,
+    /// Parked on an exhausted send window (the wake NOP SQE resumes
+    /// the relay — cf. h2_park_window_wait)
+    WindowWait,
 }
 
 /// h2 proxy stream task (mirrors ngx_http_v2's stream →
@@ -450,6 +480,9 @@ struct H2ProxyStream {
     /// Frame bytes pending write to the client fd (HEADERS/DATA/RST)
     out_pending: Vec<u8>,
     write_off: usize,
+    /// Decoded body bytes held over from a window-exhausted park
+    /// (re-emitted on the wake — cf. h2_append_data_frames)
+    relay_hold: Vec<u8>,
     /// Upstream read buffer — task-owned Arc: the armed_reads registry
     /// holds it while the Read SQE is in flight, so a late completion
     /// after task teardown never writes into freed memory (cf.
@@ -3327,6 +3360,28 @@ impl HttpServer {
     /// GOAWAY/protocol error → frames flushed, then the connection
     /// closes.
     fn feed_h2(&mut self, mut conn: HttpConn, data: &[u8]) {
+        // Absorb the relay's window consumption into the truth before
+        // frame processing (the stream task decrements the shared
+        // mirror only — the H2Conn lives in the conn task; cf. the
+        // single-source window accounting of ngx_http_v2)
+        if let Some(sh) = conn.h2_shared.as_ref() {
+            let spent = {
+                let sh = sh.lock().unwrap_or_else(|e| e.into_inner());
+                (
+                    sh.relay_spent_sid,
+                    sh.relay_spent_conn,
+                    sh.relay_spent_stream,
+                )
+            };
+            if spent.1 != 0 || spent.2 != 0 {
+                if let Some(h2) = conn.h2.as_mut() {
+                    h2.absorb_relay_spent(spent.0, spent.1, spent.2);
+                }
+                let mut sh = sh.lock().unwrap_or_else(|e| e.into_inner());
+                sh.relay_spent_conn = 0;
+                sh.relay_spent_stream = 0;
+            }
+        }
         // first feed (SETTINGS production round): when the stream task takes over, SETTINGS must
         // go on the wire before stream frames (RFC 7540 §6.5) → the lead_frames channel
         let first_feed = {
@@ -3430,6 +3485,44 @@ impl HttpServer {
                     ngx_core::ngx_warn!("h2 protocol error: {}", e);
                     // GOAWAY already in frames (produced inside feed)
                 }
+            }
+        }
+        // Mirror overwrite + wake (cf. the WINDOW_UPDATE waiting-stream
+        // walk of ngx_http_v2): while a stream task is active (or
+        // parked), the mirror reflects the absorbed + updated truth; a
+        // parked stream whose window reopened is woken with a NOP SQE
+        // (the wake lands as a synthetic CQE — the WindowWait arm of
+        // on_h2_stream resumes the relay)
+        if let Some(sh_ref) = conn.h2_shared.as_ref() {
+            let wake = {
+                let mut sh = sh_ref.lock().unwrap_or_else(|e| e.into_inner());
+                if !sh.busy && !sh.win_blocked {
+                    None
+                } else {
+                    let sid = sh.active;
+                    let (wc, ws) = match conn.h2.as_ref() {
+                        Some(h2) => (
+                            h2.send_window_value(),
+                            h2.stream_window_value(sid)
+                                .unwrap_or_else(|| h2.initial_window_value()),
+                        ),
+                        None => (sh.win_conn, sh.win_stream),
+                    };
+                    sh.win_conn = wc;
+                    sh.win_stream = ws;
+                    if sh.win_blocked && wc.min(ws) > 0 {
+                        sh.win_blocked = false;
+                        sh.wake_cookie.take()
+                    } else {
+                        None
+                    }
+                }
+            };
+            if let Some(cookie) = wake {
+                let sqe = opcode::Nop::new().build().user_data(cookie);
+                unsafe {
+                    self.ring.push(sqe);
+                };
             }
         }
         let closed = conn.h2.as_ref().map(|h| h.is_closed()).unwrap_or(false);
@@ -4138,6 +4231,15 @@ impl HttpServer {
             .h2_shared
             .get_or_insert_with(|| Arc::new(Mutex::new(H2Shared::new())))
             .clone();
+        // Stream-window truth entry (the relay decrements the shared
+        // mirror only; the conn task absorbs the consumption into this
+        // entry — cf. the lazy entry creation of response_frames for
+        // the static path). Queued streams get their entry at queue
+        // time so the stream-level WINDOW_UPDATE deltas land while
+        // they wait.
+        if let Some(h2) = conn.h2.as_mut() {
+            h2.ensure_stream_window(q.stream_id);
+        }
         {
             let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
             sh.client_fd = conn.fd;
@@ -4505,6 +4607,7 @@ impl HttpServer {
             end_stream_sent: false,
             out_pending,
             write_off: 0,
+            relay_hold: Vec::new(),
             read_buf: Arc::from(vec![0u8; READ_BUF_CAP].into_boxed_slice()),
             registry: self.registry.clone(),
             config: self.config.clone(),
@@ -4719,13 +4822,27 @@ impl HttpServer {
         }
     }
 
-    /// DATA frame append (≤16384 chunking — deviation note: the
-    /// send window is not enforced; END_STREAM rides the last
-    /// chunk; a separately arriving termination is carried by a
-    /// zero-length DATA).
-    fn h2_append_data_frames(&mut self, t: &mut H2ProxyStream, out: &[u8]) {
+    /// DATA frame append with send-window gating (≤16384 chunking;
+    /// cf. the ngx_http_v2_filter_module limit =
+    /// min(h2c->send_window, stream->send_window)): the emission
+    /// budget is the current credit — chunks consume it; an exhausted
+    /// window parks the stream (the undelivered bytes are held in
+    /// `relay_hold`, the conn task wakes the stream on the next
+    /// WINDOW_UPDATE increase). END_STREAM rides the last chunk; a
+    /// separately arriving termination is carried by a zero-length
+    /// DATA (no credit — always allowed). Returns true when bytes
+    /// remain held (the caller parks the stream).
+    fn h2_append_data_frames(&mut self, t: &mut H2ProxyStream, out: &[u8]) -> bool {
         use crate::h2::frame::{flags, write_frame, FrameType};
         const MAXF: usize = 16384;
+        // merge the bytes held over from a previous park
+        let data: Vec<u8> = if t.relay_hold.is_empty() {
+            out.to_vec()
+        } else {
+            let mut v = std::mem::take(&mut t.relay_hold);
+            v.extend_from_slice(out);
+            v
+        };
         let (finishing, length_done) = match t.upstream.stream.as_ref() {
             Some(st) => (
                 st.finishing,
@@ -4737,10 +4854,19 @@ impl HttpServer {
             None => (false, false),
         };
         let done = finishing || length_done;
+        // one lock per emission call: the budget is consumed chunk by
+        // chunk, the mirror/spent counters update once
+        let mut budget = {
+            let sh = t.shared.lock().unwrap_or_else(|e| e.into_inner());
+            sh.win_conn.min(sh.win_stream).max(0) as usize
+        };
         let mut off = 0;
-        while off < out.len() {
-            let n = MAXF.min(out.len() - off);
-            let last = done && off + n >= out.len();
+        while off < data.len() {
+            let n = MAXF.min(data.len() - off).min(budget);
+            if n == 0 {
+                break;
+            }
+            let last = done && off + n >= data.len();
             write_frame(
                 FrameType::Data,
                 if last && !t.end_stream_sent {
@@ -4749,15 +4875,29 @@ impl HttpServer {
                     0
                 },
                 t.stream_id,
-                &out[off..off + n],
+                &data[off..off + n],
                 &mut t.out_pending,
             );
             if last {
                 t.end_stream_sent = true;
             }
+            budget -= n;
             off += n;
         }
-        if done && !t.end_stream_sent && out.is_empty() {
+        if off > 0 {
+            // mirror decrement + truth-absorption counters (the conn
+            // task absorbs the spend at the next feed)
+            let mut sh = t.shared.lock().unwrap_or_else(|e| e.into_inner());
+            sh.win_conn -= off as i32;
+            sh.win_stream -= off as i32;
+            sh.relay_spent_conn += off as i32;
+            sh.relay_spent_stream += off as i32;
+            sh.relay_spent_sid = t.stream_id;
+        }
+        if off < data.len() {
+            t.relay_hold.extend_from_slice(&data[off..]);
+        }
+        if done && !t.end_stream_sent && data.is_empty() {
             // termination arriving alone (no new data): zero-length DATA END_STREAM
             write_frame(
                 FrameType::Data,
@@ -4768,6 +4908,7 @@ impl HttpServer {
             );
             t.end_stream_sent = true;
         }
+        !t.relay_hold.is_empty()
     }
 
     /// Stream finalization: LOG phase (synthesized resp —
@@ -4784,6 +4925,11 @@ impl HttpServer {
             let mut sh = t.shared.lock().unwrap_or_else(|e| e.into_inner());
             sh.busy = false;
             sh.active = 0;
+            // window state cleanup (the parked flag cannot outlive the
+            // stream; the spent counters ride to the next conn-task
+            // feed for truth absorption)
+            sh.win_blocked = false;
+            sh.wake_cookie = None;
             // Priority scheduling selection (simplified scoped version of the ngx_http_v2
             // priority tree — dependency satisfaction + higher weight first)
             let next = sh.take_next_queued();
@@ -5082,7 +5228,13 @@ impl HttpServer {
                         }
                         t.upstream.resp_buf.clear();
                         t.upstream.hdr_end = 0;
-                        self.h2_append_data_frames(&mut t, &out);
+                        let parked = self.h2_append_data_frames(&mut t, &out);
+                        if parked && t.out_pending.is_empty() {
+                            // no credit at all: park directly — the wake
+                            // resumes the emission
+                            self.h2_park_window_wait(t);
+                            return;
+                        }
                         self.h2_begin_client_write(t);
                         return;
                     }
@@ -5094,7 +5246,11 @@ impl HttpServer {
                             self.h2_begin_client_write(t);
                             return;
                         }
-                        self.h2_append_data_frames(&mut t, &out);
+                        let parked = self.h2_append_data_frames(&mut t, &out);
+                        if parked && t.out_pending.is_empty() {
+                            self.h2_park_window_wait(t);
+                            return;
+                        }
                         self.h2_begin_client_write(t);
                         return;
                     }
@@ -5127,6 +5283,30 @@ impl HttpServer {
                     self.h2_begin_client_write(t);
                 }
             }
+            H2Op::WindowWait => {
+                // window wake (the conn task's NOP SQE on a WINDOW_UPDATE
+                // increase — cf. the waiting-stream walk of ngx_http_v2):
+                // re-check the credit and resume the relay; a stale wake
+                // (credit gone again) re-parks under the fresh cookie
+                let credit = {
+                    let sh = t.shared.lock().unwrap_or_else(|e| e.into_inner());
+                    sh.win_conn.min(sh.win_stream).max(0)
+                };
+                if credit <= 0 {
+                    self.h2_park_window_wait(t);
+                    return;
+                }
+                // resume: re-emit the held bytes with the new credit —
+                // the ClientWrite completion re-parks while bytes remain
+                // held, finalizes on END_STREAM, or continues the
+                // upstream read when the body is not complete yet
+                let parked = self.h2_append_data_frames(&mut t, &[]);
+                if parked && t.out_pending.is_empty() {
+                    self.h2_park_window_wait(t);
+                    return;
+                }
+                self.h2_begin_client_write(t);
+            }
             H2Op::ClientWrite => {
                 if res < 0 {
                     // client write failure (connection closed etc.): give up (abort path)
@@ -5157,6 +5337,13 @@ impl HttpServer {
                     t.out_pending = frames;
                     let nc = self.slab.insert(Task::H2Stream(Box::new(t)));
                     self.register_h2_client_write(nc);
+                    return;
+                }
+                // park check: undelivered relay bytes → the send window
+                // ran out mid-relay; wait for the reopen wake (END_STREAM
+                // has not ridden — the finish decision must not fire yet)
+                if !t.relay_hold.is_empty() {
+                    self.h2_park_window_wait(t);
                     return;
                 }
                 // finalization decision
@@ -5345,6 +5532,21 @@ impl HttpServer {
     /// Client-write registration (digests lead_frames first: the
     /// first feed's SETTINGS frame must go on the wire before stream
     /// frames — RFC 7540 §6.5; mirrors ngx_http_v2's init order).
+    /// Park the stream task on an exhausted send window: the conn task
+    /// wakes it with a NOP SQE when the window reopens (cf. the
+    /// waiting-stream walk of ngx_http_v2's WINDOW_UPDATE resume). The
+    /// undelivered bytes stay in `relay_hold`; END_STREAM has not
+    /// ridden, so the finalization decision must not fire while parked.
+    fn h2_park_window_wait(&mut self, t: H2ProxyStream) {
+        let shared = t.shared.clone();
+        let mut t = t;
+        t.op = H2Op::WindowWait;
+        let nc = self.slab.insert(Task::H2Stream(Box::new(t)));
+        let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
+        sh.win_blocked = true;
+        sh.wake_cookie = Some(nc);
+    }
+
     fn h2_begin_client_write(&mut self, mut t: H2ProxyStream) {
         let lead = {
             let mut sh = t.shared.lock().unwrap_or_else(|e| e.into_inner());
@@ -8536,6 +8738,7 @@ mod tests {
             end_stream_sent: false,
             out_pending: Vec::new(),
             write_off: 0,
+            relay_hold: Vec::new(),
             read_buf: Arc::from(vec![0u8; 16].into_boxed_slice()),
             registry: ModuleRegistry::new(Vec::new()),
             config: cfg.clone(),
@@ -10644,6 +10847,153 @@ mod tests {
         handle.stop();
         jh.join().unwrap();
         let _ = fs::remove_dir_all(&root);
+    }
+
+    /// h2 relay window gating (cf. the ngx_http_v2_filter_module
+    /// limit = min(h2c->send_window, stream->send_window)): a large
+    /// proxy response over h2c — beyond the 65535 default window — is
+    /// emitted within the credit and resumed on the client's
+    /// WINDOW_UPDATE. An unguarded relay overruns the client flow
+    /// control (nghttp2 inside curl kills the session on an
+    /// overrun), so the complete body arrival proves the gating.
+    #[test]
+    fn h2_proxy_large_response_respects_window() {
+        let big: Vec<u8> = (0..200_000).map(|i| (i % 251) as u8).collect();
+        let big2 = big.clone();
+        let (ba, _rx) = spawn_backend(move |_| {
+            let mut v =
+                format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", big2.len()).into_bytes();
+            v.extend_from_slice(&big2);
+            v
+        });
+        let cfg = proxy_config(
+            None,
+            vec![("/".to_string(), Some(pp("127.0.0.1", ba.port(), None)))],
+        );
+        let (jh, handle, addr) = spawn_config(cfg);
+
+        let url = format!("http://{}/big", addr);
+        let out = std::process::Command::new("curl")
+            .args(["-s", "--max-time", "20", "--http2-prior-knowledge"])
+            .arg(&url)
+            .output()
+            .expect("curl 不可用");
+        assert!(out.status.success(), "curl 失败: {:?}", out.status);
+        assert_eq!(
+            out.stdout.len(),
+            big.len(),
+            "h2 大响应应在窗口门控下完整到达"
+        );
+        assert_eq!(out.stdout, big, "h2 大响应内容不一致");
+
+        handle.stop();
+        jh.join().unwrap();
+    }
+
+    /// h2 relay window boundary (raw-frame client — curl/nghttp2
+    /// tolerates an over-window send, so the end-to-end curl test
+    /// cannot prove the gating): the client advertises the default
+    /// 65535 window, consumes nothing and never sends a WINDOW_UPDATE
+    /// — a gated relay emits exactly the credit and then waits in
+    /// silence; an ungated one pushes the whole 200 KB body into the
+    /// socket buffer (readable as over-window DATA).
+    #[test]
+    fn h2_proxy_window_boundary_holds_at_credit() {
+        let big: Vec<u8> = (0..200_000).map(|i| (i % 251) as u8).collect();
+        let big2 = big.clone();
+        let (ba, _rx) = spawn_backend(move |_| {
+            let mut v =
+                format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", big2.len()).into_bytes();
+            v.extend_from_slice(&big2);
+            v
+        });
+        let cfg = proxy_config(
+            None,
+            vec![("/".to_string(), Some(pp("127.0.0.1", ba.port(), None)))],
+        );
+        let (jh, handle, addr) = spawn_config(cfg);
+
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_nodelay(true).unwrap();
+        s.set_read_timeout(Some(Duration::from_millis(400)))
+            .unwrap();
+
+        // preface + SETTINGS + HEADERS(END_STREAM) — GET /big; no
+        // WINDOW_UPDATE is ever sent (the literal new-name form keeps
+        // the test independent of the encoder API)
+        use crate::h2::frame::{flags, write_frame, FrameType};
+        let mut req = PREFACE.to_vec();
+        write_frame(FrameType::Settings, 0, 0, &[], &mut req);
+        let mut block = Vec::new();
+        for (n, v) in [
+            (":method", &b"GET"[..]),
+            (":path", &b"/big"[..]),
+            (":scheme", &b"http"[..]),
+            (":authority", &b"t"[..]),
+        ] {
+            block.push(0x00);
+            block.push(n.len() as u8);
+            block.extend_from_slice(n.as_bytes());
+            block.push(v.len() as u8);
+            block.extend_from_slice(v);
+        }
+        write_frame(
+            FrameType::Headers,
+            flags::END_HEADERS | flags::END_STREAM,
+            1,
+            &block,
+            &mut req,
+        );
+        s.write_all(&req).unwrap();
+
+        // read until the wire goes quiet (the gated relay stops at the
+        // credit and waits for a WINDOW_UPDATE that never comes)
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 16384];
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match s.read(&mut tmp) {
+                Ok(0) => {
+                    handle.stop();
+                    jh.join().unwrap();
+                    panic!("unexpected EOF — the gated relay should wait for WINDOW_UPDATE");
+                }
+                Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(e) => {
+                    handle.stop();
+                    jh.join().unwrap();
+                    panic!("read error: {e}");
+                }
+            }
+            if Instant::now() > deadline {
+                break;
+            }
+        }
+        // sum the DATA frame payloads
+        let mut data_total = 0usize;
+        let mut off = 0;
+        while off + 9 <= buf.len() {
+            let len = ((buf[off] as usize) << 16)
+                | ((buf[off + 1] as usize) << 8)
+                | buf[off + 2] as usize;
+            let ftype = buf[off + 3];
+            if off + 9 + len > buf.len() {
+                break;
+            }
+            if ftype == 0x0 {
+                data_total += len;
+            }
+            off += 9 + len;
+        }
+        handle.stop();
+        jh.join().unwrap();
+        // credit = the default 65535 window (both levels); an ungated
+        // relay would have pushed the full 200000 into the buffer
+        assert_eq!(
+            data_total, 65535,
+            "gated relay should stop at the credit boundary (ungated: 200000)"
+        );
     }
 
     // ---- request body (discard) end-to-end ----

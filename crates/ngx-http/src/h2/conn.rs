@@ -257,6 +257,50 @@ impl H2Conn {
         self.preface_seen
     }
 
+    /// The current connection-level send window (the mirror-sync read
+    /// source — cf. the http_server window accounting)
+    pub fn send_window_value(&self) -> i32 {
+        self.send_window
+    }
+
+    /// The current INITIAL_WINDOW_SIZE (the stream-window default for
+    /// the relay mirror)
+    pub fn initial_window_value(&self) -> i32 {
+        self.initial_window
+    }
+
+    /// The stream-level send window entry (`None` = no entry for the
+    /// stream — a stream-level WINDOW_UPDATE for it is ignored, cf.
+    /// RFC §6.9)
+    pub fn stream_window_value(&self, stream_id: u32) -> Option<i32> {
+        self.send_windows.get(&stream_id).copied()
+    }
+
+    /// Create the stream-level send window entry (lazy — mirrors the
+    /// response_frames entry creation; the proxy relay needs it at
+    /// dispatch/queue time so the stream-level WINDOW_UPDATE deltas
+    /// land in the truth instead of being dropped)
+    pub fn ensure_stream_window(&mut self, stream_id: u32) {
+        self.send_windows
+            .entry(stream_id)
+            .or_insert(self.initial_window);
+    }
+
+    /// Absorb the relay's window consumption into the truth (the
+    /// stream task decrements the shared mirror only — the H2Conn
+    /// lives in the conn task): the connection window and the stream
+    /// entry take the spent bytes (clamped — consumers clamp at use)
+    pub fn absorb_relay_spent(&mut self, stream_id: u32, conn_spent: i32, stream_spent: i32) {
+        self.send_window = (self.send_window as i64 - conn_spent as i64)
+            .clamp(i32::MIN as i64, MAX_WINDOW as i64) as i32;
+        if stream_spent != 0 {
+            if let Some(w) = self.send_windows.get_mut(&stream_id) {
+                *w = (*w as i64 - stream_spent as i64).clamp(i32::MIN as i64, MAX_WINDOW as i64)
+                    as i32;
+            }
+        }
+    }
+
     /// Whether the local SETTINGS frame has been emitted (used on
     /// the first `feed` — the SETTINGS-first channel criterion).
     pub fn settings_sent(&self) -> bool {
@@ -1002,6 +1046,38 @@ mod tests {
         assert_eq!(&frames[9..13], &[0, 0, 0, 0]);
         assert_eq!(&frames[13..17], &[0, 0, 0, 1]);
         assert!(c.timeout_goaway_frames().is_empty());
+    }
+
+    /// Relay window plumbing (the http_server mirror accounting): the
+    /// accessors, the lazy stream-entry creation and the spent
+    /// absorption (the stream task decrements the shared mirror only —
+    /// the truth takes the consumption at the next conn-task feed)
+    #[test]
+    fn relay_window_accounting() {
+        let mut c = H2Conn::new();
+        assert_eq!(c.send_window_value(), DEFAULT_WINDOW);
+        assert_eq!(c.initial_window_value(), DEFAULT_WINDOW);
+        assert_eq!(c.stream_window_value(1), None);
+        c.ensure_stream_window(1);
+        assert_eq!(c.stream_window_value(1), Some(DEFAULT_WINDOW));
+        // idempotent (an existing entry is kept)
+        c.absorb_relay_spent(1, 0, 100);
+        c.ensure_stream_window(1);
+        assert_eq!(c.stream_window_value(1), Some(DEFAULT_WINDOW - 100));
+        // connection-level absorption
+        c.absorb_relay_spent(1, 1000, 200);
+        assert_eq!(c.send_window_value(), DEFAULT_WINDOW - 1000);
+        assert_eq!(c.stream_window_value(1), Some(DEFAULT_WINDOW - 300));
+        // unknown stream: conn-level still applies, stream-level skipped
+        c.absorb_relay_spent(7, 5, 50);
+        assert_eq!(c.send_window_value(), DEFAULT_WINDOW - 1005);
+        assert_eq!(c.stream_window_value(7), None);
+        // clamping: the window never overflows i32
+        c.absorb_relay_spent(1, i32::MAX, 0);
+        assert_eq!(
+            c.send_window_value(),
+            (DEFAULT_WINDOW as i64 - 1005 - i32::MAX as i64) as i32
+        );
     }
 
     #[test]
