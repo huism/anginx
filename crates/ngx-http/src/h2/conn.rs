@@ -66,6 +66,10 @@ const V2_CONCURRENT_STREAMS: i64 = 128;
 const PRIORITY_BUDGET_INIT: i64 = 128; // max(128, 100)
 /// ENHANCE_YOUR_CALM error code (RFC 7540 §7.2).
 const GOAWAY_ENHANCE_YOUR_CALM: u32 = 0x0b;
+/// PROTOCOL_ERROR error code (RFC 7540 §7.2) — the GOAWAY code of the
+/// client-header-timeout termination (cf. ngx_http_v2_read_handler's
+/// timedout path finalizing with NGX_HTTP_V2_PROTOCOL_ERROR).
+const GOAWAY_PROTOCOL_ERROR: u32 = 0x01;
 /// Window upper bound (RFC: 2^31-1)
 const MAX_WINDOW: i32 = 0x7FFF_FFFF;
 /// Default max frame length (RFC §6.5.2: MAX_FRAME_SIZE may only be
@@ -802,6 +806,18 @@ impl H2Conn {
         write_frame(FrameType::GoAway, 0, 0, &p, out);
     }
 
+    /// Build the GOAWAY frame terminating the connection on a
+    /// client-header timeout (mirrors ngx_http_v2_read_handler's
+    /// timedout path: ngx_http_finalize_connection with
+    /// NGX_HTTP_V2_PROTOCOL_ERROR). The caller flushes the frame and
+    /// then closes the connection; an already-closed state produces
+    /// an empty vec (nothing left to announce).
+    pub fn timeout_goaway_frames(&mut self) -> Vec<u8> {
+        let mut out = Vec::new();
+        self.send_goaway_code(GOAWAY_PROTOCOL_ERROR, &mut out);
+        out
+    }
+
     /// Build response frames (mirrors ngx_http_v2's headers/data
     /// serialization): `:status` + regular headers (connection-specific
     /// headers removed) encoded with HPACK; body → DATA frame
@@ -966,6 +982,26 @@ mod tests {
         // correct
         assert!(c.consume_preface(PREFACE).unwrap());
         assert!(c.preface_seen());
+    }
+
+    /// Client-header-timeout GOAWAY: type GOAWAY, stream 0, error
+    /// code PROTOCOL_ERROR (cf. the ngx_http_v2_read_handler timedout
+    /// path finalizing the connection); a second call produces
+    /// nothing (the closed state suppresses duplicate GOAWAY).
+    #[test]
+    fn timeout_goaway_frames_protocol_error() {
+        let mut c = H2Conn::new();
+        let frames = c.timeout_goaway_frames();
+        assert_eq!(frames.len(), 9 + 8);
+        // frame header: length (3 bytes) = 8, type = 0x07 (GOAWAY)
+        assert_eq!(&frames[0..3], &[0, 0, 8]);
+        assert_eq!(frames[3], 0x07);
+        // flags + stream id (offsets 4..9), then the payload at 9..17:
+        // last_stream_id 0 + error code 1 (PROTOCOL_ERROR)
+        assert_eq!(&frames[4..9], &[0, 0, 0, 0, 0]);
+        assert_eq!(&frames[9..13], &[0, 0, 0, 0]);
+        assert_eq!(&frames[13..17], &[0, 0, 0, 1]);
+        assert!(c.timeout_goaway_frames().is_empty());
     }
 
     #[test]

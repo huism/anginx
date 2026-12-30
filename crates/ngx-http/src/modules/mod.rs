@@ -230,6 +230,8 @@ pub struct HttpScope<'a> {
     pub module_kv: &'a mut Vec<(String, String)>,
     /// `keepalive_timeout` (accumulated at http level)
     pub keepalive_timeout: &'a mut Option<std::time::Duration>,
+    /// `client_header_timeout` (accumulated at http level)
+    pub client_header_timeout: &'a mut Option<std::time::Duration>,
     /// `sendfile` three-level accumulation (cf. ngx_http_core_module;
     /// splice zero-copy gate)
     pub sendfile: &'a mut Option<bool>,
@@ -276,6 +278,8 @@ pub struct ServerScope<'a> {
     pub locations: &'a mut Vec<LocationConfig>,
     /// `keepalive_timeout` (server-level override)
     pub keepalive_timeout: &'a mut Option<std::time::Duration>,
+    /// `client_header_timeout` (server-level override)
+    pub client_header_timeout: &'a mut Option<std::time::Duration>,
     /// `sendfile` three-level accumulation (cf. ngx_http_core_module;
     /// splice zero-copy gate)
     pub sendfile: &'a mut Option<bool>,
@@ -322,6 +326,8 @@ pub struct LocationScope<'a> {
     pub proxy_timeout: &'a mut ProxyTimeoutOverride,
     /// `keepalive_timeout` (location-level override)
     pub keepalive_timeout: &'a mut Option<std::time::Duration>,
+    /// `client_header_timeout` (location-level override)
+    pub client_header_timeout: &'a mut Option<std::time::Duration>,
     /// `sendfile` three-level accumulation (cf. ngx_http_core_module;
     /// splice zero-copy gate)
     pub sendfile: &'a mut Option<bool>,
@@ -769,6 +775,7 @@ mod tests {
             ssl_certificate: None,
             ssl_certificate_key: None,
             keepalive_timeout: None,
+            client_header_timeout: None,
             sendfile: None,
             resolver: None,
             resolver_timeout: None,
