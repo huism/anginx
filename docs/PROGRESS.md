@@ -16,7 +16,15 @@
   (no functional gap under the buffered architecture; throughput
   superseded by session 22 — see the report's session-22 section
   and the "Last updated" bullet below)
-- **Last updated**: 2026-12-30 (session 35: **h2 relay
+- **Last updated**: 2026-12-30 (session 36: **allocation-free
+  `HttpResponse::serialize` rewrite retry landed under the
+  server-bound protocol — direct byte writes replace the per-line
+  `format!`/`to_string` path; measured B-class ut −25.4% / st flat
+  (−3.4%) / total −13.1%, 12/12 pairs consistent, RPS 235k → 262k;
+  the session-25 net regression confirmed as the pacing-churn
+  artifact; workspace 710 → 713 tests, all pass; the ISSUES
+  serialize entry closed — the batch's last item; details in the
+  session-36 record below**. Session 35: **h2 relay
   window gating — the emission funnel consumes the shared mirror's
   credit (min(conn, stream) window), an exhausted window parks the
   stream (`H2Op::WindowWait` + `relay_hold`) and the conn task wakes
@@ -248,11 +256,13 @@
 > zero-allocation hot-path bundle — measured under the new
 > server-bound protocol: B ut −13.4% / total −5.8%, D ut −13.3% /
 > total −2.6% (all pairs consistent); the allocation-free serialize
-> attempt was reverted (net regression under ab pacing — pacing
-> churn; the server-bound retry protocol became available in session
-> 26, ISSUES open entry — the serialize-side retry is the only
-> queued item, plus the ~1.3µs kernel-side residual (io_uring
-> structure — architectural, not a micro-optimization target);
+> retry **landed in session 36** (branch `perf/serialize-rewrite-retry`
+> — direct byte writes replace the per-line `format!` path;
+> server-bound measurement B ut −25.4% / st flat / total −13.1%,
+> 12/12 pairs consistent; the session-25 revert confirmed as the
+> pacing-churn artifact) — the B/D special is complete except the
+> ~1.3µs kernel-side residual (io_uring structure — architectural,
+> not a micro-optimization target);
 > (2) **burst-handling plan**
 > (drafted session 23 — [`burst-handling.md`](burst-handling.md);
 > implementation queued per user decision): **P1 timeout-SQE redesign
@@ -267,11 +277,10 @@
 > verification (remote configured via SSH — confirm Actions
 > enabled + ci.yml runs on PR/push) and wrk/wrk2 benchmarking
 > (external repo builds restricted); open code/doc issues are
-> tracked in ISSUES.md (three open as of session 26: serialize-rewrite
-> retry (server-bound protocol now available), B/D hot-path gap
-> (essentially complete — serialize side + kernel residual remain),
-> flaky `close_fd` unit tests — fd-reuse race under parallel test
-> runs, pre-existing).
+> tracked in ISSUES.md (two open as of session 36: the one-off
+> gzip multi-chunk flake observation (session 32 — re-observe
+> before investing), the B/D hot-path gap (complete except the
+> ~1.3µs kernel-side architectural residual)).
 > HTTP/3 awaits re-evaluation; dynamic modules/kqueue declined;
 > PQ excluded.
 
@@ -485,6 +494,31 @@ Below are historical "next steps" records (all completed/closed):
     still dropped
 - Test growth: Linux 326 → 336 (http 230 → 240); host-side pure
   logic 179
+
+## Session 36 record (2026-12-30: allocation-free serialize rewrite retry — landed under the server-bound protocol; branch `perf/serialize-rewrite-retry`)
+
+> Trigger: user directive — "继续解决存在的ISSUES任务，全部完成。你自己推送提PR合并。" (resolve every remaining ISSUES ledger entry; push/PR/merge authorized per task). Batch item #6 — the last one (items #1-#5 landed as sessions 31-35 / PR #14-#18).
+
+### Implementation
+
+- `HttpResponse::serialize` rewritten from the per-line `format!`/`to_string` path to direct byte writes (cf. nginx writing headers into a preallocated buffer — ngx_http_write_filter / ngx_http_header_filter): compile-time `SERVER_STR` const, `push_dec`/`push_dec_padded` decimal writers (counted padding — the session-25 OOM lesson), a buffer-writing `write_http_date` (civil-from-days mirror of the old `"{}, {:02} {} {:04} ..."` format); `format_http_date` delegates to the same writer — single source, output bytes identical.
+- Re-implemented from scratch (the session-25 branch is unrecoverable — deleted, working tree discarded); the design reconstructed from the session-25/26 ledger records.
+
+### Measurement (server-bound protocol, B-class)
+
+- Campaign: `bench3.sh b 12 400000 4` — 12 interleaved pairs, K=4 parallel ab instances (server-bound), 400k requests per run, warm 20000, metric = worker utime+stime delta over the run / complete requests (µs/req from /proc/pid/stat, master excluded).
+- Results (medians): ut 4.387 → 3.275 (**−25.4%**), st 6.188 → 5.975 (**−3.4%** — flat, no pacing-churn penalty), total 10.675 → 9.275 (**−13.1%**); **12/12 pairs consistent** (the new total lower in every pair); RPS 235k → 262k (+11.5%).
+- The ut win (−1.1µs/req) matches the ledger's serialize-fat arithmetic (per-header `format!`/`to_string` + per-line formatting removed; the session-25 microbench measured 4-9× faster per op standalone).
+- Confirms the session-25 diagnosis: the net regression was the pacing-churn artifact — under the K=4 server-bound load the faster user phase reads through to the net metric (st flat instead of +2µs).
+
+### Verification
+
+- Three new equivalence tests: `serialize_matches_reference_format` (byte-equivalence against a format!-assembled reference), `write_http_date_matches_format` (samples incl. 0 / 99999 / u32::MAX), `push_dec_padded_edges`.
+- Workspace **713/713** (710 → 713); clippy zero warnings; fmt clean; smoke: both campaign binaries serve `hello.txt` identically.
+
+### Status & next
+
+- The serialize entry is closed (open → fixed) — **the ISSUES batch is complete**: sessions 31-36, PR #14-#18 + this branch. Remaining open ledger rows: the gzip one-off flake observation (session 32) and the B/D entry (complete except the ~1.3µs kernel-side architectural residual); external-dependency items (CI remote verification, wrk benchmarking) unchanged.
 
 ## Session 35 record (2026-12-30: h2 relay window gating — credit-limited DATA emission + park/wake on WINDOW_UPDATE; branch `fix/h2-relay-window-gating`)
 

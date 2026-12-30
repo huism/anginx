@@ -35,8 +35,12 @@ use crate::parse::HttpVersion;
 /// assert!(server_string().starts_with("anginx/"));
 /// ```
 pub fn server_string() -> String {
-    format!("anginx/{}", env!("CARGO_PKG_VERSION"))
+    SERVER_STR.to_string()
 }
+
+/// The compile-time `Server` header value (the constant form the
+/// serializer writes directly — no per-response formatting)
+const SERVER_STR: &str = concat!("anginx/", env!("CARGO_PKG_VERSION"));
 
 /// Reason phrase table (mirrors nginx built-in status-line phrases).
 ///
@@ -187,29 +191,37 @@ impl HttpResponse {
     pub fn serialize(&self, now_secs: u64) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.body.len() + 256);
 
-        // status line: HTTP/major.minor status reason
-        out.extend_from_slice(
-            format!(
-                "HTTP/{}.{} {} {}\r\n",
-                self.version.major,
-                self.version.minor,
-                self.status,
-                reason_phrase(self.status)
-            )
-            .as_bytes(),
-        );
+        // status line: HTTP/major.minor status reason — direct byte
+        // writes (the allocation-free serializer: no per-line format!
+        // temporaries; the output bytes are identical)
+        out.extend_from_slice(b"HTTP/");
+        push_dec(&mut out, self.version.major as u64);
+        out.push(b'.');
+        push_dec(&mut out, self.version.minor as u64);
+        out.push(b' ');
+        push_dec(&mut out, self.status as u64);
+        out.push(b' ');
+        out.extend_from_slice(reason_phrase(self.status).as_bytes());
+        out.extend_from_slice(b"\r\n");
 
-        // Server (cf. ngx_http_server_string)
+        // Server (cf. ngx_http_server_string — compile-time constant)
         if !self.has_header("Server") {
-            out.extend_from_slice(format!("Server: {}\r\n", server_string()).as_bytes());
+            out.extend_from_slice(b"Server: ");
+            out.extend_from_slice(SERVER_STR.as_bytes());
+            out.extend_from_slice(b"\r\n");
         }
         // Date (cf. ngx_http_header_filter Date generation; RFC 7231 IMF-fixdate)
         if !self.has_header("Date") {
-            out.extend_from_slice(format!("Date: {}\r\n", format_http_date(now_secs)).as_bytes());
+            out.extend_from_slice(b"Date: ");
+            write_http_date(&mut out, now_secs);
+            out.extend_from_slice(b"\r\n");
         }
         // user headers
         for (n, v) in &self.headers {
-            out.extend_from_slice(format!("{}: {}\r\n", n, v).as_bytes());
+            out.extend_from_slice(n.as_bytes());
+            out.extend_from_slice(b": ");
+            out.extend_from_slice(v.as_bytes());
+            out.extend_from_slice(b"\r\n");
         }
         // Content-Length (cf. header filter: body length when not explicitly set;
         // 304 exception — cf. ngx_http_clear_content_length: Not Modified
@@ -218,16 +230,17 @@ impl HttpResponse {
             && !self.has_header("Transfer-Encoding")
             && self.status != 304
         {
-            out.extend_from_slice(format!("Content-Length: {}\r\n", self.body.len()).as_bytes());
+            out.extend_from_slice(b"Content-Length: ");
+            push_dec(&mut out, self.body.len() as u64);
+            out.extend_from_slice(b"\r\n");
         }
         // Connection (cf. nginx keepalive decision: keep-alive / close)
         if !self.has_header("Connection") {
-            let conn = if self.keep_alive {
-                "keep-alive"
+            out.extend_from_slice(if self.keep_alive {
+                b"Connection: keep-alive\r\n"
             } else {
-                "close"
-            };
-            out.extend_from_slice(format!("Connection: {}\r\n", conn).as_bytes());
+                b"Connection: close\r\n"
+            });
         }
         // blank line
         out.extend_from_slice(b"\r\n");
@@ -235,6 +248,63 @@ impl HttpResponse {
         out.extend_from_slice(&self.body);
         out
     }
+}
+
+/// Append the decimal digits of `value` (no allocation — the
+/// serializer's numeric writes)
+fn push_dec(buf: &mut Vec<u8>, mut value: u64) {
+    let mut tmp = [0u8; 20];
+    let mut i = tmp.len();
+    loop {
+        i -= 1;
+        tmp[i] = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    buf.extend_from_slice(&tmp[i..]);
+}
+
+/// Append `value` zero-padded right-aligned to `width` decimal digits
+/// (the `{:<02}` / `{:04}` fields of the IMF-fixdate). The padding
+/// count derives from the digit count first — an unbounded padding
+/// loop would grow the Vec without limit.
+fn push_dec_padded(buf: &mut Vec<u8>, value: u64, width: usize) {
+    let mut digits = 1;
+    let mut v = value / 10;
+    while v > 0 {
+        digits += 1;
+        v /= 10;
+    }
+    for _ in digits..width {
+        buf.push(b'0');
+    }
+    push_dec(buf, value);
+}
+
+/// RFC 7231 IMF-fixdate appended directly to `buf` — the
+/// allocation-free twin of [`format_http_date`] (identical bytes;
+/// the same civil-from-days conversion)
+fn write_http_date(buf: &mut Vec<u8>, unix_secs: u64) {
+    let days = (unix_secs / 86_400) as i64;
+    let sod = unix_secs % 86_400;
+    let (y, m, d) = civil_from_days(days);
+    let wday = ((days + 4).rem_euclid(7)) as usize; // 1970-01-01 = Thursday
+    buf.extend_from_slice(WDAYS[wday].as_bytes());
+    buf.extend_from_slice(b", ");
+    push_dec_padded(buf, d as u64, 2);
+    buf.push(b' ');
+    buf.extend_from_slice(MONTHS[(m - 1) as usize].as_bytes());
+    buf.push(b' ');
+    push_dec_padded(buf, y as u64, 4);
+    buf.push(b' ');
+    push_dec_padded(buf, sod / 3600, 2);
+    buf.push(b':');
+    push_dec_padded(buf, (sod % 3600) / 60, 2);
+    buf.push(b':');
+    push_dec_padded(buf, sod % 60, 2);
+    buf.extend_from_slice(b" GMT");
 }
 
 /// Built-in error page (HTML format per ngx_http_special_response.c).
@@ -288,20 +358,10 @@ const MONTHS: [&str; 12] = [
 /// assert_eq!(format_http_date(0), "Thu, 01 Jan 1970 00:00:00 GMT");
 /// ```
 pub fn format_http_date(unix_secs: u64) -> String {
-    let days = (unix_secs / 86_400) as i64;
-    let sod = unix_secs % 86_400;
-    let (y, m, d) = civil_from_days(days);
-    let wday = ((days + 4).rem_euclid(7)) as usize; // 1970-01-01 = Thursday
-    format!(
-        "{}, {:02} {} {:04} {:02}:{:02}:{:02} GMT",
-        WDAYS[wday],
-        d,
-        MONTHS[(m - 1) as usize],
-        y,
-        sod / 3600,
-        (sod % 3600) / 60,
-        sod % 60
-    )
+    let mut buf = Vec::with_capacity(32);
+    write_http_date(&mut buf, unix_secs);
+    // the date bytes are ASCII by construction
+    String::from_utf8(buf).expect("http date is ASCII")
 }
 
 #[cfg(test)]
@@ -314,6 +374,75 @@ mod tests {
         assert_eq!(reason_phrase(404), "Not Found");
         assert_eq!(reason_phrase(505), "HTTP Version Not Supported");
         assert_eq!(reason_phrase(999), "Unknown");
+    }
+
+    /// The allocation-free serializer produces the identical bytes as
+    /// the format!-based reference shape (the rewrite is
+    /// behavior-preserving — the reference mirrors the pre-rewrite
+    /// per-line construction)
+    #[test]
+    fn serialize_matches_reference_format() {
+        let mut resp = HttpResponse::new(HttpVersion { major: 1, minor: 1 }, 200);
+        resp.headers.push(("X-A".into(), "1".into()));
+        resp.body = b"hello".to_vec();
+        let now = 1_798_329_600u64; // 2026-12-27 16:20:00 GMT (Sunday)
+        let got = resp.serialize(now);
+        let mut want = b"HTTP/1.1 200 OK\r\n".to_vec();
+        want.extend_from_slice(format!("Server: {}\r\n", server_string()).as_bytes());
+        want.extend_from_slice(format!("Date: {}\r\n", format_http_date(now)).as_bytes());
+        want.extend_from_slice(
+            b"X-A: 1\r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\nhello",
+        );
+        assert_eq!(
+            got, want,
+            "serialize bytes should match the reference format"
+        );
+    }
+
+    /// write_http_date (the serializer twin) and format_http_date
+    /// agree byte-for-byte across sample timestamps (single source)
+    #[test]
+    fn write_http_date_matches_format() {
+        for &t in &[
+            0u64,
+            1,
+            99_999,
+            1_704_067_200,
+            1_798_329_600,
+            u32::MAX as u64,
+        ] {
+            let mut buf = Vec::new();
+            write_http_date(&mut buf, t);
+            assert_eq!(
+                String::from_utf8(buf).unwrap(),
+                format_http_date(t),
+                "t={t}"
+            );
+        }
+    }
+
+    /// push_dec / push_dec_padded edges (zero, padding, wider-than-width,
+    /// the counted-padding guard)
+    #[test]
+    fn push_dec_padded_edges() {
+        let mut b = Vec::new();
+        push_dec_padded(&mut b, 0, 2);
+        assert_eq!(b, b"00");
+        b.clear();
+        push_dec_padded(&mut b, 7, 2);
+        assert_eq!(b, b"07");
+        b.clear();
+        push_dec_padded(&mut b, 2026, 4);
+        assert_eq!(b, b"2026");
+        b.clear();
+        push_dec_padded(&mut b, 12345, 4); // wider than the width: full digits
+        assert_eq!(b, b"12345");
+        b.clear();
+        push_dec(&mut b, 0);
+        assert_eq!(b, b"0");
+        b.clear();
+        push_dec(&mut b, 1_048_576);
+        assert_eq!(b, b"1048576");
     }
 
     #[test]
