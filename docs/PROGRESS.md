@@ -16,7 +16,17 @@
   (no functional gap under the buffered architecture; throughput
   superseded by session 22 — see the report's session-22 section
   and the "Last updated" bullet below)
-- **Last updated**: 2026-12-30 (session 34: **master respawns workers regardless of the death cause (mirrors NGX_PROCESS_RESPAWN — signal deaths / non-zero exits) + the crash-loop guard (1 s window / 5 consecutive rapid deaths → stop respawning + error log; a healthy interval resets the count); the service survives a single crash — the respawn e2e covers SIGKILL; workspace 704 → 707 tests, all pass; details in the session-34 record below**. Session 33: **proxy_intercept_errors
+- **Last updated**: 2026-12-30 (session 35: **h2 relay
+  window gating — the emission funnel consumes the shared mirror's
+  credit (min(conn, stream) window), an exhausted window parks the
+  stream (`H2Op::WindowWait` + `relay_hold`) and the conn task wakes
+  it with a NOP SQE on WINDOW_UPDATE; single-source accounting: the
+  truth in H2Conn (relay streams get their entry at dispatch), the
+  mirror decrements in the stream task, the spend absorbed + mirror
+  overwritten at every feed; END_STREAM rides the last chunk only;
+  raw-frame boundary test with a verified negative control;
+  workspace 707 → 710 tests, all pass; details in the session-35
+  record below**. Session 34: **master respawns workers regardless of the death cause (mirrors NGX_PROCESS_RESPAWN — signal deaths / non-zero exits) + the crash-loop guard (1 s window / 5 consecutive rapid deaths → stop respawning + error log; a healthy interval resets the count); the service survives a single crash — the respawn e2e covers SIGKILL; workspace 704 → 707 tests, all pass; details in the session-34 record below**. Session 33: **proxy_intercept_errors
   directive — the opt-in upstream-error interception wired into all
   three upstream-complete paths (buffered `finish_proxy`, streaming
   start before relay, h2 stream tasks via the new `h2_fail_wa`); hit =
@@ -475,6 +485,28 @@ Below are historical "next steps" records (all completed/closed):
     still dropped
 - Test growth: Linux 326 → 336 (http 230 → 240); host-side pure
   logic 179
+
+## Session 35 record (2026-12-30: h2 relay window gating — credit-limited DATA emission + park/wake on WINDOW_UPDATE; branch `fix/h2-relay-window-gating`)
+
+> Trigger: user directive — "继续解决存在的ISSUES任务，全部完成。你自己推送提PR合并。" (resolve every remaining ISSUES ledger entry; push/PR/merge authorized per task). Batch item #5 (items #1-#4 — the flaky fd-close test hardening, client_header_timeout, proxy_intercept_errors and the master respawn — landed as sessions 31-34 / PR #14-#17).
+
+### Implementation
+
+- **Gated emission funnel**: `h2_append_data_frames` now reads the credit once per call (the shared mirror's `min(win_conn, win_stream)` — cf. the ngx_http_v2_filter_module `limit = min(h2c->send_window, stream->send_window)`), consumes it in ≤16384 chunks, and holds the undelivered tail in `relay_hold` when the window runs out — returning a parked flag. END_STREAM rides the last chunk only (never while bytes are held); the zero-length termination DATA needs no credit.
+- **Park/wake**: an exhausted window parks the stream task (`H2Op::WindowWait`, `win_blocked` + `wake_cookie` in H2Shared); the conn task wakes it with a **NOP SQE** when the window reopens — feed_h2's WINDOW_UPDATE handling is the waiting-stream-walk equivalent (immediate, heartbeat-independent). The wake arm re-checks the credit (a stale wake re-parks) and resumes the emission; the ClientWrite completion re-parks while bytes remain held (the finish decision must not fire before END_STREAM has ridden).
+- **Single-source window accounting** (the design crux — the truth lives in H2Conn, which only the conn task can reach): the relay stream gets its truth entry at dispatch/queue time (`ensure_stream_window` — stream-level WINDOW_UPDATE deltas then land instead of being dropped); the stream task decrements only the shared mirror and accumulates `relay_spent_conn/stream/sid`; the conn task absorbs the spend into the truth at the top of every feed_h2 and then overwrites the mirror from the (absorbed + WINDOW_UPDATE-updated) truth while a stream is active/parked — the single-threaded dispatch makes the absorb-then-overwrite order race-free, and the mirror is ready before the spawned/continued stream task emits.
+- **Cleanup**: the stream completion clears `win_blocked`/`wake_cookie` (the spent counters ride to the next feed for absorption). Deviations recorded: HEADERS frames are not window-gated (bounded header sizes); a mid-relay INITIAL_WINDOW_SIZE change lands in the truth and reaches the mirror at the next sync.
+
+### Verification
+
+- **The discriminating test is the raw-frame boundary test** (`h2_proxy_window_boundary_holds_at_credit`): the client consumes nothing and never sends a WINDOW_UPDATE — the gated relay stops at exactly 65535 DATA bytes and waits in silence. **Negative control verified**: with the gating disabled the test fails (the full 200000 readable from the socket buffer) — the curl end-to-end test alone cannot prove gating (nghttp2 tolerates an over-window send).
+- The curl end-to-end (`h2_proxy_large_response_respects_window`): a 200 KB proxy response over h2c arrives complete and byte-identical under nghttp2 consumption — the gating machinery does not stall or corrupt normal delivery.
+- conn.rs accounting unit test (accessors, lazy entry, absorption, clamping). Boundary test green in 5 consecutive rounds; curl test 3/3.
+- Workspace **710/710** (707 → 710); clippy zero warnings; fmt clean; comment-language self-checks 0.
+
+### Status & next
+
+- The h2 relay gating entry is closed. The batch's last item: the serialize rewrite retry (perf — the server-bound K-parallel ab protocol is available).
 
 ## Session 34 record (2026-12-30: master respawns workers unconditionally + crash-loop guard; branch `fix/master-respawn`)
 
