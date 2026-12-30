@@ -31,7 +31,13 @@
   serialize rewrite was investigated and reverted (net regression —
   perf follow-up identified the mechanism candidate: pacing churn
   under the ab-paced load)** — branch `perf/bd-hotpath-microopt`;
-  workspace 664/664; details in the session-25 record below). Session 23:
+  workspace 664/664; details in the session-25 record below). Session 24:
+  **issue-ledger items — heartbeat-driven deadline tracking replaces
+  the per-request timeout SQEs** (branch `perf/timeout-sqe-heartbeat`):
+  the timeout-SQE accumulation entry and the stale `listener.rs`
+  comment entry landed; a new open entry logged (flaky `close_fd` unit
+  tests — fd-reuse race, pre-existing); workspace 664 → 668 tests, all
+  pass; demo suite 70/70; details in the session-24 record below). Session 23:
   **io_uring burst-semantics verification + burst-handling plan
   drafted** — docs-only session; plan in `docs/burst-handling.md`
   (+ zh), implementation queued per user decision; details in the
@@ -159,7 +165,10 @@
 > structure — architectural, not a micro-optimization target);
 > (2) **burst-handling plan**
 > (drafted session 23 — [`burst-handling.md`](burst-handling.md);
-> implementation queued per user decision): P0 unified ring
+> implementation queued per user decision): **P1 timeout-SQE redesign
+> LANDED session 24** (branch `perf/timeout-sqe-heartbeat` —
+> heartbeat-driven `DeadlineTable` replacing the per-request
+> `Timeout` SQEs); P0 unified ring
 > push-failure policy (panic/stall → clean exit + master respawn),
 > P2 reuseport per-worker accept spreading (optional — revisits the
 > documented shared-fd deviation) and P3 defensive items stay
@@ -168,10 +177,11 @@
 > verification (remote configured via SSH — confirm Actions
 > enabled + ci.yml runs on PR/push) and wrk/wrk2 benchmarking
 > (external repo builds restricted); open code/doc issues are
-> tracked in ISSUES.md (four open as of session 26: serialize-rewrite
+> tracked in ISSUES.md (three open as of session 26: serialize-rewrite
 > retry (server-bound protocol now available), B/D hot-path gap
 > (essentially complete — serialize side + kernel residual remain),
-> timeout-SQE accumulation, stale `listener.rs` reuseport comment).
+> flaky `close_fd` unit tests — fd-reuse race under parallel test
+> runs, pre-existing).
 > HTTP/3 awaits re-evaluation; dynamic modules/kqueue declined;
 > PQ excluded.
 
@@ -609,6 +619,90 @@ approximated on this VM with no new tooling):
   machine (WSL2 16 vCPU pinned) — not comparable to this VM;
   per-change acceptance here = the interleaved A/B CPU/req protocol
   (this session's harness).
+
+## Session 24 record (2026-12-29: issue-ledger items — heartbeat-driven deadline tracking)
+
+> Trigger: user directive — solve the ISSUES-ledger items first.
+> Branch: `perf/timeout-sqe-heartbeat` (from main at `7c895a8`). Two
+> of the three open ledger items landed in this session; the third
+> (B/D hot-path gap) stays queued as the dedicated micro-optimization
+> session.
+
+### Ledger item — timeout-SQE accumulation (open → fixed)
+
+- **Change**: the per-arm one-shot `Timeout` SQEs (keepalive idle
+  re-arm + proxy connect/send/read phases + h2 stream phases) are
+  replaced by the heartbeat-driven `DeadlineTable` (HashMap
+  cookie → (Instant, kind)): armed at every operation registration
+  (re-arm replaces — cf. ngx_add_timer), purged at task removal via
+  the new `remove_task` wrapper covering all 15 `slab.remove` sites
+  (cf. ngx_del_timer), swept on the bulk idle-close path
+  (`close_idle_connections`), and fired by the existing 100ms
+  heartbeat with state/kind validation against the live task
+  (`fire_deadline` injects a synthetic ETIME into the unchanged
+  handlers — the 504/retry paths are identical).
+- **Removed**: `KA_TIMEOUT_BIT` + its dispatch branch,
+  `HttpConn::ka_ts`, `ProxySession::timeout_ts` (UnsafeCell + 5 init
+  sites), `push_proxy_timeout` / `push_h2_timeout` (the unsafe
+  raw-pointer SQE arms) — the timeout machinery is now bounded by
+  *live* tasks instead of accumulating per-request kernel timer
+  objects (request rate × timeout window).
+- **Deviation**: dispatch latency ≤ heartbeat period (100ms) — same
+  class as the DNS-polling / stop-signal paths; immaterial for
+  second-granularity timeout directives (noted in code +
+  burst-handling.md).
+- **Verification**: 4 new `DeadlineTable` unit tests (arm/expire,
+  re-arm replacement, purge, sweep); workspace 664 → 668 all pass;
+  clippy --all-targets zero warnings; fmt clean; demo suite 70/70
+  incl. the `keepalive_timeout 2s` idle-close (real-config timeout
+  path).
+- **Bench regression check**: the session-22 baseline ratios
+  (A 102.2 / B 89.9 / …) were measured on a different machine (WSL2,
+  16 vCPU, pinned, ROUNDS=5 medians — per the m9-report environment
+  table) and are **not comparable** to this 4-CPU colima VM (pinning
+  auto-skipped at <8 CPUs). Same-machine sanity: two 1-round
+  bench-m9 runs (main vs branch binary) were noise-dominated (the
+  nginx-side controls swung up to 2.3× between runs); a focused
+  interleaved A/B on the B scenario (the most-affected path — the
+  keepalive arm runs per request) gave main median 230.0k RPS vs
+  branch 270.2k (**117.5%** — no regression; both sides swung
+  204k–274k, the VM's noise floor). The burst-handling P1 acceptance
+  items (B-class 70k-RPS RSS stability, full bench-m9 regression)
+  ride the queued B/D micro-optimization session's A/B protocol.
+
+### Ledger item — stale `listener.rs` comment (open → fixed)
+
+- Folded into this branch per the ledger's deferral note ("fold into
+  the next code-touching commit"): the module header now documents
+  `SO_REUSEPORT` via `Listener::bind_reuseport` (applied by
+  `master::init_listeners`, tested at listener.rs:302). No behavior
+  change.
+
+### New ledger entry — flaky `close_fd` unit tests (open)
+
+- `proxy_session_close_fd_idempotent_no_double_close` /
+  `proxy_session_drop_closes_fd_once` assert a bare fd number is
+  invalid right after `close_fd` — parallel test threads can re-open
+  the released number inside the check window (observed:
+  `fcntl(fd, F_GETFD)` returning 1 for a re-opened FD_CLOEXEC
+  socket). A/B stash measurement confirmed pre-existing: main
+  1-fail/5-runs vs branch 2-fail/7-runs — unrelated to this change;
+  production code unaffected (`close_fd` closes once and resets to
+  -1; the race-proof idempotency half passes). Test-only hardening
+  deferred (candidates logged in ISSUES).
+
+### Docs
+
+- ISSUES.md / .zh.md: the two entries moved to Fixed; the flaky-test
+  entry opened (open count 3 → 2).
+- burst-handling.md / .zh.md: P1 marked LANDED (with an
+  implementation-shape note — table instead of fields, same
+  semantics); the P3 listener-comment item marked done; queue status
+  updated (P1 landed ahead of P0 per the user's ledger-first
+  direction).
+- PROGRESS.md / .zh.md: this record + next-steps + test baseline
+  668.
+- CLAUDE.md: quick-reference test count refreshed (480 → 668).
 
 ## Session 23 record (2026-12-29: io_uring burst-semantics verification + burst-handling plan drafted)
 
