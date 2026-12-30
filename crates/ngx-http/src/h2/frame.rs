@@ -146,6 +146,14 @@ pub fn parse_frame(buf: &[u8]) -> Result<Option<Frame>, FrameError> {
         payload.truncate(data_end);
         payload.remove(0);
     }
+    // The PRIORITY flag (0x20) on HEADERS is deliberately NOT handled
+    // here: the 5-octet inline stream-dependency field
+    // (exclusive flag + 31-bit dependency + 8-bit weight, cf.
+    // RFC 7540 §4.3 / ngx_http_v2_state_headers) is parsed and folded
+    // into the priority table by the connection layer (`on_headers`),
+    // which keeps the dependency information the way nginx does —
+    // stripping it here would discard the field and, applied on top
+    // of the connection-layer parse, would corrupt the header block.
     Ok(Some(Frame {
         stream_id,
         kind,
