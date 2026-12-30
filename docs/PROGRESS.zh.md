@@ -12,7 +12,7 @@
   proxy_pass 等）移入长期 backlog——依据见基准报告（缓冲架构无
   功能缺口；吞吐数据已被会话 22 更新——见报告会话 22 节与下方
   "最后更新"条目）
-- **最后更新**：2026-12-30（会话 30：**空闲 h2 连接的优雅排干 + 心跳空闲回收——`H2Shared.idle_since` 于末流完成时盖章（对照 ngx_http_v2_handle_connection 的 keepalive 武装），≈1s 心跳扫描回收空闲超过 keepalive_timeout 的连接（排干期间立即关闭，对照 ngx_exiting），`close_idle_connections` 纳入空闲 h2 连接（QUIT 排干不再悬挂于浏览器空闲 keepalive）；修复排队延续的单活动流约束缺口（busy/active 重申）；conn 读缓冲保留加固（Box→Arc + armed_reads——会话 28 模式的 conn 侧）；workspace 687→689 测试全过；演示服务器 QUIT 排干验证随下次重部署执行**。会话 29：**error_page 拦截上游产生的 5xx——合成失败路径（代理超时、h2 流、chunked body 错误、h2 请求错误）经 location 继承链解析 error_page 列表（此前仅 http 级——server/location 配置被静默跳过）；缓冲代理完整路径对真实上游响应原样透传（`proxy_intercept_errors` off 默认——与流式路径一致）；`=code` 覆盖 + 自定义页发送经 h1 + h2c 验证；workspace 683→687 测试全过；4 项新单元测试；演示套件期望更新（检查 86 → 88，服务器重部署 + 运行待执行）；新记开放台账条目一项（`proxy_intercept_errors` 指令未实现）；详情见下方会话 29 记录**。会话 28：**演示站浏览器级修复——h2 帧层（HEADERS 内联 PRIORITY 剥离 + 优先级折叠、PRIORITY 帧长度 RFC 合规 5 字节）、h2 发送窗口余量推送（复用连接传输死锁）、失败流上游 fd 不回池（池污染 → 静默 502）、TLS 大 body 截断（rustls 64 KiB 发送缓冲限额 → feed-and-drain 循环）、armed-read buffer UAF（armed_reads registry → worker SIGSEGV）、EINTR 重试、chunked release panic、TLS 演示 conf 功能镜像 + 套件扩展；新记开放观察两项（error_page 不拦截上游 5xx——vendor 核实偏差；master 不重生信号致死 worker——刻意偏差）；分支 `fix/h2-gzip-materialize`；workspace 672→679 测试全过；演示套件 86/86 ×3 轮 + Edge 浏览器测试全绿；详情见下方会话 28 记录**。会话 27 之二：**演示站 HTTPS 修复——h2 + gzip 物化修复（空白页层：`materialize` 在已宣告 `Content-Encoding: gzip` 下压缩 body）+ TLS ALPN 双协议修复（h2 + http/1.1——此前 http/1.1-only 客户端握手被拒）+ 演示套件扩展 70 → 81（浏览器场景 HTTPS 回归）；新记开放台账条目一项（优雅排干排除空闲 h2 连接——QUIT 悬挂于浏览器 keepalive）；分支 `fix/h2-gzip-materialize`；workspace 669→672 测试全过；详情见下方会话 27 记录（二）**。会话 27 之一（分支 `fix/h2-browser-compat`，PR #10——已合并）：h2 帧层修复（跨读边界帧重组 + 协议错误 GOAWAY；内联 PRIORITY 字段剥离已随合并去重、以会话 28 的 conn.rs 折叠为准——合并后 workspace 683/683）。会话 26（2026-12-29）：**B/D 专项——余留目标全部落地（解析/查找常数因子 + 代理每请求机械，一组零分配热路径改动）；server-bound（并行 ab）计量协议消除配给搅动伪影——B ut −13.4% / total −5.8%、D ut −13.3% / total −2.6%，全对一致；分支 commit 已合并并推送**——分支 `perf/bd-hotpath-microopt`；workspace 665/665；详情见下方会话 26 记录）。会话 25：**B/D 微优化专项开启——系统调用合并落地（每请求文件调用 6 → 3，B 类 CPU/req −16.5%）+ 构造侧分配清理落地（计量中性、按机械保留）；无分配 serialize 重写经调查回退（净回归——perf 后续定位机制候选：ab 配给负载下的配给搅动）**——分支 `perf/bd-hotpath-microopt`；workspace 664/664；详情见下方会话 25 记录）。会话 24：**问题台账条目——心跳驱动 deadline 跟踪替换每请求超时 SQE**（分支 `perf/timeout-sqe-heartbeat`）：台账"超时 SQE 累积"与"listener.rs 过期注释"两条目落地；新记开放条目一项（`close_fd` 单元测试易感——fd 复用竞态，先于本改动存在）；workspace 664→668 测试全过；演示套件 70/70；详情见下方会话 24 记录）。会话 23：**io_uring 突发语义核验 + 突发流量应对方案起草**——仅文档会话；方案见 `docs/burst-handling.zh.md`，实施按用户决定排队；详情见下方会话 23 记录）。会话 22：**性能专项——可复现性基建 +
+- **最后更新**：2026-12-30（会话 31：**fd 关闭验证易感单元测试加固——2026-12-29 两 `proxy_session` 测试经 socketpair 对端探测关闭（`MSG_DONTWAIT` recv → EOF）替代裸 fd 编号断言——并行套件下无竞态；生产代码不变；proxy_session 组连续 10 轮全量并行负载全绿，workspace 689/689；ISSUES 台账批量了结由此开启（用户指示“全部完成”）；详情见下方会话 31 记录**。会话 30：**空闲 h2 连接的优雅排干 + 心跳空闲回收——`H2Shared.idle_since` 于末流完成时盖章（对照 ngx_http_v2_handle_connection 的 keepalive 武装），≈1s 心跳扫描回收空闲超过 keepalive_timeout 的连接（排干期间立即关闭，对照 ngx_exiting），`close_idle_connections` 纳入空闲 h2 连接（QUIT 排干不再悬挂于浏览器空闲 keepalive）；修复排队延续的单活动流约束缺口（busy/active 重申）；conn 读缓冲保留加固（Box→Arc + armed_reads——会话 28 模式的 conn 侧）；workspace 687→689 测试全过；演示服务器 QUIT 排干验证随下次重部署执行**。会话 29：**error_page 拦截上游产生的 5xx——合成失败路径（代理超时、h2 流、chunked body 错误、h2 请求错误）经 location 继承链解析 error_page 列表（此前仅 http 级——server/location 配置被静默跳过）；缓冲代理完整路径对真实上游响应原样透传（`proxy_intercept_errors` off 默认——与流式路径一致）；`=code` 覆盖 + 自定义页发送经 h1 + h2c 验证；workspace 683→687 测试全过；4 项新单元测试；演示套件期望更新（检查 86 → 88，服务器重部署 + 运行待执行）；新记开放台账条目一项（`proxy_intercept_errors` 指令未实现）；详情见下方会话 29 记录**。会话 28：**演示站浏览器级修复——h2 帧层（HEADERS 内联 PRIORITY 剥离 + 优先级折叠、PRIORITY 帧长度 RFC 合规 5 字节）、h2 发送窗口余量推送（复用连接传输死锁）、失败流上游 fd 不回池（池污染 → 静默 502）、TLS 大 body 截断（rustls 64 KiB 发送缓冲限额 → feed-and-drain 循环）、armed-read buffer UAF（armed_reads registry → worker SIGSEGV）、EINTR 重试、chunked release panic、TLS 演示 conf 功能镜像 + 套件扩展；新记开放观察两项（error_page 不拦截上游 5xx——vendor 核实偏差；master 不重生信号致死 worker——刻意偏差）；分支 `fix/h2-gzip-materialize`；workspace 672→679 测试全过；演示套件 86/86 ×3 轮 + Edge 浏览器测试全绿；详情见下方会话 28 记录**。会话 27 之二：**演示站 HTTPS 修复——h2 + gzip 物化修复（空白页层：`materialize` 在已宣告 `Content-Encoding: gzip` 下压缩 body）+ TLS ALPN 双协议修复（h2 + http/1.1——此前 http/1.1-only 客户端握手被拒）+ 演示套件扩展 70 → 81（浏览器场景 HTTPS 回归）；新记开放台账条目一项（优雅排干排除空闲 h2 连接——QUIT 悬挂于浏览器 keepalive）；分支 `fix/h2-gzip-materialize`；workspace 669→672 测试全过；详情见下方会话 27 记录（二）**。会话 27 之一（分支 `fix/h2-browser-compat`，PR #10——已合并）：h2 帧层修复（跨读边界帧重组 + 协议错误 GOAWAY；内联 PRIORITY 字段剥离已随合并去重、以会话 28 的 conn.rs 折叠为准——合并后 workspace 683/683）。会话 26（2026-12-29）：**B/D 专项——余留目标全部落地（解析/查找常数因子 + 代理每请求机械，一组零分配热路径改动）；server-bound（并行 ab）计量协议消除配给搅动伪影——B ut −13.4% / total −5.8%、D ut −13.3% / total −2.6%，全对一致；分支 commit 已合并并推送**——分支 `perf/bd-hotpath-microopt`；workspace 665/665；详情见下方会话 26 记录）。会话 25：**B/D 微优化专项开启——系统调用合并落地（每请求文件调用 6 → 3，B 类 CPU/req −16.5%）+ 构造侧分配清理落地（计量中性、按机械保留）；无分配 serialize 重写经调查回退（净回归——perf 后续定位机制候选：ab 配给负载下的配给搅动）**——分支 `perf/bd-hotpath-microopt`；workspace 664/664；详情见下方会话 25 记录）。会话 24：**问题台账条目——心跳驱动 deadline 跟踪替换每请求超时 SQE**（分支 `perf/timeout-sqe-heartbeat`）：台账"超时 SQE 累积"与"listener.rs 过期注释"两条目落地；新记开放条目一项（`close_fd` 单元测试易感——fd 复用竞态，先于本改动存在）；workspace 664→668 测试全过；演示套件 70/70；详情见下方会话 24 记录）。会话 23：**io_uring 突发语义核验 + 突发流量应对方案起草**——仅文档会话；方案见 `docs/burst-handling.zh.md`，实施按用户决定排队；详情见下方会话 23 记录）。会话 22：**性能专项——可复现性基建 +
   handler 上下文 IO 优化**（分支 `perf/bench-repro-static-fastpath`）：
   bench-m9.sh 升级（CPU 钉核、足量预热、≥3s 运行时长、合理性过滤、
   CV% 指标、环境快照）；四项波次模型优化对照 nginx handler 上下文
@@ -273,6 +273,28 @@
     ngx_http_keepalive_handler）；e2e x2（同段双 GET、POST(CL)+GET
     上游 body 纯净断言）；偏差：chunked 终止块后超出字节仍丢弃
 - 测试增长：Linux 326 → 336（http 230 → 240）；宿主机纯逻辑 179
+
+## 会话 31 记录（2026-12-30：fd 关闭验证易感单元测试加固——对端 EOF 探测替代裸编号断言；分支 `fix/flaky-fd-close-tests`）
+
+> 触发：用户指示"继续解决存在的ISSUES任务，全部完成"（了结全部
+> 剩余 ISSUES 台账条目；每任务推送/PR/合并已授权）。本会话以最小
+> 条目开启该批次；其余按序推进（client_header_timeout、
+> proxy_intercept_errors、master 重生、h2 中继窗口门控、serialize
+> 重试）。
+
+### 修复
+
+- 2026-12-29 两 fd 关闭测试（`proxy_session_close_fd_idempotent_no_double_close` / `proxy_session_drop_closes_fd_once`）在 `close_fd` 后立即断言裸 fd 编号失效（`fcntl` EBADF）——并行套件下其他测试可在检查窗口内重开刚释放的编号（历史易感：main 5 跑 1 失败、2026-12-29 分支 7 跑 2 失败；台账条目因检查窗口极小、除该断言外语义无竞态而暂缓）。
+- 两测试以会话 28 无竞态模式重写（首例 `h2_dead_stream_never_pools_upstream_fd`）：会话 fd 改为 socketpair 端，关闭经对端探测——`MSG_DONTWAIT` recv 返回 EOF 观察的是真实对象状态，不受 fd 编号复用影响（回归路径不阻塞：DONTWAIT）。编号复用模拟半段保留（测试自有 `File::open` 取回已释放编号；二次 `close_fd` 不得关闭它）——其断言落在测试自有 fd 上，按所有权无竞态。
+- 生产代码不变（不变量始终正确——`close_fd` 关闭一次并复位 -1）。
+
+### 验证
+
+- proxy_session 测试组连续 10 轮在 workspace 全量并行构建下全绿（每轮 3/3）；workspace **689/689**（测试数不变——仅重写）；clippy 零警告；`cargo fmt` 干净。
+
+### 状态与下一步
+
+- 易感测试条目已了结（台账 open 行 → fixed 行）。批次继续：client_header_timeout → proxy_intercept_errors → master 重生 → h2 中继窗口门控 → serialize 重试。
 
 ## 会话 30 记录（2026-12-30：空闲 h2 连接的优雅排干 + 心跳空闲回收——延续纪律修复 + conn 读保留加固；分支 `fix/h2-idle-drain`）
 

@@ -16,7 +16,15 @@
   (no functional gap under the buffered architecture; throughput
   superseded by session 22 — see the report's session-22 section
   and the "Last updated" bullet below)
-- **Last updated**: 2026-12-30 (session 30: **graceful drain for idle
+- **Last updated**: 2026-12-30 (session 31: **flaky
+  fd-close verification tests hardened — the two 2026-12-29
+  `proxy_session` tests probe the closure through the socketpair
+  peer (`MSG_DONTWAIT` recv → EOF) instead of asserting the bare fd
+  number — race-proof under the parallel suite; production code
+  untouched; 10 consecutive rounds of the proxy_session group green
+  under full parallel load, workspace 689/689; the ISSUES ledger
+  batch closure starts here (user directive: 全部完成); details in
+  the session-31 record below**. Session 30: **graceful drain for idle
   h2 connections + heartbeat idle reaping — `H2Shared.idle_since`
   stamped at the last-stream completion (cf. the
   ngx_http_v2_handle_connection keepalive arm), a ≈1 s sweep reaps conns
@@ -449,6 +457,29 @@ Below are historical "next steps" records (all completed/closed):
     still dropped
 - Test growth: Linux 326 → 336 (http 230 → 240); host-side pure
   logic 179
+
+## Session 31 record (2026-12-30: flaky fd-close verification tests hardened — peer-EOF probe replaces the bare-number assertion; branch `fix/flaky-fd-close-tests`)
+
+> Trigger: user directive — "继续解决存在的ISSUES任务，全部完成"
+> (resolve every remaining ISSUES ledger entry; push/PR/merge
+> authorized per task). This session starts that batch with the
+> smallest entry; the rest follow in order (client_header_timeout,
+> proxy_intercept_errors, master respawn, h2 relay window gating,
+> serialize retry).
+
+### Fix
+
+- The two 2026-12-29 fd-close tests (`proxy_session_close_fd_idempotent_no_double_close` / `proxy_session_drop_closes_fd_once`) asserted the bare fd number invalid (`fcntl` EBADF) right after `close_fd` — under the parallel suite another test can re-open the just-released number inside the check window (historically flaky: main 1-in-5 runs, the 2026-12-29 branch 2-in-7; the ledger entry deferred the fix because the check window is tiny and the pair is semantically race-proof apart from that assertion).
+- Rewrote both with the session-28 race-proof pattern (established on `h2_dead_stream_never_pools_upstream_fd`): the session fd is now a socketpair end and the closure is probed through the peer — a `MSG_DONTWAIT` recv returning EOF observes the real object's state, immune to fd-number reuse (no hang on the regression path: DONTWAIT). The reuse-simulation half is kept (a test-owned `File::open` takes the released number; the second `close_fd` must not close it) — its assertion sits on the test-owned fd, race-proof by ownership.
+- Production code untouched (the invariants were always correct — `close_fd` closes once and resets to -1).
+
+### Verification
+
+- 10 consecutive rounds of the proxy_session test group green under the full-workspace parallel build (3/3 each round); workspace **689/689** (test count unchanged — rewrite only); clippy zero warnings; `cargo fmt` clean.
+
+### Status & next
+
+- The flaky-test entry is closed (open row → fixed row in the ledger). The batch continues: client_header_timeout, then proxy_intercept_errors, master respawn, h2 relay window gating, serialize retry.
 
 ## Session 30 record (2026-12-30: graceful drain for idle h2 connections + heartbeat idle reaping — continuation-discipline fix + conn-read retention hardening; branch `fix/h2-idle-drain`)
 
