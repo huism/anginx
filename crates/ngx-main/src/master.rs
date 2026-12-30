@@ -45,10 +45,12 @@
 //!   workers sharing one listen fd — kernel io_uring wakeups
 //!   distribute naturally); worker_connections enforced (mirrors the
 //!   ngx_get_connection limit warning)
-//! - a worker exiting non-zero or crashing on a signal is not
-//!   respawned (mirroring NGX_PROCESS_RESPAWN's unconditional
-//!   respawn would risk crash loops; respawn only on clean exit
-//!   outside the stopping phase)
+//! - workers are respawned regardless of the death cause (mirroring
+//!   NGX_PROCESS_RESPAWN's unconditional respawn — signal deaths and
+//!   non-zero exits included); a crash-loop guard (deviation: the
+//!   vendor has no cap) stops respawning after RESPAWN_GUARD_MAX
+//!   consecutive deaths within RESPAWN_GUARD_WINDOW, and the
+//!   stopping phase (terminate/quit) never respawns
 
 use std::ffi::OsString;
 use std::io;
@@ -57,7 +59,7 @@ use std::net::SocketAddr;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ngx_conf::Directive;
 use ngx_event::listener::Listener;
@@ -201,6 +203,10 @@ struct MasterState {
     /// terminate escalation delay (milliseconds; 0 = inactive —
     /// mirrors ngx_master_process_cycle's delay variable)
     term_delay: u32,
+    /// crash-loop guard state (cf. RESPAWN_GUARD_WINDOW/MAX): the
+    /// consecutive rapid-death count + the last death instant
+    rapid_deaths: u32,
+    last_death: Option<Instant>,
 }
 
 /// The master process (mirrors ngx_master_process_cycle). Returns
@@ -317,6 +323,8 @@ pub fn run(params: MasterParams) -> Result<i32, String> {
         terminate: false,
         quit: false,
         term_delay: 0,
+        rapid_deaths: 0,
+        last_death: None,
     };
 
     // 5. main loop (cf. the for(;;) of ngx_master_process_cycle:
@@ -481,10 +489,39 @@ fn exec_new_binary(state: &mut MasterState) -> io::Result<i32> {
     }
 }
 
+/// Crash-loop guard (deviation from the vendor's unconditional
+/// NGX_PROCESS_RESPAWN): consecutive worker deaths within
+/// RESPAWN_GUARD_WINDOW of the previous death accumulate; after
+/// RESPAWN_GUARD_MAX respawns the guard stops respawning (error
+/// log — the service stays down until HUP/redeploy). A death after
+/// a healthy interval resets the count.
+const RESPAWN_GUARD_WINDOW: Duration = Duration::from_secs(1);
+const RESPAWN_GUARD_MAX: u32 = 5;
+
+/// The respawn policy decision (mirrors NGX_PROCESS_RESPAWN's
+/// unconditional respawn during normal operation + the crash-loop
+/// guard deviation): the stopping phase (terminate/quit) never
+/// respawns; otherwise deaths within RESPAWN_GUARD_WINDOW of the
+/// previous one accumulate toward the cap, and a death after a
+/// healthy interval resets the count.
+fn respawn_allowed(state: &mut MasterState) -> bool {
+    if state.terminate || state.quit {
+        return false;
+    }
+    let now = Instant::now();
+    let rapid = state
+        .last_death
+        .map(|t| now.duration_since(t) < RESPAWN_GUARD_WINDOW)
+        .unwrap_or(false);
+    state.rapid_deaths = if rapid { state.rapid_deaths + 1 } else { 0 };
+    state.last_death = Some(now);
+    state.rapid_deaths < RESPAWN_GUARD_MAX
+}
+
 /// Reap children (mirrors ngx_reap_children): a waitpid loop. A
-/// current-generation worker that exited unexpectedly and cleanly
-/// (exit 0) → respawn (mirrors NGX_PROCESS_RESPAWN); an old-
-/// generation exit → removal.
+/// current-generation worker death → respawn regardless of the
+/// cause (mirrors NGX_PROCESS_RESPAWN's unconditional respawn, with
+/// the crash-loop guard); an old-generation exit → removal.
 fn reap_children(state: &mut MasterState) {
     loop {
         let mut status: libc::c_int = 0;
@@ -513,20 +550,23 @@ fn reap_children(state: &mut MasterState) {
             ngx_core::ngx_debug!("old worker {} exited", pid);
         } else if let Some(pos) = state.workers.iter().position(|&p| p == pid) {
             state.workers.remove(pos);
-            let clean = libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0;
-            if !state.terminate && !state.quit && clean {
-                ngx_core::ngx_warn!("worker {} exited, respawning", pid);
+            // respawn regardless of the death cause (mirrors
+            // NGX_PROCESS_RESPAWN's unconditional respawn — signal
+            // deaths and non-zero exits included; the previous
+            // clean-exit-only deviation left the service down until
+            // the next HUP/redeploy), with the crash-loop guard
+            if respawn_allowed(state) {
+                ngx_core::ngx_warn!("worker {} died (status {:#x}), respawning", pid, status);
                 if !state.listeners.is_empty() {
                     match fork_worker(&state.listeners, &state.config, state.worker_connections) {
                         Ok(np) => state.workers.push(np),
                         Err(e) => ngx_core::ngx_error!("respawn failed: {}", e),
                     }
                 }
-            } else if !clean {
+            } else if !state.terminate && !state.quit {
                 ngx_core::ngx_error!(
-                    "worker {} failed (status {:#x}), not respawning",
-                    pid,
-                    status
+                    "worker {} died repeatedly within a short window — crash-loop guard: not respawning (HUP/redeploy needed)",
+                    pid
                 );
             }
         }
@@ -795,6 +835,8 @@ mod tests {
             terminate: false,
             quit,
             term_delay: 0,
+            rapid_deaths: 0,
+            last_death: None,
         }
     }
 
@@ -1025,8 +1067,11 @@ mod tests {
         assert!(state.workers.is_empty(), "干净退出应被收割移除");
     }
 
-    /// Fault injection: dirty exit (exit 3) → removed without
-    /// respawn (mirrors the WIFEXITED/WEXITSTATUS non-zero branch).
+    /// Fault injection: dirty exit (exit 3) → removed; the respawn
+    /// policy now allows respawning regardless of the death cause
+    /// (cf. NGX_PROCESS_RESPAWN's unconditional respawn + the
+    /// crash-loop guard) — the fixture's empty listeners skip the
+    /// fork, so the observable end state is the same removal.
     #[test]
     fn reap_children_dirty_exit() {
         let _guard = FORK_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
@@ -1045,6 +1090,46 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(state.workers.is_empty());
+    }
+
+    /// Crash-loop guard policy (respawn_allowed): the first death
+    /// is allowed; consecutive rapid deaths accumulate toward the
+    /// cap; the cap blocks; a healthy interval resets the count;
+    /// the stopping phase never respawns.
+    #[test]
+    fn respawn_allowed_guard_sequence() {
+        let mut s = test_state(PathBuf::from("/nonexistent.conf"), false);
+        assert!(respawn_allowed(&mut s), "首次死亡应允许重生");
+        assert_eq!(s.rapid_deaths, 0, "首次死亡不计入快速序列");
+        // rapid consecutive deaths accumulate (each within the window)
+        for i in 1..=4 {
+            assert!(respawn_allowed(&mut s), "快速死亡 {} 应允许重生", i);
+        }
+        assert_eq!(s.rapid_deaths, 4);
+        // the cap blocks further respawns
+        assert!(!respawn_allowed(&mut s), "达到上限应阻止重生");
+        assert_eq!(s.rapid_deaths, RESPAWN_GUARD_MAX);
+        // …and stays blocked while deaths remain rapid
+        assert!(!respawn_allowed(&mut s));
+    }
+
+    #[test]
+    fn respawn_allowed_reset_and_stopping() {
+        let mut s = test_state(PathBuf::from("/nonexistent.conf"), false);
+        assert!(respawn_allowed(&mut s));
+        assert!(respawn_allowed(&mut s)); // rapid #1
+                                          // a healthy interval (last death backdated past the window)
+                                          // resets the count
+        s.last_death =
+            Some(Instant::now() - Duration::from_secs(RESPAWN_GUARD_WINDOW.as_secs() + 1));
+        assert!(respawn_allowed(&mut s), "健康间隔后的死亡应重置计数");
+        assert_eq!(s.rapid_deaths, 0);
+        // the stopping phase never respawns
+        let mut q = test_state(PathBuf::from("/nonexistent.conf"), true);
+        assert!(!respawn_allowed(&mut q));
+        let mut t = test_state(PathBuf::from("/nonexistent.conf"), false);
+        t.terminate = true;
+        assert!(!respawn_allowed(&mut t));
     }
 
     /// Fault injection: USR2 new binary exits early → the reap
