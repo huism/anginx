@@ -235,6 +235,9 @@ pub struct HttpScope<'a> {
     /// `sendfile` three-level accumulation (cf. ngx_http_core_module;
     /// splice zero-copy gate)
     pub sendfile: &'a mut Option<bool>,
+    /// `proxy_intercept_errors` three-level accumulation (cf.
+    /// ngx_http_proxy_module; default off)
+    pub proxy_intercept_errors: &'a mut Option<bool>,
     /// `sub_filter` override (accumulated at http level — mirrors
     /// `ngx_http_sub_filter_module`)
     pub sub_filter_over: &'a mut SubFilterOverride,
@@ -283,6 +286,9 @@ pub struct ServerScope<'a> {
     /// `sendfile` three-level accumulation (cf. ngx_http_core_module;
     /// splice zero-copy gate)
     pub sendfile: &'a mut Option<bool>,
+    /// `proxy_intercept_errors` three-level accumulation (cf.
+    /// ngx_http_proxy_module; default off)
+    pub proxy_intercept_errors: &'a mut Option<bool>,
     /// `sub_filter` override (server level)
     pub sub_filter_over: &'a mut SubFilterOverride,
     /// `if_modified_since` override (server level)
@@ -331,6 +337,9 @@ pub struct LocationScope<'a> {
     /// `sendfile` three-level accumulation (cf. ngx_http_core_module;
     /// splice zero-copy gate)
     pub sendfile: &'a mut Option<bool>,
+    /// `proxy_intercept_errors` three-level accumulation (cf.
+    /// ngx_http_proxy_module; default off)
+    pub proxy_intercept_errors: &'a mut Option<bool>,
     /// `sub_filter` override (location level)
     pub sub_filter_over: &'a mut SubFilterOverride,
     /// `concat` directive group (location level — mirrors
@@ -777,6 +786,7 @@ mod tests {
             keepalive_timeout: None,
             client_header_timeout: None,
             sendfile: None,
+            proxy_intercept_errors: None,
             resolver: None,
             resolver_timeout: None,
             max_ranges: None,

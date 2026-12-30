@@ -1083,6 +1083,12 @@ const PROXY_COMMANDS: &[CommandDef] = &[
         name: "proxy_send_timeout",
         contexts: &[CmdContext::Server, CmdContext::Location],
     },
+    // proxy_intercept_errors: upstream-error interception gate (cf.
+    // ngx_http_proxy_module — http/server/location contexts; default off)
+    CommandDef {
+        name: "proxy_intercept_errors",
+        contexts: &[CmdContext::Http, CmdContext::Server, CmdContext::Location],
+    },
     CommandDef {
         name: "upstream",
         contexts: &[CmdContext::Http],
@@ -1136,6 +1142,20 @@ impl HttpModule for ProxyModule {
                     config::apply_proxy_timeout(d, s.proxy_timeout)?;
                 } else if let Some(l) = scope.location.as_mut() {
                     config::apply_proxy_timeout(d, l.proxy_timeout)?;
+                }
+                Ok(())
+            }
+            // proxy_intercept_errors: flag three-level accumulation (cf.
+            // ngx_http_proxy_module; consumed at the upstream-complete
+            // paths — default off)
+            "proxy_intercept_errors" => {
+                let v = config::parse_bool_flag(d, "proxy_intercept_errors")?;
+                if let Some(h) = scope.http.as_mut() {
+                    *h.proxy_intercept_errors = Some(v);
+                } else if let Some(s) = scope.server.as_mut() {
+                    *s.proxy_intercept_errors = Some(v);
+                } else if let Some(l) = scope.location.as_mut() {
+                    *l.proxy_intercept_errors = Some(v);
                 }
                 Ok(())
             }
@@ -1493,6 +1513,7 @@ mod tests {
         HttpConfig {
             sub_filter: Default::default(),
             sendfile: None,
+            proxy_intercept_errors: None,
             if_modified_since: Default::default(),
             servers: vec![],
             access_log: None,
@@ -1525,6 +1546,7 @@ mod tests {
         ServerConfig {
             sub_filter: Default::default(),
             sendfile: None,
+            proxy_intercept_errors: None,
             if_modified_since: None,
             listen: SocketAddr::from(([127, 0, 0, 1], 0)),
             server_name: vec![],
@@ -1784,6 +1806,7 @@ mod tests {
         crate::config::LocationConfig {
             kind: crate::config::LocationKind::Prefix,
             sendfile: None,
+            proxy_intercept_errors: None,
             prefix: "/".into(),
             regex: None,
             if_modified_since: None,
