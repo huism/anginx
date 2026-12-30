@@ -16,7 +16,20 @@
   (no functional gap under the buffered architecture; throughput
   superseded by session 22 — see the report's session-22 section
   and the "Last updated" bullet below)
-- **Last updated**: 2026-12-29 (session 26: **B/D special — remaining
+- **Last updated**: 2026-12-30 (session 27, part 2: **demo-site
+  HTTPS fixes — the h2 + gzip materialization fix (the blank-page
+  layer: `materialize` compresses the body under the announced
+  `Content-Encoding: gzip`) + the TLS ALPN dual-protocol fix
+  (h2 + http/1.1 — an http/1.1-only client was rejected at the
+  handshake) + the demo suite expanded 70 → 81 (browser-scenario
+  HTTPS regressions); one open ISSUES entry logged (graceful drain
+  excludes idle h2 conns — QUIT hangs on browser keepalives);
+  branch `fix/h2-gzip-materialize`; workspace 669 → 672 tests, all
+  pass; details in the session-27 record part 2 below**. Session 27
+  part 1 (branch `fix/h2-browser-compat`, PR #10 — open): the h2
+  frame-layer fixes (inline PRIORITY-field strip + cross-read frame
+  reassembly + protocol-error GOAWAY). Session 26 (2026-12-29):
+  **B/D special — remaining
   targets landed (parser/lookup constants + proxy per-request
   machinery, one zero-allocation hot-path bundle); the server-bound
   (parallel-ab) measurement protocol removes the pacing-churn
@@ -395,6 +408,98 @@ Below are historical "next steps" records (all completed/closed):
     still dropped
 - Test growth: Linux 326 → 336 (http 230 → 240); host-side pure
   logic 179
+
+## Session 27 record, part 2 (2026-12-30: demo-site HTTPS — h2 + gzip materialization, TLS ALPN dual-protocol, demo-suite expansion; branch `fix/h2-gzip-materialize`)
+
+> Trigger: user report — after the frame-layer fix (part 1, branch
+> `fix/h2-browser-compat` / PR #10) the browser no longer spins but
+> renders a **blank page**; follow-up directive: run all example/
+> HTTPS feature tests on the Aliyun server and fix what they expose
+> (same branch). Branch: `fix/h2-gzip-materialize` (from the latest
+> main per the start-point discipline).
+
+### Diagnosis
+
+- The access log showed the browser's h2 requests completing (200,
+  3730 body bytes) — the document was delivered; the rendering
+  failed client-side.
+- A curl h2 fetch **with** `Accept-Encoding: gzip` exposed the
+  mismatch: the response announced `Content-Encoding: gzip` +
+  `Vary: Accept-Encoding` but the body was the **raw** 3730B HTML
+  (`file`: plain text). The HTTP/1.1 path with the same header
+  returned genuine gzip (1858B, `1f 8b` magic). Browsers always send
+  Accept-Encoding — bare curl and the raw-socket probes never did,
+  which is why the suite (and every earlier probe) missed it.
+- Mechanism: the postprocess gzip branch announces the encoding on
+  the streaming file response (chunked + Content-Encoding + Vary)
+  and defers compression to the HTTP/1 file-read-loop encoder
+  (`gzip_level` on `StreamedFile`); the h2 path then materializes
+  the file into the full body (`static_mod::materialize`) and sends
+  it as-is — raw bytes under the gzip announcement (`response_frames`
+  strips the chunked framing, correctly for h2).
+
+### Fix (landed)
+
+- `static_mod::materialize` compresses the body when `gzip_level` is
+  set (`crate::gzip::compress`; the practically unreachable
+  compression-error path keeps the raw body and drops the encoding
+  claims so the response stays consistent). No-flag responses are
+  untouched (the synchronous `serve()` fallback and the sub_filter
+  path run before the gzip branch — `gzip_level` is None there).
+
+### TLS ALPN dual-protocol + demo-suite HTTPS expansion (landed)
+
+- Per the follow-up directive (run all example/ HTTPS feature tests
+  on the Aliyun server; fix what they expose), the suite was
+  expanded **70 → 81 tests** and one more deviation fixed:
+  - Section F additions (browser-scenario regressions): TLS-h2 +
+    `Accept-Encoding: gzip` (compressed roundtrip via
+    `--compressed` + genuine-compression magic bytes + the
+    Content-Encoding/Vary announcements — the blank-page layer),
+    browser-style rich request headers, and raw-socket probes for
+    the PRIORITY-flag HEADERS and split-frame cases (the spinner
+    layer; frame-level regressions also live in the part-1 unit
+    tests). Two test-harness bugs found and fixed while adding
+    them: `gethdrs` lacked `-k` (the demo cert is not in the
+    server trust store → empty header dumps) and the Vary
+    assertion expected a lowercased value (h2 lowercases field
+    names, not values).
+  - **TLS ALPN dual-protocol**: the server ALPN list was h2-only —
+    an http/1.1-only client was rejected at the handshake; nginx
+    serves h2 + http/1.1. Fixed: the list gains http/1.1. The
+    TLS→HTTP/1 dispatch path (previously never exercised — ALPN
+    always selected h2) verified live on the server: static 200,
+    proxy echo, gzip body (1f8b), browser path unchanged (h2 still
+    selected for h2 offers), ALPN selection confirmed both ways
+    (openssl probes). New unit test `tls_alpn_http11_only_get`;
+    suite additions: TLS http/1.1 static / proxy / gzip. Closes
+    the ALPN deviation entry logged on `fix/h2-browser-compat`
+    (PR #10) — that open row is dropped at merge.
+
+### Verification
+
+- Workspace **672/672** (3 new unit tests: materialize gzip flag →
+  magic + decompress roundtrip; no flag → raw body; TLS ALPN
+  http/1.1-only get); clippy zero warnings; fmt clean.
+- Demo server (Aliyun) suite: **81/81** — the 70-test baseline plus
+  the 11 new HTTPS tests, all passing on the deployed binary.
+- Demo server redeploy (incremental build + restart): h2 +
+  accept-encoding → 1858B gzip body, gunzip == the original 3730B
+  page; h2 without accept-encoding → raw 3730B; HTTP/1.1 unchanged;
+  the part-1 probe matrix re-run on the combined binary: 5/5 at 200,
+  error.log clean.
+- Browser re-check: user-side retry pending.
+
+### Status & next
+
+- Open (logged): the graceful-drain gap for idle h2 connections
+  (`close_idle_connections` excludes them; QUIT hangs on the
+  browser's idle h2 keepalive during redeploys — TERM fallback used);
+  the nginx-semantics cross-check is noted in the entry. The ALPN
+  deviation is closed by this branch (fixed row — drop the open row
+  from PR #10 at merge).
+- Merge note: parts 1 and 2 touch the same ledger/progress areas;
+  merge order and conflict resolution handled at merge time.
 
 ## Session 26 record (2026-12-29: B/D special — parser/lookup constants + proxy per-request machinery landed; the server-bound measurement protocol closes the pacing-churn question)
 

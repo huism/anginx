@@ -12,7 +12,7 @@
   proxy_pass 等）移入长期 backlog——依据见基准报告（缓冲架构无
   功能缺口；吞吐数据已被会话 22 更新——见报告会话 22 节与下方
   "最后更新"条目）
-- **最后更新**：2026-12-29（会话 26：**B/D 专项——余留目标全部落地（解析/查找常数因子 + 代理每请求机械，一组零分配热路径改动）；server-bound（并行 ab）计量协议消除配给搅动伪影——B ut −13.4% / total −5.8%、D ut −13.3% / total −2.6%，全对一致；分支 commit 已合并并推送**——分支 `perf/bd-hotpath-microopt`；workspace 665/665；详情见下方会话 26 记录）。会话 25：**B/D 微优化专项开启——系统调用合并落地（每请求文件调用 6 → 3，B 类 CPU/req −16.5%）+ 构造侧分配清理落地（计量中性、按机械保留）；无分配 serialize 重写经调查回退（净回归——perf 后续定位机制候选：ab 配给负载下的配给搅动）**——分支 `perf/bd-hotpath-microopt`；workspace 664/664；详情见下方会话 25 记录）。会话 24：**问题台账条目——心跳驱动 deadline 跟踪替换每请求超时 SQE**（分支 `perf/timeout-sqe-heartbeat`）：台账"超时 SQE 累积"与"listener.rs 过期注释"两条目落地；新记开放条目一项（`close_fd` 单元测试易感——fd 复用竞态，先于本改动存在）；workspace 664→668 测试全过；演示套件 70/70；详情见下方会话 24 记录）。会话 23：**io_uring 突发语义核验 + 突发流量应对方案起草**——仅文档会话；方案见 `docs/burst-handling.zh.md`，实施按用户决定排队；详情见下方会话 23 记录）。会话 22：**性能专项——可复现性基建 +
+- **最后更新**：2026-12-30（会话 27 之二：**演示站 HTTPS 修复——h2 + gzip 物化修复（空白页层：`materialize` 在已宣告 `Content-Encoding: gzip` 下压缩 body）+ TLS ALPN 双协议修复（h2 + http/1.1——此前 http/1.1-only 客户端握手被拒）+ 演示套件扩展 70 → 81（浏览器场景 HTTPS 回归）；新记开放台账条目一项（优雅排干排除空闲 h2 连接——QUIT 悬挂于浏览器 keepalive）；分支 `fix/h2-gzip-materialize`；workspace 669→672 测试全过；详情见下方会话 27 记录（二）**。会话 27 之一（分支 `fix/h2-browser-compat`，PR #10——开放中）：h2 帧层修复（内联 PRIORITY 字段剥离 + 跨读边界帧重组 + 协议错误 GOAWAY）。会话 26（2026-12-29）：**B/D 专项——余留目标全部落地（解析/查找常数因子 + 代理每请求机械，一组零分配热路径改动）；server-bound（并行 ab）计量协议消除配给搅动伪影——B ut −13.4% / total −5.8%、D ut −13.3% / total −2.6%，全对一致；分支 commit 已合并并推送**——分支 `perf/bd-hotpath-microopt`；workspace 665/665；详情见下方会话 26 记录）。会话 25：**B/D 微优化专项开启——系统调用合并落地（每请求文件调用 6 → 3，B 类 CPU/req −16.5%）+ 构造侧分配清理落地（计量中性、按机械保留）；无分配 serialize 重写经调查回退（净回归——perf 后续定位机制候选：ab 配给负载下的配给搅动）**——分支 `perf/bd-hotpath-microopt`；workspace 664/664；详情见下方会话 25 记录）。会话 24：**问题台账条目——心跳驱动 deadline 跟踪替换每请求超时 SQE**（分支 `perf/timeout-sqe-heartbeat`）：台账"超时 SQE 累积"与"listener.rs 过期注释"两条目落地；新记开放条目一项（`close_fd` 单元测试易感——fd 复用竞态，先于本改动存在）；workspace 664→668 测试全过；演示套件 70/70；详情见下方会话 24 记录）。会话 23：**io_uring 突发语义核验 + 突发流量应对方案起草**——仅文档会话；方案见 `docs/burst-handling.zh.md`，实施按用户决定排队；详情见下方会话 23 记录）。会话 22：**性能专项——可复现性基建 +
   handler 上下文 IO 优化**（分支 `perf/bench-repro-static-fastpath`）：
   bench-m9.sh 升级（CPU 钉核、足量预热、≥3s 运行时长、合理性过滤、
   CV% 指标、环境快照）；四项波次模型优化对照 nginx handler 上下文
@@ -273,6 +273,83 @@
     ngx_http_keepalive_handler）；e2e x2（同段双 GET、POST(CL)+GET
     上游 body 纯净断言）；偏差：chunked 终止块后超出字节仍丢弃
 - 测试增长：Linux 326 → 336（http 230 → 240）；宿主机纯逻辑 179
+
+## 会话 27 记录（二）（2026-12-30：演示站 HTTPS——h2 + gzip 物化、TLS ALPN 双协议、演示套件扩展；分支 `fix/h2-gzip-materialize`）
+
+> 触发：用户上报——帧层修复（之一，分支 `fix/h2-browser-compat` /
+> PR #10）之后浏览器不再转圈，但渲染**空白页**；后续指示：在阿里云
+> 服务器执行 example/ 全部 HTTPS 功能测试、有问题则修复（同分支
+> 开发）。分支：`fix/h2-gzip-materialize`（按开发起点纪律从最新
+> main 创建）。
+
+### 诊断
+
+- access log 显示浏览器 h2 请求已完成（200、3730 body 字节）——
+  文档已送达；渲染在客户端失败。
+- 带 `Accept-Encoding: gzip` 的 curl h2 抓取暴露不一致：响应宣告
+  `Content-Encoding: gzip` + `Vary: Accept-Encoding`，但 body 是
+  **原始** 3730B HTML（`file`：纯文本）。同头部的 HTTP/1.1 路径
+  返回真 gzip（1858B、`1f 8b` 魔数）。浏览器总是发送
+  Accept-Encoding——裸 curl 与 raw-socket 探针从不发送，故测试
+  套件（与之前所有探针）从未捕获。
+- 机制：postprocess 的 gzip 分支在流式文件响应上宣告编码
+  （chunked + Content-Encoding + Vary）并把压缩推迟给 HTTP/1
+  文件读循环编码器（`StreamedFile` 的 `gzip_level`）；h2 路径随后
+  将文件物化为完整 body（`static_mod::materialize`）并原样发送——
+  gzip 宣告下的原始字节（`response_frames` 剥掉 chunked 框架，
+  对 h2 而言正确）。
+
+### 修复（已落地）
+
+- `static_mod::materialize` 在 `gzip_level` 置位时压缩 body
+  （`crate::gzip::compress`；实际不可达的压缩错误路径保留原始
+  body 并去掉编码宣告以保持响应一致）。无标志响应不受影响
+  （同步 `serve()` 兜底与 sub_filter 路径在 gzip 分支之前运行——
+  彼处 `gzip_level` 为 None）。
+
+### TLS ALPN 双协议 + 演示套件 HTTPS 扩展（已落地）
+
+- 按后续指示（在阿里云服务器执行 example/ 全部 HTTPS 功能测试、
+  有问题则修复），套件扩展 **70 → 81 项**，并修复一处偏差：
+  - F 节新增（浏览器场景回归）：TLS-h2 + `Accept-Encoding: gzip`
+    （`--compressed` 解压回环 + 真实压缩魔数 + Content-Encoding/
+    Vary 宣告——空白页层）、浏览器风格富请求头、PRIORITY 标志
+    HEADERS 与拆帧场景的 raw-socket 探针（转圈层；帧级回归同时
+    存在于之一的单元测试）。新增过程中发现并修复两处测试自身
+    缺陷：`gethdrs` 缺 `-k`（演示证书不在服务器信任库 → 头部
+    dump 为空）与 Vary 断言写了小写值（h2 小写的是字段名而非
+    值）。
+  - **TLS ALPN 双协议**：服务器 ALPN 列表原为仅 h2——
+    http/1.1-only 客户端握手被拒；nginx 以 h2 + http/1.1 服务。
+    修复：列表补 http/1.1。TLS→HTTP/1 派发路径（此前从未走通
+    ——ALPN 总选 h2）已在服务器在线验证：静态 200、代理回显、
+    gzip body（1f8b）、浏览器路径不变（offer h2 仍选 h2）、ALPN
+    选择双向确认（openssl 探针）。新单元测试
+    `tls_alpn_http11_only_get`；套件新增：TLS http/1.1 静态/
+    代理/gzip。了结记于 `fix/h2-browser-compat`（PR #10）的 ALPN
+    偏差条目——合并时删除该开放行。
+
+### 验证
+
+- workspace **672/672**（3 项新单元测试：物化 gzip 标志 → 魔数
+  + 解压往返与原文一致；无标志 → 原始 body；TLS ALPN
+  http/1.1-only 请求）；clippy 零告警；fmt 干净。
+- 演示服务器（阿里云）套件：**81/81**——70 项基线 + 11 项新
+  HTTPS 测试，全部在已部署二进制上通过。
+- 演示服务器重部署（增量构建 + 重启）：h2 + accept-encoding →
+  1858B gzip body，gunzip == 原始 3730B 页面；h2 无
+  accept-encoding → 原始 3730B；HTTP/1.1 不变；之一的探针矩阵在
+  合并二进制上重跑：5/5 全 200、error.log 干净。
+- 浏览器复验：待用户侧重试。
+
+### 状态与下一步
+
+- 开放（已落账）：空闲 h2 连接的优雅排干缺口（
+  `close_idle_connections` 排除它们；重部署时 QUIT 悬挂于浏览器
+  空闲 h2 keepalive——TERM 兜底）；nginx 语义对照已记入条目。
+  ALPN 偏差由本分支了结（已修复行——合并时删除 PR #10 的开放行）。
+- 合并备注：之一与之二触及相同台账/进度区域；合并顺序与冲突
+  解决在合并时处理。
 
 ## 会话 26 记录（2026-12-29：B/D 专项——解析/查找常数因子 + 代理每请求机械落地；server-bound 计量协议了结配给搅动问题）
 

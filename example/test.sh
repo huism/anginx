@@ -34,8 +34,9 @@ code() { curl -s -o /dev/null -m 10 -w '%{http_code}' "$@"; }
 body() { curl -s -m 10 "$@"; }
 hdrs() { curl -sI -m 10 "$@"; }
 # fetch response headers via GET (HEAD has no body — body-related features like gzip don't apply,
-# cf. the nginx HEAD no-compression semantics)
-gethdrs() { curl -s -D - -o /dev/null -m 10 "$@" | tr -d '\r'; }
+# cf. the nginx HEAD no-compression semantics); -k: the demo cert is not in
+# the system trust store (TLS call sites; harmless for http)
+gethdrs() { curl -sk -D - -o /dev/null -m 10 "$@" | tr -d '\r'; }
 
 # ---- prerequisite check ----
 if [ "$(code "$BASE/")" != "200" ]; then
@@ -195,6 +196,111 @@ expect_eq "TLS ALPN 协商 h2" "$v" "2"
 # proxy_pass under TLS-h2 (shared rustls session, stream task writes encrypted response frames)
 tj=$(curl -sk -m 10 --http2 "$TLS/api/echo")
 expect "TLS-h2 下 proxy_pass" "$tj" '"method": "GET"'
+
+# TLS-h2 + gzip: browser-scenario regression (defect history: the response
+# announced Content-Encoding: gzip but the body went out as raw bytes →
+# browser inflate failure rendered a blank page). --compressed validates the
+# full decompress roundtrip; the magic-byte check validates the body is
+# genuinely compressed (not merely announced)
+cc=$(curl -s --compressed -sk -o /tmp/ngx-demo-tls-gz.html -m 10 -w '%{http_code}' "$TLS/")
+expect_eq "TLS-h2 + Accept-Encoding: gzip → 200（压缩回环）" "$cc" "200"
+expect "TLS-h2 gzip 响应体可用（--compressed 解压成功）" "$(cat /tmp/ngx-demo-tls-gz.html)" "anginx"
+curl -sk -H 'Accept-Encoding: gzip' -o /tmp/ngx-demo-tls-gz.bin -m 10 "$TLS/"
+magic=$(od -An -tx1 -N2 /tmp/ngx-demo-tls-gz.bin | tr -d ' ')
+expect_eq "TLS-h2 gzip 响应体魔数（1f8b——body 真实压缩）" "$magic" "1f8b"
+gzhdr=$(gethdrs -H 'Accept-Encoding: gzip' "$TLS/")
+expect "TLS-h2 gzip 宣告（Content-Encoding）" "$gzhdr" "content-encoding: gzip"
+# h2 wire lowercases field NAMES but not values — the Vary value keeps the
+# header-name casing (cf. the HTTP/1 assertion in section C)
+expect "TLS-h2 gzip 宣告（Vary）" "$gzhdr" "vary: Accept-Encoding"
+
+# browser-style rich request headers over TLS-h2 (sec-ch-ua / sec-fetch-* /
+# upgrade-insecure-requests — the Chrome navigation shape that exposed the
+# inline-priority defect)
+bh=$(curl -sk -m 10 -o /dev/null -w '%{http_code}' "$TLS/" \
+    -H 'sec-ch-ua: "Chromium";v="148", "Google Chrome";v="148", "Not?A_Brand";v="99"' \
+    -H 'sec-ch-ua-mobile: ?0' -H 'sec-ch-ua-platform: "macOS"' \
+    -H 'sec-fetch-mode: navigate' -H 'sec-fetch-site: none' -H 'sec-fetch-user: ?1' \
+    -H 'sec-fetch-dest: document' -H 'upgrade-insecure-requests: 1' \
+    -H 'accept: text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8' \
+    -H 'accept-language: zh-CN,zh;q=0.9')
+expect_eq "TLS-h2 浏览器风格富请求头 → 200" "$bh" "200"
+
+# TLS-h2 frame-layer regressions (raw-socket probes): HEADERS carrying the
+# PRIORITY flag (5-octet inline priority field — Chrome/Blink sets it, curl
+# never does) and a HEADERS frame split across read boundaries must both
+# complete (defect history: the inline field leaked into HPACK → the request
+# died silently; the incomplete tail was dropped → the connection desynced)
+frameprobe=$(python3 - <<'PYEOF'
+import socket, ssl, struct, time
+PREFACE = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+def frame(t, f, sid, p):
+    return struct.pack("!I", len(p))[1:] + bytes([t, f]) + struct.pack("!I", sid) + p
+def block():
+    v = b"127.0.0.1:18443"
+    return b"\x82\x87\x84\x41" + bytes([len(v)]) + v
+def connect():
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    ctx.set_alpn_protocols(["h2"])
+    return ctx.wrap_socket(socket.create_connection(("127.0.0.1", 18443), timeout=8))
+def collect(t, dur=3.0):
+    t.settimeout(dur)
+    buf = b""
+    try:
+        while True:
+            c = t.recv(65536)
+            if not c:
+                break
+            buf += c
+    except (socket.timeout, ConnectionResetError):
+        pass
+    return buf
+def has_200(buf):
+    # walk frames; a HEADERS payload starting with 0x88 is the indexed :status 200
+    i = 0
+    while i + 9 <= len(buf):
+        ln = int.from_bytes(buf[i:i+3], "big")
+        if buf[i+3] == 1 and buf[i+9:i+10] == b"\x88":
+            return True
+        i += 9 + ln
+    return False
+results = []
+# case 1: HEADERS + PRIORITY flag (inline priority field ahead of the block)
+try:
+    t = connect()
+    t.sendall(PREFACE + frame(4, 0, 0, b"") + frame(1, 0x25, 1, b"\x00\x00\x00\x00\xc9" + block()))
+    results.append("PRIORITY-OK" if has_200(collect(t)) else "PRIORITY-FAIL")
+    t.close()
+except Exception:
+    results.append("PRIORITY-FAIL")
+# case 2: HEADERS split mid-frame across two writes (read-boundary reassembly)
+try:
+    t = connect()
+    h = frame(1, 0x5, 1, block())
+    t.sendall(PREFACE + frame(4, 0, 0, b"") + h[:12])
+    time.sleep(0.3)
+    t.sendall(h[12:])
+    results.append("SPLIT-OK" if has_200(collect(t)) else "SPLIT-FAIL")
+    t.close()
+except Exception:
+    results.append("SPLIT-FAIL")
+print(" ".join(results))
+PYEOF
+)
+expect "TLS-h2 HEADERS 带 PRIORITY 标志 → 200" "$frameprobe" "PRIORITY-OK"
+expect "TLS-h2 HEADERS 跨读拆分 → 200" "$frameprobe" "SPLIT-OK"
+
+# TLS + HTTP/1.1 (ALPN http/1.1-only offer — cf. the nginx ALPN list
+# h2 + http/1.1; an h2-only list rejects such clients at the handshake)
+h11=$(curl -sk --http1.1 -o /dev/null -w '%{http_code}' -m 10 "$TLS/")
+expect_eq "TLS http/1.1（仅 http/1.1 ALPN）→ 200" "$h11" "200"
+h11j=$(curl -sk --http1.1 -m 10 "$TLS/api/echo")
+expect "TLS http/1.1 下 proxy_pass" "$h11j" '"method": "GET"'
+curl -sk --http1.1 -H 'Accept-Encoding: gzip' -o /tmp/ngx-demo-tls-h11-gz.bin -m 10 "$TLS/css/style.css"
+h11magic=$(od -An -tx1 -N2 /tmp/ngx-demo-tls-h11-gz.bin | tr -d ' ')
+expect_eq "TLS http/1.1 gzip 响应体魔数（1f8b）" "$h11magic" "1f8b"
 
 # ============================================================
 head2 "G. 连接行为与并发"

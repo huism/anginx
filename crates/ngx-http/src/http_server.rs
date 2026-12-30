@@ -7403,7 +7403,10 @@ fn build_sni_tls_config(servers: &[ServerConfig]) -> io::Result<Arc<rustls::Serv
     .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
     .with_no_client_auth()
     .with_cert_resolver(Arc::new(SniResolver { entries, fallback }));
-    cfg.alpn_protocols = vec![b"h2".to_vec()];
+    // ALPN list (cf. the ngx_http_v2_module http2 directive: nginx serves
+    // h2 + http/1.1 over TLS — an h2-only list rejects http/1.1-only
+    // clients at the handshake ("peer doesn't support any known protocol"))
+    cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     Ok(Arc::new(cfg))
 }
 
@@ -13830,6 +13833,24 @@ mod tests {
         handle.stop();
         jh.join().unwrap();
         let _ = fs::remove_dir_all(std::env::temp_dir().join("ioring-http-test-tlsalpn"));
+    }
+
+    /// An http/1.1-only ALPN offer is served over HTTP/1.1 (cf. the
+    /// nginx ALPN list h2 + http/1.1 — an h2-only list rejected such
+    /// clients at the handshake).
+    #[test]
+    fn tls_alpn_http11_only_get() {
+        let (jh, handle, addr) = tls_test_server("tlsalpn11");
+        let url = format!("https://{}/hello.txt", addr);
+        let body = curl_h2(&["--insecure", "--http1.1"], &url);
+        assert!(
+            body.contains("hello world"),
+            "TLS http/1.1 响应异常: {:?}",
+            body
+        );
+        handle.stop();
+        jh.join().unwrap();
+        let _ = fs::remove_dir_all(std::env::temp_dir().join("ioring-http-test-tlsalpn11"));
     }
 
     /// SNI multi-certificate selection (mirrors ngx_http_ssl_module's
