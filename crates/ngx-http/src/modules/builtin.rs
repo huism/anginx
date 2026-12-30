@@ -112,6 +112,13 @@ const CORE_COMMANDS: &[CommandDef] = &[
         name: "keepalive_timeout",
         contexts: &[CmdContext::Http, CmdContext::Server, CmdContext::Location],
     },
+    // client_header_timeout: request-line/header wait deadline (cf.
+    // the ngx_http_core_module directive — default 60s; http/server/
+    // location contexts, three-level merge)
+    CommandDef {
+        name: "client_header_timeout",
+        contexts: &[CmdContext::Http, CmdContext::Server, CmdContext::Location],
+    },
     // sendfile: splice zero-copy gate (cf. the ngx_http_core_module
     // sendfile directive; default off — nginx default semantics)
     CommandDef {
@@ -397,6 +404,21 @@ impl HttpModule for CoreModule {
                     *s.keepalive_timeout = Some(dur);
                 } else if let Some(l) = scope.location.as_mut() {
                     *l.keepalive_timeout = Some(dur);
+                }
+                Ok(())
+            }
+            // client_header_timeout: time-value parse + three-level
+            // accumulation (cf. the ngx_http_core_module merge
+            // semantics; enforcement see effective_client_header_timeout)
+            "client_header_timeout" => {
+                let v = config::first_arg(d, "client_header_timeout")?;
+                let dur = config::parse_time_value(&v, "client_header_timeout")?;
+                if let Some(h) = scope.http.as_mut() {
+                    *h.client_header_timeout = Some(dur);
+                } else if let Some(s) = scope.server.as_mut() {
+                    *s.client_header_timeout = Some(dur);
+                } else if let Some(l) = scope.location.as_mut() {
+                    *l.client_header_timeout = Some(dur);
                 }
                 Ok(())
             }
@@ -1481,6 +1503,7 @@ mod tests {
             upstreams: vec![],
             module_kv: Vec::new(),
             keepalive_timeout: None,
+            client_header_timeout: None,
             resolver: None,
             resolver_timeout: None,
             max_ranges: crate::config::DEFAULT_MAX_RANGES,
@@ -1521,6 +1544,7 @@ mod tests {
             ssl_certificate: None,
             ssl_certificate_key: None,
             keepalive_timeout: None,
+            client_header_timeout: None,
             resolver: None,
             resolver_timeout: None,
             max_ranges: None,
@@ -1777,6 +1801,7 @@ mod tests {
             proxy_pass: None,
             proxy_timeout: Default::default(),
             keepalive_timeout: None,
+            client_header_timeout: None,
             resolver: None,
             resolver_timeout: None,
             max_ranges: None,

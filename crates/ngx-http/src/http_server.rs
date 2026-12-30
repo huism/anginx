@@ -131,6 +131,10 @@ const PERSISTENT_TASKS_BASE: usize = 2;
 enum DeadlineKind {
     /// keepalive idle wait (mirrors ngx_http_keepalive's ngx_add_timer)
     KaIdle,
+    /// request-line/header wait (mirrors the client_header_timeout
+    /// ngx_add_timer arms: connection setup → first request, the TLS
+    /// handshake wait, and the h2 preface/first-HEADERS wait)
+    ClientHeader,
     /// upstream connect phase (proxy_connect_timeout)
     ProxyConnect,
     /// upstream request-send phase (proxy_send_timeout)
@@ -915,6 +919,18 @@ struct HttpConn {
     /// Host-routed server/location-level overrides do not participate;
     /// cf. nginx's per-request loc_conf, deferred to later work)
     ka_timeout: Duration,
+    /// client_header_timeout effective duration (taken at accept time
+    /// from the listener's default server effective_client_header_timeout
+    /// — the same default-server criterion/deviation as ka_timeout)
+    ch_timeout: Duration,
+    /// Request-wait window end (cf. the client_header_timeout
+    /// ngx_add_timer: a fixed window from the arm point — accept (the
+    /// first-request / TLS-handshake wait), handshake completion (the
+    /// post-handshake request wait), or the first partial read of a
+    /// subsequent request cycle; partial data never extends it, cf.
+    /// the vendor's `!rev->timer_set` re-arm guards). None = no window
+    /// (request complete / idle wait — the KaIdle deadline takes over)
+    ch_deadline: Option<Instant>,
     state: ConnState,
     /// Read target buffer. No-alias discipline: the state machine does
     /// not access it while the Read SQE is in flight. Task-owned Arc
@@ -1012,6 +1028,8 @@ impl HttpConn {
             listener_idx: 0,
             ka_idle: false,
             ka_timeout: crate::config::DEFAULT_KEEPALIVE_TIMEOUT,
+            ch_timeout: crate::config::DEFAULT_CLIENT_HEADER_TIMEOUT,
+            ch_deadline: None,
             state: ConnState::Reading,
             read_buf: Arc::from(vec![0u8; READ_BUF_CAP].into_boxed_slice()),
             parser: RequestParser::new(),
@@ -2063,8 +2081,13 @@ impl HttpServer {
             Some(t) => t,
             None => return,
         };
-        let (fd, buf, keep) = match &*task {
-            Task::Conn(c) => (c.fd, c.read_buf.as_ptr() as *mut u8, c.read_buf.clone()),
+        let (fd, buf, keep, ch_window) = match &*task {
+            Task::Conn(c) => (
+                c.fd,
+                c.read_buf.as_ptr() as *mut u8,
+                c.read_buf.clone(),
+                c.ch_deadline,
+            ),
             _ => return,
         };
         drop(task);
@@ -2080,6 +2103,13 @@ impl HttpServer {
         unsafe {
             self.ring.push(sqe);
         };
+        // client_header window: re-arm under the fresh cookie while live
+        // (cf. the ngx_add_timer one-shot semantics — the fixed window
+        // end lives on the conn, partial data never extends it)
+        if let Some(d) = ch_window {
+            let remaining = d.saturating_duration_since(Instant::now());
+            self.arm_deadline(cookie, remaining, DeadlineKind::ClientHeader);
+        }
     }
 
     fn register_write(&mut self, cookie: Cookie) {
@@ -2264,6 +2294,9 @@ impl HttpServer {
                 DeadlineKind::KaIdle => {
                     matches!(&*t, Task::Conn(c) if c.ka_idle)
                 }
+                DeadlineKind::ClientHeader => {
+                    matches!(&*t, Task::Conn(c) if c.ch_deadline.is_some() && !c.ka_idle)
+                }
                 DeadlineKind::ProxyConnect => {
                     matches!(&*t, Task::Conn(c) if c.state == ConnState::ProxyConnecting)
                 }
@@ -2291,6 +2324,7 @@ impl HttpServer {
         // drop the slab Arc before the handler re-borrows self mutably
         match kind {
             DeadlineKind::KaIdle => self.on_keepalive_timeout(-libc::ETIME, cookie),
+            DeadlineKind::ClientHeader => self.on_client_header_timeout(-libc::ETIME, cookie),
             DeadlineKind::ProxyConnect => self.on_proxy_connect(-libc::ETIME, cookie),
             DeadlineKind::ProxySend => self.on_proxy_write(-libc::ETIME, cookie),
             DeadlineKind::ProxyRead => self.on_proxy_read(-libc::ETIME, cookie),
@@ -2401,6 +2435,97 @@ impl HttpServer {
         self.remove_task(conn_cookie); // drop → close fd (the kernel releases the file when the armed read completes)
     }
 
+    /// Client-header-timeout expiry (mirrors the client_header_timeout
+    /// timer: the fixed window armed at connection setup / handshake
+    /// completion / a subsequent cycle's first partial read — cf. the
+    /// ngx_add_timer arms of ngx_http_init_connection,
+    /// ngx_http_wait_request_handler, ngx_http_read_request_header and
+    /// ngx_http_v2_init). Close behavior mirrors the vendor's per-phase
+    /// timedout paths:
+    /// - h2 conn: GOAWAY(PROTOCOL_ERROR) then close (cf.
+    ///   ngx_http_v2_read_handler → ngx_http_finalize_connection)
+    /// - request bytes already received, request incomplete: a 408
+    ///   response then close (cf. ngx_http_process_request_line /
+    ///   ngx_http_process_request_header → ngx_http_close_request with
+    ///   NGX_HTTP_REQUEST_TIME_OUT)
+    /// - no request bytes yet: silent close (cf.
+    ///   ngx_http_wait_request_handler → ngx_http_close_connection)
+    fn on_client_header_timeout(&mut self, res: i32, conn_cookie: Cookie) {
+        if res != -libc::ETIME {
+            return; // defensive: cancel/anomaly ignored uniformly
+        }
+        let task = match self.remove_task(conn_cookie) {
+            Some(t) => t,
+            None => return,
+        };
+        let mut conn = match Arc::try_unwrap(task) {
+            Ok(Task::Conn(c)) => c,
+            Ok(_) | Err(_) => return,
+        };
+        // The conn sat in a read wait when the window fired: an armed
+        // Read SQE may still be in flight, and io_uring holds a file
+        // reference for it — a bare close would not emit FIN (cf.
+        // on_keepalive_timeout's shutdown-first discipline). SHUT_RD
+        // wakes that read (EOF → the stale CQE is ignored and the
+        // retention released) without touching the send side, so the
+        // 408 / GOAWAY response still goes out and the close that
+        // follows completes the FIN.
+        if conn.fd >= 0 {
+            unsafe {
+                libc::shutdown(conn.fd, libc::SHUT_RD);
+            }
+        }
+        // h2: announce with GOAWAY first, then close (cf. the v2 read
+        // handler's timedout path finalizing with
+        // NGX_HTTP_V2_PROTOCOL_ERROR)
+        let goaway = conn.h2.as_mut().map(|h2| h2.timeout_goaway_frames());
+        if let Some(frames) = goaway {
+            if frames.is_empty() {
+                // already closed → nothing to announce; silent close
+                unsafe {
+                    libc::shutdown(conn.fd, libc::SHUT_RDWR);
+                }
+                return; // conn drop → close fd
+            }
+            ngx_core::ngx_warn!("client header timeout (h2): sending GOAWAY");
+            self.write_h2_frames(conn, frames, false);
+            return;
+        }
+        if !conn.parser.is_idle() {
+            // request bytes received but the request incomplete → 408
+            // (cf. ngx_http_close_request(r, NGX_HTTP_REQUEST_TIME_OUT));
+            // deviations: the response version is fixed 1.1 (the partial
+            // request line carries no parseable version) and the
+            // error_page resolution uses the http level only (location
+            // unknown — same simplification as the parse-error path)
+            ngx_core::ngx_warn!("client header timeout: sending 408");
+            let mut resp = error_page(HttpVersion::HTTP_1_1, 408, false);
+            if !self.config.error_pages.is_empty() {
+                let server = &self.config.servers[0];
+                resp = self.apply_error_page(
+                    &self.config.error_pages,
+                    resp,
+                    HttpVersion::HTTP_1_1,
+                    server,
+                    None,
+                );
+            }
+            self.apply_response(conn, &resp, false, None);
+            return;
+        }
+        // no request bytes yet → silent close (cf.
+        // ngx_http_wait_request_handler's timedout path)
+        ngx_core::ngx_warn!("client header timeout: closing connection");
+        // shutdown first wakes the armed read and sends FIN (the in-flight
+        // io_uring file reference would delay FIN otherwise — cf.
+        // on_keepalive_timeout); the armed_reads retention keeps the read
+        // buffer alive until the stale CQE lands
+        unsafe {
+            libc::shutdown(conn.fd, libc::SHUT_RDWR);
+        }
+        // conn drop → close fd
+    }
+
     fn on_accept(&mut self, res: i32, ud: Cookie) {
         // listener index (Task::Accept(i) — chained registration and TLS grouping criterion)
         let idx = match self.slab.get(ud) {
@@ -2455,6 +2580,16 @@ impl HttpServer {
         conn.ka_timeout = self
             .config
             .effective_keepalive_timeout(&self.config.servers[self.default_idx_for(&conn)], None);
+        // client_header_timeout duration (same default-server
+        // criterion/deviation as ka_timeout) + the window start: armed
+        // at connection setup (cf. ngx_http_init_connection's
+        // ngx_add_timer — covers the plaintext first-request wait and
+        // the TLS handshake wait)
+        conn.ch_timeout = self.config.effective_client_header_timeout(
+            &self.config.servers[self.default_idx_for(&conn)],
+            None,
+        );
+        conn.ch_deadline = Some(Instant::now() + conn.ch_timeout);
         // TLS connection (cf. ngx_ssl_init + handshake start): rustls
         // ServerConnection + TlsHandshake state
         if let Some(cfg) = self.tls_listeners[idx].clone() {
@@ -2499,8 +2634,8 @@ impl HttpServer {
         match c.h2_shared.as_ref() {
             // pre-first-request conn (no stream ever dispatched): the drain
             // closes it (nothing in flight); the idle reaping is not armed —
-            // the vendor's client_header_timeout for the pre-first-request
-            // wait is not implemented (open ledger note)
+            // the stall window is bounded by the client_header_timeout
+            // deadline instead (fire → GOAWAY, cf. on_client_header_timeout)
             None => draining,
             Some(sh) => {
                 let sh = sh.lock().unwrap_or_else(|e| e.into_inner());
@@ -2767,6 +2902,12 @@ impl HttpServer {
             // decrypted and cached the plaintext — drain it into the pipeline immediately (otherwise the
             // request stalls until the next read; the client idles into deadlock)
             conn.state = ConnState::Reading;
+            // the client_header window restarts for the post-handshake
+            // request wait (cf. ngx_http_wait_request_handler's
+            // ngx_add_timer after the handshake completes — the
+            // handshake stall itself was covered by the accept-time
+            // window)
+            conn.ch_deadline = Some(Instant::now() + conn.ch_timeout);
             // ALPN h2 → h2 mode (cf. the ngx_http_v2 post-handshake initialization)
             let alpn_h2 = conn
                 .tls
@@ -2947,8 +3088,21 @@ impl HttpServer {
         }
 
         let (feed, consumed) = conn.parser.feed_progress(data);
+        // client_header window lifecycle (cf. ngx_http_process_request's
+        // ngx_del_timer): the wait window ends when the request completes
+        // or fails to parse; a subsequent request cycle re-arms fresh at
+        // its first partial read
+        if !matches!(feed, RequestFeed::NeedMore) {
+            conn.ch_deadline = None;
+        }
         match feed {
             RequestFeed::NeedMore => {
+                // fresh window for a subsequent request cycle (the
+                // pre-first-request window was armed at accept /
+                // handshake completion)
+                if conn.ch_deadline.is_none() {
+                    conn.ch_deadline = Some(Instant::now() + conn.ch_timeout);
+                }
                 let nc = self.slab.insert(Task::Conn(conn));
                 self.register_read(nc);
             }
@@ -3197,6 +3351,10 @@ impl HttpServer {
                     headers,
                     body,
                 } => {
+                    // the first stream ends the conn-level request wait
+                    // window (cf. ngx_http_v2_create_stream deleting the
+                    // conn read timer)
+                    conn.ch_deadline = None;
                     match self.serve_h2_request(
                         &conn,
                         method,
@@ -3656,6 +3814,16 @@ impl HttpServer {
             if !conn.pipeline_buf.is_empty() {
                 let buf = std::mem::take(&mut conn.pipeline_buf);
                 self.feed_read_data(conn, &buf);
+                return;
+            }
+            // h2 pre-first-request conn: the HTTP/1 idle transition does
+            // not apply — the client_header window (still live: no stream
+            // dispatched yet) bounds the wait instead (fire → GOAWAY, cf.
+            // ngx_http_v2_init's ngx_add_timer). Post-first-stream h2 conns
+            // (window cleared at the stream) keep the KaIdle ride.
+            if conn.h2.is_some() && conn.ch_deadline.is_some() {
+                let nc = self.slab.insert(Task::Conn(conn));
+                self.register_read(nc);
                 return;
             }
             // idle wait → deadline arm (cf. the ngx_add_timer of
@@ -8284,6 +8452,7 @@ mod tests {
                 ssl_certificate: None,
                 ssl_certificate_key: None,
                 keepalive_timeout: None,
+                client_header_timeout: None,
                 sendfile: None,
                 resolver: None,
                 resolver_timeout: None,
@@ -8300,6 +8469,7 @@ mod tests {
             upstreams: vec![],
             module_kv: Vec::new(),
             keepalive_timeout: None,
+            client_header_timeout: None,
             resolver: None,
             resolver_timeout: None,
             max_ranges: crate::config::DEFAULT_MAX_RANGES,
@@ -8601,6 +8771,7 @@ mod tests {
                 ssl_certificate: None,
                 ssl_certificate_key: None,
                 keepalive_timeout: Some(Duration::from_secs(1)),
+                client_header_timeout: None,
                 resolver: None,
                 resolver_timeout: None,
                 max_ranges: None,
@@ -8616,6 +8787,7 @@ mod tests {
             upstreams: vec![],
             module_kv: Vec::new(),
             keepalive_timeout: None,
+            client_header_timeout: None,
             resolver: None,
             resolver_timeout: None,
             max_ranges: crate::config::DEFAULT_MAX_RANGES,
@@ -8674,6 +8846,7 @@ mod tests {
                 ssl_certificate: None,
                 ssl_certificate_key: None,
                 keepalive_timeout: Some(Duration::ZERO),
+                client_header_timeout: None,
                 resolver: None,
                 resolver_timeout: None,
                 max_ranges: None,
@@ -8689,6 +8862,7 @@ mod tests {
             upstreams: vec![],
             module_kv: Vec::new(),
             keepalive_timeout: Some(Duration::ZERO),
+            client_header_timeout: None,
             resolver: None,
             resolver_timeout: None,
             max_ranges: crate::config::DEFAULT_MAX_RANGES,
@@ -8710,6 +8884,248 @@ mod tests {
         // connection closed after the response (EOF) — the second sequential request cannot reuse it
         let mut extra = [0u8; 1];
         assert_eq!(s.read(&mut extra).unwrap(), 0, "0 → 响应后关闭连接");
+
+        handle.stop();
+        jh.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Config with a server-level `client_header_timeout` (everything
+    /// else mirrors [`test_config`]).
+    fn test_config_ch(root: &Path, ch: Option<Duration>) -> Arc<HttpConfig> {
+        Arc::new(HttpConfig {
+            sub_filter: Default::default(),
+            sendfile: None,
+            if_modified_since: Default::default(),
+            servers: vec![ServerConfig {
+                sub_filter: Default::default(),
+                if_modified_since: None,
+                listen: "127.0.0.1:0".parse().unwrap(),
+                server_name: vec![],
+                default_server: false,
+                root: root.to_path_buf(),
+                index: vec!["index.html".into()],
+                locations: vec![],
+                etag: false,
+                autoindex: false,
+                error_pages: None,
+                client_max_body_size: None,
+                gzip: crate::config::GzipOverride::default(),
+                proxy_pass: None,
+                proxy_timeout: Default::default(),
+                ssl: false,
+                reuseport: false,
+                ssl_certificate: None,
+                ssl_certificate_key: None,
+                keepalive_timeout: None,
+                client_header_timeout: ch,
+                sendfile: None,
+                resolver: None,
+                resolver_timeout: None,
+                max_ranges: None,
+                next_upstream: None,
+                next_upstream_tries: None,
+                next_upstream_timeout: None,
+            }],
+            access_log: None,
+            log_formats: Vec::new(),
+            error_pages: vec![],
+            client_max_body_size: crate::config::DEFAULT_CLIENT_MAX_BODY_SIZE,
+            gzip: crate::gzip::GzipConfig::default(),
+            upstreams: vec![],
+            module_kv: Vec::new(),
+            keepalive_timeout: None,
+            client_header_timeout: None,
+            resolver: None,
+            resolver_timeout: None,
+            max_ranges: crate::config::DEFAULT_MAX_RANGES,
+            next_upstream: crate::config::DEFAULT_NEXT_UPSTREAM,
+            next_upstream_tries: 0,
+            next_upstream_timeout: std::time::Duration::ZERO,
+        })
+    }
+
+    /// client_header_timeout — pre-first-request wait (no bytes ever
+    /// sent): the window expiry closes the connection silently, no
+    /// response (cf. ngx_http_wait_request_handler's timedout path →
+    /// ngx_http_close_connection).
+    #[test]
+    fn client_header_timeout_pre_request_closes() {
+        let root = test_root("ch_pre");
+        let config = test_config_ch(&root, Some(Duration::from_secs(1)));
+        let (jh, handle, addr) = spawn_config(config);
+
+        let mut s = connect(addr);
+        let mut buf = [0u8; 1];
+        assert_eq!(
+            s.read(&mut buf).unwrap(),
+            0,
+            "首请求停滞超时应静默关闭连接（无响应字节）"
+        );
+
+        handle.stop();
+        jh.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// client_header_timeout — partial request line (no CRLF yet): the
+    /// window expiry answers 408 then closes (cf.
+    /// ngx_http_process_request_line's timedout path →
+    /// ngx_http_close_request(r, NGX_HTTP_REQUEST_TIME_OUT)).
+    #[test]
+    fn client_header_timeout_partial_request_sends_408() {
+        let root = test_root("ch_408");
+        let config = test_config_ch(&root, Some(Duration::from_secs(1)));
+        let (jh, handle, addr) = spawn_config(config);
+
+        let mut s = connect(addr);
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        // partial request line → the parser waits for more bytes
+        s.write_all(b"GET / HTT").unwrap();
+        let mut r = BufReader::new(s.try_clone().unwrap());
+        let resp = read_message(&mut r);
+        assert_eq!(resp.status, 408, "请求行停滞超时应回 408");
+        // 408 → Connection: close semantics: the conn closes after the response
+        let mut extra = [0u8; 1];
+        assert_eq!(s.read(&mut extra).unwrap(), 0, "408 后应关闭连接");
+
+        handle.stop();
+        jh.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// client_header_timeout — request line complete, headers
+    /// incomplete (no terminating empty line): 408 (cf.
+    /// ngx_http_process_request_header's timedout path).
+    #[test]
+    fn client_header_timeout_partial_headers_sends_408() {
+        let root = test_root("ch_408_hdr");
+        let config = test_config_ch(&root, Some(Duration::from_secs(1)));
+        let (jh, handle, addr) = spawn_config(config);
+
+        let mut s = connect(addr);
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        s.write_all(b"GET /hello.txt HTTP/1.1\r\nHost: t\r\n")
+            .unwrap();
+        let mut r = BufReader::new(s.try_clone().unwrap());
+        assert_eq!(read_message(&mut r).status, 408, "头部停滞超时应回 408");
+
+        handle.stop();
+        jh.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// client_header_timeout — subsequent request on a keepalive conn:
+    /// the window cleared at the first request's completion; the new
+    /// cycle re-arms fresh at its first partial read (cf.
+    /// ngx_http_set_keepalive removing the keepalive timer +
+    /// ngx_http_read_request_header re-arming client_header_timeout).
+    #[test]
+    fn client_header_timeout_second_request_sends_408() {
+        let root = test_root("ch_second");
+        let config = test_config_ch(&root, Some(Duration::from_secs(1)));
+        let (jh, handle, addr) = spawn_config(config);
+
+        let mut s = connect(addr);
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        // first request → 200 (the window cleared at its completion)
+        s.write_all(b"GET /hello.txt HTTP/1.1\r\nHost: t\r\n\r\n")
+            .unwrap();
+        let mut r = BufReader::new(s.try_clone().unwrap());
+        assert_eq!(read_message(&mut r).status, 200);
+        // second request partial → fresh window → expiry → 408
+        s.write_all(b"GET / HTT").unwrap();
+        assert_eq!(
+            read_message(&mut r).status,
+            408,
+            "后续请求行停滞超时应回 408"
+        );
+
+        handle.stop();
+        jh.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// client_header_timeout — h2 pre-first-request stall (preface
+    /// sent, no request frame ever): the window expiry sends
+    /// GOAWAY(PROTOCOL_ERROR) then closes (cf. ngx_http_v2_read_handler's
+    /// timedout path → ngx_http_finalize_connection(NGX_HTTP_V2_PROTOCOL_ERROR)).
+    #[test]
+    fn client_header_timeout_h2_preface_stall_goes_away() {
+        let root = test_root("ch_h2");
+        let config = test_config_ch(&root, Some(Duration::from_secs(1)));
+        let (jh, handle, addr) = spawn_config(config);
+
+        let mut s = connect(addr);
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        // h2c prior-knowledge preface → the conn enters h2 mode (the
+        // server answers with its SETTINGS); then stall (no request)
+        s.write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n").unwrap();
+
+        // read frames until a GOAWAY shows up (SETTINGS first)
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 256];
+        let mut goaway_code: Option<u32> = None;
+        while goaway_code.is_none() {
+            let n = s.read(&mut tmp).unwrap();
+            assert!(n > 0, "h2 停滞应触发 GOAWAY 而非静默关闭");
+            buf.extend_from_slice(&tmp[..n]);
+            // scan the frame sequence: 9-byte header + payload
+            let mut off = 0;
+            while off + 9 <= buf.len() {
+                let len = ((buf[off] as usize) << 16)
+                    | ((buf[off + 1] as usize) << 8)
+                    | (buf[off + 2] as usize);
+                let ftype = buf[off + 3];
+                if off + 9 + len > buf.len() {
+                    break;
+                }
+                if ftype == 0x07 && len >= 8 {
+                    goaway_code = Some(u32::from_be_bytes([
+                        buf[off + 13],
+                        buf[off + 14],
+                        buf[off + 15],
+                        buf[off + 16],
+                    ]));
+                    break;
+                }
+                off += 9 + len;
+            }
+        }
+        assert_eq!(goaway_code, Some(0x1), "GOAWAY 错误码应为 PROTOCOL_ERROR");
+        // after the GOAWAY the conn closes (EOF)
+        let mut extra = [0u8; 1];
+        assert_eq!(s.read(&mut extra).unwrap(), 0, "GOAWAY 后应关闭连接");
+
+        handle.stop();
+        jh.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// client_header_timeout — the window ends at request-header
+    /// completion: the body phase is no longer gated by it (nginx's
+    /// client_body_timeout is a separate directive, not implemented
+    /// here — the body wait stays unbounded as before).
+    #[test]
+    fn client_header_timeout_body_phase_not_gated() {
+        let root = test_root("ch_body");
+        let config = test_config_ch(&root, Some(Duration::from_secs(1)));
+        let (jh, handle, addr) = spawn_config(config);
+
+        let mut s = connect(addr);
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        // headers complete (CL: 5) → the window cleared at Done
+        s.write_all(b"GET /hello.txt HTTP/1.1\r\nHost: t\r\nContent-Length: 5\r\n\r\n")
+            .unwrap();
+        // body arrives well beyond the 1s window → the request still completes
+        std::thread::sleep(Duration::from_millis(1500));
+        s.write_all(b"12345").unwrap();
+        let mut r = BufReader::new(s.try_clone().unwrap());
+        assert_eq!(
+            read_message(&mut r).status,
+            200,
+            "body 阶段不应受头部窗口约束"
+        );
 
         handle.stop();
         jh.join().unwrap();
@@ -9460,6 +9876,7 @@ mod tests {
                 ssl_certificate: None,
                 ssl_certificate_key: None,
                 keepalive_timeout: None,
+                client_header_timeout: None,
                 sendfile: None,
                 resolver: None,
                 resolver_timeout: None,
@@ -9476,6 +9893,7 @@ mod tests {
             upstreams: vec![],
             module_kv: Vec::new(),
             keepalive_timeout: None,
+            client_header_timeout: None,
             sendfile: None,
             resolver: None,
             resolver_timeout: None,
@@ -9670,6 +10088,7 @@ mod tests {
                 ssl_certificate: None,
                 ssl_certificate_key: None,
                 keepalive_timeout: None,
+                client_header_timeout: None,
                 sendfile: None,
                 resolver: None,
                 resolver_timeout: None,
@@ -9686,6 +10105,7 @@ mod tests {
             upstreams: vec![],
             module_kv: Vec::new(),
             keepalive_timeout: None,
+            client_header_timeout: None,
             sendfile: None,
             resolver: None,
             resolver_timeout: None,
@@ -9886,6 +10306,7 @@ mod tests {
                 ssl_certificate: None,
                 ssl_certificate_key: None,
                 keepalive_timeout: None,
+                client_header_timeout: None,
                 sendfile: None,
                 resolver: None,
                 resolver_timeout: None,
@@ -9902,6 +10323,7 @@ mod tests {
             upstreams: vec![],
             module_kv: Vec::new(),
             keepalive_timeout: None,
+            client_header_timeout: None,
             sendfile: None,
             resolver: None,
             resolver_timeout: None,
@@ -10038,6 +10460,7 @@ mod tests {
                     proxy_pass: None,
                     proxy_timeout: Default::default(),
                     keepalive_timeout: None,
+                    client_header_timeout: None,
                     sendfile: None,
                     resolver: None,
                     resolver_timeout: None,
@@ -10058,6 +10481,7 @@ mod tests {
                 ssl_certificate: None,
                 ssl_certificate_key: None,
                 keepalive_timeout: None,
+                client_header_timeout: None,
                 resolver: None,
                 resolver_timeout: None,
                 max_ranges: None,
@@ -10073,6 +10497,7 @@ mod tests {
             upstreams: vec![],
             module_kv: Vec::new(),
             keepalive_timeout: None,
+            client_header_timeout: None,
             resolver: None,
             resolver_timeout: None,
             max_ranges: crate::config::DEFAULT_MAX_RANGES,
@@ -10158,6 +10583,7 @@ mod tests {
                     proxy_pass: None,
                     proxy_timeout: Default::default(),
                     keepalive_timeout: None,
+                    client_header_timeout: None,
                     sendfile: None,
                     resolver: None,
                     resolver_timeout: None,
@@ -10178,6 +10604,7 @@ mod tests {
                 ssl_certificate: None,
                 ssl_certificate_key: None,
                 keepalive_timeout: None,
+                client_header_timeout: None,
                 resolver: None,
                 resolver_timeout: None,
                 max_ranges: None,
@@ -10193,6 +10620,7 @@ mod tests {
             upstreams: vec![],
             module_kv: Vec::new(),
             keepalive_timeout: None,
+            client_header_timeout: None,
             resolver: None,
             resolver_timeout: None,
             max_ranges: crate::config::DEFAULT_MAX_RANGES,
@@ -10261,6 +10689,7 @@ mod tests {
                 proxy_pass: None,
                 proxy_timeout: Default::default(),
                 keepalive_timeout: None,
+                client_header_timeout: None,
                 sendfile: None,
                 resolver: None,
                 resolver_timeout: None,
@@ -10305,6 +10734,7 @@ mod tests {
                 ssl_certificate: None,
                 ssl_certificate_key: None,
                 keepalive_timeout: None,
+                client_header_timeout: None,
                 resolver: None,
                 resolver_timeout: None,
                 max_ranges: None,
@@ -10320,6 +10750,7 @@ mod tests {
             upstreams: vec![],
             module_kv: Vec::new(),
             keepalive_timeout: None,
+            client_header_timeout: None,
             resolver: None,
             resolver_timeout: None,
             max_ranges: crate::config::DEFAULT_MAX_RANGES,
@@ -10409,6 +10840,7 @@ mod tests {
                         proxy_pass: None,
                         proxy_timeout: Default::default(),
                         keepalive_timeout: None,
+                        client_header_timeout: None,
                         sendfile: None,
                         resolver: None,
                         resolver_timeout: None,
@@ -10436,6 +10868,7 @@ mod tests {
                         proxy_pass: None,
                         proxy_timeout: Default::default(),
                         keepalive_timeout: None,
+                        client_header_timeout: None,
                         sendfile: None,
                         resolver: None,
                         resolver_timeout: None,
@@ -10457,6 +10890,7 @@ mod tests {
                 ssl_certificate: None,
                 ssl_certificate_key: None,
                 keepalive_timeout: None,
+                client_header_timeout: None,
                 resolver: None,
                 resolver_timeout: None,
                 max_ranges: None,
@@ -10472,6 +10906,7 @@ mod tests {
             upstreams: vec![],
             module_kv: Vec::new(),
             keepalive_timeout: None,
+            client_header_timeout: None,
             resolver: None,
             resolver_timeout: None,
             max_ranges: crate::config::DEFAULT_MAX_RANGES,
@@ -10638,6 +11073,7 @@ mod tests {
                     proxy_pass: None,
                     proxy_timeout: Default::default(),
                     keepalive_timeout: None,
+                    client_header_timeout: None,
                     sendfile: None,
                     resolver: None,
                     resolver_timeout: None,
@@ -10658,6 +11094,7 @@ mod tests {
                 ssl_certificate: None,
                 ssl_certificate_key: None,
                 keepalive_timeout: None,
+                client_header_timeout: None,
                 sendfile: None,
                 resolver: None,
                 resolver_timeout: None,
@@ -10674,6 +11111,7 @@ mod tests {
             upstreams: vec![],
             module_kv: Vec::new(),
             keepalive_timeout: None,
+            client_header_timeout: None,
             sendfile: None,
             resolver: None,
             resolver_timeout: None,
@@ -10824,6 +11262,7 @@ mod tests {
             proxy_pass: None,
             proxy_timeout: Default::default(),
             keepalive_timeout: None,
+            client_header_timeout: None,
             sendfile: None,
             resolver: None,
             resolver_timeout: None,
@@ -10871,6 +11310,7 @@ mod tests {
                 ssl_certificate: None,
                 ssl_certificate_key: None,
                 keepalive_timeout: None,
+                client_header_timeout: None,
                 resolver: None,
                 resolver_timeout: None,
                 max_ranges: None,
@@ -10886,6 +11326,7 @@ mod tests {
             upstreams: vec![],
             module_kv: Vec::new(),
             keepalive_timeout: None,
+            client_header_timeout: None,
             resolver: None,
             resolver_timeout: None,
             max_ranges: crate::config::DEFAULT_MAX_RANGES,
@@ -10958,6 +11399,7 @@ mod tests {
                 ssl_certificate: None,
                 ssl_certificate_key: None,
                 keepalive_timeout: None,
+                client_header_timeout: None,
                 resolver: None,
                 resolver_timeout: None,
                 max_ranges: None,
@@ -10973,6 +11415,7 @@ mod tests {
             upstreams: vec![],
             module_kv: Vec::new(),
             keepalive_timeout: None,
+            client_header_timeout: None,
             resolver: None,
             resolver_timeout: None,
             max_ranges: crate::config::DEFAULT_MAX_RANGES,
@@ -11071,6 +11514,7 @@ mod tests {
                 ssl_certificate: None,
                 ssl_certificate_key: None,
                 keepalive_timeout: None,
+                client_header_timeout: None,
                 resolver: None,
                 resolver_timeout: None,
                 max_ranges: None,
@@ -11086,6 +11530,7 @@ mod tests {
             upstreams: vec![],
             module_kv: Vec::new(),
             keepalive_timeout: None,
+            client_header_timeout: None,
             resolver: None,
             resolver_timeout: None,
             max_ranges: crate::config::DEFAULT_MAX_RANGES,
@@ -11175,6 +11620,7 @@ mod tests {
                 ssl_certificate: None,
                 ssl_certificate_key: None,
                 keepalive_timeout: None,
+                client_header_timeout: None,
                 resolver: None,
                 resolver_timeout: None,
                 max_ranges: None,
@@ -11190,6 +11636,7 @@ mod tests {
             upstreams: vec![],
             module_kv: Vec::new(),
             keepalive_timeout: None,
+            client_header_timeout: None,
             resolver: None,
             resolver_timeout: None,
             max_ranges: crate::config::DEFAULT_MAX_RANGES,
@@ -11275,6 +11722,7 @@ mod tests {
                 ssl_certificate: None,
                 ssl_certificate_key: None,
                 keepalive_timeout: None,
+                client_header_timeout: None,
                 resolver: None,
                 resolver_timeout: None,
                 max_ranges: None,
@@ -11290,6 +11738,7 @@ mod tests {
             upstreams: vec![],
             module_kv: Vec::new(),
             keepalive_timeout: None,
+            client_header_timeout: None,
             resolver: None,
             resolver_timeout: None,
             max_ranges: crate::config::DEFAULT_MAX_RANGES,
@@ -11356,6 +11805,7 @@ mod tests {
                 ssl_certificate: None,
                 ssl_certificate_key: None,
                 keepalive_timeout: None,
+                client_header_timeout: None,
                 sendfile: None,
                 resolver: None,
                 resolver_timeout: None,
@@ -11382,6 +11832,7 @@ mod tests {
                 upstreams: vec![],
                 module_kv: Vec::new(),
                 keepalive_timeout: None,
+                client_header_timeout: None,
                 sendfile: None,
                 resolver: None,
                 resolver_timeout: None,
@@ -11510,6 +11961,7 @@ mod tests {
                         proxy_pass: None,
                         proxy_timeout: Default::default(),
                         keepalive_timeout: None,
+                        client_header_timeout: None,
                         sendfile: None,
                         resolver: None,
                         resolver_timeout: None,
@@ -11530,6 +11982,7 @@ mod tests {
                     ssl_certificate: None,
                     ssl_certificate_key: None,
                     keepalive_timeout: None,
+                    client_header_timeout: None,
                     sendfile: None,
                     resolver: None,
                     resolver_timeout: None,
@@ -11546,6 +11999,7 @@ mod tests {
                 upstreams: vec![],
                 module_kv: Vec::new(),
                 keepalive_timeout: None,
+                client_header_timeout: None,
                 sendfile: None,
                 resolver: None,
                 resolver_timeout: None,
@@ -11834,6 +12288,7 @@ mod tests {
                         proxy_pass: pp,
                         proxy_timeout: Default::default(),
                         keepalive_timeout: None,
+                        client_header_timeout: None,
                         sendfile: None,
                         resolver: None,
                         resolver_timeout: None,
@@ -11855,6 +12310,7 @@ mod tests {
                 ssl_certificate: None,
                 ssl_certificate_key: None,
                 keepalive_timeout: None,
+                client_header_timeout: None,
                 sendfile: None,
                 resolver: None,
                 resolver_timeout: None,
@@ -11871,6 +12327,7 @@ mod tests {
             upstreams,
             module_kv: Vec::new(),
             keepalive_timeout: None,
+            client_header_timeout: None,
             sendfile: None,
             resolver: None,
             resolver_timeout: None,
@@ -12806,6 +13263,7 @@ mod tests {
                 ssl_certificate: None,
                 ssl_certificate_key: None,
                 keepalive_timeout: None,
+                client_header_timeout: None,
                 sendfile: None,
                 sub_filter: Default::default(),
                 resolver: None,
@@ -13000,6 +13458,7 @@ mod tests {
                     proxy_pass: Some(pp("grp", 0, None)),
                     proxy_timeout: Default::default(),
                     keepalive_timeout: None,
+                    client_header_timeout: None,
                     sendfile: None,
                     resolver: None,
                     resolver_timeout: None,
@@ -13020,6 +13479,7 @@ mod tests {
                 ssl_certificate: None,
                 ssl_certificate_key: None,
                 keepalive_timeout: None,
+                client_header_timeout: None,
                 sendfile: None,
                 resolver: None,
                 resolver_timeout: None,
@@ -13058,6 +13518,7 @@ mod tests {
             }],
             module_kv: Vec::new(),
             keepalive_timeout: None,
+            client_header_timeout: None,
             sendfile: None,
             resolver: None,
             resolver_timeout: None,
@@ -13356,6 +13817,7 @@ mod tests {
             ssl_certificate: None,
             ssl_certificate_key: None,
             keepalive_timeout: None,
+            client_header_timeout: None,
             sendfile: None,
             resolver: None,
             resolver_timeout: None,
@@ -13382,6 +13844,7 @@ mod tests {
             upstreams: vec![],
             module_kv: Vec::new(),
             keepalive_timeout: None,
+            client_header_timeout: None,
             sendfile: None,
             resolver: None,
             resolver_timeout: None,
@@ -13446,6 +13909,7 @@ mod tests {
             ssl_certificate: None,
             ssl_certificate_key: None,
             keepalive_timeout: None,
+            client_header_timeout: None,
             sendfile: None,
             resolver: None,
             resolver_timeout: None,
@@ -13467,6 +13931,7 @@ mod tests {
             upstreams: vec![],
             module_kv: Vec::new(),
             keepalive_timeout: None,
+            client_header_timeout: None,
             sendfile: None,
             resolver: None,
             resolver_timeout: None,
@@ -13592,6 +14057,7 @@ mod tests {
                 ssl_certificate: None,
                 ssl_certificate_key: None,
                 keepalive_timeout: None,
+                client_header_timeout: None,
                 sendfile: None,
                 resolver: None,
                 resolver_timeout: None,
@@ -13608,6 +14074,7 @@ mod tests {
             upstreams: vec![],
             module_kv: Vec::new(),
             keepalive_timeout: None,
+            client_header_timeout: None,
             sendfile: None,
             resolver: None,
             resolver_timeout: None,
@@ -13665,6 +14132,7 @@ mod tests {
                 ssl_certificate: None,
                 ssl_certificate_key: None,
                 keepalive_timeout: None,
+                client_header_timeout: None,
                 sendfile: None,
                 resolver: None,
                 resolver_timeout: None,
@@ -13681,6 +14149,7 @@ mod tests {
             upstreams: vec![],
             module_kv: Vec::new(),
             keepalive_timeout: None,
+            client_header_timeout: None,
             sendfile: None,
             resolver: None,
             resolver_timeout: None,
@@ -13963,6 +14432,7 @@ mod tests {
                 ssl_certificate: Some(cert_path),
                 ssl_certificate_key: Some(key_path),
                 keepalive_timeout: None,
+                client_header_timeout: None,
                 sendfile: None,
                 resolver: None,
                 resolver_timeout: None,
@@ -13979,6 +14449,7 @@ mod tests {
             upstreams: vec![],
             module_kv: Vec::new(),
             keepalive_timeout: None,
+            client_header_timeout: None,
             sendfile: None,
             resolver: None,
             resolver_timeout: None,
@@ -14292,6 +14763,7 @@ mod tests {
                     proxy_pass: Some(pp("127.0.0.1", backend_addr.port(), None)),
                     proxy_timeout: Default::default(),
                     keepalive_timeout: None,
+                    client_header_timeout: None,
                     sendfile: None,
                     resolver: None,
                     resolver_timeout: None,
@@ -14312,6 +14784,7 @@ mod tests {
                 ssl_certificate: Some(cert_path),
                 ssl_certificate_key: Some(key_path),
                 keepalive_timeout: None,
+                client_header_timeout: None,
                 sendfile: None,
                 resolver: None,
                 resolver_timeout: None,
@@ -14328,6 +14801,7 @@ mod tests {
             upstreams: vec![],
             module_kv: Vec::new(),
             keepalive_timeout: None,
+            client_header_timeout: None,
             sendfile: None,
             resolver: None,
             resolver_timeout: None,
@@ -14798,6 +15272,7 @@ mod tests {
             ssl_certificate: Some(cert),
             ssl_certificate_key: Some(key),
             keepalive_timeout: None,
+            client_header_timeout: None,
             sendfile: None,
             resolver: None,
             resolver_timeout: None,
@@ -14827,6 +15302,7 @@ mod tests {
             upstreams: vec![],
             module_kv: Vec::new(),
             keepalive_timeout: None,
+            client_header_timeout: None,
             sendfile: None,
             resolver: None,
             resolver_timeout: None,
@@ -14933,6 +15409,7 @@ mod tests {
             ssl_certificate: Some(cert),
             ssl_certificate_key: Some(key),
             keepalive_timeout: None,
+            client_header_timeout: None,
             sendfile: None,
             resolver: None,
             resolver_timeout: None,
@@ -14957,6 +15434,7 @@ mod tests {
             upstreams: vec![],
             module_kv: Vec::new(),
             keepalive_timeout: None,
+            client_header_timeout: None,
             sendfile: None,
             resolver: None,
             resolver_timeout: None,

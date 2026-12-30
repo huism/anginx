@@ -16,7 +16,17 @@
   (no functional gap under the buffered architecture; throughput
   superseded by session 22 — see the report's session-22 section
   and the "Last updated" bullet below)
-- **Last updated**: 2026-12-30 (session 31: **flaky
+- **Last updated**: 2026-12-30 (session 32: **client_header_timeout
+  directive + request-wait deadline — the `DeadlineKind::ClientHeader`
+  fixed absolute window (armed at accept / handshake completion / a
+  subsequent cycle's first partial read / the h2 pre-first-request
+  wait; cleared at header completion and the first h2 stream); fire:
+  h2 → GOAWAY(PROTOCOL_ERROR), partial request → 408, no request bytes
+  → silent close — the fire path shuts the read side down first
+  (SHUT_RD) so the armed-read io_uring file reference cannot swallow
+  the FIN; workspace 689 → 698 tests, all pass; one new open ledger
+  entry (a one-off gzip-test flake under parallel load); details in
+  the session-32 record below**. Session 31: **flaky
   fd-close verification tests hardened — the two 2026-12-29
   `proxy_session` tests probe the closure through the socketpair
   peer (`MSG_DONTWAIT` recv → EOF) instead of asserting the bare fd
@@ -457,6 +467,28 @@ Below are historical "next steps" records (all completed/closed):
     still dropped
 - Test growth: Linux 326 → 336 (http 230 → 240); host-side pure
   logic 179
+
+## Session 32 record (2026-12-30: client_header_timeout directive + request-wait deadline — per-phase 408/GOAWAY/silent-close; branch `feat/client-header-timeout`)
+
+> Trigger: user directive — "继续解决存在的ISSUES任务，全部完成。你自己推送提PR合并。" (resolve every remaining ISSUES ledger entry; push/PR/merge authorized per task). Batch item #2 (item #1 — the flaky fd-close test hardening — landed as session 31 / PR #14).
+
+### Implementation
+
+- **Directive**: `client_header_timeout` (default **60s** — mirrors the ngx_http_core_module.c:3497 merge default; http/server/location contexts, three-level merge via `effective_client_header_timeout`; registered in the core module command table next to `keepalive_timeout`).
+- **Deadline**: new `DeadlineKind::ClientHeader` — a fixed absolute window end on the conn (`ch_deadline`); partial data never extends it (cf. the vendor's `!rev->timer_set` re-arm guards). Arm points: accept (the first-request / TLS-handshake wait — cf. the ngx_http_init_connection :355 arm and the ngx_http_ssl_handshake :709/:786 arms), handshake completion (the post-handshake request wait — cf. ngx_http_wait_request_handler :430), a subsequent cycle's first partial read (cf. ngx_http_read_request_header :1607), and the h2 pre-first-request wait (finish_response keeps the window for those conns instead of the KaIdle ride). Clear points: request-header completion (cf. ngx_http_process_request's ngx_del_timer :2150) and the first h2 stream (cf. ngx_http_v2_create_stream deleting the conn read timer :3100-3103).
+- **Fire behavior** (mirrors the vendor's per-phase timedout paths): h2 conn → GOAWAY(PROTOCOL_ERROR) then close (ngx_http_v2_read_handler :346 → finalize_connection); request bytes already received → 408 Request Timeout then close (process_request_line :1121 / process_request_header :1410 → close_request(REQUEST_TIME_OUT); error_page resolution at the http level only — the location is unknown for a partial request); no request bytes yet → silent close (wait_request_handler :383).
+- **FIN discipline**: the fire path shuts the read side down first (SHUT_RD) — the armed-read io_uring file reference would otherwise swallow the FIN on a bare close (the on_keepalive_timeout discipline); SHUT_RD wakes the pending read (the stale CQE is ignored, the retention released) without touching the send side, so the 408/GOAWAY response still goes out and the close that follows completes the FIN. Found during testing — the first version closed via the sync-write path and the client never saw the EOF.
+- **Plumbing**: `ch_timeout`/`ch_deadline` fields on HttpConn (the effective value taken at accept from the default server — the same criterion/deviation as ka_timeout); `register_read` re-arms the window under the fresh cookie on every read-registration cycle; the feed lifecycle clears/re-arms it (Done/Err → cleared; NeedMore → fresh when none); `H2Conn::timeout_goaway_frames` (new pub API + unit test).
+
+### Verification
+
+- 9 new tests: 6 integration (pre-first-request silent close; partial request line → 408 + close; partial headers → 408; keepalive second request → 408; h2 preface stall → GOAWAY code 1 + close; the body phase is not gated by the window) + 2 config (registration/invalid-value rejection; three-level inheritance + the 60s default) + 1 GOAWAY-frame unit test.
+- The new test group green in 5 consecutive rounds under the full-workspace parallel build; workspace **698/698** (689 → 698); clippy zero warnings; fmt clean.
+- Observation: `gzip_multi_chunk_and_206_skip` failed once during the first full-suite run (the assertion detail was not captured); it passes in 3 isolated reruns and the full rerun — recorded as a new open ledger entry (observation only, mechanism unidentified).
+
+### Status & next
+
+- The client_header_timeout entry is closed (open row → fixed row). Deviations recorded in the ledger: ch_timeout taken from the default server at accept (the ka_timeout criterion); no dedicated TLS-handshake-stall test (the TLS fixture is not parameterizable — the mechanism is shared with the plaintext window). The batch continues: proxy_intercept_errors, master respawn, h2 relay window gating, serialize retry.
 
 ## Session 31 record (2026-12-30: flaky fd-close verification tests hardened — peer-EOF probe replaces the bare-number assertion; branch `fix/flaky-fd-close-tests`)
 

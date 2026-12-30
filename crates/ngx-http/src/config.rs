@@ -52,6 +52,11 @@ pub const DEFAULT_CLIENT_MAX_BODY_SIZE: u64 = 1024 * 1024;
 /// closed on timeout)
 pub const DEFAULT_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(75);
 
+/// `client_header_timeout` default (mirrors the merge default
+/// 60000ms — ngx_http_core_module.c:3496-3497; the request-line /
+/// header wait window before the connection is closed)
+pub const DEFAULT_CLIENT_HEADER_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// `max_ranges` default (mirrors the merge default
 /// NGX_MAX_INT32_VALUE — effectively unlimited;
 /// ngx_http_core_module.c:3811-3812)
@@ -93,6 +98,10 @@ pub struct HttpConfig {
     /// ngx_http_core_module; `None` = unset → default 75s idle
     /// enforcement — nginx's default)
     pub keepalive_timeout: Option<Duration>,
+    /// http-level `client_header_timeout` (mirrors
+    /// ngx_http_core_module; `None` = unset → default 60s request
+    /// wait enforcement — ngx_http_core_module.c:3497)
+    pub client_header_timeout: Option<Duration>,
     /// `sendfile on|off` (mirrors ngx_http_core_module's sendfile;
     /// default off — nginx's default semantics; gates splice zero-copy)
     pub sendfile: Option<bool>,
@@ -661,6 +670,9 @@ pub struct ServerConfig {
     /// Server-level `keepalive_timeout` (`None` = inherit from http
     /// level)
     pub keepalive_timeout: Option<Duration>,
+    /// Server-level `client_header_timeout` (`None` = inherit from
+    /// http level)
+    pub client_header_timeout: Option<Duration>,
     /// `sendfile on|off` (mirrors ngx_http_core_module's sendfile;
     /// default off — nginx's default semantics; gates splice zero-copy)
     pub sendfile: Option<bool>,
@@ -814,6 +826,9 @@ pub struct LocationConfig {
     /// Location-level `keepalive_timeout` (`None` = inherit from the
     /// parent level)
     pub keepalive_timeout: Option<Duration>,
+    /// Location-level `client_header_timeout` (`None` = inherit from
+    /// the parent level)
+    pub client_header_timeout: Option<Duration>,
     /// `sendfile on|off` (mirrors ngx_http_core_module's sendfile;
     /// default off — nginx's default semantics; gates splice zero-copy)
     pub sendfile: Option<bool>,
@@ -1149,6 +1164,21 @@ impl HttpConfig {
             .unwrap_or(DEFAULT_KEEPALIVE_TIMEOUT)
     }
 
+    /// Three-level `client_header_timeout` resolution (ngx_conf_merge:
+    /// location → server → http). `None` at every level → default
+    /// **60s** (mirrors the ngx_http_core_module.c:3497 merge
+    /// default).
+    pub fn effective_client_header_timeout(
+        &self,
+        server: &ServerConfig,
+        loc: Option<&LocationConfig>,
+    ) -> Duration {
+        loc.and_then(|l| l.client_header_timeout)
+            .or(server.client_header_timeout)
+            .or(self.client_header_timeout)
+            .unwrap_or(DEFAULT_CLIENT_HEADER_TIMEOUT)
+    }
+
     /// Three-level sendfile resolution (location → server → http →
     /// default off — mirrors ngx_http_core_module's merge semantics;
     /// nginx defaults to off).
@@ -1418,6 +1448,7 @@ pub fn parse_http_with(
     let mut upstreams = Vec::new();
     let mut module_kv = Vec::new();
     let mut keepalive_timeout: Option<Duration> = None;
+    let mut client_header_timeout: Option<Duration> = None;
     let mut sendfile: Option<bool> = None;
     let mut ims_mode = ImsMode::default();
     let mut resolver: Option<ResolverConfig> = None;
@@ -1443,6 +1474,7 @@ pub fn parse_http_with(
             upstreams: &mut upstreams,
             module_kv: &mut module_kv,
             keepalive_timeout: &mut keepalive_timeout,
+            client_header_timeout: &mut client_header_timeout,
             sendfile: &mut sendfile,
             if_modified_since: &mut ims_mode,
             resolver: &mut resolver,
@@ -1491,6 +1523,7 @@ pub fn parse_http_with(
         upstreams,
         module_kv,
         keepalive_timeout,
+        client_header_timeout,
         sendfile,
         if_modified_since: ims_mode,
         sub_filter: sub_filter_over,
@@ -1930,6 +1963,7 @@ pub(crate) fn parse_server_with(
     let mut proxy_pass: Option<ProxyPassConfig> = None;
     let mut proxy_timeout_over = ProxyTimeoutOverride::default();
     let mut keepalive_timeout: Option<Duration> = None;
+    let mut client_header_timeout: Option<Duration> = None;
     let mut sendfile: Option<bool> = None;
     let mut ims_mode: Option<ImsMode> = None;
     let mut resolver: Option<ResolverConfig> = None;
@@ -1962,6 +1996,7 @@ pub(crate) fn parse_server_with(
             proxy_timeout: &mut proxy_timeout_over,
             locations: &mut locations,
             keepalive_timeout: &mut keepalive_timeout,
+            client_header_timeout: &mut client_header_timeout,
             sendfile: &mut sendfile,
             if_modified_since: &mut ims_mode,
             resolver: &mut resolver,
@@ -1996,6 +2031,7 @@ pub(crate) fn parse_server_with(
         proxy_pass,
         proxy_timeout: proxy_timeout_over,
         keepalive_timeout,
+        client_header_timeout,
         sendfile,
         resolver,
         resolver_timeout,
@@ -2108,6 +2144,7 @@ pub(crate) fn parse_location_with(
     let mut proxy_pass: Option<ProxyPassConfig> = None;
     let mut proxy_timeout_over = ProxyTimeoutOverride::default();
     let mut keepalive_timeout: Option<Duration> = None;
+    let mut client_header_timeout: Option<Duration> = None;
     let mut sendfile: Option<bool> = None;
     let mut ims_mode: Option<ImsMode> = None;
     let mut resolver: Option<ResolverConfig> = None;
@@ -2140,6 +2177,7 @@ pub(crate) fn parse_location_with(
                 proxy_pass: &mut proxy_pass,
                 proxy_timeout: &mut proxy_timeout_over,
                 keepalive_timeout: &mut keepalive_timeout,
+                client_header_timeout: &mut client_header_timeout,
                 sendfile: &mut sendfile,
                 if_modified_since: &mut ims_mode,
                 resolver: &mut resolver,
@@ -2183,6 +2221,7 @@ pub(crate) fn parse_location_with(
         proxy_pass,
         proxy_timeout: proxy_timeout_over,
         keepalive_timeout,
+        client_header_timeout,
         sendfile,
         if_modified_since: ims_mode,
         resolver,
@@ -3748,6 +3787,61 @@ mod tests {
         assert_eq!(
             cfg2.effective_keepalive_timeout(&cfg2.servers[0], None),
             Duration::from_secs(75)
+        );
+    }
+
+    /// client_header_timeout registered directive: http-level parse +
+    /// invalid-value rejection (cf. the keepalive_timeout registration
+    /// precedent).
+    #[test]
+    fn client_header_timeout_registered() {
+        let block = http_block("client_header_timeout 10;\nserver { listen 80; }");
+        let cfg = parse_http(&block).unwrap();
+        assert_eq!(cfg.client_header_timeout, Some(Duration::from_secs(10)));
+        let bad = http_block("client_header_timeout abc;\nserver { listen 80; }");
+        assert!(parse_http(&bad).is_err());
+    }
+
+    /// client_header_timeout three-level inheritance (mirrors
+    /// ngx_conf_merge: location → server → http; all unset → default
+    /// **60s** — the ngx_http_core_module.c:3497 merge default).
+    #[test]
+    fn client_header_timeout_inheritance() {
+        let block = http_block(
+            r#"
+            client_header_timeout 60;
+            server {
+                listen 80;
+                client_header_timeout 15;
+                location /l { client_header_timeout 2; }
+                location /s { }
+            }
+        "#,
+        );
+        let cfg = parse_http(&block).unwrap();
+        let s = &cfg.servers[0];
+        let loc_l = cfg.find_location(s, "/l/x").unwrap();
+        let loc_s = cfg.find_location(s, "/s/x").unwrap();
+        assert_eq!(
+            cfg.effective_client_header_timeout(s, Some(loc_l)),
+            Duration::from_secs(2),
+            "location 级优先"
+        );
+        assert_eq!(
+            cfg.effective_client_header_timeout(s, Some(loc_s)),
+            Duration::from_secs(15),
+            "server 级覆盖 http"
+        );
+        assert_eq!(
+            cfg.effective_client_header_timeout(s, None),
+            Duration::from_secs(15)
+        );
+        // all unconfigured → default 60s (cf. ngx_http_core_module.c:3497)
+        let block2 = http_block("server { listen 80; }");
+        let cfg2 = parse_http(&block2).unwrap();
+        assert_eq!(
+            cfg2.effective_client_header_timeout(&cfg2.servers[0], None),
+            Duration::from_secs(60)
         );
     }
 
