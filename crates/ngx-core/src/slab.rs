@@ -148,6 +148,22 @@ impl<T> Slab<T> {
         removed
     }
 
+    /// Collect the cookies of the live objects matching `pred`
+    /// (non-destructive — the read-only scanning sibling of
+    /// [`Slab::remove_if`]; used by the periodic h2 idle sweep to find
+    /// the candidate conns before closing them).
+    pub fn scan_cookies_if(&self, pred: impl Fn(&T) -> bool) -> Vec<Cookie> {
+        let mut out = Vec::new();
+        for (idx, e) in self.entries.iter().enumerate() {
+            if let Some(v) = &e.value {
+                if pred(v) {
+                    out.push(make_cookie(idx as u32, e.generation));
+                }
+            }
+        }
+        out
+    }
+
     /// Count live objects satisfying `pred` (non-destructive scan —
     /// the read-only counterpart of [`Slab::remove_if`]; used by
     /// least_conn's per-peer live-connection counting).
@@ -258,6 +274,23 @@ mod tests {
         assert_eq!(slab.remove_if(|&v| v > 100), 0);
         let c_new = slab.insert(42);
         assert_ne!(c_new, cs[0]);
+    }
+
+    #[test]
+    fn scan_cookies_if_collects_live_matches() {
+        let mut slab: Slab<i32> = Slab::new();
+        let cs: Vec<_> = (0..6).map(|i| slab.insert(i)).collect();
+        slab.remove(cs[0]);
+        // live odd values only — removed slots are skipped
+        let found = slab.scan_cookies_if(|&v| v % 2 == 1);
+        assert_eq!(found, vec![cs[1], cs[3], cs[5]]);
+        // scanned cookies resolve through get (generation-valid)
+        for (i, &c) in found.iter().enumerate() {
+            assert_eq!(slab.get(c).map(|v| *v), Some(1 + 2 * i as i32));
+        }
+        // no match → empty; scan is non-destructive
+        assert!(slab.scan_cookies_if(|&v| v > 100).is_empty());
+        assert_eq!(slab.len(), 5);
     }
 
     #[test]

@@ -16,7 +16,18 @@
   (no functional gap under the buffered architecture; throughput
   superseded by session 22 — see the report's session-22 section
   and the "Last updated" bullet below)
-- **Last updated**: 2026-12-30 (session 29: **error_page intercepts
+- **Last updated**: 2026-12-30 (session 30: **graceful drain for idle
+  h2 connections + heartbeat idle reaping — `H2Shared.idle_since`
+  stamped at the last-stream completion (cf. the
+  ngx_http_v2_handle_connection keepalive arm), a ≈1 s sweep reaps conns
+  idle beyond keepalive_timeout (immediately while draining, cf.
+  ngx_exiting), and `close_idle_connections` now includes the idle h2
+  conns (QUIT drain no longer hangs on the browser's idle keepalives);
+  the queued-continuation single-active-stream discipline gap fixed
+  (busy/active restore); the conn-read buffer retention hardened
+  (Box→Arc + armed_reads — the session-28 pattern's conn side);
+  workspace 687 → 689 tests, all pass; the demo-server QUIT-drain
+  verification rides the next redeploy**. Session 29: **error_page intercepts
   upstream-generated 5xx — the synthesized-failure paths (proxy
   timeouts, h2 streams, chunked body errors, h2 request errors)
   resolve the error_page list through the location inheritance chain
@@ -438,6 +449,82 @@ Below are historical "next steps" records (all completed/closed):
     still dropped
 - Test growth: Linux 326 → 336 (http 230 → 240); host-side pure
   logic 179
+
+## Session 30 record (2026-12-30: graceful drain for idle h2 connections + heartbeat idle reaping — continuation-discipline fix + conn-read retention hardening; branch `fix/h2-idle-drain`)
+
+> Trigger: user directive — "继续开发" (continue developing); the open
+> ISSUES entry "Graceful-drain gap for idle h2 connections" selected
+> (operational pain: the QUIT drain hangs on the browser's idle h2
+> keepalives at every redeploy; the USR2 upgrade chain's QUIT path
+> benefits as well).
+
+### Vendor semantics (cross-checked against ngx_http_v2.c)
+
+- The idle transition (`ngx_http_v2_handle_connection`, :623-698): no
+  output queued, no stream processing → GOAWAY sent? lingering close;
+  otherwise the **keepalive_timeout** timer arms (`!timer_set` guard)
+  and the read handler switches to `ngx_http_v2_idle_handler` (:4582) →
+  the timer fires → finalize (close).
+- Init during `ngx_exiting` (:295-297): a new h2 conn finalizes at once.
+- Stream creation (:3100-3103): the read timer is deleted (the header
+  timeout no longer applies while a request is active).
+- client_header_timeout (:306 init, :2622 header wait; default 60 s —
+  ngx_http_core_module.c:3497) — **not implemented** in anginx → the
+  pre-first-request stall stays out of scope (new open ledger entry).
+
+### Fix
+
+- `H2Shared.idle_since: Option<Instant>` — stamped when the last stream
+  completes with an empty queue (cf. the keepalive arm), cleared on
+  every dispatch spawn and continuation re-take.
+- The heartbeat sweep (`sweep_idle_h2`, every 10 beats ≈ 1 s): reaps
+  conns idle beyond `keepalive_timeout` — or immediately while draining
+  (cf. ngx_exiting). The close is shutdown-first (wakes the armed read +
+  sends FIN, cf. on_keepalive_timeout) → remove_task. The predicate
+  (`h2_idle_for_close`): h2 conn, Reading state, no write buffer, not
+  `ka_idle` (the static-path h2 conns ride the KaIdle deadline — one
+  reaping mechanism per conn), the shared state idle (no busy/active/
+  queued/pending/lead frames), the idle stamp elapsed (or draining).
+- `close_idle_connections` (the QUIT one-shot) extended with the same
+  predicate — h2 conns idle at QUIT close at once (previously: the drain
+  waited indefinitely for the browser's hang-up).
+- **Continuation-discipline fix** (pre-existing gap found while
+  designing the sweep predicate): the `h2_stream_complete` queue pop did
+  not restore `busy`/`active` — the continuation stream ran with
+  busy=false → a later request bypassed the queue gate (parallel streams
+  on one conn), RST aborts missed the active check, and the sweep could
+  mistake a conn mid-request for idle. The pop now re-takes the right
+  (`busy=true; active=sid; idle_since=None` before the spawn).
+- **Conn-read retention hardening** (the session-28 pattern extended):
+  `HttpConn.read_buf` Box<UnsafeCell> → Arc<[u8]>; `register_read`
+  retains a clone in armed_reads; the entry is released at the real CQE
+  observation (on_read / on_tls_handshake) or via the stale-CQE dispatch
+  path — the teardown race class (removal while the SQE is pending → the
+  kernel writing a freed buffer) is closed for the h1 idle close, the
+  QUIT bulk close and the new sweep. The file-read SQEs target the
+  FileSess-owned buffer (no reachable pending-removal path — unchanged).
+- New `Slab::scan_cookies_if` (the non-destructive cookie scan — the
+  read-only sibling of `remove_if`) + unit test.
+
+### Verification
+
+- New unit tests: `h2_idle_predicate_matrix` (window elapsed/not, drain
+  override, pre-first-request, active stream, queued output, ka_idle
+  exclusion, write buffer, non-h2) + `scan_cookies_if_collects_live_matches`.
+- workspace **689/689** all pass (687 + 2); clippy zero warnings; fmt
+  clean; comment-language self-check 0/0.
+- The demo-server QUIT-drain verification rides the next redeploy (the
+  browser's idle h2 keepalives — the original hang scenario); the
+  error_page suite expectations (88 checks) verify in the same run.
+
+### Status & next
+
+- The ledger drain entry is closed; two new fixed rows (the continuation
+  discipline, the conn-read retention); one new open entry
+  (client_header_timeout not implemented).
+- Remaining open items: the h2 relay window gating, the master respawn,
+  the serialize retry, the flaky fd-close tests, the
+  proxy_intercept_errors directive, client_header_timeout.
 
 ## Session 29 record (2026-12-30: error_page intercepts upstream-generated 5xx — inheritance-chain resolution + intercept-off pass-through alignment; branch `fix/error-page-upstream-5xx`)
 

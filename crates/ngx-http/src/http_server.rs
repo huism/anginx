@@ -266,6 +266,12 @@ struct H2Shared {
     /// from the request's :authority; carried here the same way as
     /// remote_addr — the listener/SNI preference lives on the conn)
     server_idx: usize,
+    /// Idle stamp of the connection (cf. the ngx_http_v2_handle_connection
+    /// keepalive arm): set when the last stream completes with an empty
+    /// queue, cleared on every stream spawn. The heartbeat sweep reaps the
+    /// conn after `keepalive_timeout` of idleness — or immediately while
+    /// draining (cf. ngx_exiting finalizing).
+    idle_since: Option<Instant>,
     /// Abort signal (RST_STREAM / connection close — checked at every
     /// operation entry point of stream tasks)
     abort: Arc<AtomicBool>,
@@ -295,6 +301,7 @@ impl H2Shared {
             client_fd: -1,
             remote_addr: String::new(),
             server_idx: 0,
+            idle_since: None,
             abort: Arc::new(AtomicBool::new(false)),
             queue: VecDeque::new(),
             pending_frames: Vec::new(),
@@ -910,10 +917,14 @@ struct HttpConn {
     ka_timeout: Duration,
     state: ConnState,
     /// Read target buffer. No-alias discipline: the state machine does
-    /// not access it while the Read SQE is in flight. On the heap
-    /// (Box): shrinks the slab Task variant size (clippy
-    /// large_enum_variant).
-    read_buf: Box<UnsafeCell<[u8; READ_BUF_CAP]>>,
+    /// not access it while the Read SQE is in flight. Task-owned Arc
+    /// (same shape as ProxySession::read_buf): the armed_reads registry
+    /// retains a clone while the SQE is in flight — a teardown race
+    /// (the idle-close path or the h2 sweep dropping the task while
+    /// the kernel still holds the buffer pointer) completes into
+    /// still-live memory. On the heap: shrinks the slab Task variant
+    /// size (clippy large_enum_variant).
+    read_buf: Arc<[u8]>,
     parser: RequestParser,
     write_buf: Vec<u8>,
     write_off: usize,
@@ -1002,7 +1013,7 @@ impl HttpConn {
             ka_idle: false,
             ka_timeout: crate::config::DEFAULT_KEEPALIVE_TIMEOUT,
             state: ConnState::Reading,
-            read_buf: Box::new(UnsafeCell::new([0u8; READ_BUF_CAP])),
+            read_buf: Arc::from(vec![0u8; READ_BUF_CAP].into_boxed_slice()),
             parser: RequestParser::new(),
             write_buf: Vec::new(),
             write_off: 0,
@@ -1528,6 +1539,9 @@ pub struct HttpServer {
     /// keepalive idle + proxy/h2 upstream phase deadlines, scanned
     /// once per heartbeat
     deadlines: DeadlineTable,
+    /// Phase counter of the h2 idle sweep (every 10 heartbeats ≈ 1 s —
+    /// the cadence amortizes the slab scan cost)
+    idle_sweep_phase: u32,
     heartbeat_cookie: Cookie,
     signal_cookie: Cookie,
     /// access log file (mirrors ngx_http_log_module's opened log;
@@ -1843,6 +1857,7 @@ impl HttpServer {
             peer_health,
             upstream_pool: HashMap::new(),
             armed_reads: HashMap::new(),
+            idle_sweep_phase: 0,
             tls_listeners,
             default_server_idx,
         };
@@ -2048,15 +2063,20 @@ impl HttpServer {
             Some(t) => t,
             None => return,
         };
-        let (fd, buf) = match &*task {
-            Task::Conn(c) => (c.fd, c.read_buf.get() as *mut u8),
+        let (fd, buf, keep) = match &*task {
+            Task::Conn(c) => (c.fd, c.read_buf.as_ptr() as *mut u8, c.read_buf.clone()),
             _ => return,
         };
         drop(task);
         let sqe = opcode::Read::new(Fd(fd), buf, READ_BUF_CAP as u32)
             .build()
             .user_data(cookie);
-        // SAFETY: read_buf lives in the HttpConn (slab Arc heap object); no-alias discipline.
+        // SAFETY: the target buffer is Arc-owned by the connection and
+        // kept alive by the armed_reads entry below until the read's CQE
+        // is observed — a late completion (the idle-close path or the
+        // h2 sweep dropping the task while the SQE is pending) writes
+        // into still-live memory (cf. register_proxy_read).
+        self.armed_reads.insert(cookie, keep);
         unsafe {
             self.ring.push(sqe);
         };
@@ -2463,25 +2483,97 @@ impl HttpServer {
         self.register_read(cookie);
     }
 
+    /// Idle criterion for the h2 conn reaping (the sweep + the drain
+    /// close; cf. the ngx_http_v2_handle_connection idle transition — no
+    /// output queued, no active stream, nothing queued): the conn task
+    /// sits in Reading with its armed read pending; the stream tasks are
+    /// idle in the shared state. `draining` closes regardless of the
+    /// keepalive window (cf. ngx_exiting finalizing through
+    /// ngx_http_close_connection). Static-path conns (ka_idle set by
+    /// finish_response) are excluded — the KaIdle deadline reaps those
+    /// (one reaping mechanism per conn).
+    fn h2_idle_for_close(c: &HttpConn, draining: bool) -> bool {
+        if c.h2.is_none() || c.state != ConnState::Reading || !c.write_buf.is_empty() || c.ka_idle {
+            return false;
+        }
+        match c.h2_shared.as_ref() {
+            // pre-first-request conn (no stream ever dispatched): the drain
+            // closes it (nothing in flight); the idle reaping is not armed —
+            // the vendor's client_header_timeout for the pre-first-request
+            // wait is not implemented (open ledger note)
+            None => draining,
+            Some(sh) => {
+                let sh = sh.lock().unwrap_or_else(|e| e.into_inner());
+                if sh.busy
+                    || sh.active != 0
+                    || !sh.queue.is_empty()
+                    || !sh.pending_frames.is_empty()
+                    || !sh.lead_frames.is_empty()
+                {
+                    return false;
+                }
+                match sh.idle_since {
+                    Some(t) => draining || t.elapsed() >= c.ka_timeout,
+                    // mid-transition (a stale stamp predating the spawn —
+                    // unreachable under the event-loop serialization;
+                    // defensive: never close on an unverified stamp)
+                    None => false,
+                }
+            }
+        }
+    }
+
+    /// Periodic h2 idle sweep (heartbeat-driven, ≈1 s cadence): closes the
+    /// conns matching [`Self::h2_idle_for_close`] — shutdown-first wakes
+    /// the armed read and sends FIN (cf. on_keepalive_timeout), then the
+    /// removal drops the conn (the armed_reads retention keeps the read
+    /// buffer alive until the CQE lands).
+    fn sweep_idle_h2(&mut self) {
+        let draining = self.draining;
+        let cookies = self.slab.scan_cookies_if(|t| match t {
+            Task::Conn(c) => Self::h2_idle_for_close(c, draining),
+            _ => false,
+        });
+        let mut n = 0usize;
+        for cookie in cookies {
+            let fd = match self.slab.get(cookie) {
+                Some(t) => match &*t {
+                    Task::Conn(c) if c.fd >= 0 => c.fd,
+                    _ => continue,
+                },
+                None => continue,
+            };
+            unsafe {
+                libc::shutdown(fd, libc::SHUT_RDWR);
+            }
+            self.remove_task(cookie); // drop → close fd; the retention entry is reaped at the CQE
+            n += 1;
+        }
+        if n > 0 {
+            ngx_core::ngx_notice!("closed {} idle h2 connections", n);
+        }
+    }
+
     /// Close idle connections (mirrors ngx_close_idle_connections:
     /// batch cleanup on QUIT). idle = HTTP/1 connections waiting for
     /// the next request (parser back at the request-line start, no
-    /// in-flight request/response/proxy). h2 multiplexed connections
-    /// are not included (deviation note: nginx's v2 idle decision is
-    /// per-stream; h2 idle connections wait for the client to hang up
-    /// during draining).
+    /// in-flight request/response/proxy) plus the idle h2 conns of
+    /// [`Self::h2_idle_for_close`] (no active/queued stream, no pending
+    /// output — conns with in-flight streams stay until their drain).
     fn close_idle_connections(&mut self) {
         // DNS-pending connections dropped directly (no upstream continuation while draining)
         self.dns_waiters.clear();
+        let draining = self.draining;
         let n = self.slab.remove_if(|t| match t {
             Task::Conn(c) => {
-                c.state == ConnState::Reading
+                (c.state == ConnState::Reading
                     && c.h2.is_none()
                     && c.pending_request.is_none()
                     && c.body_left == 0
                     && c.proxy.is_none()
                     && c.write_buf.is_empty()
-                    && c.parser.is_idle()
+                    && c.parser.is_idle())
+                    || Self::h2_idle_for_close(c, draining)
             }
             _ => false,
         });
@@ -2506,6 +2598,15 @@ impl HttpServer {
         // simplification; runs before the drain check so timeout-closed idle
         // conns are reflected in active_connections)
         self.check_timeouts();
+        // h2 idle sweep (every 10 heartbeats ≈ 1 s): reap proxy h2 conns idle
+        // beyond keepalive_timeout — or immediately while draining (cf. the
+        // ngx_http_v2_handle_connection keepalive arm + ngx_exiting). Runs
+        // before the drain check so swept conns are reflected in
+        // active_connections.
+        self.idle_sweep_phase = self.idle_sweep_phase.wrapping_add(1);
+        if self.idle_sweep_phase % 10 == 0 {
+            self.sweep_idle_h2();
+        }
         if self.stop.load(Ordering::Relaxed) {
             self.running = false;
         } else if self.draining {
@@ -2578,6 +2679,10 @@ impl HttpServer {
             Some(t) => t,
             None => return,
         };
+        // a real CQE means the kernel finished writing the armed read
+        // buffer — release the retention entry (a handshake write CQE
+        // finds no entry; the removal is a no-op there)
+        self.armed_reads.remove(&cookie);
         let mut conn = match Arc::try_unwrap(task) {
             Ok(Task::Conn(c)) => c,
             Ok(_) | Err(_) => return,
@@ -2602,8 +2707,7 @@ impl HttpServer {
             // read CQE: client ciphertext into rustls
             let n = res as usize;
             // SAFETY: Read completed — the kernel no longer writes read_buf
-            let data: &[u8] =
-                unsafe { std::slice::from_raw_parts(conn.read_buf.get() as *const u8, n) };
+            let data: &[u8] = unsafe { std::slice::from_raw_parts(conn.read_buf.as_ptr(), n) };
             sess.in_buf.extend_from_slice(data);
             // SNI parsing (cf. the ngx_ssl_get_server_name input source — first-read
             // attempt; ClientHello fragmented and incomplete → retry on the next read)
@@ -2699,6 +2803,9 @@ impl HttpServer {
             Some(t) => t,
             None => return,
         };
+        // a real CQE means the kernel finished writing the armed read
+        // buffer — release the retention entry (cf. on_proxy_read)
+        self.armed_reads.remove(&cookie);
         let mut conn = match Arc::try_unwrap(task) {
             Ok(Task::Conn(c)) => c,
             Ok(_) | Err(_) => return,
@@ -2711,8 +2818,7 @@ impl HttpServer {
             conn.ka_idle = false;
             let n = res as usize;
             // SAFETY: Read completed — the kernel no longer writes read_buf; n <= READ_BUF_CAP
-            let raw: &[u8] =
-                unsafe { std::slice::from_raw_parts(conn.read_buf.get() as *const u8, n) };
+            let raw: &[u8] = unsafe { std::slice::from_raw_parts(conn.read_buf.as_ptr(), n) };
             // TLS: ciphertext decrypted to plaintext (cf. the ngx_ssl_read read path; connections
             // whose handshake completed dispatch plaintext into the parse pipeline here)
             let mut plain: Vec<u8>;
@@ -3889,6 +3995,9 @@ impl HttpServer {
             }
             sh.busy = true;
             sh.active = q.stream_id;
+            // fresh activity ends any idle window (cf. the timer deletion of
+            // ngx_http_v2_create_stream)
+            sh.idle_since = None;
         }
         Some((shared, q))
     }
@@ -4472,13 +4581,29 @@ impl HttpServer {
             let mut sh = t.shared.lock().unwrap_or_else(|e| e.into_inner());
             sh.busy = false;
             sh.active = 0;
-            (
-                t.shared.clone(),
-                sh.remote_addr.clone(),
-                // Priority scheduling selection (simplified scoped version of the ngx_http_v2
-                // priority tree — dependency satisfaction + higher weight first)
-                sh.take_next_queued(),
-            )
+            // Priority scheduling selection (simplified scoped version of the ngx_http_v2
+            // priority tree — dependency satisfaction + higher weight first)
+            let next = sh.take_next_queued();
+            match next {
+                Some(ref q) => {
+                    // the continuation re-takes the single-active-stream right:
+                    // without this the queued stream ran with busy=false — later
+                    // requests bypassed the queue gate (parallel streams on one
+                    // conn), RST aborts missed the active check, and the idle
+                    // sweep could mistake the conn for idle mid-request
+                    sh.busy = true;
+                    sh.active = q.stream_id;
+                    sh.idle_since = None;
+                }
+                None => {
+                    // idle transition (cf. the ngx_http_v2_handle_connection
+                    // keepalive arm): stamp the reaping window — the sweep
+                    // closes the conn after keepalive_timeout of idleness, or
+                    // immediately while draining
+                    sh.idle_since = Some(Instant::now());
+                }
+            }
+            (t.shared.clone(), sh.remote_addr.clone(), next)
         };
         let mut lr = HttpResponse::new(HttpVersion { major: 2, minor: 0 }, status);
         lr.headers = t.final_headers.clone();
@@ -8561,6 +8686,87 @@ mod tests {
         // a far-future deadline does not expire yet
         t.arm(8, Duration::from_secs(60), DeadlineKind::ProxyRead);
         assert!(t.take_expired(Instant::now()).is_empty());
+    }
+
+    #[test]
+    fn h2_idle_predicate_matrix() {
+        let addr: std::net::SocketAddr = "127.0.0.1:9".parse().unwrap();
+        let mk = |ka: Duration, idle: Option<Instant>| -> (HttpConn, Arc<Mutex<H2Shared>>) {
+            let sh = Arc::new(Mutex::new(H2Shared::new()));
+            sh.lock().unwrap().idle_since = idle;
+            let mut c = HttpConn::new(-1, addr);
+            c.h2 = Some(H2Conn::new());
+            c.h2_shared = Some(sh.clone());
+            c.ka_timeout = ka;
+            (c, sh)
+        };
+        // idle beyond the keepalive window → reap (non-draining)
+        let (c, _sh) = mk(Duration::ZERO, Some(Instant::now()));
+        assert!(
+            HttpServer::h2_idle_for_close(&c, false),
+            "空闲超过 keepalive 窗口应回收"
+        );
+        // idle within the window → keep
+        let (c, _sh) = mk(Duration::from_secs(3600), Some(Instant::now()));
+        assert!(
+            !HttpServer::h2_idle_for_close(&c, false),
+            "窗口内空闲不应回收"
+        );
+        // draining → close regardless of the window
+        let (c, _sh) = mk(Duration::from_secs(3600), Some(Instant::now()));
+        assert!(
+            HttpServer::h2_idle_for_close(&c, true),
+            "排干应关闭空闲 h2 连接"
+        );
+        // pre-first-request conn (no shared): drain-only
+        let mut c = HttpConn::new(-1, addr);
+        c.h2 = Some(H2Conn::new());
+        assert!(
+            !HttpServer::h2_idle_for_close(&c, false),
+            "首请求前连接非排干不回收"
+        );
+        assert!(
+            HttpServer::h2_idle_for_close(&c, true),
+            "首请求前连接排干应关闭"
+        );
+        // active stream → never (even while draining)
+        let (c, sh) = mk(Duration::ZERO, Some(Instant::now()));
+        {
+            let mut s = sh.lock().unwrap();
+            s.busy = true;
+            s.active = 3;
+        }
+        assert!(
+            !HttpServer::h2_idle_for_close(&c, true),
+            "活动流连接不得关闭"
+        );
+        // queued output frames → never
+        let (c, sh) = mk(Duration::ZERO, Some(Instant::now()));
+        sh.lock().unwrap().pending_frames = vec![0];
+        assert!(
+            !HttpServer::h2_idle_for_close(&c, false),
+            "待发光帧连接不得关闭"
+        );
+        // static-path conn (ka_idle) → excluded (the KaIdle deadline reaps it)
+        let (mut c, _sh) = mk(Duration::ZERO, Some(Instant::now()));
+        c.ka_idle = true;
+        assert!(
+            !HttpServer::h2_idle_for_close(&c, false),
+            "静态路径 h2 连接由 KaIdle 回收"
+        );
+        // pending write output / no h2 → false
+        let (mut c, _sh) = mk(Duration::ZERO, Some(Instant::now()));
+        c.write_buf = vec![0];
+        assert!(
+            !HttpServer::h2_idle_for_close(&c, false),
+            "有写出缓冲不得关闭"
+        );
+        c.write_buf.clear();
+        c.h2 = None;
+        assert!(
+            !HttpServer::h2_idle_for_close(&c, false),
+            "非 h2 连接不适用"
+        );
     }
 
     #[test]
