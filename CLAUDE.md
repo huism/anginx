@@ -36,7 +36,7 @@
   插件化、流式架构、h2c proxy_pass、USR2 升级链、死连接重试、
   multipart range、h2 双层流控/PRIORITY 等），详见
   `docs/ROADMAP.md`
-- 测试基线：Linux 内 669 测试全过；覆盖率 92.34%
+- 测试基线：Linux 内 676 测试全过；覆盖率 92.34%
 - 进度日志：`docs/PROGRESS.md`（每次开发结束必须更新）
 - 下一步：见 `docs/PROGRESS.md` 顶部"下一步"一节（serialize 重试
   排队——server-bound 协议已可用；其余仅剩外部依赖项：CI remote

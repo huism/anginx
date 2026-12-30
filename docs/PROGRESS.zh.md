@@ -12,7 +12,7 @@
   proxy_pass 等）移入长期 backlog——依据见基准报告（缓冲架构无
   功能缺口；吞吐数据已被会话 22 更新——见报告会话 22 节与下方
   "最后更新"条目）
-- **最后更新**：2026-12-29（会话 26：**B/D 专项——余留目标全部落地（解析/查找常数因子 + 代理每请求机械，一组零分配热路径改动）；server-bound（并行 ab）计量协议消除配给搅动伪影——B ut −13.4% / total −5.8%、D ut −13.3% / total −2.6%，全对一致；分支 commit 已合并并推送**——分支 `perf/bd-hotpath-microopt`；workspace 665/665；详情见下方会话 26 记录）。会话 25：**B/D 微优化专项开启——系统调用合并落地（每请求文件调用 6 → 3，B 类 CPU/req −16.5%）+ 构造侧分配清理落地（计量中性、按机械保留）；无分配 serialize 重写经调查回退（净回归——perf 后续定位机制候选：ab 配给负载下的配给搅动）**——分支 `perf/bd-hotpath-microopt`；workspace 664/664；详情见下方会话 25 记录）。会话 24：**问题台账条目——心跳驱动 deadline 跟踪替换每请求超时 SQE**（分支 `perf/timeout-sqe-heartbeat`）：台账"超时 SQE 累积"与"listener.rs 过期注释"两条目落地；新记开放条目一项（`close_fd` 单元测试易感——fd 复用竞态，先于本改动存在）；workspace 664→668 测试全过；演示套件 70/70；详情见下方会话 24 记录）。会话 23：**io_uring 突发语义核验 + 突发流量应对方案起草**——仅文档会话；方案见 `docs/burst-handling.zh.md`，实施按用户决定排队；详情见下方会话 23 记录）。会话 22：**性能专项——可复现性基建 +
+- **最后更新**：2026-12-30（会话 27：**h2 浏览器兼容修复——部署演示站转圈根因了结并修复：内联 PRIORITY 字段剥离 + 跨读边界帧重组 + 协议错误全路径 GOAWAY**；workspace 669→676 测试全过；新记开放台账条目一项（TLS ALPN 仅 h2）；详情见下方会话 27 记录）。会话 26（2026-12-29）：**B/D 专项——余留目标全部落地（解析/查找常数因子 + 代理每请求机械，一组零分配热路径改动）；server-bound（并行 ab）计量协议消除配给搅动伪影——B ut −13.4% / total −5.8%、D ut −13.3% / total −2.6%，全对一致；分支 commit 已合并并推送**——分支 `perf/bd-hotpath-microopt`；workspace 665/665；详情见下方会话 26 记录）。会话 25：**B/D 微优化专项开启——系统调用合并落地（每请求文件调用 6 → 3，B 类 CPU/req −16.5%）+ 构造侧分配清理落地（计量中性、按机械保留）；无分配 serialize 重写经调查回退（净回归——perf 后续定位机制候选：ab 配给负载下的配给搅动）**——分支 `perf/bd-hotpath-microopt`；workspace 664/664；详情见下方会话 25 记录）。会话 24：**问题台账条目——心跳驱动 deadline 跟踪替换每请求超时 SQE**（分支 `perf/timeout-sqe-heartbeat`）：台账"超时 SQE 累积"与"listener.rs 过期注释"两条目落地；新记开放条目一项（`close_fd` 单元测试易感——fd 复用竞态，先于本改动存在）；workspace 664→668 测试全过；演示套件 70/70；详情见下方会话 24 记录）。会话 23：**io_uring 突发语义核验 + 突发流量应对方案起草**——仅文档会话；方案见 `docs/burst-handling.zh.md`，实施按用户决定排队；详情见下方会话 23 记录）。会话 22：**性能专项——可复现性基建 +
   handler 上下文 IO 优化**（分支 `perf/bench-repro-static-fastpath`）：
   bench-m9.sh 升级（CPU 钉核、足量预热、≥3s 运行时长、合理性过滤、
   CV% 指标、环境快照）；四项波次模型优化对照 nginx handler 上下文
@@ -273,6 +273,62 @@
     ngx_http_keepalive_handler）；e2e x2（同段双 GET、POST(CL)+GET
     上游 body 纯净断言）；偏差：chunked 终止块后超出字节仍丢弃
 - 测试增长：Linux 326 → 336（http 230 → 240）；宿主机纯逻辑 179
+
+## 会话 27 记录（2026-12-30：h2 浏览器兼容——部署演示站转圈根因了结并修复：内联 PRIORITY 字段、跨读边界帧重组、协议错误 GOAWAY）
+
+> 触发：用户上报——部署演示站（https://47.103.42.154:18443）浏览器
+> 一直转圈进不了页面。分支：`fix/h2-browser-compat`（按开发起点
+> 纪律从最新 main 创建）。
+
+### 诊断（在线服务器证据）
+
+- error.log 时间关联：六条 "hpack decode error" 告警与用户浏览器
+  尝试时刻精确吻合；access log 零条目 → 浏览器请求全部在完成前
+  死亡。curl over h2 全程成功（nghttp2 从不置 HEADERS PRIORITY
+  标志；Chrome/Blink 置）。
+- 对运行中服务器的 raw-socket 探针矩阵（python3、ALPN h2）：正常
+  单写 → 200；HEADERS 带 PRIORITY 标志（dep 0 / weight 201 与
+  16）→ "hpack decode error"、仅返回 SETTINGS 对、**连接悬挂**
+  （转圈）；HEADERS 帧跨两次写从中拆分 → GOAWAY（"frame
+  error"）；写在帧边界处拆分 → 200。
+- 机制：① `parse_frame` 剥 PADDING 但不剥 PRIORITY 标志的 5 字节
+  内联字段 → HPACK 把优先级字节当表示形式解码；② `H2Conn::feed`
+  丢弃不完整帧的未消费尾部 → 任何跨读边界的帧使连接失同步；
+  ③ hpack / 伪头部 / method / path / DATA 顺序错误路径仅推裸
+  `ProtocolError` 事件、无 GOAWAY 不关闭 → 客户端永远等待（转圈
+  放大器——重部署时在线证实：用户转圈标签页持有的 ESTAB 连接
+  阻塞 worker 优雅排干，QUIT 悬挂直至 TERM）。
+- 附带探针：TLS ALPN 仅 offer h2——http/1.1-only 客户端握手被拒
+  （nginx offer h2 + http/1.1）。记开放偏差条目（本分支未修——
+  范畴：ALPN 列表 + TLS http/1.1 派发验证）。
+
+### 修复（已落地）
+
+- `frame.rs`：`parse_frame` 对 HEADERS 在 padding 剥离后去掉内联
+  优先级字段（[pad_len][priority][fragment][padding]；<5 字节 →
+  frame error；其他帧类型不动）。
+- `conn.rs`：`H2Conn::pending` 残字节缓冲——`feed` 前置上一次
+  feed 的未消费尾部并保留新的不完整尾部（受 65535 帧长上限
+  约束）；`maybe_complete` 接收帧输出缓冲；所有连接级协议错误
+  （hpack 解码、未知伪头部、缺/非法 :method、缺 :path、DATA 先于
+  END_HEADERS）现在发 GOAWAY 并关闭（对照 ngx_http_v2_
+  connection_error）。
+
+### 验证
+
+- workspace **676/676**（7 项新回归：帧级 4 + 连接级 3；
+  DATA-before-END_HEADERS 断言增强）；clippy 零告警；fmt 干净。
+- 演示服务器重部署（增量构建 + 重启）：全探针矩阵 **五场景全部
+  200**（PRIORITY 标志 ×2、拆分帧、边界拆分、正常），error.log
+  **零新增**；curl h2 + HTTP/1.1 健康检查通过。
+- 浏览器复验：待用户侧重试（转圈上报来自用户浏览器）。
+
+### 状态与下一步
+
+- 浏览器 h2 路径已在帧层修复；HTTP/1.1 明文端口（18080）全程
+  不受影响。
+- 开放：TLS ALPN 仅 h2 偏差（ISSUES 开放条目）；serialize 侧重试
+  仍为唯一排队的 perf 项。
 
 ## 会话 26 记录（2026-12-29：B/D 专项——解析/查找常数因子 + 代理每请求机械落地；server-bound 计量协议了结配给搅动问题）
 

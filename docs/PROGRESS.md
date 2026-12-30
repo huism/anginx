@@ -16,7 +16,12 @@
   (no functional gap under the buffered architecture; throughput
   superseded by session 22 — see the report's session-22 section
   and the "Last updated" bullet below)
-- **Last updated**: 2026-12-29 (session 26: **B/D special — remaining
+- **Last updated**: 2026-12-30 (session 27: **h2 browser-compat fix —
+  the deployed-demo-site spinner root-caused and fixed: inline
+  PRIORITY-field strip + cross-read frame reassembly + GOAWAY on
+  every protocol-error path**; workspace 669 → 676 tests, all pass;
+  one open ISSUES entry logged (TLS ALPN h2-only); details in the
+  session-27 record below). Session 26 (2026-12-29): **B/D special — remaining
   targets landed (parser/lookup constants + proxy per-request
   machinery, one zero-allocation hot-path bundle); the server-bound
   (parallel-ab) measurement protocol removes the pacing-churn
@@ -395,6 +400,74 @@ Below are historical "next steps" records (all completed/closed):
     still dropped
 - Test growth: Linux 326 → 336 (http 230 → 240); host-side pure
   logic 179
+
+## Session 27 record (2026-12-30: h2 browser-compat — the deployed-demo-site spinner root-caused and fixed: inline PRIORITY field, cross-read frame reassembly, GOAWAY on protocol errors)
+
+> Trigger: user report — the browser spins forever on the deployed
+> demo site (https://47.103.42.154:18443). Branch:
+> `fix/h2-browser-compat` (created from the latest main per the
+> start-point discipline).
+
+### Diagnosis (live-server evidence)
+
+- error.log correlation: six "hpack decode error" warnings timed
+  exactly with the user's browser attempts; zero access-log entries
+  → every browser request died before completion. curl over h2
+  succeeded throughout (nghttp2 never sets the HEADERS PRIORITY
+  flag; Chrome/Blink does).
+- Raw-socket probe matrix against the running server (python3,
+  ALPN h2): normal single-write → 200; HEADERS with the PRIORITY
+  flag (dep 0 / weight 201 and 16) → "hpack decode error", only the
+  SETTINGS pair returned, **connection left hanging** (the
+  spinner); a HEADERS frame split mid-frame across two writes →
+  GOAWAY ("frame error"); writes split at frame boundaries → 200.
+- Mechanism: (1) `parse_frame` stripped PADDING but not the
+  PRIORITY flag's 5-octet inline field → HPACK consumed priority
+  bytes as representation forms; (2) `H2Conn::feed` dropped the
+  unconsumed tail of an incomplete frame → any frame spanning read
+  boundaries desynchronized the connection; (3) the hpack /
+  pseudo-header / method / path / DATA-ordering error paths emitted
+  a bare `ProtocolError` event with no GOAWAY and no close → the
+  client waited forever (the spinner amplifier — confirmed live
+  during the redeploy: the user's spinning tab held an ESTAB
+  connection that blocked the worker's graceful drain, QUIT hung
+  until TERM).
+- Also probed: TLS ALPN offers h2 only — an http/1.1-only client is
+  rejected at the handshake (nginx offers h2 + http/1.1). Logged as
+  an open deviation (not fixed here — scope: ALPN list + the TLS
+  http/1.1 dispatch verification).
+
+### Fix (landed)
+
+- `frame.rs`: `parse_frame` strips the inline priority field for
+  HEADERS after the padding strip ([pad_len][priority][fragment]
+  [padding]; <5 octets → frame error; other frame types untouched).
+- `conn.rs`: `H2Conn::pending` leftover buffer — `feed` prepends the
+  previous feed's unconsumed tail and retains any new incomplete
+  tail (bounded by the 65535 frame-length cap); `maybe_complete`
+  takes the frame out-buffer; every connection-level protocol error
+  (hpack decode, unknown pseudo-header, missing/invalid :method,
+  missing :path, DATA before END_HEADERS) now emits GOAWAY and
+  closes (cf. ngx_http_v2_connection_error).
+
+### Verification
+
+- Workspace **676/676** (7 new regressions: 4 frame-level + 3
+  connection-level; the DATA-before-END_HEADERS assertion
+  extended); clippy zero warnings; fmt clean.
+- Redeploy on the demo server (incremental build + restart): the
+  full probe matrix returns **200 on all five cases** (PRIORITY
+  flag ×2, split frame, boundary split, normal) with **zero new
+  error.log entries**; curl h2 + HTTP/1.1 health checks pass.
+- Browser re-check: user-side retry pending (the spinner report
+  comes from the user's browser).
+
+### Status & next
+
+- The browser h2 path is fixed at the frame layer; the HTTP/1.1
+  plaintext port (18080) was unaffected throughout.
+- Open: the TLS ALPN h2-only deviation (ISSUES open entry); the
+  serialize-side retry remains the only queued perf item.
 
 ## Session 26 record (2026-12-29: B/D special — parser/lookup constants + proxy per-request machinery landed; the server-bound measurement protocol closes the pacing-churn question)
 

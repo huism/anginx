@@ -216,6 +216,10 @@ pub struct H2Conn {
     pending_data: Vec<(u32, Vec<u8>)>,
     settings_acked: bool,
     closed: bool,
+    /// Unconsumed bytes from the previous feed — a frame may span read
+    /// boundaries (cf. the incremental frame state machine of
+    /// ngx_http_v2); prepended to the next feed
+    pending: Vec<u8>,
 }
 
 impl Default for H2Conn {
@@ -241,6 +245,7 @@ impl H2Conn {
             pending_data: Vec::new(),
             settings_acked: false,
             closed: false,
+            pending: Vec::new(),
         }
     }
 
@@ -278,21 +283,40 @@ impl H2Conn {
     /// outgoing frames are appended to `out`.
     pub fn feed(&mut self, data: &[u8], out: &mut Vec<u8>) -> Vec<H2Event> {
         let mut events = Vec::new();
-        let mut buf = data;
         // our own SETTINGS first frame (cf. RFC 7540 §6.5 / ngx_http_v2 initialization)
         if !self.settings_sent {
             self.settings_sent = true;
             write_frame(FrameType::Settings, 0, 0, &[], out);
         }
+        // frame reassembly across feed calls: a frame may span read
+        // boundaries (cf. the incremental frame state machine of
+        // ngx_http_v2) — prepend the leftover of the previous feed and
+        // retain any incomplete tail for the next one
+        let combined: Vec<u8>;
+        let mut buf: &[u8] = if self.pending.is_empty() {
+            data
+        } else {
+            combined = {
+                let mut v = std::mem::take(&mut self.pending);
+                v.extend_from_slice(data);
+                v
+            };
+            &combined
+        };
         while !buf.is_empty() && !self.closed {
             if buf.len() < super::frame::FRAME_HEADER_LEN {
+                self.pending.extend_from_slice(buf);
                 break;
             }
             // wire frame length (the frame header length field; authoritative after payload stripping)
             let wire_len = ((buf[0] as usize) << 16) | ((buf[1] as usize) << 8) | buf[2] as usize;
             let frame = match parse_frame(buf) {
                 Ok(Some(f)) => f,
-                Ok(None) => break, // frame incomplete
+                Ok(None) => {
+                    // frame incomplete: retain the partial bytes for the next feed
+                    self.pending.extend_from_slice(buf);
+                    break;
+                }
                 Err(_) => {
                     events.push(H2Event::ProtocolError("frame error"));
                     self.send_goaway(out);
@@ -300,6 +324,7 @@ impl H2Conn {
                 }
             };
             if buf.len() < super::frame::FRAME_HEADER_LEN + wire_len {
+                self.pending.extend_from_slice(buf);
                 break;
             }
             buf = &buf[super::frame::FRAME_HEADER_LEN + wire_len..];
@@ -557,7 +582,7 @@ impl H2Conn {
         // priority_limit replenish (cf. line 3099: stream creation += concurrent_streams)
         self.priority_budget += V2_CONCURRENT_STREAMS;
         if done {
-            self.maybe_complete(id, events);
+            self.maybe_complete(id, events, out);
         }
     }
 
@@ -579,7 +604,7 @@ impl H2Conn {
             }
         };
         if done {
-            self.maybe_complete(id, events);
+            self.maybe_complete(id, events, out);
         }
     }
 
@@ -596,8 +621,11 @@ impl H2Conn {
             match self.streams.get_mut(&frame.stream_id) {
                 Some(s) => {
                     if !s.headers_done {
-                        // DATA before headers complete → protocol error (cf. the §5.1 ordering)
+                        // DATA before headers complete → protocol error (cf. the §5.1
+                        // ordering); connection-level GOAWAY — a bare event without
+                        // termination leaves the client hanging
                         events.push(H2Event::ProtocolError("DATA before END_HEADERS"));
+                        self.send_goaway(out);
                         return;
                     }
                     // stream-level window-guard enforcement (cf. the ngx_http_v2 stream-window check:
@@ -629,13 +657,13 @@ impl H2Conn {
             }
         };
         if done {
-            self.maybe_complete(id, events);
+            self.maybe_complete(id, events, out);
         }
     }
 
     /// Completion check: headers done + END_STREAM → HPACK decode +
     /// pseudo-header decomposition → RequestComplete event.
-    fn maybe_complete(&mut self, id: u32, events: &mut Vec<H2Event>) {
+    fn maybe_complete(&mut self, id: u32, events: &mut Vec<H2Event>, out: &mut Vec<u8>) {
         let s = match self.streams.remove(&id) {
             Some(s) => s,
             None => return,
@@ -643,7 +671,13 @@ impl H2Conn {
         let decoded = match self.decoder.decode(&s.header_block) {
             Ok(h) => h,
             Err(_e) => {
+                // compression failure is connection-level (cf. the
+                // COMPRESSION_ERROR path of ngx_http_v2 / RFC 7540
+                // §6.2): GOAWAY + close — a bare event without
+                // termination leaves the client waiting for a response
+                // that never arrives
                 events.push(H2Event::ProtocolError("hpack decode error"));
+                self.send_goaway(out);
                 return;
             }
         };
@@ -660,6 +694,7 @@ impl H2Conn {
                     b":scheme" => {}
                     _ => {
                         events.push(H2Event::ProtocolError("unknown pseudo-header"));
+                        self.send_goaway(out);
                         return;
                     }
                 }
@@ -675,6 +710,7 @@ impl H2Conn {
             Some(m) => m,
             None => {
                 events.push(H2Event::ProtocolError("missing/invalid :method"));
+                self.send_goaway(out);
                 return;
             }
         };
@@ -682,6 +718,7 @@ impl H2Conn {
             Some(p) if !p.is_empty() => p,
             _ => {
                 events.push(H2Event::ProtocolError("missing :path"));
+                self.send_goaway(out);
                 return;
             }
         };
@@ -1037,6 +1074,126 @@ mod tests {
         assert!(events
             .iter()
             .any(|e| matches!(e, H2Event::ProtocolError(_))));
+        // connection-level: the connection terminates (GOAWAY + close)
+        assert!(c.is_closed());
+        assert!(out.len() >= 9 + 8);
+    }
+
+    /// HEADERS with the PRIORITY flag: the 5-octet inline priority
+    /// field is stripped before the header block reaches HPACK
+    /// (cf. the Chrome/Blink inline priority; RFC 7540 §6.2 — without
+    /// the strip the block decodes as garbage and the request dies).
+    #[test]
+    fn headers_inline_priority_flag_completes() {
+        let mut c = H2Conn::new();
+        c.preface_seen = true;
+        let mut out = Vec::new();
+        let mut data = client_preface_and_settings();
+        let _ = data.drain(..PREFACE.len());
+        let hdrs: Vec<(&[u8], &[u8])> = vec![
+            (b":method", b"GET"),
+            (b":path", b"/prio"),
+            (b":scheme", b"http"),
+            (b":authority", b"example.com"),
+        ];
+        let block = hpack_encode(&hdrs);
+        let mut payload = vec![0x00, 0x00, 0x00, 0x00, 201]; // dep 0 (root), weight 201
+        payload.extend_from_slice(&block);
+        write_frame(
+            FrameType::Headers,
+            flags::END_STREAM | flags::END_HEADERS | flags::PRIORITY,
+            1,
+            &payload,
+            &mut data,
+        );
+        let events = c.feed(&data, &mut out);
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            H2Event::RequestComplete {
+                stream_id,
+                method,
+                path,
+                ..
+            } => {
+                assert_eq!(*stream_id, 1);
+                assert_eq!(*method, Method::Get);
+                assert_eq!(path, b"/prio");
+            }
+            other => panic!("unexpected event: {:?}", other),
+        }
+    }
+
+    /// A frame split across feed calls (read boundary) reassembles
+    /// from the retained leftover instead of desynchronizing the
+    /// connection (cf. the incremental frame state machine of
+    /// ngx_http_v2; a dropped partial frame once turned the next read
+    /// into garbage frames → GOAWAY).
+    #[test]
+    fn frame_split_across_feeds_reassembles() {
+        let mut c = H2Conn::new();
+        c.preface_seen = true;
+        let mut out = Vec::new();
+        let mut data = client_preface_and_settings();
+        let _ = data.drain(..PREFACE.len());
+        data.extend_from_slice(&request_frames(1, b"GET", b"/split", None));
+        // cut inside the HEADERS frame header (SETTINGS is 9 bytes; +4
+        // bytes of the next frame header)
+        let cut = 9 + 4;
+        let ev1 = c.feed(&data[..cut], &mut out);
+        assert!(ev1.is_empty(), "帧未完成前不应有请求事件");
+        // cut again inside the remainder (three-way split)
+        let rest = &data[cut..];
+        let ev2 = c.feed(&rest[..6], &mut out);
+        assert!(ev2.is_empty());
+        let ev3 = c.feed(&rest[6..], &mut out);
+        assert_eq!(ev3.len(), 1);
+        match &ev3[0] {
+            H2Event::RequestComplete { method, path, .. } => {
+                assert_eq!(*method, Method::Get);
+                assert_eq!(path, b"/split");
+            }
+            other => panic!("{:?}", other),
+        }
+    }
+
+    /// HPACK decode failure is connection-level: GOAWAY on the wire +
+    /// connection closed — a bare event without termination leaves the
+    /// client waiting for a response that never arrives (browser
+    /// spinner; regression observed live when an inline priority field
+    /// leaked into the header block).
+    #[test]
+    fn hpack_decode_error_sends_goaway_and_closes() {
+        let mut c = H2Conn::new();
+        c.preface_seen = true;
+        let mut out = Vec::new();
+        let mut data = Vec::new();
+        // garbage block: indexed reference 127 with an empty dynamic
+        // table → InvalidIndex
+        write_frame(
+            FrameType::Headers,
+            flags::END_STREAM | flags::END_HEADERS,
+            1,
+            &[0xFF],
+            &mut data,
+        );
+        let events = c.feed(&data, &mut out);
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, H2Event::ProtocolError(_))));
+        assert!(c.is_closed());
+        // GOAWAY frame on the wire (walk frames: our SETTINGS first)
+        let mut off = 0;
+        let mut saw_goaway = false;
+        while off + 9 <= out.len() {
+            let ln = ((out[off] as usize) << 16)
+                | ((out[off + 1] as usize) << 8)
+                | out[off + 2] as usize;
+            if out[off + 3] == FrameType::GoAway as u8 {
+                saw_goaway = true;
+            }
+            off += 9 + ln;
+        }
+        assert!(saw_goaway, "输出中应有 GOAWAY 帧");
     }
 
     #[test]
