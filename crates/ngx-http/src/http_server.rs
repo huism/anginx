@@ -55,8 +55,8 @@ use ngx_event::signal::SignalWatcher;
 use crate::chunked::{decode_chunked, ChunkDecoder, ChunkedError};
 use crate::config;
 use crate::config::{
-    ErrorPageConfig, HttpConfig, LocationKind, ProxyPassConfig, ProxyTimeouts, ServerConfig,
-    UpstreamServer,
+    ErrorPageConfig, HttpConfig, LocationConfig, LocationKind, ProxyPassConfig, ProxyTimeouts,
+    ServerConfig, UpstreamServer,
 };
 use crate::h2::{H2Conn, H2Event, StreamPriority, PREFACE};
 use crate::modules::{
@@ -261,6 +261,11 @@ struct H2Shared {
     /// Client address (remote_addr for the LOG phase — stream tasks
     /// have no access to the conn)
     remote_addr: String,
+    /// Default-server fallback index for the synthesized-error
+    /// error_page lookup (the stream tasks resolve the virtual server
+    /// from the request's :authority; carried here the same way as
+    /// remote_addr — the listener/SNI preference lives on the conn)
+    server_idx: usize,
     /// Abort signal (RST_STREAM / connection close — checked at every
     /// operation entry point of stream tasks)
     abort: Arc<AtomicBool>,
@@ -289,6 +294,7 @@ impl H2Shared {
             active: 0,
             client_fd: -1,
             remote_addr: String::new(),
+            server_idx: 0,
             abort: Arc::new(AtomicBool::new(false)),
             queue: VecDeque::new(),
             pending_frames: Vec::new(),
@@ -3256,31 +3262,27 @@ impl HttpServer {
             .config
             .find_server_for(host.as_deref(), self.default_idx_for(conn));
         let orig_uri = String::from_utf8_lossy(&req.line.uri).into_owned();
-        let err_resp = |status| -> HttpResponse {
-            let mut resp = error_page(version, status, false);
-            if !self.config.error_pages.is_empty() {
-                resp = self.apply_error_page(
-                    &self.config.error_pages,
-                    resp,
-                    version,
-                    server,
-                    Some(&orig_uri),
-                );
-            }
-            resp
+        // error_page through the location inheritance chain (cf. the
+        // comment above: the selected server's error_page applies); the
+        // matched location is passed per call site — None while the URI
+        // is not yet normalized (the server level still applies)
+        let err_resp = |status: u16, loc: Option<&LocationConfig>| -> HttpResponse {
+            let resp = error_page(version, status, false);
+            let err_pages = self.config.effective_error_pages(server, loc);
+            self.apply_error_page(err_pages, resp, version, server, Some(&orig_uri))
         };
 
         // URI normalization (cf. process_request_uri)
         let normalized = match normalize(uri_part, flags) {
             Ok(n) => n,
-            Err(_) => return H2ReqOutcome::Response(err_resp(400), req),
+            Err(_) => return H2ReqOutcome::Response(err_resp(400, None), req),
         };
         let path_str = String::from_utf8_lossy(&normalized).into_owned();
         let loc = self.config.find_location(server, &path_str);
 
         // semantic validation (cf. the HTTP/1 path timing)
         if let Err(resp) = self.validate_request(&req, server, loc) {
-            return H2ReqOutcome::Response(err_resp(resp.status), req);
+            return H2ReqOutcome::Response(err_resp(resp.status, loc), req);
         }
         // phase engine (cf. the HTTP/1 timing; proxy plan → stream task takes over
         // — carried by an independent slab stream task)
@@ -3470,16 +3472,17 @@ impl HttpServer {
             .pending_request
             .as_ref()
             .map(|r| String::from_utf8_lossy(&r.line.uri).into_owned());
+        let path = conn
+            .pending_request
+            .as_ref()
+            .and_then(|r| normalize(&r.line.uri, r.line.uri_flags).ok())
+            .map(|n| String::from_utf8_lossy(&n).into_owned());
+        let loc = path
+            .as_deref()
+            .and_then(|p| self.config.find_location(server, p));
+        let err_pages = self.config.effective_error_pages(server, loc);
         let mut resp = error_page(version, status, false);
-        if !self.config.error_pages.is_empty() {
-            resp = self.apply_error_page(
-                &self.config.error_pages,
-                resp,
-                version,
-                server,
-                orig.as_deref(),
-            );
-        }
+        resp = self.apply_error_page(err_pages, resp, version, server, orig.as_deref());
         self.apply_response(conn, &resp, false, None);
     }
 
@@ -3869,6 +3872,11 @@ impl HttpServer {
             if sh.remote_addr.is_empty() {
                 sh.remote_addr = conn.peer_str.clone();
             }
+            // the listener/SNI default-server preference — refreshed per
+            // dispatch (SNI is fixed by the handshake, before any request;
+            // the stream tasks read it for the synthesized-error error_page
+            // lookup, cf. remote_addr above)
+            sh.server_idx = self.default_idx_for(conn);
             // TLS sharing (cf. the ngx_http_v2 ssl session passed along with c —
             // response frames encrypted when the stream task writes on behalf)
             if let Some(t) = conn.tls.as_ref() {
@@ -4247,8 +4255,20 @@ impl HttpServer {
     /// Error frames (HEADERS + DATA + END_STREAM — mirrors the h2
     /// presentation of special_response).
     fn h2_error_frames(stream_id: u32, status: u16) -> Vec<u8> {
+        // built-in page convenience wrapper (protocol-error sites — no
+        // error_page resolution; the request-scoped synthesized failures
+        // go through `h2_error_frames_resp` with the resolved response)
+        Self::h2_error_frames_resp(
+            stream_id,
+            &error_page(HttpVersion { major: 2, minor: 0 }, status, false),
+        )
+    }
+
+    /// Frame pair (HEADERS + DATA with END_STREAM) for a synthesized
+    /// response — the same wire rules as the complete-response path
+    /// (connection-specific headers removed, lower-case field names).
+    fn h2_error_frames_resp(stream_id: u32, resp: &HttpResponse) -> Vec<u8> {
         use crate::h2::frame::{flags, write_frame, FrameType};
-        let resp = error_page(HttpVersion { major: 2, minor: 0 }, status, false);
         let hdrs: Vec<(String, &[u8])> = resp
             .headers
             .iter()
@@ -4265,7 +4285,7 @@ impl HttpServer {
             .map(|(n, v)| (n.to_lowercase(), v.as_bytes()))
             .collect();
         let hdr_refs: Vec<(&[u8], &[u8])> = hdrs.iter().map(|(n, v)| (n.as_bytes(), *v)).collect();
-        let block = crate::h2::hpack::encode(status, &hdr_refs);
+        let block = crate::h2::hpack::encode(resp.status, &hdr_refs);
         let mut out = Vec::new();
         write_frame(
             FrameType::Headers,
@@ -4296,9 +4316,35 @@ impl HttpServer {
             t.dead = true;
             t.dead_status = t.final_status;
         } else {
-            t.out_pending = Self::h2_error_frames(t.stream_id, status);
+            // synthesized failure before any response byte → error_page
+            // interception (cf. ngx_http_upstream_finalize_request's
+            // `!u->header_sent` → ngx_http_finalize_request →
+            // ngx_http_special_response_handler): the list resolves
+            // through the location inheritance chain; the server
+            // fallback index rides in shared (cf. remote_addr)
+            let version = HttpVersion { major: 2, minor: 0 };
+            let host = t
+                .req
+                .header("host")
+                .map(|v| String::from_utf8_lossy(v).into_owned());
+            let server_idx = {
+                let sh = t.shared.lock().unwrap_or_else(|e| e.into_inner());
+                sh.server_idx
+            };
+            let server = self.config.find_server_for(host.as_deref(), server_idx);
+            let orig = String::from_utf8_lossy(&t.req.line.uri).into_owned();
+            let path = normalize(&t.req.line.uri, t.req.line.uri_flags)
+                .ok()
+                .map(|n| String::from_utf8_lossy(&n).into_owned());
+            let loc = path
+                .as_deref()
+                .and_then(|p| self.config.find_location(server, p));
+            let err_pages = self.config.effective_error_pages(server, loc);
+            let mut resp = error_page(version, status, false);
+            resp = self.apply_error_page(err_pages, resp, version, server, Some(&orig));
+            t.out_pending = Self::h2_error_frames_resp(t.stream_id, &resp);
             t.dead = true;
-            t.dead_status = status;
+            t.dead_status = resp.status;
         }
         t.op = H2Op::ClientWrite;
         t.write_off = 0;
@@ -6311,23 +6357,12 @@ impl HttpServer {
         // keepalive: client connection decision (cf. r->keepalive; upstream always
         // close, does not affect the client phase)
         resp.keep_alive = req.map(decide_keep_alive).unwrap_or(false);
-        // error_page postprocessing (cf. ngx_http_special_response; request headers
-        // already parsed → the selected server's inheritance chain)
-        if !self.config.error_pages.is_empty() {
-            let host = req
-                .and_then(|r| r.header("host"))
-                .map(|v| String::from_utf8_lossy(v).into_owned());
-            let default_idx = self.default_idx_for(&conn);
-            let server = self.config.find_server_for(host.as_deref(), default_idx);
-            let orig = req.map(|r| String::from_utf8_lossy(&r.line.uri).into_owned());
-            resp = self.apply_error_page(
-                &self.config.error_pages,
-                resp,
-                pc.version,
-                server,
-                orig.as_deref(),
-            );
-        }
+        // No error_page postprocessing here: a real upstream response
+        // (headers received) passes through as-is for any status — cf.
+        // `proxy_intercept_errors` defaulting off (the streaming path
+        // likewise ignores the status codes). error_page intercepts
+        // only the server-synthesized failure statuses, which take the
+        // special-response path in `proxy_upstream_failed` instead.
         // LOG phase (cf. NGX_HTTP_LOG_PHASE; module unconfigured → None)
         let log_line = match req {
             Some(r) => self.run_log_phase(&conn, r, &resp),
@@ -6340,27 +6375,33 @@ impl HttpServer {
     /// built-in error pages + error_page post-processing):
     /// connection/IO errors → 502; phase timeouts → 504 (mirrors
     /// NGX_HTTP_GATEWAY_TIME_OUT). The upstream fd is already
-    /// dropped by the caller.
+    /// dropped by the caller. The synthesized status travels the
+    /// special-response path (cf. ngx_http_upstream_finalize_request's
+    /// `!u->header_sent` → ngx_http_finalize_request →
+    /// ngx_http_special_response_handler): the error_page list
+    /// resolves through the location inheritance chain (the request
+    /// URI re-matches its dispatch-time location), an `=code`
+    /// overwrite rewrites the status, and a `/uri` target serves the
+    /// custom page.
     fn proxy_upstream_failed(&mut self, conn: HttpConn, status: u16) {
         let req = conn.pending_request.as_ref();
         let version = req.map(|r| r.line.version).unwrap_or(HttpVersion::HTTP_1_1);
         let ka = req.map(decide_keep_alive).unwrap_or(false);
         let mut resp = error_page(version, status, ka);
-        if !self.config.error_pages.is_empty() {
-            let host = req
-                .and_then(|r| r.header("host"))
-                .map(|v| String::from_utf8_lossy(v).into_owned());
-            let default_idx = self.default_idx_for(&conn);
-            let server = self.config.find_server_for(host.as_deref(), default_idx);
-            let orig = req.map(|r| String::from_utf8_lossy(&r.line.uri).into_owned());
-            resp = self.apply_error_page(
-                &self.config.error_pages,
-                resp,
-                version,
-                server,
-                orig.as_deref(),
-            );
-        }
+        let host = req
+            .and_then(|r| r.header("host"))
+            .map(|v| String::from_utf8_lossy(v).into_owned());
+        let default_idx = self.default_idx_for(&conn);
+        let server = self.config.find_server_for(host.as_deref(), default_idx);
+        let orig = req.map(|r| String::from_utf8_lossy(&r.line.uri).into_owned());
+        let path = req
+            .and_then(|r| normalize(&r.line.uri, r.line.uri_flags).ok())
+            .map(|n| String::from_utf8_lossy(&n).into_owned());
+        let loc = path
+            .as_deref()
+            .and_then(|p| self.config.find_location(server, p));
+        let err_pages = self.config.effective_error_pages(server, loc);
+        resp = self.apply_error_page(err_pages, resp, version, server, orig.as_deref());
         // LOG phase (cf. NGX_HTTP_LOG_PHASE; module unconfigured → None)
         let log_line = match req {
             Some(r) => self.run_log_phase(&conn, r, &resp),
@@ -9333,6 +9374,234 @@ mod tests {
         assert_eq!(resp.status, 400);
         assert_eq!(resp.body, b"bad request page");
 
+        handle.stop();
+        jh.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // ---- error_page × upstream failure (synthesized statuses) ----
+
+    /// Inline proxy config for the error_page × upstream tests:
+    /// server-level proxy_pass + optional read-timeout override +
+    /// error_page lists at both inheritance levels.
+    fn proxy_error_page_config(
+        root: &Path,
+        backend_port: u16,
+        read_timeout: Option<Duration>,
+        server_level: Option<Vec<ErrorPageConfig>>,
+        http_level: Vec<ErrorPageConfig>,
+    ) -> Arc<HttpConfig> {
+        Arc::new(HttpConfig {
+            sub_filter: Default::default(),
+            if_modified_since: Default::default(),
+            servers: vec![ServerConfig {
+                sub_filter: Default::default(),
+                if_modified_since: None,
+                listen: "127.0.0.1:0".parse().unwrap(),
+                server_name: vec![],
+                default_server: false,
+                root: root.to_path_buf(),
+                index: vec!["index.html".into()],
+                locations: vec![],
+                etag: false,
+                autoindex: false,
+                error_pages: server_level,
+                client_max_body_size: None,
+                gzip: crate::config::GzipOverride::default(),
+                proxy_pass: Some(pp("127.0.0.1", backend_port, None)),
+                proxy_timeout: crate::config::ProxyTimeoutOverride {
+                    read: read_timeout,
+                    ..Default::default()
+                },
+                ssl: false,
+                reuseport: false,
+                ssl_certificate: None,
+                ssl_certificate_key: None,
+                keepalive_timeout: None,
+                sendfile: None,
+                resolver: None,
+                resolver_timeout: None,
+                max_ranges: None,
+                next_upstream: None,
+                next_upstream_tries: None,
+                next_upstream_timeout: None,
+            }],
+            access_log: None,
+            log_formats: Vec::new(),
+            error_pages: http_level,
+            client_max_body_size: crate::config::DEFAULT_CLIENT_MAX_BODY_SIZE,
+            gzip: crate::gzip::GzipConfig::default(),
+            upstreams: vec![],
+            module_kv: Vec::new(),
+            keepalive_timeout: None,
+            sendfile: None,
+            resolver: None,
+            resolver_timeout: None,
+            max_ranges: crate::config::DEFAULT_MAX_RANGES,
+            next_upstream: crate::config::DEFAULT_NEXT_UPSTREAM,
+            next_upstream_tries: 0,
+            next_upstream_timeout: std::time::Duration::ZERO,
+        })
+    }
+
+    #[test]
+    fn proxy_timeout_error_page_server_level() {
+        // upstream read timeout (headers never received) → the synthesized
+        // 504 travels the special-response path: a server-level
+        // `error_page 500 502 503 504 =500 /50x.html` intercepts it
+        // (cf. ngx_http_upstream_finalize_request's `!u->header_sent` →
+        // ngx_http_finalize_request → ngx_http_special_response_handler)
+        let root = test_root("ep-proxy-timeout");
+        fs::write(root.join("50x.html"), b"custom 50x page").unwrap();
+        let (backend_addr, _rx) = spawn_backend(|_| {
+            std::thread::sleep(Duration::from_millis(1500));
+            b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nL".to_vec()
+        });
+        let config = proxy_error_page_config(
+            &root,
+            backend_addr.port(),
+            Some(Duration::from_millis(200)),
+            Some(vec![ErrorPageConfig {
+                codes: vec![500, 502, 503, 504],
+                overwrite: Some(500),
+                target: "/50x.html".into(),
+            }]),
+            vec![],
+        );
+        let (jh, handle, addr) = spawn_config(config);
+
+        let mut s = connect(addr);
+        s.write_all(b"GET /slow HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut r = BufReader::new(s);
+        let resp = read_message(&mut r);
+        assert_eq!(resp.status, 500, "=500 应覆盖合成 504");
+        assert_eq!(resp.body, b"custom 50x page");
+
+        handle.stop();
+        jh.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn proxy_real_upstream_503_passes_through() {
+        // a real upstream response (headers received) passes through as-is
+        // for any status — cf. `proxy_intercept_errors` defaulting off;
+        // error_page intercepts only the server-synthesized statuses (the
+        // streaming path already ignores status codes — the buffered path
+        // is consistent now). An http-level error_page 503 must NOT rewrite
+        // the backend's response.
+        let root = test_root("ep-proxy-pass");
+        fs::write(root.join("50x.html"), b"custom 50x page").unwrap();
+        let (backend_addr, _rx) = spawn_backend(|_| {
+            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 16\r\n\r\nbackend 503 body"
+                .to_vec()
+        });
+        let config = proxy_error_page_config(
+            &root,
+            backend_addr.port(),
+            None,
+            None,
+            vec![ErrorPageConfig {
+                codes: vec![503],
+                overwrite: None,
+                target: "/50x.html".into(),
+            }],
+        );
+        let (jh, handle, addr) = spawn_config(config);
+
+        let mut s = connect(addr);
+        s.write_all(b"GET /x HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut r = BufReader::new(s);
+        let resp = read_message(&mut r);
+        assert_eq!(
+            resp.status, 503,
+            "上游真实 503 应透传（intercept off 默认）"
+        );
+        assert_eq!(resp.body, b"backend 503 body");
+
+        handle.stop();
+        jh.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn chunked_error_page_server_level() {
+        // a chunked body error (malformed size line → 400) resolves through
+        // the server-level inheritance chain — the former global-only guard
+        // skipped server-level error_page configs (the doc comment always
+        // claimed the inheritance)
+        let root = test_root("ep-chunked");
+        fs::write(root.join("400.html"), b"custom 400 page").unwrap();
+        let config = server_config_with_error_pages(
+            &root,
+            Some(vec![ErrorPageConfig {
+                codes: vec![400],
+                overwrite: None,
+                target: "/400.html".into(),
+            }]),
+            vec![],
+        );
+        let (jh, handle, addr) = spawn_config(config);
+
+        let mut s = connect(addr);
+        // GET (method validation precedes the body phase — the same
+        // ordering as the 413 chunked test)
+        s.write_all(
+            b"GET /x HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\nz\r\n",
+        )
+        .unwrap();
+        let mut r = BufReader::new(s);
+        let resp = read_message(&mut r);
+        assert_eq!(resp.status, 400);
+        assert_eq!(resp.body, b"custom 400 page");
+
+        handle.stop();
+        jh.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn h2_proxy_timeout_error_page() {
+        // the h2 stream upstream read timeout → the synthesized failure
+        // frame travels the error_page inheritance chain (h2_fail carries
+        // the same special-response path as the HTTP/1 proxy_upstream_failed)
+        let root = test_root("ep-h2-proxy-timeout");
+        fs::write(root.join("50x.html"), b"custom 50x page").unwrap();
+        let (backend_addr, _rx) = spawn_backend(|_| {
+            std::thread::sleep(Duration::from_millis(1500));
+            b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nL".to_vec()
+        });
+        let config = proxy_error_page_config(
+            &root,
+            backend_addr.port(),
+            Some(Duration::from_millis(200)),
+            Some(vec![ErrorPageConfig {
+                codes: vec![500, 502, 503, 504],
+                overwrite: Some(500),
+                target: "/50x.html".into(),
+            }]),
+            vec![],
+        );
+        let (jh, handle, addr) = spawn_config(config);
+        let url = format!("http://{}/slow", addr);
+        let out = std::process::Command::new("curl")
+            .args(["-s", "--max-time", "10", "--http2-prior-knowledge", "-i"])
+            .arg(&url)
+            .output()
+            .expect("curl 不可用");
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert!(
+            text.contains("HTTP/2 500"),
+            "h2 超时 error_page 拦截异常: {:?}",
+            text
+        );
+        assert!(
+            text.contains("custom 50x page"),
+            "h2 error_page body 异常: {:?}",
+            text
+        );
         handle.stop();
         jh.join().unwrap();
         let _ = fs::remove_dir_all(&root);

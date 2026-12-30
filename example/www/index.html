@@ -35,7 +35,7 @@
   <pre id="api-out">（点击按钮查看响应）</pre>
   <ul>
     <li><code>/v1/echo</code> —— 前缀替换演示（→ 后端 /api/echo）</li>
-    <li><a href="/slow/">/slow/ —— 读超时 1s → 504</a>（后端睡 3s）</li>
+    <li><a href="/slow/">/slow/ —— 读超时 1s → error_page 拦截 =500</a>（后端睡 3s）</li>
     <li><code>/api/status/418</code> —— 上游状态码透传</li>
   </ul>
 </section>

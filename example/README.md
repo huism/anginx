@@ -66,7 +66,7 @@ example/
 | proxy_next_upstream | `curl -i …/retry-demo/status/502` | `http_502` retry policy (single-server group → 502 passed through) |
 | Chunked request body | `curl -H 'Transfer-Encoding: chunked' -d data …/api/echo` | decoded echo |
 | Upstream keepalive pool | two consecutive `curl …/api/echo`, then check `…/api/stats` | connections does not grow (connection reuse) |
-| Proxy timeout 504 | `curl -i http://127.0.0.1:18080/slow/x` (read timeout 1s, backend sleeps 3s) | 504 |
+| Proxy timeout → error_page | `curl -i http://127.0.0.1:18080/slow/x` (read timeout 1s, backend sleeps 3s) | 500 + custom /50x.html (the synthesized 504 is intercepted by `error_page 500 502 503 504 =500`) |
 | client_max_body_size | `curl -i -X POST --data-binary @largefile …/upload/x` (>64k) | 413 |
 | Chunked response | http://127.0.0.1:18080/api/chunked | 5×1KiB streaming chunks |
 | Upstream status pass-through | `curl -i …/api/status/418` | 418 passed through as-is (≥300 streamed) |

@@ -16,7 +16,19 @@
   (no functional gap under the buffered architecture; throughput
   superseded by session 22 — see the report's session-22 section
   and the "Last updated" bullet below)
-- **Last updated**: 2026-12-30 (session 28: **demo-site
+- **Last updated**: 2026-12-30 (session 29: **error_page intercepts
+  upstream-generated 5xx — the synthesized-failure paths (proxy
+  timeouts, h2 streams, chunked body errors, h2 request errors)
+  resolve the error_page list through the location inheritance chain
+  (http-level-only before — server/location configs were silently
+  skipped); the buffered proxy-complete path passes real upstream
+  responses through as-is (`proxy_intercept_errors` off default —
+  consistent with the streaming path); the `=code` overwrite + custom
+  page delivery verified on h1 + h2c**; workspace 683 → 687 tests,
+  all pass; 4 new unit tests; demo-suite expectations updated (checks
+  86 → 88, server redeploy + run pending); one new open ISSUES entry
+  (`proxy_intercept_errors` directive not implemented); details in
+  the session-29 record below). Session 28: **demo-site
   browser-level fixes — the h2 frame layer (HEADERS inline-PRIORITY
   strip + priority fold, PRIORITY frame length RFC-conformant
   5-octet), the h2 send-window headroom push (the reused-connection
@@ -426,6 +438,71 @@ Below are historical "next steps" records (all completed/closed):
     still dropped
 - Test growth: Linux 326 → 336 (http 230 → 240); host-side pure
   logic 179
+
+## Session 29 record (2026-12-30: error_page intercepts upstream-generated 5xx — inheritance-chain resolution + intercept-off pass-through alignment; branch `fix/error-page-upstream-5xx`)
+
+> Trigger: user directive — "继续开发ISSUES里的任务" (continue
+> developing the open ISSUES ledger items); the error_page upstream-5xx
+> entry selected (nginx-conformance gap, vendor-verified chain).
+
+### Diagnosis
+
+- Root cause of the bare 504 on the demo `/slow/`: the synthesized
+  failure paths guarded on the http-level list only
+  (`config.error_pages`) — the demo conf sets
+  `error_page 500 502 503 504 =500 /50x.html` at the **server** level
+  → the list is empty → the interception silently skipped. The
+  static/validate paths use `effective_error_pages(server, loc)` (the
+  inheritance chain), so the 404 worked while the 504 did not; the doc
+  comments of the four proxy paths claimed the inheritance the code
+  did not implement.
+- Second contradiction found while fixing: the buffered proxy-complete
+  path (`finish_proxy`) applied error_page to **real upstream
+  responses** (global list only) while the streaming path passes ≥300
+  through as-is — a backend 503 was intercepted on the small body but
+  passed through on the large one. nginx default
+  (`proxy_intercept_errors` off — ngx_http_upstream.c:2710-2726): a
+  real upstream response is never intercepted.
+
+### Fix
+
+- All synthesized-failure paths (`proxy_upstream_failed`, `h2_fail`,
+  `chunked_body_error`, the h2 request-error closure) resolve through
+  `effective_error_pages(server, loc)`; the location re-matches the
+  request URI via normalize; the h2 stream tasks carry the
+  listener/SNI default-server index in `H2Shared.server_idx` (the same
+  carry pattern as remote_addr — stream tasks have no conn access).
+- `h2_error_frames_resp` frames the synthesized response after the
+  error_page resolution; `dead_status` records the overridden status
+  (the LOG phase matches what the client saw).
+- `finish_proxy`: no error_page for real upstream responses —
+  pass-through as-is (intercept-off default; buffered and streaming
+  consistent).
+- The 400 parse-error / URI-normalization paths keep their documented
+  http-level simplification (location unknown at that point).
+
+### Verification
+
+- 4 new unit tests: the server-level `error_page 504 =500 /50x.html`
+  intercepting a proxy read timeout (h1 raw client + the h2c curl
+  harness); the real-upstream-503 pass-through under a global
+  error_page 503 (pins the removal); the server-level chunked-400
+  interception.
+- workspace **687/687** all pass (683 + 4); clippy zero warnings; fmt
+  clean; comment-language self-check 0/0.
+- Demo-suite expectations staged: `/slow/` main + TLS → 500 + custom
+  page body (checks 86 → 88); conf comment / index / sub-demo /
+  READMEs (EN+ZH) updated — **the server redeploy + suite run pending**
+  (the demo site is under user testing).
+
+### Status & next
+
+- The error_page conformance gap is closed. New open ledger entry: the
+  `proxy_intercept_errors` directive not implemented (the opt-in half;
+  the pass-through default already matches).
+- Remaining open items: the h2 relay window gating, the master
+  respawn, the graceful-drain idle h2, the serialize retry, the
+  flaky fd-close tests.
 
 ## Session 28 record (2026-12-30: demo-site browser-level fixes — h2 frame layer & flow control, TLS truncation, armed-read UAF, EINTR, chunked panic, TLS conf mirroring; branch `fix/h2-gzip-materialize`)
 
