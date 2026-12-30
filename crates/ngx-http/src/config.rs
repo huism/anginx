@@ -105,6 +105,10 @@ pub struct HttpConfig {
     /// `sendfile on|off` (mirrors ngx_http_core_module's sendfile;
     /// default off — nginx's default semantics; gates splice zero-copy)
     pub sendfile: Option<bool>,
+    /// `proxy_intercept_errors` (mirrors ngx_http_proxy_module —
+    /// http/server/location three-level merge; `None` = unset →
+    /// default off, ngx_http_proxy_module.c:3943-3944)
+    pub proxy_intercept_errors: Option<bool>,
     /// http(main)-level `if_modified_since` (mirrors
     /// NGX_HTTP_IMS_EXACT default — exact comparison)
     pub if_modified_since: ImsMode,
@@ -676,6 +680,10 @@ pub struct ServerConfig {
     /// `sendfile on|off` (mirrors ngx_http_core_module's sendfile;
     /// default off — nginx's default semantics; gates splice zero-copy)
     pub sendfile: Option<bool>,
+    /// `proxy_intercept_errors` (mirrors ngx_http_proxy_module —
+    /// http/server/location three-level merge; `None` = unset →
+    /// default off, ngx_http_proxy_module.c:3943-3944)
+    pub proxy_intercept_errors: Option<bool>,
     /// Server-level sub_filter override (mirrors
     /// ngx_http_sub_filter_module)
     pub sub_filter: SubFilterOverride,
@@ -832,6 +840,10 @@ pub struct LocationConfig {
     /// `sendfile on|off` (mirrors ngx_http_core_module's sendfile;
     /// default off — nginx's default semantics; gates splice zero-copy)
     pub sendfile: Option<bool>,
+    /// `proxy_intercept_errors` (mirrors ngx_http_proxy_module —
+    /// http/server/location three-level merge; `None` = unset →
+    /// default off, ngx_http_proxy_module.c:3943-3944)
+    pub proxy_intercept_errors: Option<bool>,
     /// Location-level sub_filter override (mirrors
     /// ngx_http_sub_filter_module)
     pub sub_filter: SubFilterOverride,
@@ -1179,6 +1191,21 @@ impl HttpConfig {
             .unwrap_or(DEFAULT_CLIENT_HEADER_TIMEOUT)
     }
 
+    /// Three-level `proxy_intercept_errors` resolution (location →
+    /// server → http). `None` at every level → default **off** (the
+    /// ngx_http_proxy_module.c:3943-3944 merge default — real upstream
+    /// error bodies pass through).
+    pub fn effective_proxy_intercept_errors(
+        &self,
+        server: &ServerConfig,
+        loc: Option<&LocationConfig>,
+    ) -> bool {
+        loc.and_then(|l| l.proxy_intercept_errors)
+            .or(server.proxy_intercept_errors)
+            .or(self.proxy_intercept_errors)
+            .unwrap_or(false)
+    }
+
     /// Three-level sendfile resolution (location → server → http →
     /// default off — mirrors ngx_http_core_module's merge semantics;
     /// nginx defaults to off).
@@ -1450,6 +1477,7 @@ pub fn parse_http_with(
     let mut keepalive_timeout: Option<Duration> = None;
     let mut client_header_timeout: Option<Duration> = None;
     let mut sendfile: Option<bool> = None;
+    let mut proxy_intercept_errors: Option<bool> = None;
     let mut ims_mode = ImsMode::default();
     let mut resolver: Option<ResolverConfig> = None;
     let mut resolver_timeout: Option<Duration> = None;
@@ -1476,6 +1504,7 @@ pub fn parse_http_with(
             keepalive_timeout: &mut keepalive_timeout,
             client_header_timeout: &mut client_header_timeout,
             sendfile: &mut sendfile,
+            proxy_intercept_errors: &mut proxy_intercept_errors,
             if_modified_since: &mut ims_mode,
             resolver: &mut resolver,
             resolver_timeout: &mut resolver_timeout,
@@ -1525,6 +1554,7 @@ pub fn parse_http_with(
         keepalive_timeout,
         client_header_timeout,
         sendfile,
+        proxy_intercept_errors,
         if_modified_since: ims_mode,
         sub_filter: sub_filter_over,
         resolver,
@@ -1965,6 +1995,7 @@ pub(crate) fn parse_server_with(
     let mut keepalive_timeout: Option<Duration> = None;
     let mut client_header_timeout: Option<Duration> = None;
     let mut sendfile: Option<bool> = None;
+    let mut proxy_intercept_errors: Option<bool> = None;
     let mut ims_mode: Option<ImsMode> = None;
     let mut resolver: Option<ResolverConfig> = None;
     let mut resolver_timeout: Option<Duration> = None;
@@ -1998,6 +2029,7 @@ pub(crate) fn parse_server_with(
             keepalive_timeout: &mut keepalive_timeout,
             client_header_timeout: &mut client_header_timeout,
             sendfile: &mut sendfile,
+            proxy_intercept_errors: &mut proxy_intercept_errors,
             if_modified_since: &mut ims_mode,
             resolver: &mut resolver,
             resolver_timeout: &mut resolver_timeout,
@@ -2033,6 +2065,7 @@ pub(crate) fn parse_server_with(
         keepalive_timeout,
         client_header_timeout,
         sendfile,
+        proxy_intercept_errors,
         resolver,
         resolver_timeout,
         max_ranges,
@@ -2146,6 +2179,7 @@ pub(crate) fn parse_location_with(
     let mut keepalive_timeout: Option<Duration> = None;
     let mut client_header_timeout: Option<Duration> = None;
     let mut sendfile: Option<bool> = None;
+    let mut proxy_intercept_errors: Option<bool> = None;
     let mut ims_mode: Option<ImsMode> = None;
     let mut resolver: Option<ResolverConfig> = None;
     let mut resolver_timeout: Option<Duration> = None;
@@ -2179,6 +2213,7 @@ pub(crate) fn parse_location_with(
                 keepalive_timeout: &mut keepalive_timeout,
                 client_header_timeout: &mut client_header_timeout,
                 sendfile: &mut sendfile,
+                proxy_intercept_errors: &mut proxy_intercept_errors,
                 if_modified_since: &mut ims_mode,
                 resolver: &mut resolver,
                 resolver_timeout: &mut resolver_timeout,
@@ -2223,6 +2258,7 @@ pub(crate) fn parse_location_with(
         keepalive_timeout,
         client_header_timeout,
         sendfile,
+        proxy_intercept_errors,
         if_modified_since: ims_mode,
         resolver,
         resolver_timeout,
@@ -3843,6 +3879,52 @@ mod tests {
             cfg2.effective_client_header_timeout(&cfg2.servers[0], None),
             Duration::from_secs(60)
         );
+    }
+
+    /// proxy_intercept_errors registered directive: three-level parse +
+    /// the default off (mirrors the ngx_http_proxy_module merge default).
+    #[test]
+    fn proxy_intercept_errors_directive() {
+        let block = http_block("server { listen 80; proxy_intercept_errors on; }");
+        let cfg = parse_http(&block).unwrap();
+        assert_eq!(cfg.servers[0].proxy_intercept_errors, Some(true));
+        let block2 = http_block("proxy_intercept_errors off;\nserver { listen 80; }");
+        let cfg2 = parse_http(&block2).unwrap();
+        assert_eq!(cfg2.proxy_intercept_errors, Some(false));
+        let bad = http_block("proxy_intercept_errors abc;\nserver { listen 80; }");
+        assert!(parse_http(&bad).is_err());
+    }
+
+    /// proxy_intercept_errors three-level inheritance (location →
+    /// server → http; all unset → default off).
+    #[test]
+    fn proxy_intercept_errors_inheritance() {
+        let block = http_block(
+            r#"
+            proxy_intercept_errors on;
+            server {
+                listen 80;
+                location /a { proxy_intercept_errors off; }
+                location /b { }
+            }
+        "#,
+        );
+        let cfg = parse_http(&block).unwrap();
+        let s = &cfg.servers[0];
+        let loc_a = cfg.find_location(s, "/a/x").unwrap();
+        let loc_b = cfg.find_location(s, "/b/x").unwrap();
+        assert!(
+            !cfg.effective_proxy_intercept_errors(s, Some(loc_a)),
+            "location 级 off 覆盖 http 级 on"
+        );
+        assert!(
+            cfg.effective_proxy_intercept_errors(s, Some(loc_b)),
+            "http 级 on 被继承"
+        );
+        // all unconfigured → default off (the ngx_http_proxy_module.c:3943 merge default)
+        let block2 = http_block("server { listen 80; }");
+        let cfg2 = parse_http(&block2).unwrap();
+        assert!(!cfg2.effective_proxy_intercept_errors(&cfg2.servers[0], None));
     }
 
     #[test]

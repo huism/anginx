@@ -16,7 +16,15 @@
   (no functional gap under the buffered architecture; throughput
   superseded by session 22 — see the report's session-22 section
   and the "Last updated" bullet below)
-- **Last updated**: 2026-12-30 (session 32: **client_header_timeout
+- **Last updated**: 2026-12-30 (session 33: **proxy_intercept_errors
+  directive — the opt-in upstream-error interception wired into all
+  three upstream-complete paths (buffered `finish_proxy`, streaming
+  start before relay, h2 stream tasks via the new `h2_fail_wa`); hit =
+  directive on + status ≥ 300 + error_page-list match (the session-29
+  inheritance chain); a 401 intercept carries the upstream
+  WWW-Authenticate values; default-off pass-through unchanged;
+  workspace 698 → 704 tests, all pass; details in the session-33
+  record below**. Session 32: **client_header_timeout
   directive + request-wait deadline — the `DeadlineKind::ClientHeader`
   fixed absolute window (armed at accept / handshake completion / a
   subsequent cycle's first partial read / the h2 pre-first-request
@@ -467,6 +475,31 @@ Below are historical "next steps" records (all completed/closed):
     still dropped
 - Test growth: Linux 326 → 336 (http 230 → 240); host-side pure
   logic 179
+
+## Session 33 record (2026-12-30: proxy_intercept_errors directive — opt-in upstream-error interception on all three complete paths; branch `feat/proxy-intercept-errors`)
+
+> Trigger: user directive — "继续解决存在的ISSUES任务，全部完成。你自己推送提PR合并。" (resolve every remaining ISSUES ledger entry; push/PR/merge authorized per task). Batch item #3 (items #1-#2 — the flaky fd-close test hardening and client_header_timeout — landed as sessions 31-32 / PR #14-#15).
+
+### Implementation
+
+- **Directive**: `proxy_intercept_errors` (mirrors ngx_http_proxy_module.c:410-414 — http/server/location contexts; three-level merge via `effective_proxy_intercept_errors`, default **off** — the :3943-3944 merge default; registered in the proxy module command table).
+- **Decision**: `proxy_intercept_hit` (cf. ngx_http_upstream_intercept_errors :2710 — directive on + status ≥ 300 + the status contained in the resolved error_page list; the list resolves through the location inheritance chain — session 29's `effective_error_pages`). Deviation recorded: the `intercept_404` sub-flag is memcached-only (ngx_http_memcached_module.c:628) — not applicable to proxy.
+- **Wiring — all three upstream-complete paths**, each mirroring the vendor's ngx_http_upstream_process_header ordering (test_next → intercept_errors → process_headers):
+  - buffered `finish_proxy`: the intercept check runs before the pass-through (the session-29 default-off alignment stays the fall-through);
+  - streaming start (h1): after the status-class retry decision and the health marking, before the body is relayed — `drop(sess)` + the special-response path;
+  - h2 stream tasks: both the single-read `Complete` arm and the `hdr_done` streaming arm, through a new `h2_fail_wa` (the intercept-aware twin of `h2_fail` — the `!hdr_sent` special-response branch already resolves the error_page chain).
+- **Intercept effect**: the upstream response is discarded; the request takes the special-response path for the upstream status (custom page / `=code` overwrite / 302 / named location — the existing `apply_error_page` machinery). A **401 intercept carries the upstream WWW-Authenticate values** (cf. the vendor's www_authenticate copy into r->headers_out) — `proxy_upstream_failed_with` / `h2_fail_wa` append them to the built-in or custom page.
+- **Resolution contexts**: h1 paths resolve (server, loc) from the conn's request cycle (`request_ctx` — the same host/uri resolution as `proxy_upstream_failed`); the h2 path from the stream's request + the shared server_idx (the same as `h2_fail`).
+
+### Verification
+
+- 6 new tests: 4 integration (buffered 503 intercept + `=500` overwrite + custom page; streaming 503 intercept — CL > READ_BUF_CAP, the backend body never reaches the client; h2c 503 intercept via the curl harness; 401 intercept carries `WWW-Authenticate: Basic realm="demo"`) + 2 config (registration/inheritance/default off; three-level merge).
+- Workspace **704/704** (698 → 704); clippy zero warnings; fmt clean; comment-language self-checks 0.
+- The default-off pass-through is unchanged — `proxy_real_upstream_503_passes_through` (session 29) stays green.
+
+### Status & next
+
+- The proxy_intercept_errors entry is closed (open row → fixed row). The batch continues: master respawn on signal death, h2 relay window gating, serialize retry.
 
 ## Session 32 record (2026-12-30: client_header_timeout directive + request-wait deadline — per-phase 408/GOAWAY/silent-close; branch `feat/client-header-timeout`)
 

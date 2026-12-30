@@ -4585,6 +4585,14 @@ impl HttpServer {
     /// already sent → RST_STREAM (mirrors ngx_http_v2's stream
     /// error handling).
     fn h2_fail(&mut self, t: &mut H2ProxyStream, status: u16) {
+        self.h2_fail_wa(t, status, &[]);
+    }
+
+    /// The intercept-aware variant: `www_authenticate` carries the
+    /// upstream challenge values appended on a 401 intercept (cf.
+    /// ngx_http_upstream_intercept_errors copying u->headers_in.www_authenticate
+    /// into r->headers_out).
+    fn h2_fail_wa(&mut self, t: &mut H2ProxyStream, status: u16, www_authenticate: &[String]) {
         use crate::h2::frame::{write_frame, FrameType};
         if t.hdr_sent {
             let mut p = Vec::with_capacity(4);
@@ -4619,12 +4627,39 @@ impl HttpServer {
             let err_pages = self.config.effective_error_pages(server, loc);
             let mut resp = error_page(version, status, false);
             resp = self.apply_error_page(err_pages, resp, version, server, Some(&orig));
+            // 401 intercept: the upstream WWW-Authenticate challenge rides along
+            if status == 401 {
+                for v in www_authenticate {
+                    resp.headers.push(("WWW-Authenticate".into(), v.clone()));
+                }
+            }
             t.out_pending = Self::h2_error_frames_resp(t.stream_id, &resp);
             t.dead = true;
             t.dead_status = resp.status;
         }
         t.op = H2Op::ClientWrite;
         t.write_off = 0;
+    }
+
+    /// The proxy_intercept_errors decision for an h2 stream — the
+    /// server/loc resolve the same way as h2_fail's error-page chain
+    /// (the shared server_idx + the request's host/uri).
+    fn h2_intercept_hit(&self, t: &H2ProxyStream, status: u16) -> bool {
+        let host = t
+            .req
+            .header("host")
+            .map(|v| String::from_utf8_lossy(v).into_owned());
+        let server_idx = {
+            let sh = t.shared.lock().unwrap_or_else(|e| e.into_inner());
+            sh.server_idx
+        };
+        let server = self.config.find_server_for(host.as_deref(), server_idx);
+        let loc = normalize(&t.req.line.uri, t.req.line.uri_flags)
+            .ok()
+            .map(|n| String::from_utf8_lossy(&n).into_owned())
+            .as_deref()
+            .and_then(|p| self.config.find_location(server, p));
+        Self::proxy_intercept_hit(&self.config, server, loc, status)
     }
 
     /// HEADERS frame construction + framing-mode init (once, after
@@ -4937,6 +4972,22 @@ impl HttpServer {
                         // DATA(END_STREAM) delivered at once (cf. the proxy_parse Complete
                         // semantics: status already taken)
                         ProxyParseOutcome::Complete(pc) if !t.hdr_sent => {
+                            // proxy_intercept_errors (cf. ngx_http_upstream_intercept_errors):
+                            // the response is discarded and the stream takes
+                            // the special-response path for the upstream
+                            // status; a 401 intercept carries the upstream
+                            // WWW-Authenticate values
+                            if self.h2_intercept_hit(&t, pc.status) {
+                                let wa: Vec<String> = pc
+                                    .headers
+                                    .iter()
+                                    .filter(|(n, _)| n.eq_ignore_ascii_case("www-authenticate"))
+                                    .map(|(_, v)| v.clone())
+                                    .collect();
+                                self.h2_fail_wa(&mut t, pc.status, &wa);
+                                self.h2_begin_client_write(t);
+                                return;
+                            }
                             use crate::h2::frame::{flags, write_frame, FrameType};
                             t.final_status = pc.status;
                             t.final_headers = pc.headers.clone();
@@ -4996,6 +5047,23 @@ impl HttpServer {
                         _ => {}
                     }
                     if t.upstream.hdr_done && t.upstream.stream.is_none() {
+                        // proxy_intercept_errors before the HEADERS go out
+                        // (cf. ngx_http_upstream_intercept_errors — the
+                        // intercept runs before the body is relayed)
+                        if let Some(status) = t.upstream.status.as_ref().map(|s| s.status) {
+                            if self.h2_intercept_hit(&t, status) {
+                                let wa: Vec<String> = t
+                                    .upstream
+                                    .headers
+                                    .iter()
+                                    .filter(|h| h.name.eq_ignore_ascii_case(b"www-authenticate"))
+                                    .map(|h| String::from_utf8_lossy(&h.value).into_owned())
+                                    .collect();
+                                self.h2_fail_wa(&mut t, status, &wa);
+                                self.h2_begin_client_write(t);
+                                return;
+                            }
+                        }
                         self.h2_init_framing(&mut t);
                         if t.upstream.stream.is_none() {
                             // no body: HEADERS(END_STREAM) written → finalize
@@ -6292,6 +6360,32 @@ impl HttpServer {
                     // streaming delivery start: no failure count — the reset
                     // follows the conditional semantics (cf. proxy_mark_success)
                     self.proxy_mark_success(&sess);
+                    // proxy_intercept_errors (cf. ngx_http_upstream_process_header:
+                    // test_next → intercept_errors — the intercept runs before
+                    // the body is relayed): discard the upstream response and
+                    // take the special-response path for its status; a 401
+                    // intercept carries the upstream WWW-Authenticate values
+                    if let Some(status) = sess.status.as_ref().map(|s| s.status) {
+                        let hit = {
+                            let (server, loc) = self.request_ctx(&conn);
+                            Self::proxy_intercept_hit(&self.config, server, loc, status)
+                        };
+                        if hit {
+                            let wa: Vec<String> = sess
+                                .headers
+                                .iter()
+                                .filter(|h| h.name.eq_ignore_ascii_case(b"www-authenticate"))
+                                .map(|h| String::from_utf8_lossy(&h.value).into_owned())
+                                .collect();
+                            drop(sess);
+                            if status == 401 && !wa.is_empty() {
+                                self.proxy_upstream_failed_with(conn, status, &wa);
+                            } else {
+                                self.proxy_upstream_failed(conn, status);
+                            }
+                            return;
+                        }
+                    }
                     let sl = sess.status.as_ref().expect("状态行已解析");
                     let framing = match sess.body_expect {
                         Some(BodyFraming::Length(n)) => StreamFraming::Length { total: n },
@@ -6641,7 +6735,73 @@ impl HttpServer {
 
     /// Deliver the proxy response to the client (mirrors upstream
     /// finalize → the response filter chain).
+    /// The proxy_intercept_errors decision (cf. ngx_http_upstream_intercept_errors,
+    /// called from the header-processing path for status >= 300 after the
+    /// retry check): on + the status contained in the resolved error_page
+    /// list. Deviation: the intercept_404 sub-flag is memcached-only
+    /// (ngx_http_memcached_module.c:628) — not applicable to proxy.
+    fn proxy_intercept_hit(
+        http: &HttpConfig,
+        server: &ServerConfig,
+        loc: Option<&LocationConfig>,
+        status: u16,
+    ) -> bool {
+        status >= 300
+            && http.effective_proxy_intercept_errors(server, loc)
+            && http
+                .effective_error_pages(server, loc)
+                .iter()
+                .any(|e| e.codes.contains(&status))
+    }
+
+    /// The (server, loc) of the conn's request cycle — the same
+    /// resolution as proxy_upstream_failed (host → server via the
+    /// default-server criterion; normalized uri → location).
+    fn request_ctx<'a>(
+        &'a self,
+        conn: &'a HttpConn,
+    ) -> (&'a ServerConfig, Option<&'a LocationConfig>) {
+        let req = conn.pending_request.as_ref();
+        let host = req
+            .and_then(|r| r.header("host"))
+            .map(|v| String::from_utf8_lossy(v).into_owned());
+        let server = self
+            .config
+            .find_server_for(host.as_deref(), self.default_idx_for(conn));
+        let loc = req
+            .and_then(|r| normalize(&r.line.uri, r.line.uri_flags).ok())
+            .map(|n| String::from_utf8_lossy(&n).into_owned())
+            .as_deref()
+            .and_then(|p| self.config.find_location(server, p));
+        (server, loc)
+    }
+
     fn finish_proxy(&mut self, conn: HttpConn, pc: ProxyComplete) {
+        // proxy_intercept_errors (cf. ngx_http_upstream_intercept_errors —
+        // the buffered twin of the streaming-start check): when the
+        // directive is on and the status matches the resolved error_page
+        // list, the upstream response is discarded and the request takes
+        // the special-response path for the upstream status; a 401
+        // intercept carries the upstream WWW-Authenticate values (cf. the
+        // www_authenticate copy of ngx_http_upstream_intercept_errors)
+        let intercept = {
+            let (server, loc) = self.request_ctx(&conn);
+            Self::proxy_intercept_hit(&self.config, server, loc, pc.status)
+        };
+        if intercept {
+            let wa: Vec<String> = pc
+                .headers
+                .iter()
+                .filter(|(n, _)| n.eq_ignore_ascii_case("www-authenticate"))
+                .map(|(_, v)| v.clone())
+                .collect();
+            if pc.status == 401 && !wa.is_empty() {
+                self.proxy_upstream_failed_with(conn, pc.status, &wa);
+            } else {
+                self.proxy_upstream_failed(conn, pc.status);
+            }
+            return;
+        }
         let req = conn.pending_request.as_ref();
         let body_only = req.map(|r| r.line.version.is_09()).unwrap_or(false);
         let mut resp = HttpResponse::new(pc.version, pc.status);
@@ -6677,6 +6837,19 @@ impl HttpServer {
     /// overwrite rewrites the status, and a `/uri` target serves the
     /// custom page.
     fn proxy_upstream_failed(&mut self, conn: HttpConn, status: u16) {
+        self.proxy_upstream_failed_with(conn, status, &[]);
+    }
+
+    /// The intercepted/synthesized-failure variant: `www_authenticate`
+    /// carries the upstream challenge values appended to the special
+    /// response on a 401 intercept (cf. ngx_http_upstream_intercept_errors
+    /// copying u->headers_in.www_authenticate into r->headers_out).
+    fn proxy_upstream_failed_with(
+        &mut self,
+        conn: HttpConn,
+        status: u16,
+        www_authenticate: &[String],
+    ) {
         let req = conn.pending_request.as_ref();
         let version = req.map(|r| r.line.version).unwrap_or(HttpVersion::HTTP_1_1);
         let ka = req.map(decide_keep_alive).unwrap_or(false);
@@ -6695,6 +6868,13 @@ impl HttpServer {
             .and_then(|p| self.config.find_location(server, p));
         let err_pages = self.config.effective_error_pages(server, loc);
         resp = self.apply_error_page(err_pages, resp, version, server, orig.as_deref());
+        // 401 intercept: the upstream WWW-Authenticate challenge rides
+        // along (cf. ngx_http_upstream_intercept_errors's header copy)
+        if status == 401 {
+            for v in www_authenticate {
+                resp.headers.push(("WWW-Authenticate".into(), v.clone()));
+            }
+        }
         // LOG phase (cf. NGX_HTTP_LOG_PHASE; module unconfigured → None)
         let log_line = match req {
             Some(r) => self.run_log_phase(&conn, r, &resp),
@@ -8430,6 +8610,7 @@ mod tests {
         Arc::new(HttpConfig {
             sub_filter: Default::default(),
             sendfile: None,
+            proxy_intercept_errors: None,
             if_modified_since: Default::default(),
             servers: vec![ServerConfig {
                 sub_filter: Default::default(),
@@ -8454,6 +8635,7 @@ mod tests {
                 keepalive_timeout: None,
                 client_header_timeout: None,
                 sendfile: None,
+                proxy_intercept_errors: None,
                 resolver: None,
                 resolver_timeout: None,
                 max_ranges: None,
@@ -8748,10 +8930,12 @@ mod tests {
         let config = Arc::new(HttpConfig {
             sub_filter: Default::default(),
             sendfile: None,
+            proxy_intercept_errors: None,
             if_modified_since: Default::default(),
             servers: vec![ServerConfig {
                 sub_filter: Default::default(),
                 sendfile: None,
+                proxy_intercept_errors: None,
                 if_modified_since: None,
                 listen: "127.0.0.1:0".parse().unwrap(),
                 server_name: vec![],
@@ -8823,10 +9007,12 @@ mod tests {
         let config = Arc::new(HttpConfig {
             sub_filter: Default::default(),
             sendfile: None,
+            proxy_intercept_errors: None,
             if_modified_since: Default::default(),
             servers: vec![ServerConfig {
                 sub_filter: Default::default(),
                 sendfile: None,
+                proxy_intercept_errors: None,
                 if_modified_since: None,
                 listen: "127.0.0.1:0".parse().unwrap(),
                 server_name: vec![],
@@ -8896,6 +9082,7 @@ mod tests {
         Arc::new(HttpConfig {
             sub_filter: Default::default(),
             sendfile: None,
+            proxy_intercept_errors: None,
             if_modified_since: Default::default(),
             servers: vec![ServerConfig {
                 sub_filter: Default::default(),
@@ -8920,6 +9107,7 @@ mod tests {
                 keepalive_timeout: None,
                 client_header_timeout: ch,
                 sendfile: None,
+                proxy_intercept_errors: None,
                 resolver: None,
                 resolver_timeout: None,
                 max_ranges: None,
@@ -9878,6 +10066,7 @@ mod tests {
                 keepalive_timeout: None,
                 client_header_timeout: None,
                 sendfile: None,
+                proxy_intercept_errors: None,
                 resolver: None,
                 resolver_timeout: None,
                 max_ranges: None,
@@ -9895,6 +10084,7 @@ mod tests {
             keepalive_timeout: None,
             client_header_timeout: None,
             sendfile: None,
+            proxy_intercept_errors: None,
             resolver: None,
             resolver_timeout: None,
             max_ranges: crate::config::DEFAULT_MAX_RANGES,
@@ -10090,6 +10280,7 @@ mod tests {
                 keepalive_timeout: None,
                 client_header_timeout: None,
                 sendfile: None,
+                proxy_intercept_errors: None,
                 resolver: None,
                 resolver_timeout: None,
                 max_ranges: None,
@@ -10107,6 +10298,7 @@ mod tests {
             keepalive_timeout: None,
             client_header_timeout: None,
             sendfile: None,
+            proxy_intercept_errors: None,
             resolver: None,
             resolver_timeout: None,
             max_ranges: crate::config::DEFAULT_MAX_RANGES,
@@ -10279,6 +10471,181 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    /// proxy_intercept_errors on (cf. ngx_http_upstream_intercept_errors):
+    /// a real upstream 503 matching the error_page list is intercepted —
+    /// the backend response is discarded and the special-response path
+    /// serves the custom page (the default-off pass-through is covered by
+    /// proxy_real_upstream_503_passes_through).
+    #[test]
+    fn proxy_intercept_errors_buffered_intercepts_real_503() {
+        let root = test_root("pie-buffered");
+        fs::write(root.join("50x.html"), b"custom 50x page").unwrap();
+        let (ba, _rx) = spawn_backend(|_| {
+            b"HTTP/1.1 503 Service Temporarily Unavailable\r\nContent-Length: 16\r\n\r\nbackend 503 body"
+                .to_vec()
+        });
+        let mut cfg = proxy_error_page_config(
+            &root,
+            ba.port(),
+            None,
+            Some(vec![ErrorPageConfig {
+                codes: vec![503],
+                overwrite: Some(500),
+                target: "/50x.html".into(),
+            }]),
+            vec![],
+        );
+        Arc::get_mut(&mut cfg).unwrap().servers[0].proxy_intercept_errors = Some(true);
+        let (jh, handle, addr) = spawn_config(cfg);
+
+        let mut s = connect(addr);
+        s.write_all(b"GET /x HTTP/1.1\r\nHost: t\r\n\r\n").unwrap();
+        let mut r = BufReader::new(s.try_clone().unwrap());
+        let resp = read_message(&mut r);
+        assert_eq!(resp.status, 500, "intercept + =500 overwrite should apply");
+        assert_eq!(
+            resp.body, b"custom 50x page",
+            "intercepted response should serve the custom page"
+        );
+
+        handle.stop();
+        jh.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// proxy_intercept_errors on the streaming path: the intercept
+    /// decision runs before the body is relayed (cf.
+    /// ngx_http_upstream_process_header: test_next → intercept_errors →
+    /// process_headers). A 503 with CL > READ_BUF_CAP starts streaming —
+    /// the backend body must never reach the client.
+    #[test]
+    fn proxy_intercept_errors_streaming_intercepts_real_503() {
+        let root = test_root("pie-stream");
+        fs::write(root.join("50x.html"), b"custom 50x page").unwrap();
+        let (ba, _rx) = spawn_backend(|_| {
+            b"HTTP/1.1 503 Service Temporarily Unavailable\r\nContent-Length: 16384\r\n\r\n"
+                .to_vec()
+        });
+        let mut cfg = proxy_error_page_config(
+            &root,
+            ba.port(),
+            None,
+            Some(vec![ErrorPageConfig {
+                codes: vec![503],
+                overwrite: Some(500),
+                target: "/50x.html".into(),
+            }]),
+            vec![],
+        );
+        Arc::get_mut(&mut cfg).unwrap().servers[0].proxy_intercept_errors = Some(true);
+        let (jh, handle, addr) = spawn_config(cfg);
+
+        let mut s = connect(addr);
+        s.write_all(b"GET /x HTTP/1.1\r\nHost: t\r\n\r\n").unwrap();
+        let mut r = BufReader::new(s.try_clone().unwrap());
+        let resp = read_message(&mut r);
+        assert_eq!(
+            resp.status, 500,
+            "streaming intercept should apply before relay"
+        );
+        assert_eq!(
+            resp.body, b"custom 50x page",
+            "the backend body must never reach the client"
+        );
+
+        handle.stop();
+        jh.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// proxy_intercept_errors over h2c: the stream takes the special-
+    /// response path (h2_fail) for the intercepted upstream status —
+    /// the client sees the overwrite status + the custom page frames.
+    #[test]
+    fn proxy_intercept_errors_h2_intercepts_real_503() {
+        let root = test_root("pie-h2");
+        fs::write(root.join("50x.html"), b"custom 50x page").unwrap();
+        let (ba, _rx) = spawn_backend(|_| {
+            b"HTTP/1.1 503 Service Temporarily Unavailable\r\nContent-Length: 16\r\n\r\nbackend 503 body"
+                .to_vec()
+        });
+        let mut cfg = proxy_error_page_config(
+            &root,
+            ba.port(),
+            None,
+            Some(vec![ErrorPageConfig {
+                codes: vec![503],
+                overwrite: Some(500),
+                target: "/50x.html".into(),
+            }]),
+            vec![],
+        );
+        Arc::get_mut(&mut cfg).unwrap().servers[0].proxy_intercept_errors = Some(true);
+        let (jh, handle, addr) = spawn_config(cfg);
+
+        let url = format!("http://{}/x", addr);
+        let out = std::process::Command::new("curl")
+            .args(["-s", "--max-time", "10", "--http2-prior-knowledge", "-i"])
+            .arg(&url)
+            .output()
+            .expect("curl unavailable");
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert!(
+            text.contains("HTTP/2 500"),
+            "h2 intercept should apply: {:?}",
+            text
+        );
+        assert!(
+            text.contains("custom 50x page"),
+            "h2 intercept body mismatch: {:?}",
+            text
+        );
+
+        handle.stop();
+        jh.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A 401 intercept carries the upstream WWW-Authenticate challenge
+    /// (cf. ngx_http_upstream_intercept_errors copying
+    /// u->headers_in.www_authenticate into r->headers_out).
+    #[test]
+    fn proxy_intercept_errors_401_carries_www_authenticate() {
+        let root = test_root("pie-401");
+        let (ba, _rx) = spawn_backend(|_| {
+            b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"demo\"\r\nContent-Length: 0\r\n\r\n"
+                .to_vec()
+        });
+        let mut cfg = proxy_error_page_config(
+            &root,
+            ba.port(),
+            None,
+            Some(vec![ErrorPageConfig {
+                codes: vec![401],
+                overwrite: None,
+                target: String::new(),
+            }]),
+            vec![],
+        );
+        Arc::get_mut(&mut cfg).unwrap().servers[0].proxy_intercept_errors = Some(true);
+        let (jh, handle, addr) = spawn_config(cfg);
+
+        let mut s = connect(addr);
+        s.write_all(b"GET /x HTTP/1.1\r\nHost: t\r\n\r\n").unwrap();
+        let mut r = BufReader::new(s.try_clone().unwrap());
+        let resp = read_message(&mut r);
+        assert_eq!(resp.status, 401, "401 intercept keeps the original status");
+        assert_eq!(
+            resp.header("WWW-Authenticate"),
+            Some("Basic realm=\"demo\""),
+            "the upstream challenge should ride along"
+        );
+
+        handle.stop();
+        jh.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
     // ---- request body (discard) end-to-end ----
 
     fn body_config(root: &Path, max_body: Option<u64>) -> Arc<HttpConfig> {
@@ -10308,6 +10675,7 @@ mod tests {
                 keepalive_timeout: None,
                 client_header_timeout: None,
                 sendfile: None,
+                proxy_intercept_errors: None,
                 resolver: None,
                 resolver_timeout: None,
                 max_ranges: None,
@@ -10325,6 +10693,7 @@ mod tests {
             keepalive_timeout: None,
             client_header_timeout: None,
             sendfile: None,
+            proxy_intercept_errors: None,
             resolver: None,
             resolver_timeout: None,
             max_ranges: crate::config::DEFAULT_MAX_RANGES,
@@ -10431,10 +10800,12 @@ mod tests {
         let config = Arc::new(HttpConfig {
             sub_filter: Default::default(),
             sendfile: None,
+            proxy_intercept_errors: None,
             if_modified_since: Default::default(),
             servers: vec![ServerConfig {
                 sub_filter: Default::default(),
                 sendfile: None,
+                proxy_intercept_errors: None,
                 if_modified_since: None,
                 listen: "127.0.0.1:0".parse().unwrap(),
                 server_name: vec![],
@@ -10462,6 +10833,7 @@ mod tests {
                     keepalive_timeout: None,
                     client_header_timeout: None,
                     sendfile: None,
+                    proxy_intercept_errors: None,
                     resolver: None,
                     resolver_timeout: None,
                     max_ranges: None,
@@ -10553,10 +10925,12 @@ mod tests {
         let config = Arc::new(HttpConfig {
             sub_filter: Default::default(),
             sendfile: None,
+            proxy_intercept_errors: None,
             if_modified_since: Default::default(),
             servers: vec![ServerConfig {
                 sub_filter: Default::default(),
                 sendfile: None,
+                proxy_intercept_errors: None,
                 if_modified_since: None,
                 listen: "127.0.0.1:0".parse().unwrap(),
                 server_name: vec![],
@@ -10585,6 +10959,7 @@ mod tests {
                     keepalive_timeout: None,
                     client_header_timeout: None,
                     sendfile: None,
+                    proxy_intercept_errors: None,
                     resolver: None,
                     resolver_timeout: None,
                     max_ranges: None,
@@ -10691,6 +11066,7 @@ mod tests {
                 keepalive_timeout: None,
                 client_header_timeout: None,
                 sendfile: None,
+                proxy_intercept_errors: None,
                 resolver: None,
                 resolver_timeout: None,
                 max_ranges: None,
@@ -10702,10 +11078,12 @@ mod tests {
         let config = Arc::new(HttpConfig {
             sub_filter: Default::default(),
             sendfile: None,
+            proxy_intercept_errors: None,
             if_modified_since: Default::default(),
             servers: vec![ServerConfig {
                 sub_filter: Default::default(),
                 sendfile: None,
+                proxy_intercept_errors: None,
                 if_modified_since: None,
                 listen: "127.0.0.1:0".parse().unwrap(),
                 server_name: vec![],
@@ -10810,10 +11188,12 @@ mod tests {
         let config = Arc::new(HttpConfig {
             sub_filter: Default::default(),
             sendfile: None,
+            proxy_intercept_errors: None,
             if_modified_since: Default::default(),
             servers: vec![ServerConfig {
                 sub_filter: Default::default(),
                 sendfile: None,
+                proxy_intercept_errors: None,
                 if_modified_since: None,
                 listen: "127.0.0.1:0".parse().unwrap(),
                 server_name: vec![],
@@ -10842,6 +11222,7 @@ mod tests {
                         keepalive_timeout: None,
                         client_header_timeout: None,
                         sendfile: None,
+                        proxy_intercept_errors: None,
                         resolver: None,
                         resolver_timeout: None,
                         max_ranges: None,
@@ -10870,6 +11251,7 @@ mod tests {
                         keepalive_timeout: None,
                         client_header_timeout: None,
                         sendfile: None,
+                        proxy_intercept_errors: None,
                         resolver: None,
                         resolver_timeout: None,
                         max_ranges: None,
@@ -11075,6 +11457,7 @@ mod tests {
                     keepalive_timeout: None,
                     client_header_timeout: None,
                     sendfile: None,
+                    proxy_intercept_errors: None,
                     resolver: None,
                     resolver_timeout: None,
                     max_ranges: None,
@@ -11096,6 +11479,7 @@ mod tests {
                 keepalive_timeout: None,
                 client_header_timeout: None,
                 sendfile: None,
+                proxy_intercept_errors: None,
                 resolver: None,
                 resolver_timeout: None,
                 max_ranges: None,
@@ -11113,6 +11497,7 @@ mod tests {
             keepalive_timeout: None,
             client_header_timeout: None,
             sendfile: None,
+            proxy_intercept_errors: None,
             resolver: None,
             resolver_timeout: None,
             max_ranges: crate::config::DEFAULT_MAX_RANGES,
@@ -11264,6 +11649,7 @@ mod tests {
             keepalive_timeout: None,
             client_header_timeout: None,
             sendfile: None,
+            proxy_intercept_errors: None,
             resolver: None,
             resolver_timeout: None,
             max_ranges: None,
@@ -11274,10 +11660,12 @@ mod tests {
         let config = Arc::new(HttpConfig {
             sub_filter: Default::default(),
             sendfile: None,
+            proxy_intercept_errors: None,
             if_modified_since: Default::default(),
             servers: vec![ServerConfig {
                 sub_filter: Default::default(),
                 sendfile: None,
+                proxy_intercept_errors: None,
                 if_modified_since: None,
                 listen: "127.0.0.1:0".parse().unwrap(),
                 server_name: vec![],
@@ -11373,10 +11761,12 @@ mod tests {
         let config = Arc::new(HttpConfig {
             sub_filter: Default::default(),
             sendfile: None,
+            proxy_intercept_errors: None,
             if_modified_since: Default::default(),
             servers: vec![ServerConfig {
                 sub_filter: Default::default(),
                 sendfile: None,
+                proxy_intercept_errors: None,
                 if_modified_since: None,
                 listen: "127.0.0.1:0".parse().unwrap(),
                 server_name: vec![],
@@ -11488,10 +11878,12 @@ mod tests {
         let config = Arc::new(HttpConfig {
             sub_filter: Default::default(),
             sendfile: None,
+            proxy_intercept_errors: None,
             if_modified_since: Default::default(),
             servers: vec![ServerConfig {
                 sub_filter: Default::default(),
                 sendfile: None,
+                proxy_intercept_errors: None,
                 if_modified_since: None,
                 listen: "127.0.0.1:0".parse().unwrap(),
                 server_name: vec![],
@@ -11594,10 +11986,12 @@ mod tests {
             sub_filter: Default::default(),
             if_modified_since: Default::default(),
             sendfile: None,
+            proxy_intercept_errors: None,
             servers: vec![ServerConfig {
                 sub_filter: Default::default(),
                 if_modified_since: None,
                 sendfile: Some(true),
+                proxy_intercept_errors: None,
                 listen: "127.0.0.1:0".parse().unwrap(),
                 server_name: vec![],
                 default_server: false,
@@ -11695,10 +12089,12 @@ mod tests {
         let config = Arc::new(HttpConfig {
             sub_filter: Default::default(),
             sendfile: None,
+            proxy_intercept_errors: None,
             if_modified_since: Default::default(),
             servers: vec![ServerConfig {
                 sub_filter: Default::default(),
                 sendfile: None,
+                proxy_intercept_errors: None,
                 if_modified_since: None,
                 listen: "127.0.0.1:0".parse().unwrap(),
                 server_name: vec![],
@@ -11807,6 +12203,7 @@ mod tests {
                 keepalive_timeout: None,
                 client_header_timeout: None,
                 sendfile: None,
+                proxy_intercept_errors: None,
                 resolver: None,
                 resolver_timeout: None,
                 max_ranges: None,
@@ -11834,6 +12231,7 @@ mod tests {
                 keepalive_timeout: None,
                 client_header_timeout: None,
                 sendfile: None,
+                proxy_intercept_errors: None,
                 resolver: None,
                 resolver_timeout: None,
                 max_ranges: crate::config::DEFAULT_MAX_RANGES,
@@ -11963,6 +12361,7 @@ mod tests {
                         keepalive_timeout: None,
                         client_header_timeout: None,
                         sendfile: None,
+                        proxy_intercept_errors: None,
                         resolver: None,
                         resolver_timeout: None,
                         max_ranges: None,
@@ -11984,6 +12383,7 @@ mod tests {
                     keepalive_timeout: None,
                     client_header_timeout: None,
                     sendfile: None,
+                    proxy_intercept_errors: None,
                     resolver: None,
                     resolver_timeout: None,
                     max_ranges: None,
@@ -12001,6 +12401,7 @@ mod tests {
                 keepalive_timeout: None,
                 client_header_timeout: None,
                 sendfile: None,
+                proxy_intercept_errors: None,
                 resolver: None,
                 resolver_timeout: None,
                 max_ranges: crate::config::DEFAULT_MAX_RANGES,
@@ -12290,6 +12691,7 @@ mod tests {
                         keepalive_timeout: None,
                         client_header_timeout: None,
                         sendfile: None,
+                        proxy_intercept_errors: None,
                         resolver: None,
                         resolver_timeout: None,
                         max_ranges: None,
@@ -12312,6 +12714,7 @@ mod tests {
                 keepalive_timeout: None,
                 client_header_timeout: None,
                 sendfile: None,
+                proxy_intercept_errors: None,
                 resolver: None,
                 resolver_timeout: None,
                 max_ranges: None,
@@ -12329,6 +12732,7 @@ mod tests {
             keepalive_timeout: None,
             client_header_timeout: None,
             sendfile: None,
+            proxy_intercept_errors: None,
             resolver: None,
             resolver_timeout: None,
             max_ranges: crate::config::DEFAULT_MAX_RANGES,
@@ -13265,6 +13669,7 @@ mod tests {
                 keepalive_timeout: None,
                 client_header_timeout: None,
                 sendfile: None,
+                proxy_intercept_errors: None,
                 sub_filter: Default::default(),
                 resolver: None,
                 resolver_timeout: None,
@@ -13460,6 +13865,7 @@ mod tests {
                     keepalive_timeout: None,
                     client_header_timeout: None,
                     sendfile: None,
+                    proxy_intercept_errors: None,
                     resolver: None,
                     resolver_timeout: None,
                     max_ranges: None,
@@ -13481,6 +13887,7 @@ mod tests {
                 keepalive_timeout: None,
                 client_header_timeout: None,
                 sendfile: None,
+                proxy_intercept_errors: None,
                 resolver: None,
                 resolver_timeout: None,
                 max_ranges: None,
@@ -13520,6 +13927,7 @@ mod tests {
             keepalive_timeout: None,
             client_header_timeout: None,
             sendfile: None,
+            proxy_intercept_errors: None,
             resolver: None,
             resolver_timeout: None,
             max_ranges: crate::config::DEFAULT_MAX_RANGES,
@@ -13819,6 +14227,7 @@ mod tests {
             keepalive_timeout: None,
             client_header_timeout: None,
             sendfile: None,
+            proxy_intercept_errors: None,
             resolver: None,
             resolver_timeout: None,
             max_ranges: None,
@@ -13846,6 +14255,7 @@ mod tests {
             keepalive_timeout: None,
             client_header_timeout: None,
             sendfile: None,
+            proxy_intercept_errors: None,
             resolver: None,
             resolver_timeout: None,
             max_ranges: crate::config::DEFAULT_MAX_RANGES,
@@ -13911,6 +14321,7 @@ mod tests {
             keepalive_timeout: None,
             client_header_timeout: None,
             sendfile: None,
+            proxy_intercept_errors: None,
             resolver: None,
             resolver_timeout: None,
             max_ranges: None,
@@ -13933,6 +14344,7 @@ mod tests {
             keepalive_timeout: None,
             client_header_timeout: None,
             sendfile: None,
+            proxy_intercept_errors: None,
             resolver: None,
             resolver_timeout: None,
             max_ranges: crate::config::DEFAULT_MAX_RANGES,
@@ -14059,6 +14471,7 @@ mod tests {
                 keepalive_timeout: None,
                 client_header_timeout: None,
                 sendfile: None,
+                proxy_intercept_errors: None,
                 resolver: None,
                 resolver_timeout: None,
                 max_ranges: None,
@@ -14076,6 +14489,7 @@ mod tests {
             keepalive_timeout: None,
             client_header_timeout: None,
             sendfile: None,
+            proxy_intercept_errors: None,
             resolver: None,
             resolver_timeout: None,
             max_ranges: crate::config::DEFAULT_MAX_RANGES,
@@ -14134,6 +14548,7 @@ mod tests {
                 keepalive_timeout: None,
                 client_header_timeout: None,
                 sendfile: None,
+                proxy_intercept_errors: None,
                 resolver: None,
                 resolver_timeout: None,
                 max_ranges: None,
@@ -14151,6 +14566,7 @@ mod tests {
             keepalive_timeout: None,
             client_header_timeout: None,
             sendfile: None,
+            proxy_intercept_errors: None,
             resolver: None,
             resolver_timeout: None,
             max_ranges: crate::config::DEFAULT_MAX_RANGES,
@@ -14434,6 +14850,7 @@ mod tests {
                 keepalive_timeout: None,
                 client_header_timeout: None,
                 sendfile: None,
+                proxy_intercept_errors: None,
                 resolver: None,
                 resolver_timeout: None,
                 max_ranges: None,
@@ -14451,6 +14868,7 @@ mod tests {
             keepalive_timeout: None,
             client_header_timeout: None,
             sendfile: None,
+            proxy_intercept_errors: None,
             resolver: None,
             resolver_timeout: None,
             max_ranges: crate::config::DEFAULT_MAX_RANGES,
@@ -14765,6 +15183,7 @@ mod tests {
                     keepalive_timeout: None,
                     client_header_timeout: None,
                     sendfile: None,
+                    proxy_intercept_errors: None,
                     resolver: None,
                     resolver_timeout: None,
                     max_ranges: None,
@@ -14786,6 +15205,7 @@ mod tests {
                 keepalive_timeout: None,
                 client_header_timeout: None,
                 sendfile: None,
+                proxy_intercept_errors: None,
                 resolver: None,
                 resolver_timeout: None,
                 max_ranges: None,
@@ -14803,6 +15223,7 @@ mod tests {
             keepalive_timeout: None,
             client_header_timeout: None,
             sendfile: None,
+            proxy_intercept_errors: None,
             resolver: None,
             resolver_timeout: None,
             max_ranges: crate::config::DEFAULT_MAX_RANGES,
@@ -15274,6 +15695,7 @@ mod tests {
             keepalive_timeout: None,
             client_header_timeout: None,
             sendfile: None,
+            proxy_intercept_errors: None,
             resolver: None,
             resolver_timeout: None,
             max_ranges: None,
@@ -15304,6 +15726,7 @@ mod tests {
             keepalive_timeout: None,
             client_header_timeout: None,
             sendfile: None,
+            proxy_intercept_errors: None,
             resolver: None,
             resolver_timeout: None,
             max_ranges: crate::config::DEFAULT_MAX_RANGES,
@@ -15411,6 +15834,7 @@ mod tests {
             keepalive_timeout: None,
             client_header_timeout: None,
             sendfile: None,
+            proxy_intercept_errors: None,
             resolver: None,
             resolver_timeout: None,
             max_ranges: None,
@@ -15436,6 +15860,7 @@ mod tests {
             keepalive_timeout: None,
             client_header_timeout: None,
             sendfile: None,
+            proxy_intercept_errors: None,
             resolver: None,
             resolver_timeout: None,
             max_ranges: crate::config::DEFAULT_MAX_RANGES,
