@@ -478,12 +478,15 @@ impl H2Conn {
     }
 
     /// PRIORITY frame (mirrors the per-item checks of
-    /// ngx_http_v2_state_priority): length ≠ 8 → SIZE_ERROR;
+    /// ngx_http_v2_state_priority): length ≠ 5 → SIZE_ERROR (RFC 7540
+    /// §5.3 payload = E + 31-bit dependency + 8-bit weight — cf.
+    /// `NGX_HTTP_V2_PRIORITY_SIZE`; a real client sends 5 octets, an
+    /// 8-octet check would reject every legitimate frame);
     /// sid == 0 / self dependency → PROTOCOL_ERROR; parses dependency
     /// (bit 31 = exclusive) and weight (payload[4] + 1 — mirrors the
     /// nginx byte layout).
     fn on_priority(&mut self, frame: &Frame, events: &mut Vec<H2Event>, out: &mut Vec<u8>) {
-        if frame.payload.len() != 8 {
+        if frame.payload.len() != 5 {
             events.push(H2Event::ProtocolError("frame size error"));
             self.send_goaway(out);
             return;
@@ -568,9 +571,56 @@ impl H2Conn {
             self.send_goaway(out);
             return;
         }
+        // RFC 7540 §4.3 PRIORITY flag (0x20): the payload is prefixed
+        // with the 5-octet stream-dependency field (E + 31-bit
+        // dependency + 8-bit weight); the HPACK block follows. A client
+        // that conveys priority inline (browsers do on navigations)
+        // would otherwise feed the dependency octets into HPACK as a
+        // corrupt block start. cf. ngx_http_v2_state_headers (the
+        // priority skip and the dependency fold below).
+        let mut header_block: &[u8] = &frame.payload;
+        if frame.flags & flags::PRIORITY != 0 {
+            // length < 5 + empty block → SIZE_ERROR (cf. nginx
+            // "HEADERS frame with incorrect length" / "empty header block")
+            if frame.payload.len() < 6 {
+                events.push(H2Event::ProtocolError("HEADERS priority size error"));
+                self.send_goaway(out);
+                return;
+            }
+            let dep_raw = u32::from_be_bytes([
+                frame.payload[0],
+                frame.payload[1],
+                frame.payload[2],
+                frame.payload[3],
+            ]);
+            let depend = dep_raw & 0x7fff_ffff;
+            let excl = dep_raw >> 31 != 0;
+            let weight = frame.payload[4] as u32 + 1;
+            if depend == frame.stream_id {
+                events.push(H2Event::ProtocolError("HEADERS self dependency"));
+                self.send_goaway(out);
+                return;
+            }
+            header_block = &frame.payload[5..];
+            // fold into the priority table (cf. nginx: `priority ||
+            // node->parent == NULL → node->weight = weight;
+            // ngx_http_v2_set_dependency(depend, excl)` — rank /
+            // rel_weight are computed along the chain at query time,
+            // same as the PRIORITY-frame path)
+            self.priorities.insert(
+                frame.stream_id,
+                StreamPriority {
+                    dependency: depend,
+                    weight,
+                    exclusive: excl,
+                    rank: 0,
+                    rel_weight: 0.0,
+                },
+            );
+        }
         let s = Stream {
             id: frame.stream_id,
-            header_block: frame.payload.clone(),
+            header_block: header_block.to_vec(),
             body: Vec::new(),
             headers_done: frame.has_end_headers(),
             end_stream_seen: frame.has_end_stream(),
@@ -830,6 +880,18 @@ impl H2Conn {
             } else {
                 self.pending_data.push((stream_id, body[n..].to_vec()));
             }
+            // Push the rest of the window headroom immediately: the
+            // sender may emit DATA up to the current windows without
+            // waiting for a WINDOW_UPDATE (RFC 7540 §6.9 — the credit
+            // is already granted). Holding the remainder until the next
+            // client frame deadlocks the transfer: the client is
+            // entitled to wait for data within its granted window and
+            // may never send the replenishment (demo observation: the
+            // second request on a reused h2 connection stalled after
+            // the first 16384-octet chunk until the client timed out).
+            // cf. ngx_http_v2_send_chain: the send loop runs while
+            // window credit and body data remain.
+            self.flush_pending(&mut out);
         }
         out
     }
@@ -1080,9 +1142,11 @@ mod tests {
     }
 
     /// HEADERS with the PRIORITY flag: the 5-octet inline priority
-    /// field is stripped before the header block reaches HPACK
-    /// (cf. the Chrome/Blink inline priority; RFC 7540 §6.2 — without
-    /// the strip the block decodes as garbage and the request dies).
+    /// field is parsed and folded into the priority table before the
+    /// header block reaches HPACK (cf. the Chrome/Blink inline
+    /// priority; RFC 7540 §4.3 / ngx_http_v2_state_headers — without
+    /// the fold the dependency octets decode into HPACK as garbage
+    /// and the request dies).
     #[test]
     fn headers_inline_priority_flag_completes() {
         let mut c = H2Conn::new();
@@ -1121,6 +1185,43 @@ mod tests {
             }
             other => panic!("unexpected event: {:?}", other),
         }
+    }
+
+    /// PADDING + PRIORITY on one HEADERS (the RFC 7540 §6.3 layout
+    /// [pad_len][priority][fragment][padding]): the frame parser
+    /// strips the padding, the connection layer folds the priority —
+    /// the header block must survive both strips intact.
+    #[test]
+    fn headers_priority_with_padding_folded() {
+        let mut c = H2Conn::new();
+        c.preface_seen = true;
+        let mut out = Vec::new();
+        let hdrs: Vec<(&[u8], &[u8])> = vec![(b":method", b"GET"), (b":path", b"/pad")];
+        let block = hpack_encode(&hdrs);
+        let mut payload = vec![3u8]; // pad length
+        payload.extend_from_slice(&[0x00, 0x00, 0x00, 0x00, 16]); // dep 0 (root), wire weight 16
+        payload.extend_from_slice(&block);
+        payload.extend_from_slice(&[0, 0, 0]); // padding ×3
+        let mut data = Vec::new();
+        write_frame(
+            FrameType::Headers,
+            flags::PADDING | flags::PRIORITY | flags::END_STREAM | flags::END_HEADERS,
+            1,
+            &payload,
+            &mut data,
+        );
+        let events = c.feed(&data, &mut out);
+        assert_eq!(events.len(), 1, "{:?}", events);
+        match &events[0] {
+            H2Event::RequestComplete { method, path, .. } => {
+                assert_eq!(*method, Method::Get);
+                assert_eq!(path, b"/pad");
+            }
+            other => panic!("{:?}", other),
+        }
+        let p = c.stream_priority(1).expect("内联优先级应入表");
+        assert_eq!(p.dependency, 0);
+        assert_eq!(p.weight, 17, "wire 权重 16 + 1");
     }
 
     /// A frame split across feed calls (read boundary) reassembles
@@ -1234,23 +1335,40 @@ mod tests {
 
     /// Send-side flow control (mirrors the ngx_http_v2_send_chain
     /// window check): an over-window body is chunked by MAX_FRAME /
-    /// window, the remainder held pending, resumed on WINDOW_UPDATE,
-    /// and END_STREAM rides the last chunk.
+    /// window; response_frames pushes the whole window headroom out
+    /// immediately (the credit is already granted — RFC 7540 §6.9), the
+    /// remainder is resumed on WINDOW_UPDATE, and END_STREAM rides the
+    /// last chunk.
     #[test]
     fn send_window_splits_large_body() {
         let mut c = H2Conn::new();
         let body = vec![b'x'; 70_000];
         let out = c.response_frames(1, 200, &[], &body);
-        // first chunk: HEADERS + DATA(16384, no END_STREAM — headroom pending)
-        let mut f = super::super::frame::parse_frame(&out).unwrap().unwrap();
+        // HEADERS + DATA frames filling the window: 65535 = 16384×3 + 16383,
+        // the last chunk without END_STREAM (remainder pending)
+        let f = super::super::frame::parse_frame(&out).unwrap().unwrap();
         assert_eq!(f.kind, FrameType::Headers);
         let hl = ((out[0] as usize) << 16) | ((out[1] as usize) << 8) | out[2] as usize;
-        let rest = &out[super::super::frame::FRAME_HEADER_LEN + hl..];
-        f = super::super::frame::parse_frame(rest).unwrap().unwrap();
-        assert_eq!(f.kind, FrameType::Data);
-        assert_eq!(f.payload.len(), 16384);
-        assert!(!f.has_end_stream());
-        assert!(c.pending_data.len() == 1 && c.pending_data[0].1.len() == 70_000 - 16_384);
+        let mut rest = &out[super::super::frame::FRAME_HEADER_LEN + hl..];
+        let mut sent = 0usize;
+        let mut last: Option<super::super::frame::Frame> = None;
+        while let Ok(Some(fr)) = super::super::frame::parse_frame(rest) {
+            assert_eq!(fr.kind, FrameType::Data);
+            sent += fr.payload.len();
+            last = Some(fr);
+            let l = ((rest[0] as usize) << 16) | ((rest[1] as usize) << 8) | rest[2] as usize;
+            rest = &rest[super::super::frame::FRAME_HEADER_LEN + l..];
+        }
+        assert_eq!(sent, 65_535, "窗口余量应一次推满");
+        assert!(!last.unwrap().has_end_stream());
+        assert!(
+            c.pending_data.len() == 1 && c.pending_data[0].1.len() == 70_000 - 65_535,
+            "仅余量挂起: {:?}",
+            c.pending_data
+                .iter()
+                .map(|(_, d)| d.len())
+                .collect::<Vec<_>>()
+        );
 
         // dual-window replenish (connection + stream level — cf. the RFC §6.9 two-layer windows needing
         // separate replenishment) → resume until fully sent (last chunk END_STREAM)
@@ -1264,7 +1382,7 @@ mod tests {
         let mut out2 = Vec::new();
         c.settings_sent = true; // skip the feed's first-frame SETTINGS (focus on DATA resume)
         c.feed(&data, &mut out2);
-        let mut total = 16_384usize;
+        let mut total = 65_535usize; // response_frames already pushed the full headroom
         let mut last_end = false;
         let mut buf = &out2[..];
         while let Ok(Some(fr)) = super::super::frame::parse_frame(buf) {
@@ -1280,6 +1398,66 @@ mod tests {
         assert!(last_end, "末块应带 END_STREAM");
         assert!(c.pending_data.is_empty());
         assert!(c.send_windows.is_empty(), "流定稿应移除流窗表项");
+    }
+
+    // Regression (demo browser observation): on a reused h2 connection a
+    // large second response stalled after the first 16384-octet chunk —
+    // the server held the remainder pending a client WINDOW_UPDATE that
+    // never came (the client is entitled to wait: the granted window
+    // still allowed the server to send). The headroom must be pushed
+    // immediately (RFC 7540 §6.9 credit semantics).
+    #[test]
+    fn reused_conn_large_response_pushes_headroom() {
+        let mut c = H2Conn::new();
+        c.preface_seen = true;
+        c.settings_sent = true;
+        // request 1: small response completes (consumes 5 window octets)
+        let out1 = c.response_frames(1, 200, &[], b"small");
+        assert!(!out1.is_empty());
+        // request 2: 70000-byte body — immediate push = the remaining
+        // window (65535 − 5 = 65530); the remainder waits for replenish
+        let body = vec![b'y'; 70_000];
+        let out2 = c.response_frames(3, 200, &[], &body);
+        let hl = ((out2[0] as usize) << 16) | ((out2[1] as usize) << 8) | out2[2] as usize;
+        let mut buf = &out2[super::super::frame::FRAME_HEADER_LEN + hl..];
+        let mut sent = 0usize;
+        while let Ok(Some(fr)) = super::super::frame::parse_frame(buf) {
+            assert_eq!(fr.kind, FrameType::Data);
+            sent += fr.payload.len();
+            let l = ((buf[0] as usize) << 16) | ((buf[1] as usize) << 8) | buf[2] as usize;
+            buf = &buf[super::super::frame::FRAME_HEADER_LEN + l..];
+        }
+        assert_eq!(sent, 65_530, "复用连接上的余量窗口也应一次推满");
+        assert_eq!(
+            c.pending_data.iter().map(|(_, d)| d.len()).sum::<usize>(),
+            70_000 - 65_530
+        );
+        // replenish → the remainder completes with END_STREAM
+        let inc = (70_000u32 - 65_530).to_be_bytes();
+        let mut data = Vec::new();
+        let mut wu = Vec::new();
+        wu.extend_from_slice(&inc);
+        write_frame(FrameType::WindowUpdate, 0, 0, &wu, &mut data);
+        let mut wu = Vec::new();
+        wu.extend_from_slice(&inc);
+        write_frame(FrameType::WindowUpdate, 0, 3, &wu, &mut data);
+        let mut out3 = Vec::new();
+        c.feed(&data, &mut out3);
+        let mut total = sent;
+        let mut last_end = false;
+        let mut buf = &out3[..];
+        while let Ok(Some(fr)) = super::super::frame::parse_frame(buf) {
+            assert_eq!(fr.kind, FrameType::Data);
+            total += fr.payload.len();
+            if fr.has_end_stream() {
+                last_end = true;
+            }
+            let l = ((buf[0] as usize) << 16) | ((buf[1] as usize) << 8) | buf[2] as usize;
+            buf = &buf[super::super::frame::FRAME_HEADER_LEN + l..];
+        }
+        assert_eq!(total, 70_000, "总 DATA 字节数");
+        assert!(last_end, "末块应带 END_STREAM");
+        assert!(c.pending_data.is_empty());
     }
 
     /// Receive-side window enforcement (mirrors the ngx_http_v2 recv
@@ -1449,7 +1627,7 @@ mod tests {
         let mut exhausted_at = 0u32;
         for i in 1..=PRIORITY_BUDGET_INIT as u32 {
             let mut d = Vec::new();
-            write_frame(FrameType::Priority, 0, sid, &[0u8; 8], &mut d);
+            write_frame(FrameType::Priority, 0, sid, &[0u8; 5], &mut d);
             c.feed(&d, &mut out);
             if c.is_closed() {
                 exhausted_at = i;
@@ -1482,7 +1660,7 @@ mod tests {
         let mut sid = 3u32;
         for _ in 0..(PRIORITY_BUDGET_INIT as u32 - 1) {
             let mut d = Vec::new();
-            write_frame(FrameType::Priority, 0, sid, &[0u8; 8], &mut d);
+            write_frame(FrameType::Priority, 0, sid, &[0u8; 5], &mut d);
             c2.feed(&d, &mut Vec::new());
             sid = sid.wrapping_add(2);
         }
@@ -1516,7 +1694,7 @@ mod tests {
                 FrameType::Priority,
                 0,
                 sid.wrapping_add(i * 2),
-                &[0u8; 8],
+                &[0u8; 5],
                 &mut d,
             );
             c2.feed(&d, &mut Vec::new());
@@ -1538,11 +1716,10 @@ mod tests {
         c.preface_seen = true;
         let mut out = Vec::new();
         let mut data = Vec::new();
-        // dep = 3; weight byte = 7 → 8
+        // dep = 3; weight byte = 7 → 8 (RFC 7540 §5.3: 5-octet payload)
         let mut payload = Vec::new();
         payload.extend_from_slice(&3u32.to_be_bytes());
         payload.push(7);
-        payload.extend_from_slice(&[0, 0, 0]);
         write_frame(FrameType::Priority, 0, 5, &payload, &mut data);
         let events = c.feed(&data, &mut out);
         assert!(events.is_empty(), "{:?}", events);
@@ -1556,7 +1733,6 @@ mod tests {
         let mut payload = Vec::new();
         payload.extend_from_slice(&0x8000_0003u32.to_be_bytes());
         payload.push(0);
-        payload.extend_from_slice(&[0, 0, 0]);
         write_frame(FrameType::Priority, 0, 6, &payload, &mut data2);
         let mut out2 = Vec::new();
         c.feed(&data2, &mut out2);
@@ -1565,7 +1741,7 @@ mod tests {
         assert!(p.exclusive);
         assert_eq!(p.weight, 1);
 
-        // error paths: sid == 0 / self-dependency / length ≠ 8 → protocol error + GOAWAY
+        // error paths: sid == 0 / self-dependency / length ≠ 5 → protocol error + GOAWAY
         for bad in [
             // sid 0
             {
@@ -1578,14 +1754,14 @@ mod tests {
                 let mut d = Vec::new();
                 let mut pl = Vec::new();
                 pl.extend_from_slice(&7u32.to_be_bytes());
-                pl.extend_from_slice(&[0, 0, 0, 0]);
+                pl.push(0);
                 write_frame(FrameType::Priority, 0, 7, &pl, &mut d);
                 d
             },
-            // length ≠ 8
+            // length ≠ 5 (4 octets)
             {
                 let mut d = Vec::new();
-                write_frame(FrameType::Priority, 0, 8, b"short", &mut d);
+                write_frame(FrameType::Priority, 0, 8, &[0u8; 4], &mut d);
                 d
             },
         ] {
@@ -1600,6 +1776,77 @@ mod tests {
             );
             assert!(c2.is_closed());
         }
+    }
+
+    // RFC 7540 §4.3: a HEADERS frame with the PRIORITY flag (0x20)
+    // carries the 5-octet stream-dependency field (E + 31-bit
+    // dependency + 8-bit weight) before the HPACK block — browsers set
+    // it on navigations. Without the strip the dependency octets
+    // corrupt the HPACK block start (demo observation: Edge navigation
+    // → "hpack decode error" → the request never completes). The
+    // fields must also fold into the priority table (cf.
+    // ngx_http_v2_state_headers: `priority || parent == NULL →
+    // set_dependency`).
+    #[test]
+    fn headers_priority_flag_stripped_and_folded() {
+        let mut c = H2Conn::new();
+        c.preface_seen = true;
+        let mut out = Vec::new();
+        let hdrs: Vec<(&[u8], &[u8])> = vec![(b":method", b"GET"), (b":path", b"/p")];
+        let block = hpack_encode(&hdrs);
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&0x8000_0000u32.to_be_bytes()); // E=1, dep=0 (root)
+        payload.push(200); // weight = 201
+        payload.extend_from_slice(&block);
+        let mut data = Vec::new();
+        write_frame(
+            FrameType::Headers,
+            flags::END_STREAM | flags::END_HEADERS | flags::PRIORITY,
+            1,
+            &payload,
+            &mut data,
+        );
+        let events = c.feed(&data, &mut out);
+        assert_eq!(events.len(), 1, "{:?}", events);
+        match &events[0] {
+            H2Event::RequestComplete { method, path, .. } => {
+                assert_eq!(*method, Method::Get);
+                assert_eq!(path, b"/p");
+            }
+            other => panic!("{:?}", other),
+        }
+        let p = c.stream_priority(1).expect("内联优先级应入表");
+        assert_eq!(p.dependency, 0);
+        assert!(p.exclusive);
+        assert_eq!(p.weight, 201);
+        assert_eq!(p.rank, 1, "根之子 rank = 1");
+    }
+
+    // P-flagged HEADERS shorter than the 5-octet dependency field +
+    // one block octet → SIZE_ERROR connection close (cf. nginx
+    // "HEADERS frame with incorrect length" / "empty header block").
+    #[test]
+    fn headers_priority_flag_size_error() {
+        let mut c = H2Conn::new();
+        c.preface_seen = true;
+        let mut data = Vec::new();
+        write_frame(
+            FrameType::Headers,
+            flags::END_STREAM | flags::END_HEADERS | flags::PRIORITY,
+            1,
+            &[0, 0, 0],
+            &mut data,
+        );
+        let mut out = Vec::new();
+        let events = c.feed(&data, &mut out);
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, H2Event::ProtocolError(_))),
+            "应报协议错误: {:?}",
+            events
+        );
+        assert!(c.is_closed());
     }
 
     /// Priority-tree rank/rel_weight computation (mirrors the
@@ -1617,7 +1864,6 @@ mod tests {
             let mut payload = Vec::new();
             payload.extend_from_slice(&dep.to_be_bytes());
             payload.push(wbyte); // weight = wbyte + 1
-            payload.extend_from_slice(&[0, 0, 0]);
             write_frame(FrameType::Priority, 0, sid, &payload, &mut data);
         }
         c.feed(&data, &mut out);
@@ -1642,7 +1888,7 @@ mod tests {
         for (sid, dep) in [(7u32, 9u32), (9, 7)] {
             let mut payload = Vec::new();
             payload.extend_from_slice(&dep.to_be_bytes());
-            payload.extend_from_slice(&[0, 0, 0, 0]);
+            payload.push(0); // weight byte (value irrelevant here)
             write_frame(FrameType::Priority, 0, sid, &payload, &mut data2);
         }
         let mut out2 = Vec::new();
@@ -1659,7 +1905,10 @@ mod tests {
     #[test]
     fn rst_drops_pending_data() {
         let mut c = H2Conn::new();
-        let body = vec![b'z'; 40_000];
+        // over-window body: response_frames pushes the headroom out
+        // immediately, leaving the remainder pending (an in-window body
+        // would be fully sent — nothing left for the RST to drop)
+        let body = vec![b'z'; 70_000];
         let _ = c.response_frames(3, 200, &[], &body);
         assert_eq!(c.pending_data.len(), 1);
         let mut data = Vec::new();

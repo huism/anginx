@@ -146,18 +146,14 @@ pub fn parse_frame(buf: &[u8]) -> Result<Option<Frame>, FrameError> {
         payload.truncate(data_end);
         payload.remove(0);
     }
-    // PRIORITY (cf. RFC 7540 §6.2 / ngx_http_v2: a HEADERS frame may
-    // carry the P flag with a 5-octet inline priority field —
-    // exclusive flag + dependency (31 bits) + weight — ahead of the
-    // header block; with both flags the layout is
-    // [pad_len][priority][fragment][padding], so after the padding
-    // strip the field sits directly before the fragment)
-    if fl & flags::PRIORITY != 0 && kind == FrameType::Headers {
-        if payload.len() < 5 {
-            return Err(FrameError::TooLarge);
-        }
-        payload.drain(..5);
-    }
+    // The PRIORITY flag (0x20) on HEADERS is deliberately NOT handled
+    // here: the 5-octet inline stream-dependency field
+    // (exclusive flag + 31-bit dependency + 8-bit weight, cf.
+    // RFC 7540 §4.3 / ngx_http_v2_state_headers) is parsed and folded
+    // into the priority table by the connection layer (`on_headers`),
+    // which keeps the dependency information the way nginx does —
+    // stripping it here would discard the field and, applied on top
+    // of the connection-layer parse, would corrupt the header block.
     Ok(Some(Frame {
         stream_id,
         kind,
@@ -320,65 +316,5 @@ mod tests {
     fn preface_constant() {
         assert_eq!(PREFACE, b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
         assert_eq!(PREFACE.len(), 24);
-    }
-
-    #[test]
-    fn parse_priority_flag_stripped_on_headers() {
-        // HEADERS + PRIORITY: a 5-octet inline priority field
-        // (dependency 0, weight 201) sits ahead of the header block
-        // (cf. the Chrome/Blink inline priority; RFC 7540 §6.2)
-        let mut buf = Vec::new();
-        write_frame(
-            FrameType::Headers,
-            flags::PRIORITY | flags::END_HEADERS,
-            1,
-            &[0x00, 0x00, 0x00, 0x00, 201, 0x82, 0x84],
-            &mut buf,
-        );
-        let f = parse_frame(&buf).unwrap().unwrap();
-        assert_eq!(f.payload, vec![0x82, 0x84]);
-    }
-
-    #[test]
-    fn parse_priority_with_padding_layout() {
-        // both flags: [pad_len][priority][fragment][padding]
-        let mut payload = vec![3u8]; // pad length
-        payload.extend_from_slice(&[0x00, 0x00, 0x00, 0x00, 16]); // priority: dep 0, weight 16
-        payload.extend_from_slice(&[0x82, 0x84]); // fragment
-        payload.extend_from_slice(&[0, 0, 0]); // padding ×3
-        let mut buf = Vec::new();
-        write_frame(
-            FrameType::Headers,
-            flags::PADDING | flags::PRIORITY | flags::END_HEADERS,
-            1,
-            &payload,
-            &mut buf,
-        );
-        let f = parse_frame(&buf).unwrap().unwrap();
-        assert_eq!(f.payload, vec![0x82, 0x84]);
-    }
-
-    #[test]
-    fn parse_priority_not_stripped_on_other_frame_types() {
-        // the P flag is meaningful on HEADERS only (RFC 7540 §6.2);
-        // other frame types keep their payload untouched
-        let mut buf = Vec::new();
-        write_frame(
-            FrameType::Data,
-            flags::PRIORITY,
-            1,
-            &[1, 2, 3, 4, 5, 6],
-            &mut buf,
-        );
-        let f = parse_frame(&buf).unwrap().unwrap();
-        assert_eq!(f.payload, vec![1, 2, 3, 4, 5, 6]);
-    }
-
-    #[test]
-    fn parse_priority_truncated_payload_errors() {
-        // a priority field shorter than 5 octets → frame error
-        let mut buf = Vec::new();
-        write_frame(FrameType::Headers, flags::PRIORITY, 1, &[0, 0, 0], &mut buf);
-        assert!(parse_frame(&buf).is_err());
     }
 }
