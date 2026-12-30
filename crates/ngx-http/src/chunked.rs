@@ -69,8 +69,13 @@ pub fn decode_chunked(data: &[u8]) -> Result<(Vec<u8>, usize), ChunkedError> {
             break;
         }
 
-        // chunk data
-        if i + size as usize > data.len() {
+        // chunk data — compared against the remaining length (the
+        // wrap-independent form): a legal hex declaration can reach the
+        // nginx off_t bound, and `i + size` could wrap in release mode
+        // and slip past the guard into a panicking slice (regression: a
+        // live worker panic from a misaligned chunked scan — "slice
+        // index starts at 871 but ends at 870")
+        if size > (data.len() - i) as u64 {
             return Err(ChunkedError::Truncated);
         }
         out.extend_from_slice(&data[i..i + size as usize]);
@@ -129,6 +134,13 @@ pub fn decode_chunked(data: &[u8]) -> Result<(Vec<u8>, usize), ChunkedError> {
 /// (nginx sw_chunk_extension's LF branch goes straight into
 /// data); a bare LF after the size is likewise lenient
 /// (sw_chunk_size case LF).
+/// Size-accumulation cap mirroring the nginx off_t bound
+/// (ngx_http_parse.c sw_chunk_size: `ctx->size > NGX_MAX_OFF_T_VALUE /
+/// 16 → invalid`, checked per digit before the accumulation). A run
+/// beyond the bound is an invalid size line — an immediate rejection —
+/// not a saturating value the data guard would fold into wait-for-more.
+const MAX_SIZE_LINE_ACCUM: u64 = (i64::MAX as u64) / 16;
+
 fn parse_size_line(data: &[u8], mut i: usize) -> Result<(u64, usize), ChunkedError> {
     let mut size: u64 = 0;
     let mut digits = 0;
@@ -178,6 +190,9 @@ fn parse_size_line(data: &[u8], mut i: usize) -> Result<(u64, usize), ChunkedErr
         let v = (ch as char).to_digit(16);
         match v {
             Some(d) => {
+                if size > MAX_SIZE_LINE_ACCUM {
+                    return Err(ChunkedError::InvalidSize);
+                }
                 size = size.saturating_mul(16).saturating_add(d as u64);
                 digits += 1;
                 i += 1;
@@ -570,5 +585,26 @@ mod decoder_tests {
             d.feed(data, &mut inc).unwrap();
             assert_eq!(full, inc);
         }
+    }
+
+    /// Long hex size-line runs are rejected as invalid — mirroring
+    /// ngx_http_parse.c sw_chunk_size (`ctx->size > NGX_MAX_OFF_T_VALUE
+    /// / 16 → invalid`): an immediate rejection, not a saturating value
+    /// folded into wait-for-more. (Regression history: the saturating
+    /// u64 accumulation slipped past the `i + size` guard — which wraps
+    /// in release mode — into a panicking slice: a live worker panic
+    /// "slice index starts at 871 but ends at 870".)
+    #[test]
+    fn long_hex_size_line_invalid_not_panic() {
+        // 'A' is a hex digit — 900 of them scan far past the bound
+        let mut data = vec![b'A'; 900];
+        data.extend_from_slice(b"\r\n");
+        data.extend_from_slice(&[0u8; 16]);
+        assert_eq!(decode_chunked(&data), Err(ChunkedError::InvalidSize));
+        // a declared size within the bound with no data behind it stays
+        // a wait-for-more case (the nginx length accounting returns
+        // AGAIN until the bytes arrive)
+        let big = b"7FFFFFFFFFFFF\r\n".to_vec(); // 2^52 − 1, well within the bound
+        assert_eq!(decode_chunked(&big), Err(ChunkedError::Truncated));
     }
 }

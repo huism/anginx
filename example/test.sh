@@ -34,8 +34,9 @@ code() { curl -s -o /dev/null -m 10 -w '%{http_code}' "$@"; }
 body() { curl -s -m 10 "$@"; }
 hdrs() { curl -sI -m 10 "$@"; }
 # fetch response headers via GET (HEAD has no body — body-related features like gzip don't apply,
-# cf. the nginx HEAD no-compression semantics)
-gethdrs() { curl -s -D - -o /dev/null -m 10 "$@" | tr -d '\r'; }
+# cf. the nginx HEAD no-compression semantics); -k: the demo cert is not in
+# the system trust store (TLS call sites; harmless for http)
+gethdrs() { curl -sk -D - -o /dev/null -m 10 "$@" | tr -d '\r'; }
 
 # ---- prerequisite check ----
 if [ "$(code "$BASE/")" != "200" ]; then
@@ -189,12 +190,81 @@ v=$(curl -s -m 10 --http2-prior-knowledge -o /dev/null -w '%{http_version}' "$BA
 expect_eq "h2c（prior-knowledge）→ HTTP/2" "$v" "2"
 h2j=$(curl -s -m 10 --http2-prior-knowledge "$BASE/api/echo")
 expect "h2c 下 proxy_pass" "$h2j" '"method": "GET"'
+# h2 streaming proxy (chunked upstream — 5x1024 relayed through the
+# incremental decoder): regression — the h2 stream path once re-ran the
+# batch parse over the drained buffer (misaligned chunked scan →
+# worker panic killed the site mid-response)
+h2c_chunked=$(curl -s --http2-prior-knowledge -m 10 "$BASE/api/chunked" | wc -c | tr -d ' ')
+expect_eq "h2c 流式代理完整（5x1024）" "$h2c_chunked" "5120"
 c=$(code -sk "$TLS/"); expect_eq "TLS https → 200" "$c" "200"
 v=$(curl -sk -m 10 --http2 -o /dev/null -w '%{http_version}' "$TLS/")
 expect_eq "TLS ALPN 协商 h2" "$v" "2"
 # proxy_pass under TLS-h2 (shared rustls session, stream task writes encrypted response frames)
 tj=$(curl -sk -m 10 --http2 "$TLS/api/echo")
 expect "TLS-h2 下 proxy_pass" "$tj" '"method": "GET"'
+tls_chunked=$(curl -sk --http2 -m 10 "$TLS/api/chunked" | wc -c | tr -d ' ')
+expect_eq "TLS-h2 流式代理完整（5x1024）" "$tls_chunked" "5120"
+
+# TLS-h2 + gzip: browser-scenario regression (defect history: the response
+# announced Content-Encoding: gzip but the body went out as raw bytes →
+# browser inflate failure rendered a blank page). --compressed validates the
+# full decompress roundtrip; the magic-byte check validates the body is
+# genuinely compressed (not merely announced)
+cc=$(curl -s --compressed -sk -o /tmp/ngx-demo-tls-gz.html -m 10 -w '%{http_code}' "$TLS/")
+expect_eq "TLS-h2 + Accept-Encoding: gzip → 200（压缩回环）" "$cc" "200"
+expect "TLS-h2 gzip 响应体可用（--compressed 解压成功）" "$(cat /tmp/ngx-demo-tls-gz.html)" "anginx"
+curl -sk -H 'Accept-Encoding: gzip' -o /tmp/ngx-demo-tls-gz.bin -m 10 "$TLS/"
+magic=$(od -An -tx1 -N2 /tmp/ngx-demo-tls-gz.bin | tr -d ' ')
+expect_eq "TLS-h2 gzip 响应体魔数（1f8b——body 真实压缩）" "$magic" "1f8b"
+gzhdr=$(gethdrs -H 'Accept-Encoding: gzip' "$TLS/")
+expect "TLS-h2 gzip 宣告（Content-Encoding）" "$gzhdr" "content-encoding: gzip"
+# h2 wire lowercases field NAMES but not values — the Vary value keeps the
+# header-name casing (cf. the HTTP/1 assertion in section C)
+expect "TLS-h2 gzip 宣告（Vary）" "$gzhdr" "vary: Accept-Encoding"
+
+# browser-style rich request headers over TLS-h2 (sec-ch-ua / sec-fetch-* /
+# upgrade-insecure-requests — the Chrome navigation shape that exposed the
+# inline-priority defect)
+bh=$(curl -sk -m 10 -o /dev/null -w '%{http_code}' "$TLS/" \
+    -H 'sec-ch-ua: "Chromium";v="148", "Google Chrome";v="148", "Not?A_Brand";v="99"' \
+    -H 'sec-ch-ua-mobile: ?0' -H 'sec-ch-ua-platform: "macOS"' \
+    -H 'sec-fetch-mode: navigate' -H 'sec-fetch-site: none' -H 'sec-fetch-user: ?1' \
+    -H 'sec-fetch-dest: document' -H 'upgrade-insecure-requests: 1' \
+    -H 'accept: text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8' \
+    -H 'accept-language: zh-CN,zh;q=0.9')
+expect_eq "TLS-h2 浏览器风格富请求头 → 200" "$bh" "200"
+
+# TLS + HTTP/1.1 (ALPN http/1.1-only offer — cf. the nginx ALPN list
+# h2 + http/1.1; an h2-only list rejects such clients at the handshake)
+h11=$(curl -sk --http1.1 -o /dev/null -w '%{http_code}' -m 10 "$TLS/")
+expect_eq "TLS http/1.1（仅 http/1.1 ALPN）→ 200" "$h11" "200"
+h11j=$(curl -sk --http1.1 -m 10 "$TLS/api/echo")
+expect "TLS http/1.1 下 proxy_pass" "$h11j" '"method": "GET"'
+curl -sk --http1.1 -H 'Accept-Encoding: gzip' -o /tmp/ngx-demo-tls-h11-gz.bin -m 10 "$TLS/css/style.css"
+h11magic=$(od -An -tx1 -N2 /tmp/ngx-demo-tls-h11-gz.bin | tr -d ' ')
+expect_eq "TLS http/1.1 gzip 响应体魔数（1f8b）" "$h11magic" "1f8b"
+
+# TLS site parity: the shared index page advertises the full demo feature
+# set — the TLS server block mirrors the main-site locations (regression:
+# a TLS-only subset 404'd the homepage feature links over HTTPS)
+tls_slow=$(curl -sk --http2 -o /dev/null -w '%{http_code}' -m 8 "$TLS/slow/")
+expect_eq "TLS /slow/ 读超时 → 504" "$tls_slow" "504"
+# the demo backend is single-threaded and keeps sleeping after the client
+# aborts a /slow/ request (504 at the 1s read timeout, backend sleeps 3s) —
+# let it finish so later proxy tests don't hit a busy backend
+sleep 3
+tls_avatar=$(curl -sk --http2 -o /dev/null -w '%{http_code}' -m 8 "$TLS/avatar/1")
+expect_eq "TLS /avatar/1 正则 alias → 200" "$tls_avatar" "200"
+expect "TLS /probe/spa/route try_files fallback" "$(curl -sk --http2 -m 8 "$TLS/probe/spa/route")" "anginx"
+
+# TLS large-response integrity (regression: the rustls send-buffer limit
+# silently truncated plaintext past 64KiB, stalling every TLS body larger
+# than one record batch — verify 1MiB sha256 over both TLS protocols)
+for proto in --http1.1 --http2; do
+    curl -sk $proto -m 20 -o /tmp/ngx-demo-tls-big.bin "$TLS/downloads/large.bin"
+    h_tls=$(sha256 /tmp/ngx-demo-tls-big.bin | awk '{print $1}')
+    expect_eq "TLS $proto 1MiB 大文件下载 sha256 一致" "$h_tls" "$h_src"
+done
 
 # ============================================================
 head2 "G. 连接行为与并发"

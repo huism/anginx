@@ -159,6 +159,14 @@ pub fn serve(root: &Path, index: &[String], uri_path: &[u8], req: &StaticRequest
 /// Materialize a streamed response into a full body (synchronous
 /// read of `[offset, offset+len)`; read failure → 404 — mirroring the
 /// old synchronous-read semantics).
+///
+/// Streaming gzip flag (`gzip_level` set — cf. the postprocess gzip
+/// branch): the materialized body is compressed here. The HTTP/1
+/// streaming path feeds the file read loop into the gzip encoder
+/// instead; a materializing consumer (the h2 frame construction)
+/// sends the body as-is — without the compression the response would
+/// carry raw bytes under an already-announced `Content-Encoding:
+/// gzip` (browser inflate failure → blank page).
 pub fn materialize(resp: HttpResponse) -> HttpResponse {
     let f = match resp.file.clone() {
         Some(f) => f,
@@ -167,7 +175,24 @@ pub fn materialize(resp: HttpResponse) -> HttpResponse {
     let mut resp = resp;
     resp.file = None;
     match read_range(&f.path, f.offset, f.len) {
-        Ok(data) => resp.body = data,
+        Ok(data) => {
+            resp.body = match f.gzip_level {
+                Some(level) => match crate::gzip::compress(&data, level) {
+                    Ok(c) => c,
+                    // compression failure is unreachable in practice
+                    // (Vec sink) — keep the raw body but drop the
+                    // encoding claims so the response stays consistent
+                    Err(_) => {
+                        resp.headers.retain(|(n, _)| {
+                            !n.eq_ignore_ascii_case("content-encoding")
+                                && !n.eq_ignore_ascii_case("vary")
+                        });
+                        data
+                    }
+                },
+                None => data,
+            };
+        }
         Err(_) => return error_page(resp.version, 404, resp.keep_alive),
     }
     resp
@@ -1637,5 +1662,51 @@ mod tests {
         // W/ prefix stripped (weak=1)
         assert!(etag_matches(b"W/\"a-b\"", Some("\"a-b\""), true));
         assert!(!etag_matches(b"W/\"a-b\"", Some("\"a-b\""), false));
+    }
+
+    /// Streaming gzip flag: materialize compresses the body — the h2
+    /// frame construction sends the materialized body under the
+    /// already-announced `Content-Encoding: gzip` (raw-body regression:
+    /// browser inflate failure → blank page).
+    #[test]
+    fn materialize_applies_gzip_flag() {
+        let dir = test_dir("gzip-flag");
+        let content = vec![b'a'; 500];
+        fs::write(dir.join("big-gz.txt"), &content).unwrap();
+        let mut resp = HttpResponse::new(HttpVersion::HTTP_1_1, 200)
+            .with_header("Content-Encoding", "gzip")
+            .with_header("Transfer-Encoding", "chunked");
+        resp.file = Some(StreamedFile {
+            path: dir.join("big-gz.txt"),
+            offset: 0,
+            len: content.len() as u64,
+            gzip_level: Some(4),
+            sendfile: false,
+        });
+        let out = materialize(resp);
+        assert!(out.file.is_none());
+        assert_eq!(&out.body[..2], &[0x1f, 0x8b], "gzip 魔数");
+        let mut dec = std::io::BufReader::new(flate2::read::GzDecoder::new(&out.body[..]));
+        let mut decoded = Vec::new();
+        std::io::Read::read_to_end(&mut dec, &mut decoded).unwrap();
+        assert_eq!(decoded, content, "解压后应与原文一致");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// No gzip flag → body stays raw (no compression, no header surgery).
+    #[test]
+    fn materialize_without_gzip_flag_is_raw() {
+        let dir = test_dir("gzip-none");
+        let mut resp = HttpResponse::new(HttpVersion::HTTP_1_1, 200);
+        resp.file = Some(StreamedFile {
+            path: dir.join("hello.html"),
+            offset: 0,
+            len: 11,
+            gzip_level: None,
+            sendfile: false,
+        });
+        let out = materialize(resp);
+        assert_eq!(out.body, b"<h1>hi</h1>");
+        let _ = fs::remove_dir_all(&dir);
     }
 }
