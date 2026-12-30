@@ -12,7 +12,7 @@
   proxy_pass 等）移入长期 backlog——依据见基准报告（缓冲架构无
   功能缺口；吞吐数据已被会话 22 更新——见报告会话 22 节与下方
   "最后更新"条目）
-- **最后更新**：2026-12-30（会话 27 之二：**演示站 HTTPS 修复——h2 + gzip 物化修复（空白页层：`materialize` 在已宣告 `Content-Encoding: gzip` 下压缩 body）+ TLS ALPN 双协议修复（h2 + http/1.1——此前 http/1.1-only 客户端握手被拒）+ 演示套件扩展 70 → 81（浏览器场景 HTTPS 回归）；新记开放台账条目一项（优雅排干排除空闲 h2 连接——QUIT 悬挂于浏览器 keepalive）；分支 `fix/h2-gzip-materialize`；workspace 669→672 测试全过；详情见下方会话 27 记录（二）**。会话 27 之一（分支 `fix/h2-browser-compat`，PR #10——开放中）：h2 帧层修复（内联 PRIORITY 字段剥离 + 跨读边界帧重组 + 协议错误 GOAWAY）。会话 26（2026-12-29）：**B/D 专项——余留目标全部落地（解析/查找常数因子 + 代理每请求机械，一组零分配热路径改动）；server-bound（并行 ab）计量协议消除配给搅动伪影——B ut −13.4% / total −5.8%、D ut −13.3% / total −2.6%，全对一致；分支 commit 已合并并推送**——分支 `perf/bd-hotpath-microopt`；workspace 665/665；详情见下方会话 26 记录）。会话 25：**B/D 微优化专项开启——系统调用合并落地（每请求文件调用 6 → 3，B 类 CPU/req −16.5%）+ 构造侧分配清理落地（计量中性、按机械保留）；无分配 serialize 重写经调查回退（净回归——perf 后续定位机制候选：ab 配给负载下的配给搅动）**——分支 `perf/bd-hotpath-microopt`；workspace 664/664；详情见下方会话 25 记录）。会话 24：**问题台账条目——心跳驱动 deadline 跟踪替换每请求超时 SQE**（分支 `perf/timeout-sqe-heartbeat`）：台账"超时 SQE 累积"与"listener.rs 过期注释"两条目落地；新记开放条目一项（`close_fd` 单元测试易感——fd 复用竞态，先于本改动存在）；workspace 664→668 测试全过；演示套件 70/70；详情见下方会话 24 记录）。会话 23：**io_uring 突发语义核验 + 突发流量应对方案起草**——仅文档会话；方案见 `docs/burst-handling.zh.md`，实施按用户决定排队；详情见下方会话 23 记录）。会话 22：**性能专项——可复现性基建 +
+- **最后更新**：2026-12-30（会话 28：**演示站浏览器级修复——h2 帧层（HEADERS 内联 PRIORITY 剥离 + 优先级折叠、PRIORITY 帧长度 RFC 合规 5 字节）、h2 发送窗口余量推送（复用连接传输死锁）、失败流上游 fd 不回池（池污染 → 静默 502）、TLS 大 body 截断（rustls 64 KiB 发送缓冲限额 → feed-and-drain 循环）、armed-read buffer UAF（armed_reads registry → worker SIGSEGV）、EINTR 重试、chunked release panic、TLS 演示 conf 功能镜像 + 套件扩展；新记开放观察两项（error_page 不拦截上游 5xx——vendor 核实偏差；master 不重生信号致死 worker——刻意偏差）；分支 `fix/h2-gzip-materialize`；workspace 672→679 测试全过；演示套件 86/86 ×3 轮 + Edge 浏览器测试全绿；详情见下方会话 28 记录**。会话 27 之二：**演示站 HTTPS 修复——h2 + gzip 物化修复（空白页层：`materialize` 在已宣告 `Content-Encoding: gzip` 下压缩 body）+ TLS ALPN 双协议修复（h2 + http/1.1——此前 http/1.1-only 客户端握手被拒）+ 演示套件扩展 70 → 81（浏览器场景 HTTPS 回归）；新记开放台账条目一项（优雅排干排除空闲 h2 连接——QUIT 悬挂于浏览器 keepalive）；分支 `fix/h2-gzip-materialize`；workspace 669→672 测试全过；详情见下方会话 27 记录（二）**。会话 27 之一（分支 `fix/h2-browser-compat`，PR #10——开放中）：h2 帧层修复（内联 PRIORITY 字段剥离 + 跨读边界帧重组 + 协议错误 GOAWAY）。会话 26（2026-12-29）：**B/D 专项——余留目标全部落地（解析/查找常数因子 + 代理每请求机械，一组零分配热路径改动）；server-bound（并行 ab）计量协议消除配给搅动伪影——B ut −13.4% / total −5.8%、D ut −13.3% / total −2.6%，全对一致；分支 commit 已合并并推送**——分支 `perf/bd-hotpath-microopt`；workspace 665/665；详情见下方会话 26 记录）。会话 25：**B/D 微优化专项开启——系统调用合并落地（每请求文件调用 6 → 3，B 类 CPU/req −16.5%）+ 构造侧分配清理落地（计量中性、按机械保留）；无分配 serialize 重写经调查回退（净回归——perf 后续定位机制候选：ab 配给负载下的配给搅动）**——分支 `perf/bd-hotpath-microopt`；workspace 664/664；详情见下方会话 25 记录）。会话 24：**问题台账条目——心跳驱动 deadline 跟踪替换每请求超时 SQE**（分支 `perf/timeout-sqe-heartbeat`）：台账"超时 SQE 累积"与"listener.rs 过期注释"两条目落地；新记开放条目一项（`close_fd` 单元测试易感——fd 复用竞态，先于本改动存在）；workspace 664→668 测试全过；演示套件 70/70；详情见下方会话 24 记录）。会话 23：**io_uring 突发语义核验 + 突发流量应对方案起草**——仅文档会话；方案见 `docs/burst-handling.zh.md`，实施按用户决定排队；详情见下方会话 23 记录）。会话 22：**性能专项——可复现性基建 +
   handler 上下文 IO 优化**（分支 `perf/bench-repro-static-fastpath`）：
   bench-m9.sh 升级（CPU 钉核、足量预热、≥3s 运行时长、合理性过滤、
   CV% 指标、环境快照）；四项波次模型优化对照 nginx handler 上下文
@@ -273,6 +273,93 @@
     ngx_http_keepalive_handler）；e2e x2（同段双 GET、POST(CL)+GET
     上游 body 纯净断言）；偏差：chunked 终止块后超出字节仍丢弃
 - 测试增长：Linux 326 → 336（http 230 → 240）；宿主机纯逻辑 179
+
+## 会话 28 记录（2026-12-30：演示站浏览器级修复——h2 帧层与流控、TLS 截断、armed-read UAF、EINTR、chunked panic、TLS conf 镜像；分支 `fix/h2-gzip-materialize`）
+
+> 触发：用户指令——"https主页内的功能还是有些问题，自己控制浏览器
+> 测试修复"（会话 27 HTTPS 工作流续作，同一分支）；按此前指令，
+> example/ 全套 HTTPS 测试在阿里云演示服务器执行。
+
+### 诊断链（浏览器驱动，五层纵深）
+
+1. **TLS 大 body 截断**——套件 TLS 大文件检查暴露 64 KiB 边界截断。
+   根因：bulk `Writer::write_all` 喂入 rustls——64 KiB 发送缓冲限额
+   静默截断（`apply_limit`），缓冲满时 `Ok(0)` 表现为 WriteZero，被
+   `let _ =` 吞掉。修复：`tls_feed_and_drain`（feed → 缓冲满 →
+   `write_tls` 排空 → 重试 → 最终排空），应用于 HTTP/1 TLS 路径与
+   h2 帧写出两处。测试客户端 harness（`tls_exchange`）自身存在
+   rustls 协议违例（feed 无视 `read_tls` 消耗；整块喂送超 deframer
+   限额），掩盖了服务端截断——以交错 feed → process → drain 循环
+   修复。验证：12/12 协议×尺寸矩阵 sha256 全精确；TLS 1 MiB 现
+   9–15 ms；2 单元测试（307200B，h1/h2）+ 套件 sha256 检查。
+2. **Worker SIGSEGV（堆破坏）**——core dump 回溯
+   （`_int_malloc ← calloc ← dispatch`）锁定在途上游 Read SQE 比
+   buffer 活得久：close 不取消已武装 SQE；后端延迟响应（/slow/
+   ~3 秒睡眠，proxy_read_timeout 拆除后）拷贝进已释放堆。修复：
+   任务自有 `Arc<[u8]>` 读缓冲 + `armed_reads` registry（cookie →
+   Arc clone；真实 CQE 时移除——`res != -ETIME`——或经 dispatch
+   stale 路径；slab 代际保证 cookie 唯一）。shutdown-first 保留为
+   尽力唤醒。验证：套件连续 3 轮，零段错误。
+3. **EINTR 致命事件循环**——信号中断 `io_uring_enter`（strace
+   attach）杀死 worker（exit(1) → master 防崩溃循环守护拒绝重生）。
+   修复：`run()` 的 poll 对 EINTR 重试。
+4. **ka2 静默 502（h2 池污染）**——套件 keepalive 复用测试首请求在
+   每轮 TLS /slow/ 一致性测试后 1–2 秒失败。机制：
+   `h2_stream_complete` 将失败流的上游 fd 入池（守护条件恒真——
+   headers 未收到）；后端延迟的 `{"slept_ms": 3000}` 落入存活的池
+   连接；下一复用者解析为损坏响应起始 → invalid-header（不在重试
+   类内）→ 静默 502。修复：死流在池块前关闭上游 fd（nginx
+   keepalive 语义：仅干净完成的交换被缓存）。验证：86/86 ×3，
+   ka2 绿。
+5. **浏览器帧层悬挂 + 流控死锁**——Edge 测试（宿主机 headless
+   Edge + puppeteer-core/CDP）导航悬挂。CDP net-log 显示 TLS +
+   ALPN h2 已协商、请求已发、无响应；服务端记 "hpack decode
+   error"。明文 h2c 端口 tcpdump 抓包 + curl wire 矩阵定位两个
+   帧层缺陷：(a) Chrome/Edge 在导航 HEADERS 置 P 标志（0x20）——
+   5 字节内联流依赖字段以块起始垃圾进入 HPACK；(b) `on_priority`
+   要求 8 字节 payload，而 RFC 7540 §5.3 / nginx 定义为 5 字节
+   （真实 PRIORITY 帧全会被 GOAWAY——单元测试编码了同样的错误
+   长度）。修复：`on_headers` 剥离 + 解析 + 折叠内联优先级（cf.
+   ngx_http_v2_state_headers `set_dependency`），长度检查 RFC
+   合规，测试以 5 字节 payload 重写。**合并备注**：PR #10
+   （`fix/h2-browser-compat`，开放）在 frame.rs 层剥离同一字段但
+   不折叠——两分支合入时去重（本分支实现为超集）。
+   帧层修复后 Edge 能加载站点，但页内 1 MiB fetch 失败
+   （ERR_CONNECTION_CLOSED）；curl 确定复现（复用连接第二个请求
+   恰好停滞于 16384 字节，3/3；抓包证实客户端从未发
+   WINDOW_UPDATE）。机制：`response_frames` 只发首个 MAX_FRAME
+   块、余量挂起——`flush_pending` 仅当客户端字节到达时运行，而
+   客户端（在已授权窗口内有权等待，RFC 7540 §6.9）在等数据。
+   修复：`response_frames` 立即冲刷 pending 队列——整个窗口余量
+   一次推出（cf. ngx_http_v2_send_chain）。
+
+### 演示 conf + 套件
+
+- TLS server 块缺少主站 location（autoindex /files/、SPA /probe/、
+  regex /avatar/、error_page 5xx、代理超时、/v1/）→ 主页功能链接
+  HTTPS 下全 404；conf 现已镜像。套件新增 TLS 1 MiB sha256 完整性
+  检查（h1/h2）与 /slow/ 一致性时序；frameprobe 块移出（PR #10
+  范围）。
+
+### 验证
+
+- workspace 672 → **679** 测试全过（新增 7：TLS 大 body h1/h2、
+  死流不回池、内联 PRIORITY 剥离+折叠、PRIORITY 长度错误、复用
+  连接余量、chunked 饱和）；fmt + clippy 干净。
+- 演示套件 **86/86 ×3 轮**（ka2 绿），零段错误，error.log 干净；
+  curl wire 矩阵（TLS + h2c × css+large / large+large / large×3 /
+  large+css）全部 exit 0 且字节数完整。
+- **Edge 浏览器测试全绿**：主页 200、按钮（echo/stats/chunked）
+  工作、全部同源链接按设计预期（/slow/ 504、/nope 404）、bench
+  仪表盘渲染、页内 1 MiB fetch 完成（200/1048576）；仅剩两条预期
+  console error。
+
+### 台账
+
+- 新增 9 条已修复行 + 2 条开放观察（error_page 上游 5xx 透传——
+  vendor 核实偏差；master 不重生信号致死 worker——刻意偏差）；
+  fd 复用竞态开放行获会话 28 佐证（新池测试在并行负载下命中同一
+  竞态，以 socketpair 对端 EOF 探测模式加固）。
 
 ## 会话 27 记录（二）（2026-12-30：演示站 HTTPS——h2 + gzip 物化、TLS ALPN 双协议、演示套件扩展；分支 `fix/h2-gzip-materialize`）
 

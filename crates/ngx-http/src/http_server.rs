@@ -433,8 +433,11 @@ struct H2ProxyStream {
     /// Frame bytes pending write to the client fd (HEADERS/DATA/RST)
     out_pending: Vec<u8>,
     write_off: usize,
-    /// Upstream read buffer (stable Box address)
-    read_buf: Box<UnsafeCell<[u8; READ_BUF_CAP]>>,
+    /// Upstream read buffer — task-owned Arc: the armed_reads registry
+    /// holds it while the Read SQE is in flight, so a late completion
+    /// after task teardown never writes into freed memory (cf.
+    /// ProxySession::read_buf)
+    read_buf: Arc<[u8]>,
     /// LOG phase dependencies (registry clone + config)
     registry: ModuleRegistry,
     config: Arc<HttpConfig>,
@@ -730,6 +733,13 @@ struct ProxySession {
     sa_len: socklen_t,
     fd: RawFd,
     phase: ProxyPhase,
+    /// Upstream response read target — session-owned so the armed Read
+    /// SQE's buffer outlives any teardown race: the server's armed_reads
+    /// registry holds an Arc clone while the SQE is in flight, so a late
+    /// completion (e.g. a slow backend answering after a read timeout
+    /// closed the fd) copies into still-live memory instead of freed
+    /// heap (cf. the close_fd shutdown-first note).
+    read_buf: Arc<[u8]>,
     /// Upstream request pending send (cf. u->request_bufs)
     req_buf: Vec<u8>,
     req_off: usize,
@@ -791,16 +801,15 @@ impl ProxySession {
             // the io_uring deviation: an armed Read SQE on this fd may
             // still be in flight — the kernel keeps the socket file alive
             // and completes the read when the backend finally responds,
-            // possibly seconds after the owning HttpConn (and its
-            // read_buf) was freed, copying response data into freed heap
-            // memory (heap corruption → SIGSEGV on a later malloc;
-            // observed via the example smoke suite: proxy_read_timeout
-            // 504 teardown + slow backend answering ~3s later). Shutdown
-            // wakes the blocked read immediately (completes with EOF
-            // instead of a late data copy) — the same shutdown-first
-            // pattern as the keepalive idle-close path; nginx's epoll
-            // model has no armed-kernel-op buffer lifetime issue, so
-            // ngx_close_connection closes directly.
+            // possibly seconds after the owning session was torn down.
+            // Shutdown wakes the blocked read immediately (best effort:
+            // the completion usually lands with EOF instead of a late
+            // data copy), and the buffer-lifetime correctness no longer
+            // depends on that wake-up: the armed_reads registry holds an
+            // Arc of the read target until the read's CQE is observed, so
+            // a late data copy lands in still-live memory either way.
+            // nginx's epoll model has no armed-kernel-op buffer lifetime
+            // issue, so ngx_close_connection closes directly.
             unsafe {
                 libc::shutdown(self.fd, libc::SHUT_RDWR);
                 libc::close(self.fd);
@@ -1335,6 +1344,7 @@ impl ProxySession {
             sa_len: 0,
             fd: -1,
             phase: ProxyPhase::Sending,
+            read_buf: Arc::from(vec![0u8; READ_BUF_CAP].into_boxed_slice()),
             req_buf: Vec::new(),
             req_off: 0,
             resp_buf: Vec::new(),
@@ -1536,6 +1546,14 @@ pub struct HttpServer {
     /// reconnects silently — mirrors the cached retry path of
     /// ngx_http_upstream_test_next/next)
     upstream_pool: HashMap<(String, u16), Vec<RawFd>>,
+    /// In-flight upstream read retention: armed Read SQE cookie → an
+    /// Arc clone of its target buffer. The entry is removed when the
+    /// read's CQE is observed (real completion) or when a stale CQE on
+    /// that cookie reaches dispatch (the task is gone, but the kernel
+    /// may still write a late completion into the buffer — the Arc
+    /// keeps it alive until then). Cookie uniqueness holds because any
+    /// slab re-insert bumps the generation (cf. the slab docs).
+    armed_reads: HashMap<Cookie, Arc<[u8]>>,
     /// TLS server config (per listener: decided by the ssl flag of the
     /// first server declared for that address; mirrors
     /// ngx_http_ssl_module — nginx's ssl is a listen-socket-level flag,
@@ -1818,6 +1836,7 @@ impl HttpServer {
             rr_state,
             peer_health,
             upstream_pool: HashMap::new(),
+            armed_reads: HashMap::new(),
             tls_listeners,
             default_server_idx,
         };
@@ -1887,7 +1906,17 @@ impl HttpServer {
         self.running = true;
         while self.running {
             // two phases: poll collects CQEs (ending the ring mutable borrow) → dispatch
-            let events = self.ring.poll(1)?;
+            // EINTR retry (cf. the nginx signal-safe loop semantics): a blocking
+            // io_uring_enter interrupted by a signal (or a tracer attach) must
+            // not kill the worker — handled signals are delivered through the
+            // signalfd task, so the interruption carries no state here
+            let events = loop {
+                match self.ring.poll(1) {
+                    Ok(events) => break events,
+                    Err(e) if e.raw_os_error() == Some(libc::EINTR) => continue,
+                    Err(e) => return Err(e),
+                }
+            };
             for (res, ud) in events {
                 self.dispatch(res, ud);
             }
@@ -2127,17 +2156,17 @@ impl HttpServer {
         }
     }
 
-    /// Upstream response read SQE (reuses conn.read_buf: no in-flight
-    /// operation on the client fd during proxy phases — the no-alias
-    /// discipline holds).
+    /// Upstream response read SQE (target: the session-owned read buffer,
+    /// retained via armed_reads until the CQE is observed — cf.
+    /// ProxySession::read_buf).
     fn register_proxy_read(&mut self, cookie: Cookie) {
         let task = match self.slab.get(cookie) {
             Some(t) => t,
             None => return,
         };
-        let (fd, buf) = match &*task {
+        let (fd, buf, keep) = match &*task {
             Task::Conn(c) => match c.proxy.as_ref() {
-                Some(s) => (s.fd, c.read_buf.get() as *mut u8),
+                Some(s) => (s.fd, s.read_buf.as_ptr() as *mut u8, s.read_buf.clone()),
                 None => return,
             },
             _ => return,
@@ -2150,8 +2179,11 @@ impl HttpServer {
         let sqe = opcode::Read::new(Fd(fd), buf, READ_BUF_CAP as u32)
             .build()
             .user_data(cookie);
-        // SAFETY: read_buf lives in the HttpConn (slab Arc heap object);
-        // the state machine does not access it while ProxyReceiving is in flight.
+        // SAFETY: the target buffer is Arc-owned by the proxy session and
+        // kept alive by the armed_reads entry below until the read's CQE
+        // is observed — a late completion (teardown race) writes into
+        // still-live memory.
+        self.armed_reads.insert(cookie, keep);
         unsafe {
             self.ring.push(sqe);
         };
@@ -2284,8 +2316,14 @@ impl HttpServer {
                     ConnState::ProxyStreaming => Action::ProxyStreamWrite,
                 },
             },
-            // stale cookie (generation mismatch): ignore
-            None => return,
+            // stale cookie (generation mismatch): ignore — but reap the
+            // armed-read retention entry when this stale CQE belongs to an
+            // in-flight upstream read (its buffer can be freed only once
+            // the kernel is done writing to it — this CQE is that moment)
+            None => {
+                self.armed_reads.remove(&ud);
+                return;
+            }
         };
         match action {
             Action::Accept => self.on_accept(res, ud),
@@ -3295,20 +3333,15 @@ impl HttpServer {
         conn.write_buf = frames;
         conn.write_off = 0;
         // TLS: frame plaintext into the rustls send queue → write_tls encrypts (cf.
-        // the TLS branch of apply_response — same-shape logic reused)
+        // the TLS branch of apply_response — same-shape logic reused; the
+        // limit-aware feed loop keeps whole frame batches on the wire)
         if let Some(tls) = conn.tls.as_mut() {
             tls.out_buf.clear();
             tls.write_off = 0;
             {
                 let mut rs = tls.inner.lock().unwrap_or_else(|e| e.into_inner());
-                {
-                    let mut w = rs.writer();
-                    let _ = std::io::Write::write_all(&mut w, &conn.write_buf);
-                }
-                // write_tls output records (cf. the ngx_ssl_write encryption segment)
-                let r = rs.write_tls(&mut tls.out_buf);
-                if r.is_err() {
-                    ngx_core::ngx_warn!("tls write error: {}", r.err().unwrap());
+                if !Self::tls_feed_and_drain(&mut rs, &conn.write_buf, &mut tls.out_buf) {
+                    ngx_core::ngx_warn!("tls write error");
                     conn.write_buf.clear();
                 } else {
                     conn.write_buf = std::mem::take(&mut tls.out_buf);
@@ -4038,6 +4071,7 @@ impl HttpServer {
                                 sa_len,
                                 fd,
                                 phase: ProxyPhase::Sending,
+                                read_buf: Arc::from(vec![0u8; READ_BUF_CAP].into_boxed_slice()),
                                 req_buf,
                                 req_off: 0,
                                 resp_buf: Vec::new(),
@@ -4096,6 +4130,7 @@ impl HttpServer {
                                 sa_len,
                                 fd,
                                 phase: ProxyPhase::Connecting,
+                                read_buf: Arc::from(vec![0u8; READ_BUF_CAP].into_boxed_slice()),
                                 req_buf,
                                 req_off: 0,
                                 resp_buf: Vec::new(),
@@ -4185,7 +4220,7 @@ impl HttpServer {
             end_stream_sent: false,
             out_pending,
             write_off: 0,
-            read_buf: Box::new(UnsafeCell::new([0u8; READ_BUF_CAP])),
+            read_buf: Arc::from(vec![0u8; READ_BUF_CAP].into_boxed_slice()),
             registry: self.registry.clone(),
             config: self.config.clone(),
         };
@@ -4420,6 +4455,19 @@ impl HttpServer {
         // complete (not UntilClose) + upstream not closed + queue not full; after the
         // fd moves to the pool, sess.fd = -1 and Drop does not close it)
         let mut t = t;
+        // A failed stream never returns its upstream connection to the
+        // pool: the failure may have left the upstream mid-response (read
+        // timeout with the backend still working, premature close,
+        // malformed headers) — pooling it hands the backend's late
+        // response to the next reuser as a corrupt response start (a
+        // silent 502), and the armed read SQE would then complete on a
+        // live pooled fd. Close instead — shutdown-first wakes any
+        // armed read promptly, and the armed_reads registry keeps its
+        // buffer alive until the CQE lands. cf. the nginx keepalive
+        // module: only a cleanly completed upstream exchange is cached.
+        if t.dead {
+            t.upstream.close_fd();
+        }
         if let Some((host, port, cap)) = t.upstream.pool_key.clone() {
             let framing_ok = t.upstream.body_expect != Some(BodyFraming::UntilClose);
             let upstream_close = t
@@ -4456,6 +4504,13 @@ impl HttpServer {
             Ok(Task::H2Stream(b)) => *b,
             Ok(_) | Err(_) => return,
         };
+        // a real CQE means the kernel finished writing the armed read
+        // buffer — release the retention entry; the synthetic ETIME
+        // deadline keeps it (the read SQE may still complete late into
+        // it — cf. armed_reads)
+        if res != -libc::ETIME {
+            self.armed_reads.remove(&cookie);
+        }
         // abort check (RST_STREAM / connection closed): no more writes to the client fd
         if t.shared
             .lock()
@@ -4535,8 +4590,7 @@ impl HttpServer {
                 if res > 0 {
                     let n = res as usize;
                     // SAFETY: Read completed — the kernel no longer writes read_buf
-                    let data: &[u8] =
-                        unsafe { std::slice::from_raw_parts(t.read_buf.get() as *const u8, n) };
+                    let data: &[u8] = unsafe { std::slice::from_raw_parts(t.read_buf.as_ptr(), n) };
                     t.upstream.resp_buf.extend_from_slice(data);
                     // incremental parsing (status line + header block — reusing the HTTP/1 path)
                     match Self::proxy_parse(&mut t.upstream, false) {
@@ -4609,6 +4663,21 @@ impl HttpServer {
                             self.h2_begin_client_write(t);
                             return;
                         }
+                        // streaming start (cf. the HTTP/1 path): first
+                        // transfer batch, then the body region starts at
+                        // offset 0 — the advance drains the buffer, so a
+                        // stale `hdr_end` must not leak into later feeds
+                        let mut out: Vec<u8> = Vec::new();
+                        if Self::stream_advance(&mut t.upstream, &mut out).is_err() {
+                            self.h2_fail(&mut t, 502);
+                            self.h2_begin_client_write(t);
+                            return;
+                        }
+                        t.upstream.resp_buf.clear();
+                        t.upstream.hdr_end = 0;
+                        self.h2_append_data_frames(&mut t, &out);
+                        self.h2_begin_client_write(t);
+                        return;
                     }
                     if t.upstream.stream.is_some() {
                         let mut out: Vec<u8> = Vec::new();
@@ -4767,10 +4836,11 @@ impl HttpServer {
             Some(t) => t,
             None => return,
         };
-        let (fd, buf, timeout) = match &*task {
+        let (fd, buf, keep, timeout) = match &*task {
             Task::H2Stream(b) => (
                 b.upstream.fd,
-                b.read_buf.get() as *mut u8,
+                b.read_buf.as_ptr() as *mut u8,
+                b.read_buf.clone(),
                 b.upstream.timeouts.read,
             ),
             _ => return,
@@ -4779,7 +4849,11 @@ impl HttpServer {
         let sqe = opcode::Read::new(Fd(fd), buf, READ_BUF_CAP as u32)
             .build()
             .user_data(cookie);
-        // SAFETY: read_buf lives on the task Box heap (stable address until the task ends).
+        // SAFETY: the target buffer is Arc-owned by the stream task and
+        // kept alive by the armed_reads entry below until the read's CQE
+        // is observed — a late completion after task teardown writes into
+        // still-live memory (cf. ProxySession::read_buf).
+        self.armed_reads.insert(cookie, keep);
         unsafe {
             self.ring.push(sqe);
         };
@@ -5007,6 +5081,7 @@ impl HttpServer {
                 sa_len: 0,
                 fd,
                 phase: ProxyPhase::Sending,
+                read_buf: Arc::from(vec![0u8; READ_BUF_CAP].into_boxed_slice()),
                 req_buf,
                 req_off: 0,
                 resp_buf: Vec::new(),
@@ -5272,6 +5347,7 @@ impl HttpServer {
             sa_len,
             fd,
             phase: ProxyPhase::Connecting,
+            read_buf: Arc::from(vec![0u8; READ_BUF_CAP].into_boxed_slice()),
             req_buf,
             req_off: 0,
             resp_buf: Vec::new(),
@@ -5715,13 +5791,20 @@ impl HttpServer {
             Ok(_) | Err(_) => return,
         };
         let mut sess = conn.proxy.take().expect("proxy 会话");
+        // a real CQE means the kernel finished writing the armed read
+        // buffer — release the retention entry; the synthetic ETIME
+        // deadline keeps it (the read SQE may still complete late into
+        // it — cf. armed_reads)
+        if res != -libc::ETIME {
+            self.armed_reads.remove(&cookie);
+        }
         // streaming forwarding period (cf. the ngx_http_upstream copy): no longer through the parse pipeline
         if sess.stream.is_some() {
             if res > 0 {
                 let n = res as usize;
-                // SAFETY: Read completed — the kernel no longer writes read_buf; n <= READ_BUF_CAP
-                let data: &[u8] =
-                    unsafe { std::slice::from_raw_parts(conn.read_buf.get() as *const u8, n) };
+                // SAFETY: Read completed — the kernel no longer writes the
+                // buffer; n <= READ_BUF_CAP
+                let data: &[u8] = unsafe { std::slice::from_raw_parts(sess.read_buf.as_ptr(), n) };
                 sess.resp_buf.extend_from_slice(data);
                 let mut out: Vec<u8> = Vec::new();
                 let advancing = Self::stream_advance(&mut sess, &mut out);
@@ -5785,9 +5868,9 @@ impl HttpServer {
         }
         if res > 0 {
             let n = res as usize;
-            // SAFETY: Read completed — the kernel no longer writes read_buf; n <= READ_BUF_CAP
-            let data: &[u8] =
-                unsafe { std::slice::from_raw_parts(conn.read_buf.get() as *const u8, n) };
+            // SAFETY: Read completed — the kernel no longer writes the
+            // buffer; n <= READ_BUF_CAP
+            let data: &[u8] = unsafe { std::slice::from_raw_parts(sess.read_buf.as_ptr(), n) };
             sess.resp_buf.extend_from_slice(data);
         } else if res < 0 {
             // read timeout → FT_TIMEOUT (cf. proxy_read_timeout); other IO
@@ -6161,7 +6244,14 @@ impl HttpServer {
                 }
             }
         }
-        // 3. body framing decision (cf. the upstream length/chunked/close decision)
+        // 3. body framing decision (cf. the upstream length/chunked/close
+        // decision). During incremental streaming the buffer is drained
+        // per advance and `hdr_end` is reset to 0 — the batch body decode
+        // must not re-run over a stale framing region (regression: a live
+        // worker panic — misaligned chunked scan slicing out of bounds)
+        if sess.stream.is_some() {
+            return ProxyParseOutcome::NeedMore;
+        }
         let expect = sess.body_expect.unwrap_or(BodyFraming::UntilClose);
         let body_start = sess.hdr_end;
         match expect {
@@ -6413,6 +6503,34 @@ impl HttpServer {
         self.finish_response(conn);
     }
 
+    /// Feed plaintext into the rustls send queue and drain the produced
+    /// TLS records into `out_buf` (cf. the ngx_ssl_write encryption
+    /// segment). rustls buffers plaintext with a per-connection limit
+    /// (default 64 KiB) and truncates silently beyond it — `Writer::write`
+    /// reports a short count, then `Ok(0)` once the buffer is full — so
+    /// the feed loops: write → buffer full → `write_tls` drains the
+    /// buffer → retry. A single bulk `write_all` would drop everything
+    /// past the limit (the response would truncate mid-body). Returns
+    /// false on a TLS error (the caller closes the response).
+    fn tls_feed_and_drain(rs: &mut ServerConnection, plain: &[u8], out_buf: &mut Vec<u8>) -> bool {
+        let mut off = 0usize;
+        while off < plain.len() {
+            let mut w = rs.writer();
+            match std::io::Write::write(&mut w, &plain[off..]) {
+                Ok(0) => {
+                    // send buffer full → drain the queued records, freeing space
+                    if rs.write_tls(out_buf).is_err() {
+                        return false;
+                    }
+                }
+                Ok(n) => off += n,
+                Err(_) => return false,
+            }
+        }
+        // final drain: remaining queued plaintext → records
+        rs.write_tls(out_buf).is_ok()
+    }
+
     /// write_buf plaintext → TLS encryption (mirrors ngx_ssl_write;
     /// passthrough without TLS).
     fn encrypt_write_buf(&mut self, conn: &mut HttpConn) {
@@ -6421,14 +6539,9 @@ impl HttpServer {
             tls.write_off = 0;
             {
                 let mut rs = tls.inner.lock().unwrap_or_else(|e| e.into_inner());
-                {
-                    let mut w = rs.writer();
-                    let _ = std::io::Write::write_all(&mut w, &conn.write_buf);
-                }
-                // write_tls output records (cf. the ngx_ssl_write encryption segment)
-                let r = rs.write_tls(&mut tls.out_buf);
-                if r.is_err() {
-                    ngx_core::ngx_warn!("tls write error: {}", r.err().unwrap());
+                let ok = Self::tls_feed_and_drain(&mut rs, &conn.write_buf, &mut tls.out_buf);
+                if !ok {
+                    ngx_core::ngx_warn!("tls write error");
                     conn.write_buf.clear();
                 } else {
                     conn.write_buf = std::mem::take(&mut tls.out_buf);
@@ -7782,6 +7895,131 @@ mod tests {
             "唤醒后的 read 应以无数据完成（res <= 0），实际 {}",
             read_res.unwrap()
         );
+    }
+
+    // Regression (demo suite ka2 silent-502 observation): a failed h2
+    // stream never returns its upstream connection to the keepalive
+    // pool. A read-timeout failure leaves the backend mid-response (e.g.
+    // /slow/ still sleeping); pooling that fd hands the backend's late
+    // response to the next reuser as a corrupt response start — the
+    // parse fails with invalid-header, which is outside the configured
+    // retry classes, so the client sees a silent 502. The dead stream's
+    // fd must be closed instead (cf. ngx_http_upstream_keepalive_module:
+    // only a cleanly completed upstream exchange is cached).
+    #[test]
+    fn h2_dead_stream_never_pools_upstream_fd() {
+        let cfg = proxy_config(None, vec![]);
+        let mut server = HttpServer::bind(cfg.clone()).unwrap();
+
+        // two socketpairs: the dead stream's fd (pair 1) and the live
+        // stream's fd (pair 2) — closure is probed through the pair end
+        // (shutdown/close → EOF on the peer); an fcntl check on the bare
+        // number would race with fd-number reuse by parallel tests
+        let mut sv1 = [0 as libc::c_int; 2];
+        let mut sv2 = [0 as libc::c_int; 2];
+        assert_eq!(
+            unsafe {
+                libc::socketpair(
+                    libc::AF_UNIX,
+                    libc::SOCK_STREAM | libc::SOCK_CLOEXEC,
+                    0,
+                    sv1.as_mut_ptr(),
+                )
+            },
+            0
+        );
+        assert_eq!(
+            unsafe {
+                libc::socketpair(
+                    libc::AF_UNIX,
+                    libc::SOCK_STREAM | libc::SOCK_CLOEXEC,
+                    0,
+                    sv2.as_mut_ptr(),
+                )
+            },
+            0
+        );
+        let (dead_fd, dead_peer) = (sv1[0], sv1[1]);
+        let (live_fd, live_peer) = (sv2[0], sv2[1]);
+
+        // Minimal stream task state for finalization: the dummy session's
+        // defaults already match the timeout scenario (headers never
+        // received → no Connection: close visible; body_expect None →
+        // framing considered complete).
+        let mk_stream = |dead: bool, fd: RawFd| H2ProxyStream {
+            shared: Arc::new(Mutex::new(H2Shared::new())),
+            stream_id: 1,
+            req: ParsedRequest {
+                line: RequestLine {
+                    method: Method::Get,
+                    uri: b"/api/x".to_vec(),
+                    args: None,
+                    version: HttpVersion { major: 2, minor: 0 },
+                    uri_flags: UriFlags::default(),
+                },
+                headers: vec![],
+            },
+            upstream: {
+                let mut sess = ProxySession::dummy();
+                sess.fd = fd;
+                sess.pool_key = Some(("127.0.0.1".to_string(), 18082u16, 8usize));
+                sess
+            },
+            dns_candidates: Vec::new(),
+            retry: Default::default(),
+            op: H2Op::ClientWrite,
+            hdr_sent: false,
+            dead,
+            dead_status: 504,
+            final_status: 200,
+            final_headers: Vec::new(),
+            end_stream_sent: false,
+            out_pending: Vec::new(),
+            write_off: 0,
+            read_buf: Arc::from(vec![0u8; 16].into_boxed_slice()),
+            registry: ModuleRegistry::new(Vec::new()),
+            config: cfg.clone(),
+        };
+
+        // dead stream (read-timeout failure): the upstream fd must be
+        // closed and must NOT enter the keepalive pool
+        server.h2_stream_complete(mk_stream(true, dead_fd));
+        assert!(
+            server.upstream_pool.is_empty(),
+            "失败流的 upstream fd 不得进入 keepalive 池（否则后端延迟响应会污染池连接 → 静默 502）"
+        );
+        // closed-fd probe through the socketpair peer: shutdown/close →
+        // EOF (0); a non-blocking read cannot hang on the regression path
+        // (peer still open, no data → EAGAIN)
+        let mut probe = [0u8; 1];
+        let pr = unsafe {
+            libc::recv(
+                dead_peer,
+                probe.as_mut_ptr() as *mut libc::c_void,
+                1,
+                libc::MSG_DONTWAIT,
+            )
+        };
+        assert_eq!(
+            pr, 0,
+            "失败流的 upstream fd 必须已关闭（对端应见 EOF，EAGAIN=仍打开）"
+        );
+
+        // positive control — a cleanly completed stream still pools its
+        // fd (the pool path itself keeps working)
+        server.h2_stream_complete(mk_stream(false, live_fd));
+        let pooled = server
+            .upstream_pool
+            .get(&("127.0.0.1".to_string(), 18082u16))
+            .cloned()
+            .unwrap_or_default();
+        assert_eq!(pooled, vec![live_fd], "正常完成的流应回池复用");
+
+        unsafe {
+            libc::close(live_fd);
+            libc::close(dead_peer);
+            libc::close(live_peer);
+        }
     }
 
     /// Test root directory (unique per-test name to avoid
@@ -13314,8 +13552,26 @@ mod tests {
                 let _ = std::io::Read::read_to_end(&mut r, &mut buf);
                 break;
             }
-            client.read_tls(&mut &tmp[..n]).unwrap();
-            client.process_new_packets().unwrap();
+            // feed + process interleaved (the rustls backpressure protocol):
+            // read_tls consumes at most the deframer's spare capacity per call
+            // (the slice reader auto-advances), and process_new_packets pops
+            // complete records to free that capacity — feeding a whole chunk
+            // without processing hits the deframer limit ("message buffer
+            // full"), and ignoring the consumed count silently drops tail
+            // bytes and desynchronizes the record stream
+            let mut rest: &[u8] = &tmp[..n];
+            while !rest.is_empty() {
+                if client.read_tls(&mut rest).unwrap() == 0 {
+                    break;
+                }
+                client.process_new_packets().unwrap();
+                let mut r = client.reader();
+                match std::io::Read::read_to_end(&mut r, &mut buf) {
+                    Ok(_) => {}
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                    Err(e) => panic!("tls plaintext: {}", e),
+                }
+            }
             // write back the handshake messages produced by process (cf. the wants_write semantics)
             client.write_tls(&mut *stream).unwrap();
         }
@@ -13851,6 +14107,70 @@ mod tests {
         handle.stop();
         jh.join().unwrap();
         let _ = fs::remove_dir_all(std::env::temp_dir().join("ioring-http-test-tlsalpn11"));
+    }
+
+    /// TLS large-response streaming regression: a multi-chunk file
+    /// body over TLS (h1 chunk loop and h2 frame-batch path) must
+    /// arrive complete — previously the transfer stalled after the
+    /// first write cycle, truncating every TLS response larger than
+    /// a single record batch.
+    #[test]
+    fn tls_large_body_h1() {
+        let (jh, handle, addr) = tls_test_server("tlsbig1");
+        let root = std::env::temp_dir().join("ioring-http-test-tlsbig1");
+        let unit = b"anginx-tls-large-body-regression-0123456789";
+        let mut body: Vec<u8> = Vec::with_capacity(307200);
+        while body.len() < 307200 {
+            body.extend_from_slice(unit);
+        }
+        body.truncate(307200);
+        fs::write(root.join("big.bin"), &body).unwrap();
+        let (mut stream, mut client) = tls_client(addr);
+        let (status, got) = tls_exchange(
+            &mut stream,
+            &mut client,
+            b"GET /big.bin HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        );
+        assert_eq!(status, 200);
+        assert_eq!(
+            got.len(),
+            body.len(),
+            "TLS h1 大响应被截断: 收到 {} 字节, 期望 {}",
+            got.len(),
+            body.len()
+        );
+        assert_eq!(got, body);
+        handle.stop();
+        jh.join().unwrap();
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// Same large-body regression over TLS + ALPN h2 (the frame-batch
+    /// write path encrypts the whole frame set in one pass).
+    #[test]
+    fn tls_large_body_h2() {
+        let (jh, handle, addr) = tls_test_server("tlsbig2");
+        let root = std::env::temp_dir().join("ioring-http-test-tlsbig2");
+        let unit = b"anginx-tls-large-body-regression-0123456789";
+        let mut body: Vec<u8> = Vec::with_capacity(307200);
+        while body.len() < 307200 {
+            body.extend_from_slice(unit);
+        }
+        body.truncate(307200);
+        fs::write(root.join("big.bin"), &body).unwrap();
+        let url = format!("https://{}/big.bin", addr);
+        let out = curl_h2(&["--insecure", "--http2"], &url);
+        assert_eq!(
+            out.len(),
+            body.len(),
+            "TLS h2 大响应被截断: 收到 {} 字节, 期望 {}",
+            out.len(),
+            body.len()
+        );
+        assert_eq!(out.as_bytes(), &body[..]);
+        handle.stop();
+        jh.join().unwrap();
+        let _ = fs::remove_dir_all(root);
     }
 
     /// SNI multi-certificate selection (mirrors ngx_http_ssl_module's

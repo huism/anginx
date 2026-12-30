@@ -16,7 +16,23 @@
   (no functional gap under the buffered architecture; throughput
   superseded by session 22 — see the report's session-22 section
   and the "Last updated" bullet below)
-- **Last updated**: 2026-12-30 (session 27, part 2: **demo-site
+- **Last updated**: 2026-12-30 (session 28: **demo-site
+  browser-level fixes — the h2 frame layer (HEADERS inline-PRIORITY
+  strip + priority fold, PRIORITY frame length RFC-conformant
+  5-octet), the h2 send-window headroom push (the reused-connection
+  transfer deadlock), the failed-stream upstream fd never pooled
+  (pool poisoning → silent 502), the TLS large-body truncation (the
+  rustls 64 KiB send-buffer limit → feed-and-drain loop), the
+  armed-read buffer UAF (the armed_reads registry → the worker
+  SIGSEGV), the EINTR retry, the chunked release-mode panic and the
+  TLS demo-conf feature mirroring + suite expansion; two open
+  observations logged (error_page does not intercept upstream 5xx —
+  vendor-verified deviation; the master does not respawn
+  signal-killed workers — deliberate deviation); branch
+  `fix/h2-gzip-materialize`; workspace 672 → 679 tests, all pass;
+  the demo suite 86/86 ×3 rounds + the Edge browser test fully
+  green; details in the session-28 record below**. Session 27,
+  part 2: **demo-site
   HTTPS fixes — the h2 + gzip materialization fix (the blank-page
   layer: `materialize` compresses the body under the announced
   `Content-Encoding: gzip`) + the TLS ALPN dual-protocol fix
@@ -408,6 +424,148 @@ Below are historical "next steps" records (all completed/closed):
     still dropped
 - Test growth: Linux 326 → 336 (http 230 → 240); host-side pure
   logic 179
+
+## Session 28 record (2026-12-30: demo-site browser-level fixes — h2 frame layer & flow control, TLS truncation, armed-read UAF, EINTR, chunked panic, TLS conf mirroring; branch `fix/h2-gzip-materialize`)
+
+> Trigger: user directive — "https主页内的功能还是有些问题，自己控制
+> 浏览器测试修复" (the HTTPS homepage still has issues; drive a
+> browser to test and fix them), continuing the session-27 stream on
+> the same branch; the full example/ HTTPS suite runs on the Aliyun
+> demo server per the earlier directive.
+
+### The diagnosis chain (browser-driven, five layers deep)
+
+1. **TLS large-body truncation** — the suite's TLS large-file checks
+   exposed bodies truncated at 64 KiB boundaries. Root cause: a bulk
+   `Writer::write_all` into rustls — the 64 KiB send-buffer limit
+   truncates silently (`apply_limit`), `Ok(0)` on a full buffer
+   surfaces as WriteZero, swallowed by `let _ =`. Fix:
+   `tls_feed_and_drain` (feed → buffer full → `write_tls` drains →
+   retry → final drain), applied to the HTTP/1 TLS path and the h2
+   frame writer. The test-client harness (`tls_exchange`) had its own
+   rustls protocol violations (feed ignoring `read_tls` consumption;
+   whole-chunk feeding past the deframer limit) that masked the
+   server-side truncation — fixed with the interleaved
+   feed → process → drain loop. Verified: 12/12 protocol×size matrix
+   sha256-exact; TLS 1 MiB now 9–15 ms; 2 unit tests (307200B, h1/h2)
+   + suite sha256 checks.
+2. **Worker SIGSEGV (heap corruption)** — core-dump backtrace
+   (`_int_malloc ← calloc ← dispatch`) pinned an in-flight upstream
+   Read SQE outliving its buffer: close does not cancel the armed
+   SQE; the backend's late response (the /slow/ ~3 s sleep after a
+   proxy_read_timeout teardown) copies into freed heap. Fix:
+   task-owned `Arc<[u8]>` read buffers + the `armed_reads` registry
+   (cookie → Arc clone; removed on a real CQE — `res != -ETIME` — or
+   via the dispatch stale path; slab generations keep cookies
+   unique). shutdown-first stays a best-effort wake. Verified: 3
+   consecutive suite rounds, zero segfaults.
+3. **EINTR-fatal run loop** — a signal interrupting `io_uring_enter`
+   (strace attach) killed the worker (exit(1) → the master's
+   crash-loop guard refuses to respawn). Fix: `run()`'s poll retries
+   on EINTR.
+4. **ka2 silent 502 (h2 pool poisoning)** — the suite's keep-alive
+   reuse test failed request 1 exactly 1–2 s after each round's TLS
+   /slow/ parity test. Mechanism: `h2_stream_complete` pooled the
+   failed stream's upstream fd (guards vacuously true — headers never
+   received); the backend's late `{"slept_ms": 3000}` landed in the
+   live pooled connection; the next reuser parsed it as a corrupt
+   response start → invalid-header (outside the retry classes) →
+   silent 502. Fix: a dead stream closes its upstream fd before the
+   pool block (nginx keepalive semantics: only cleanly completed
+   exchanges are cached). Verified: 86/86 ×3, ka2 green.
+5. **Browser frame-layer hangs + flow-control deadlock** — the Edge
+   test (puppeteer-core over CDP, headless Edge on the host) hung on
+   navigation. The CDP net-log showed TLS + ALPN h2 negotiated, the
+   request sent, no response; the server logged "hpack decode
+   error". A tcpdump capture on the plaintext h2c port + a curl wire
+   matrix pinned two frame defects: (a) Chrome/Edge set the P flag
+   (0x20) on navigation HEADERS — the 5-octet inline stream-dependency
+   field went into HPACK as block-start garbage; (b) `on_priority`
+   required an 8-octet payload while RFC 7540 §5.3 / nginx define 5
+   (every real PRIORITY frame would have been GOAWAYed — the tests
+   encoded the same wrong length). Fixes: `on_headers` strips +
+   parses + folds the inline priority (cf. ngx_http_v2_state_headers
+   `set_dependency`), the length check is RFC-conformant, tests
+   rebuilt on 5-octet payloads. **Merge note**: PR #10
+   (`fix/h2-browser-compat`, open) strips the same field at the
+   frame.rs layer without the fold — dedupe when both land (this
+   branch's version is the superset).
+   After the frame fix Edge loaded the site, but the in-page 1 MiB
+   fetch failed (ERR_CONNECTION_CLOSED); curl reproduced
+   deterministically (stall at exactly 16384 octets on the second
+   request of a reused connection, 3/3; the capture showed no client
+   WINDOW_UPDATE ever arriving). Mechanism: `response_frames`
+   emitted only the first MAX_FRAME chunk and parked the remainder —
+   `flush_pending` runs only on client bytes, while the client (entitled
+   to wait within its granted window, RFC 7540 §6.9) waits for data.
+   Fix: `response_frames` flushes the pending queue immediately — the
+   whole window headroom goes out (cf. ngx_http_v2_send_chain).
+
+### Demo conf + suite
+
+- The TLS server block lacked the main site's locations (autoindex
+  /files/, SPA /probe/, regex /avatar/, error_page 5xx, proxy
+  timeouts, /v1/) → every homepage feature link 404'd over HTTPS;
+  the conf now mirrors them. The suite grew the TLS 1 MiB sha256
+  integrity checks (h1/h2) and a /slow/ parity settle delay; the
+  frameprobe block moved out (PR #10 scope).
+
+### Verification
+
+- workspace 672 → **679** tests, all pass (7 new: TLS large-body h1/h2,
+  dead-stream-no-pool, inline-PRIORITY strip+fold, PRIORITY size
+  error, reused-connection headroom, chunked saturation); fmt +
+  clippy clean.
+- demo suite **86/86 ×3 rounds** (ka2 green), zero segfaults, clean
+  error.log; curl wire matrix (TLS + h2c × css+large / large+large /
+  large×3 / large+css) all exit 0 with full sizes.
+- **Edge browser test fully green**: main page 200, buttons
+  (echo/stats/chunked) work, all same-origin links at their designed
+  outcomes (/slow/ 504, /nope 404), bench dashboard renders, the
+  1 MiB in-page fetch completes (200/1048576); only the two expected
+  console errors remain.
+
+### nginx conformance audit (post-fix review)
+
+- Audited every branch change against the vendor 1.27.4 source:
+  the `on_headers` P-flag handling mirrors ngx_http_v2_state_headers
+  (length / empty-block SIZE_ERROR paths, self-dependency PROTOCOL_ERROR,
+  dependency/exclusive/weight parsing, the set_dependency fold; the
+  priority budget stays PRIORITY-frame-only — inline priority does not
+  consume it, same as the vendor); the PRIORITY 5-octet payload matches
+  NGX_HTTP_V2_PRIORITY_SIZE; the response_frames headroom flush matches
+  the output-filter gating (ngx_http_v2_filter_module.c — limit = min
+  (connection, stream) window, frame-size chunking, WINDOW_UPDATE resume
+  via the waiting-stream walk; MAX_FRAME 16384 is always legal — RFC
+  7540 §6.5.2 mandates MAX_FRAME_SIZE ≥ 16384); the dead-stream close
+  (never pooled) matches the keepalive module (only cleanly completed
+  exchanges are cached); the EINTR retry, the tls feed-and-drain
+  (complete-delivery semantics), the ALPN dual protocol and the
+  materialize gzip all mirror their nginx counterparts.
+- **One misalignment found and fixed**: the chunked size-line saturation
+  folded into wait-for-more (Truncated → Continue) where nginx rejects
+  an over-bound size line immediately (ngx_http_parse.c sw_chunk_size:
+  `size > NGX_MAX_OFF_T_VALUE / 16 → invalid` → 400). Fix: the
+  accumulation cap rejects it (InvalidSize → immediate 400), the
+  data-availability guard stays in the wrap-independent form, and a
+  within-bound declared size remains wait-for-more (the nginx AGAIN
+  length accounting). Test updated (900×'A' → InvalidSize; a 2^52−1
+  declaration → Truncated).
+- **One pre-existing gap found (open ledger row)**: the h2 proxy relay
+  path (stream task) chunks DATA at 16384 but never gates on the send
+  windows (nginx gates every output through the filter module) — a large
+  h2 proxy response can overrun the client's window. Not introduced by
+  this branch; every demo proxy endpoint is small, so the suite never
+  exercises it.
+
+### Ledger
+
+- 9 fixed rows + 2 open observations added (error_page upstream-5xx
+  pass-through — vendor-verified deviation; master no-respawn on
+  signal death — deliberate deviation); the fd-reuse-race open row
+  gained the session-28 corroboration (the new pool test hit the
+  race under parallel load and was hardened with the socketpair-peer
+  EOF probe pattern).
 
 ## Session 27 record, part 2 (2026-12-30: demo-site HTTPS — h2 + gzip materialization, TLS ALPN dual-protocol, demo-suite expansion; branch `fix/h2-gzip-materialize`)
 

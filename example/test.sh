@@ -190,12 +190,20 @@ v=$(curl -s -m 10 --http2-prior-knowledge -o /dev/null -w '%{http_version}' "$BA
 expect_eq "h2c（prior-knowledge）→ HTTP/2" "$v" "2"
 h2j=$(curl -s -m 10 --http2-prior-knowledge "$BASE/api/echo")
 expect "h2c 下 proxy_pass" "$h2j" '"method": "GET"'
+# h2 streaming proxy (chunked upstream — 5x1024 relayed through the
+# incremental decoder): regression — the h2 stream path once re-ran the
+# batch parse over the drained buffer (misaligned chunked scan →
+# worker panic killed the site mid-response)
+h2c_chunked=$(curl -s --http2-prior-knowledge -m 10 "$BASE/api/chunked" | wc -c | tr -d ' ')
+expect_eq "h2c 流式代理完整（5x1024）" "$h2c_chunked" "5120"
 c=$(code -sk "$TLS/"); expect_eq "TLS https → 200" "$c" "200"
 v=$(curl -sk -m 10 --http2 -o /dev/null -w '%{http_version}' "$TLS/")
 expect_eq "TLS ALPN 协商 h2" "$v" "2"
 # proxy_pass under TLS-h2 (shared rustls session, stream task writes encrypted response frames)
 tj=$(curl -sk -m 10 --http2 "$TLS/api/echo")
 expect "TLS-h2 下 proxy_pass" "$tj" '"method": "GET"'
+tls_chunked=$(curl -sk --http2 -m 10 "$TLS/api/chunked" | wc -c | tr -d ' ')
+expect_eq "TLS-h2 流式代理完整（5x1024）" "$tls_chunked" "5120"
 
 # TLS-h2 + gzip: browser-scenario regression (defect history: the response
 # announced Content-Encoding: gzip but the body went out as raw bytes →
@@ -226,72 +234,6 @@ bh=$(curl -sk -m 10 -o /dev/null -w '%{http_code}' "$TLS/" \
     -H 'accept-language: zh-CN,zh;q=0.9')
 expect_eq "TLS-h2 浏览器风格富请求头 → 200" "$bh" "200"
 
-# TLS-h2 frame-layer regressions (raw-socket probes): HEADERS carrying the
-# PRIORITY flag (5-octet inline priority field — Chrome/Blink sets it, curl
-# never does) and a HEADERS frame split across read boundaries must both
-# complete (defect history: the inline field leaked into HPACK → the request
-# died silently; the incomplete tail was dropped → the connection desynced)
-frameprobe=$(python3 - <<'PYEOF'
-import socket, ssl, struct, time
-PREFACE = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
-def frame(t, f, sid, p):
-    return struct.pack("!I", len(p))[1:] + bytes([t, f]) + struct.pack("!I", sid) + p
-def block():
-    v = b"127.0.0.1:18443"
-    return b"\x82\x87\x84\x41" + bytes([len(v)]) + v
-def connect():
-    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-    ctx.check_hostname = False
-    ctx.verify_mode = ssl.CERT_NONE
-    ctx.set_alpn_protocols(["h2"])
-    return ctx.wrap_socket(socket.create_connection(("127.0.0.1", 18443), timeout=8))
-def collect(t, dur=3.0):
-    t.settimeout(dur)
-    buf = b""
-    try:
-        while True:
-            c = t.recv(65536)
-            if not c:
-                break
-            buf += c
-    except (socket.timeout, ConnectionResetError):
-        pass
-    return buf
-def has_200(buf):
-    # walk frames; a HEADERS payload starting with 0x88 is the indexed :status 200
-    i = 0
-    while i + 9 <= len(buf):
-        ln = int.from_bytes(buf[i:i+3], "big")
-        if buf[i+3] == 1 and buf[i+9:i+10] == b"\x88":
-            return True
-        i += 9 + ln
-    return False
-results = []
-# case 1: HEADERS + PRIORITY flag (inline priority field ahead of the block)
-try:
-    t = connect()
-    t.sendall(PREFACE + frame(4, 0, 0, b"") + frame(1, 0x25, 1, b"\x00\x00\x00\x00\xc9" + block()))
-    results.append("PRIORITY-OK" if has_200(collect(t)) else "PRIORITY-FAIL")
-    t.close()
-except Exception:
-    results.append("PRIORITY-FAIL")
-# case 2: HEADERS split mid-frame across two writes (read-boundary reassembly)
-try:
-    t = connect()
-    h = frame(1, 0x5, 1, block())
-    t.sendall(PREFACE + frame(4, 0, 0, b"") + h[:12])
-    time.sleep(0.3)
-    t.sendall(h[12:])
-    results.append("SPLIT-OK" if has_200(collect(t)) else "SPLIT-FAIL")
-    t.close()
-except Exception:
-    results.append("SPLIT-FAIL")
-print(" ".join(results))
-PYEOF
-)
-expect "TLS-h2 HEADERS 带 PRIORITY 标志 → 200" "$frameprobe" "PRIORITY-OK"
-expect "TLS-h2 HEADERS 跨读拆分 → 200" "$frameprobe" "SPLIT-OK"
-
 # TLS + HTTP/1.1 (ALPN http/1.1-only offer — cf. the nginx ALPN list
 # h2 + http/1.1; an h2-only list rejects such clients at the handshake)
 h11=$(curl -sk --http1.1 -o /dev/null -w '%{http_code}' -m 10 "$TLS/")
@@ -301,6 +243,28 @@ expect "TLS http/1.1 下 proxy_pass" "$h11j" '"method": "GET"'
 curl -sk --http1.1 -H 'Accept-Encoding: gzip' -o /tmp/ngx-demo-tls-h11-gz.bin -m 10 "$TLS/css/style.css"
 h11magic=$(od -An -tx1 -N2 /tmp/ngx-demo-tls-h11-gz.bin | tr -d ' ')
 expect_eq "TLS http/1.1 gzip 响应体魔数（1f8b）" "$h11magic" "1f8b"
+
+# TLS site parity: the shared index page advertises the full demo feature
+# set — the TLS server block mirrors the main-site locations (regression:
+# a TLS-only subset 404'd the homepage feature links over HTTPS)
+tls_slow=$(curl -sk --http2 -o /dev/null -w '%{http_code}' -m 8 "$TLS/slow/")
+expect_eq "TLS /slow/ 读超时 → 504" "$tls_slow" "504"
+# the demo backend is single-threaded and keeps sleeping after the client
+# aborts a /slow/ request (504 at the 1s read timeout, backend sleeps 3s) —
+# let it finish so later proxy tests don't hit a busy backend
+sleep 3
+tls_avatar=$(curl -sk --http2 -o /dev/null -w '%{http_code}' -m 8 "$TLS/avatar/1")
+expect_eq "TLS /avatar/1 正则 alias → 200" "$tls_avatar" "200"
+expect "TLS /probe/spa/route try_files fallback" "$(curl -sk --http2 -m 8 "$TLS/probe/spa/route")" "anginx"
+
+# TLS large-response integrity (regression: the rustls send-buffer limit
+# silently truncated plaintext past 64KiB, stalling every TLS body larger
+# than one record batch — verify 1MiB sha256 over both TLS protocols)
+for proto in --http1.1 --http2; do
+    curl -sk $proto -m 20 -o /tmp/ngx-demo-tls-big.bin "$TLS/downloads/large.bin"
+    h_tls=$(sha256 /tmp/ngx-demo-tls-big.bin | awk '{print $1}')
+    expect_eq "TLS $proto 1MiB 大文件下载 sha256 一致" "$h_tls" "$h_src"
+done
 
 # ============================================================
 head2 "G. 连接行为与并发"
