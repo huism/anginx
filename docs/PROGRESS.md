@@ -16,7 +16,7 @@
   (no functional gap under the buffered architecture; throughput
   superseded by session 22 — see the report's session-22 section
   and the "Last updated" bullet below)
-- **Last updated**: 2026-12-30 (session 33: **proxy_intercept_errors
+- **Last updated**: 2026-12-30 (session 34: **master respawns workers regardless of the death cause (mirrors NGX_PROCESS_RESPAWN — signal deaths / non-zero exits) + the crash-loop guard (1 s window / 5 consecutive rapid deaths → stop respawning + error log; a healthy interval resets the count); the service survives a single crash — the respawn e2e covers SIGKILL; workspace 704 → 707 tests, all pass; details in the session-34 record below**. Session 33: **proxy_intercept_errors
   directive — the opt-in upstream-error interception wired into all
   three upstream-complete paths (buffered `finish_proxy`, streaming
   start before relay, h2 stream tasks via the new `h2_fail_wa`); hit =
@@ -475,6 +475,24 @@ Below are historical "next steps" records (all completed/closed):
     still dropped
 - Test growth: Linux 326 → 336 (http 230 → 240); host-side pure
   logic 179
+
+## Session 34 record (2026-12-30: master respawns workers unconditionally + crash-loop guard; branch `fix/master-respawn`)
+
+> Trigger: user directive — "继续解决存在的ISSUES任务，全部完成。你自己推送提PR合并。" (resolve every remaining ISSUES ledger entry; push/PR/merge authorized per task). Batch item #4 (items #1-#3 — the flaky fd-close test hardening, client_header_timeout and proxy_intercept_errors — landed as sessions 31-33 / PR #14-#16).
+
+### Fix
+
+- `reap_children` respawned only clean exit(0) workers — a signal death (SIGSEGV/SIGABRT/core) or exit(1) logged "not respawning" and the service stayed down until the next HUP (nginx respawns regardless of the death cause except during shutdown). Now: **unconditional respawn regardless of the cause** (mirrors NGX_PROCESS_RESPAWN; the terminate/quit stopping phase still never respawns).
+- **Crash-loop guard** (deviation — the vendor has no cap; it addresses the original concern that motivated the deviation): `RESPAWN_GUARD_WINDOW` = 1 s + `RESPAWN_GUARD_MAX` = 5 — consecutive deaths within the window of the previous one accumulate (`MasterState.rapid_deaths`/`last_death`; `respawn_allowed` is the pure policy function), a death after a healthy interval resets the count, and the cap stops respawning with an error log ("crash-loop guard: not respawning (HUP/redeploy needed)"). The respawn log now carries the raw exit status (signal deaths diagnosable).
+
+### Verification
+
+- 2 policy unit tests (guard sequence / reset + stopping phase) + the e2e rewrite (`respawn_clean_exit_and_crash` — QUIT respawn, **SIGKILL respawn** with the service still serving) + a new e2e (`crash_loop_guard_stops_respawn` — five rapid respawns, the sixth death trips the cap: worker count 0 + the guard log; stable in 3 consecutive rounds).
+- Workspace **707/707** (704 → 707); clippy zero warnings; fmt clean; comment-language self-checks 0.
+
+### Status & next
+
+- The master-respawn entry is closed. The batch continues: h2 relay window gating (architectural — the biggest remaining item), then the serialize retry.
 
 ## Session 33 record (2026-12-30: proxy_intercept_errors directive — opt-in upstream-error interception on all three complete paths; branch `feat/proxy-intercept-errors`)
 

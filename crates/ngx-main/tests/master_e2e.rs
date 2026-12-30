@@ -14,9 +14,11 @@
 //! - USR2 binary upgrade: execv of the new binary + listen fd
 //!   inheritance + .oldbin yield
 //!   (usr2_binary_upgrade_handoff); WINCH noaccept
-//! - the respawn branch (mirrors ngx_reap_children): a worker
-//!   exiting cleanly → respawned; crashing (SIGKILL) → not
-//!   respawned
+//! - the respawn branch (mirrors ngx_reap_children): a worker dies
+//!   → respawned regardless of the cause (QUIT clean exit, SIGKILL
+//!   crash — NGX_PROCESS_RESPAWN parity); the crash-loop guard
+//!   stops respawning after consecutive rapid deaths
+//!   (crash_loop_guard_stops_respawn)
 
 #[cfg(target_os = "linux")]
 mod e2e {
@@ -434,12 +436,13 @@ mod e2e {
         env.cleanup();
     }
 
-    /// The respawn branch (mirrors ngx_reap_children): a worker
-    /// exiting cleanly (QUIT, exit 0) → respawned; crashing
-    /// (SIGKILL, not clean) → not respawned.
+    /// The respawn branch (mirrors ngx_reap_children): a worker dies
+    /// → respawned regardless of the cause (QUIT clean exit, SIGKILL
+    /// crash — NGX_PROCESS_RESPAWN's unconditional respawn parity);
+    /// the service keeps serving after a crash respawn.
     #[test]
-    fn respawn_clean_exit_and_not_on_crash() {
-        let mut env = setup("respawn", "2", false);
+    fn respawn_clean_exit_and_crash() {
+        let mut env = setup("respawn2", "2", false);
         wait_ready(&env);
         let master = env.master_pid();
         assert_eq!(worker_count(master), 2);
@@ -448,7 +451,7 @@ mod e2e {
         let wps = worker_pids(master);
         assert_eq!(wps.len(), 2);
         signal_pid(wps[0], "QUIT");
-        wait_stderr_contains(&env, "exited, respawning", Duration::from_secs(5));
+        wait_stderr_contains(&env, "respawning", Duration::from_secs(5));
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             let pids = worker_pids(master);
@@ -463,14 +466,81 @@ mod e2e {
             std::thread::sleep(Duration::from_millis(50));
         }
 
-        // 2. SIGKILL another → dirty exit → no respawn → count 1
+        // 2. SIGKILL another → crash → respawned too (the guard only
+        //    caps *consecutive rapid* deaths — a single crash after a
+        //    healthy interval resets the count)
+        let wps = worker_pids(master);
+        let old = wps[0];
+        signal_pid(old, "KILL");
+        wait_stderr_contains(&env, "respawning", Duration::from_secs(5));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let pids = worker_pids(master);
+            if pids.len() == 2 && !pids.contains(&old) {
+                break; // new pid took over
+            }
+            assert!(
+                Instant::now() < deadline,
+                "crash respawn 未完成: {:?}",
+                worker_pids(master)
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+
+        // the service keeps serving after the crash respawn
+        assert!(
+            curl_get(env.port, "/hello.txt").contains("hello"),
+            "崩溃重生后服务应持续可用"
+        );
+
+        // 3. QUIT master → clean exit
+        signal_master(&env, "QUIT");
+        env.wait_exit(Duration::from_secs(5));
+        env.cleanup();
+    }
+
+    /// Crash-loop guard (deviation from the vendor's uncapped
+    /// NGX_PROCESS_RESPAWN): consecutive rapid deaths cap the
+    /// respawns — after RESPAWN_GUARD_MAX of them the master stops
+    /// respawning (error log) and the service stays down until
+    /// HUP/redeploy. Each kill below lands within the guard window
+    /// of the previous death, so the five respawns accumulate and
+    /// the sixth death trips the cap.
+    #[test]
+    fn crash_loop_guard_stops_respawn() {
+        let mut env = setup("respawn-guard", "1", false);
+        wait_ready(&env);
+        let master = env.master_pid();
+
+        // 5 rapid kills → each respawns (the accumulated rapid count
+        // stays under the cap)
+        for i in 0..5 {
+            let wps = worker_pids(master);
+            assert_eq!(wps.len(), 1, "第 {} 次击杀前应有 1 个 worker", i + 1);
+            let old = wps[0];
+            signal_pid(old, "KILL");
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let pids = worker_pids(master);
+                if pids.len() == 1 && !pids.contains(&old) {
+                    break; // the new worker took over
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "第 {} 次击杀后 respawn 未完成",
+                    i + 1
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+
+        // the 6th rapid death trips the guard → no respawn
         let wps = worker_pids(master);
         signal_pid(wps[0], "KILL");
-        wait_stderr_contains(&env, "not respawning", Duration::from_secs(5));
+        wait_stderr_contains(&env, "crash-loop guard", Duration::from_secs(5));
         std::thread::sleep(Duration::from_millis(300));
-        assert_eq!(worker_count(master), 1, "崩溃不应重生");
+        assert_eq!(worker_count(master), 0, "守护触发后不应再重生");
 
-        // 3. QUIT master → clean exit (the crashed worker was already reaped)
         signal_master(&env, "QUIT");
         env.wait_exit(Duration::from_secs(5));
         env.cleanup();
