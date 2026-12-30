@@ -7950,23 +7950,48 @@ mod tests {
     // regression test (review P2 — h2 DNS failover fd double-close):
     // close_fd must reset fd to -1 after closing and be idempotent —
     // otherwise Drop would close a released (possibly reused) fd number twice.
+    // Closure is probed through the socketpair peer (EOF on a MSG_DONTWAIT
+    // recv) instead of a bare-number fcntl assertion: under the parallel
+    // suite another test can re-open the just-released number inside the
+    // check window, and the bare-number probe then observes a live fd
+    // (cf. the h2_dead_stream hardening — the peer-side observation cannot
+    // be fooled by number reuse).
     #[test]
     fn proxy_session_close_fd_idempotent_no_double_close() {
-        let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
-        assert!(fd >= 0);
+        let mut sv = [0 as libc::c_int; 2];
+        assert_eq!(
+            unsafe {
+                libc::socketpair(
+                    libc::AF_UNIX,
+                    libc::SOCK_STREAM | libc::SOCK_CLOEXEC,
+                    0,
+                    sv.as_mut_ptr(),
+                )
+            },
+            0
+        );
         let mut sess = ProxySession::dummy();
-        sess.fd = fd;
+        sess.fd = sv[0];
 
         sess.close_fd();
         assert_eq!(sess.fd, -1, "close_fd 后 fd 必须复位为 -1");
+        let mut probe = [0u8; 1];
         assert_eq!(
-            unsafe { libc::fcntl(fd, libc::F_GETFD) },
-            -1,
-            "原 fd 应已关闭（EBADF）"
+            unsafe {
+                libc::recv(
+                    sv[1],
+                    probe.as_mut_ptr() as *mut libc::c_void,
+                    1,
+                    libc::MSG_DONTWAIT,
+                )
+            },
+            0,
+            "对端应观察到 EOF——会话 fd 已关闭"
         );
 
         // simulate fd-number reuse: after a new open takes back the just-released
         // number, close_fd again (fd already -1) must be a no-op, never closing the new fd
+        // (the new fd is owned by this test — its validity check is reuse-proof)
         use std::os::unix::io::AsRawFd;
         let reuse = std::fs::File::open("/dev/null").expect("open /dev/null");
         let reuse_fd = reuse.as_raw_fd();
@@ -7975,24 +8000,45 @@ mod tests {
             unsafe { libc::fcntl(reuse_fd, libc::F_GETFD) } >= 0,
             "二次 close_fd 不得关闭复用了同一编号的新 fd"
         );
+        unsafe { libc::close(sv[1]) };
     }
 
     // same invariant on the Drop path: a session carrying a real fd has it
-    // closed after drop, and the internal reset guarantees no double close.
+    // closed after drop, and the internal reset guarantees no double close
+    // (peer-EOF probe — cf. the idempotency test's race-proof pattern).
     #[test]
     fn proxy_session_drop_closes_fd_once() {
-        let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
-        assert!(fd >= 0);
+        let mut sv = [0 as libc::c_int; 2];
+        assert_eq!(
+            unsafe {
+                libc::socketpair(
+                    libc::AF_UNIX,
+                    libc::SOCK_STREAM | libc::SOCK_CLOEXEC,
+                    0,
+                    sv.as_mut_ptr(),
+                )
+            },
+            0
+        );
         {
             let mut sess = ProxySession::dummy();
-            sess.fd = fd;
-            assert_eq!(sess.fd, fd);
+            sess.fd = sv[0];
+            assert_eq!(sess.fd, sv[0]);
         } // drop → close_fd
+        let mut probe = [0u8; 1];
         assert_eq!(
-            unsafe { libc::fcntl(fd, libc::F_GETFD) },
-            -1,
-            "drop 后 fd 应已关闭"
+            unsafe {
+                libc::recv(
+                    sv[1],
+                    probe.as_mut_ptr() as *mut libc::c_void,
+                    1,
+                    libc::MSG_DONTWAIT,
+                )
+            },
+            0,
+            "drop 后对端应观察到 EOF"
         );
+        unsafe { libc::close(sv[1]) };
     }
 
     // Regression (worker SIGSEGV / heap corruption): tearing down an
