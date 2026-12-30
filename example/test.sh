@@ -172,7 +172,9 @@ fi
 # cached-connection budget bump on the error class only (one backend attempt)
 body "$BASE/api/echo" >/dev/null  # warm up: a pooled connection exists for /slow/x to reuse
 curl -s -X POST "$BASE/api/stats/reset" -o /dev/null
-c=$(code -m 10 "$BASE/slow/x"); expect_eq "代理读超时 1s → 504" "$c" "504"
+slow_out=$(curl -s -m 10 -w '|%{http_code}' "$BASE/slow/x")
+expect_eq "代理读超时 1s → 合成 504 被 error_page 拦截（=500）" "${slow_out##*|}" "500"
+expect "超时错误页 = 自定义 /50x.html" "$slow_out" "50x Server Error"
 sr=$(statval requests)
 expect_eq "读超时不重试（单服务器组后端请求数 = 1）" "$sr" "1"
 
@@ -247,10 +249,12 @@ expect_eq "TLS http/1.1 gzip 响应体魔数（1f8b）" "$h11magic" "1f8b"
 # TLS site parity: the shared index page advertises the full demo feature
 # set — the TLS server block mirrors the main-site locations (regression:
 # a TLS-only subset 404'd the homepage feature links over HTTPS)
-tls_slow=$(curl -sk --http2 -o /dev/null -w '%{http_code}' -m 8 "$TLS/slow/")
-expect_eq "TLS /slow/ 读超时 → 504" "$tls_slow" "504"
+tls_slow=$(curl -sk --http2 -m 8 -w '|%{http_code}' "$TLS/slow/")
+expect_eq "TLS /slow/ 读超时 → 合成 504 被 error_page 拦截（=500）" "${tls_slow##*|}" "500"
+expect "TLS 超时错误页 = 自定义 /50x.html" "$tls_slow" "50x Server Error"
 # the demo backend is single-threaded and keeps sleeping after the client
-# aborts a /slow/ request (504 at the 1s read timeout, backend sleeps 3s) —
+# aborts a /slow/ request (the synthesized 504 → error_page 500 lands at
+# the 1s read timeout while the backend sleeps 3s) —
 # let it finish so later proxy tests don't hit a busy backend
 sleep 3
 tls_avatar=$(curl -sk --http2 -o /dev/null -w '%{http_code}' -m 8 "$TLS/avatar/1")

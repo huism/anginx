@@ -63,7 +63,7 @@ example/
 | proxy_next_upstream | `curl -i …/retry-demo/status/502` | `http_502` 重试策略（单服务器组 → 透传 502） |
 | chunked 请求体 | `curl -H 'Transfer-Encoding: chunked' -d data …/api/echo` | 解码回显 |
 | upstream keepalive 池 | 连续两次 `curl …/api/echo` 后看 `…/api/stats` | connections 不增长（连接复用） |
-| 代理超时 504 | `curl -i http://127.0.0.1:18080/slow/x`（读超时 1s，后端睡 3s） | 504 |
+| 代理超时 → error_page | `curl -i http://127.0.0.1:18080/slow/x`（读超时 1s，后端睡 3s） | 500 + 自定义 /50x.html（合成 504 被 `error_page 500 502 503 504 =500` 拦截） |
 | client_max_body_size | `curl -i -X POST --data-binary @大文件 …/upload/x`（>64k） | 413 |
 | chunked 响应 | http://127.0.0.1:18080/api/chunked | 5×1KiB 流式分块 |
 | 上游状态透传 | `curl -i …/api/status/418` | 418 原样透传（≥300 流式回传） |
