@@ -161,10 +161,9 @@
 > (drafted session 23 — [`burst-handling.md`](burst-handling.md);
 > implementation queued per user decision): P0 unified ring
 > push-failure policy (panic/stall → clean exit + master respawn),
-> P1 timeout-SQE redesign — heartbeat-driven idle/deadline tracking
-> replacing the per-request `Timeout` SQEs (ISSUES open entry #1),
 > P2 reuseport per-worker accept spreading (optional — revisits the
-> documented shared-fd deviation), P3 defensive items.
+> documented shared-fd deviation) and P3 defensive items stay
+> queued per the 2026-12-29 deferral decision.
 > Remaining external-dependency items: CI remote
 > verification (remote configured via SSH — confirm Actions
 > enabled + ci.yml runs on PR/push) and wrk/wrk2 benchmarking

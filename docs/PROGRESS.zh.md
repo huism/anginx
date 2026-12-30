@@ -102,7 +102,7 @@
 > 干净退出 + master 重启）、P1 超时 SQE 重构——心跳驱动的空闲/截止
 > 时间跟踪替换每请求 `Timeout` SQE（ISSUES 开放条目 #1）、P2
 > reuseport 每 worker accept 分发（可选——重评估已记录的共享 fd
-> 偏差）、P3 防御项。
+> 偏差）与 P3 防御项按 2026-12-29 暂缓决定继续排队。
 > 其余外部依赖项：CI remote 验证（remote
 > 已经 SSH 配置——确认 Actions 启用 + ci.yml 运行）与 wrk/wrk2
 > 基准（外部仓库构建受限）；开放代码/文档问题跟踪于 ISSUES.zh.md
