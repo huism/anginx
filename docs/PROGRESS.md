@@ -16,8 +16,12 @@
   (no functional gap under the buffered architecture; throughput
   superseded by session 22 — see the report's session-22 section
   and the "Last updated" bullet below)
-- **Last updated**: 2026-12-31 (session 41: **seven-PR arc — the
-  reload listen-set EADDRINUSE fix + the fork-test hang root-cause
+- **Last updated**: 2026-12-31 (session 42: **FastCGI keepalive —
+  `fastcgi_keep_conn` + the responder connection pool (single-target
+  reuse, an enhancement over nginx's upstream-group-only caching),
+  test-driven + dual-environment real php-fpm e2e; workspace 765 →
+  770, clippy/fmt clean — details in the session-42 record below**.
+  Session 41: **seven-PR arc — the reload listen-set EADDRINUSE fix + the fork-test hang root-cause
   (PR #29/#30), virtual-host SNI/Host listener scoping + port
   stripping (#31), and the FastCGI module completions: `fastcgi_index`
   (#32), the `fastcgi_*_timeout` per-phase directives (#33), variable
@@ -341,10 +345,12 @@
 > verification (remote configured via SSH — confirm Actions
 > enabled + ci.yml runs on PR/push) and wrk/wrk2 benchmarking
 > (external repo builds restricted); open code/doc issues are
-> tracked in ISSUES.md (open as of session 41: the FastCGI v1 scope
-> residuals — streaming relay / upstream keepalive pool / h2 clients —
-> plus the B/D hot-path residual (~1.0µs ut-side user-space constants
-> + ~0.7µs st-side ring structure, perf-profile-driven); session 41
+> tracked in ISSUES.md (open as of session 42: the FastCGI v1 scope
+> residuals — streaming relay / h2 clients — plus the B/D hot-path
+> residual (~1.0µs ut-side user-space constants
+> + ~0.7µs st-side ring structure, perf-profile-driven); session 42
+> closed the FastCGI upstream-keepalive-pool residual (`fastcgi_keep_conn`
+> + the responder connection pool); session 41
 > closed four FastCGI ledger residuals — `fastcgi_index`, per-phase
 > timeouts, variable params, unix-socket targets; the gzip flake
 > observation closed as not reproducible — 10 full-suite rounds).
@@ -561,6 +567,62 @@ Below are historical "next steps" records (all completed/closed):
     still dropped
 - Test growth: Linux 326 → 336 (http 230 → 240); host-side pure
   logic 179
+
+## Session 42 record (2026-12-31: FastCGI keepalive — `fastcgi_keep_conn` + the responder connection pool (single-target reuse); branch `feat/fastcgi-keepalive`)
+
+The FastCGI residual ledger's upstream-keepalive-pool item, worked
+through after deep research (the vendor source + the FastCGI spec
+rev. 1.4). One PR, test-driven with dual-environment (dev VM aarch64
++ demo server x86_64) real php-fpm e2e; workspace 765 → 770,
+clippy/fmt clean.
+
+- **`fastcgi_keep_conn` directive** (server/location levels — location
+  overrides server, mirroring the vendor's keep_conn conf-flag
+  inheritance): sets the FCGI_KEEP_CONN flag in BEGIN_REQUEST (cf. the
+  vendor's `flcf->keep_conn` → flag, ngx_http_fastcgi_module) so the
+  responder keeps the connection alive after the response.
+- **Responder connection pool** (`fastcgi_pool`, keyed by a
+  target-identifier string `tcp:host:port` / `unix:/path` — a
+  single-target pass has no host/port pair, unlike the proxy's
+  `(host, port)` pool): on a clean END_REQUEST the connection returns
+  to the pool (cf. the keepalive module — only a cleanly completed
+  exchange is cached) instead of closing; the next request pops it —
+  skipping the connect phase — and resends the request opening. A
+  fixed per-target capacity bound (`FASTCGI_POOL_CAP`); the server
+  shutdown closes the pooled fds.
+- **Liveness probe before reuse**: a pooled connection the responder
+  closed while idle is caught by a `MSG_PEEK` non-blocking read
+  (EAGAIN → alive; EOF/error → stale → dropped for a fresh socket).
+  This sidesteps any stale-reconnect request-resend ambiguity — an
+  alternative to nginx's retry-a-stale-cached-peer (ngx_http_upstream_
+  next's peer.cached bump), chosen because a single-target resend has
+  no idempotency guard and probing up front never reuses a dead
+  socket.
+- **Enhancement over nginx**: nginx reserves cross-request connection
+  caching for upstream groups declaring `keepalive N`
+  (ngx_http_upstream_keepalive_module); a single-target `fastcgi_pass`
+  opens a fresh connection per request there even with the flag set.
+  anginx extends the pooling to single-target passes (mirroring its
+  proxy pool), so `fastcgi_keep_conn` enables real reuse — recorded as
+  a deliberate deviation (user-guide §8 / the architecture ADR).
+
+Tests: `fastcgi_keep_conn_parse_and_inheritance` (parse + inheritance
++ unset), `build_request_keep_conn_flag` (the flag set/clear),
+`fastcgi_conn_alive_probe` (socketpair: idle alive / peer-closed
+stale), `fastcgi_keep_conn_reuses_connection` (a keep-alive-aware
+fake responder counts ONE connection serving TWO requests) +
+`fastcgi_no_keep_conn_opens_fresh_connection` (negative control: TWO
+connections). Dual-environment live e2e against real php-fpm:
+`fastcgi_keep_conn on` → three sequential requests all 200 + the
+script marker over ONE persistent responder connection (the same
+ephemeral port throughout — reuse observed via `ss`); the negative
+control (`fastcgi_keep_conn off`) → no lingering connection (closed
+per request).
+
+Remaining open (ISSUES ledger): the FastCGI v1 scope residuals —
+streaming relay, h2 clients — and the B/D hot-path residual
+(perf-profile-driven); external dependencies (demo server redeploy on
+the latest main, CI remote verification, wrk benchmarks) unchanged.
 
 ## Session 41 record (2026-12-31: reload listen-set fix + fork-test hang root-cause + virtual-host listener scoping + FastCGI module completions — `fastcgi_index` / per-phase timeouts / variable params / unix-socket targets; PRs #29–#35)
 

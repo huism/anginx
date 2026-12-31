@@ -1307,6 +1307,10 @@ const FASTCGI_COMMANDS: &[CommandDef] = &[
         name: "fastcgi_send_timeout",
         contexts: &[CmdContext::Server, CmdContext::Location],
     },
+    CommandDef {
+        name: "fastcgi_keep_conn",
+        contexts: &[CmdContext::Server, CmdContext::Location],
+    },
 ];
 
 impl HttpModule for FastcgiModule {
@@ -1381,6 +1385,15 @@ impl HttpModule for FastcgiModule {
                     config::apply_fastcgi_timeout(d, &mut s.fastcgi.timeouts)?;
                 } else if let Some(l) = scope.location.as_mut() {
                     config::apply_fastcgi_timeout(d, &mut l.fastcgi.timeouts)?;
+                }
+                Ok(())
+            }
+            "fastcgi_keep_conn" => {
+                let v = parse_bool_flag(d, "fastcgi_keep_conn")?;
+                if let Some(s) = scope.server.as_mut() {
+                    s.fastcgi.keep_conn = Some(v);
+                } else if let Some(l) = scope.location.as_mut() {
+                    l.fastcgi.keep_conn = Some(v);
                 }
                 Ok(())
             }
@@ -1575,6 +1588,7 @@ fn fastcgi_content_handler(ctx: &PhaseCtx<'_>) -> PhaseOutcome {
         target: pass.to_string(),
         params: fastcgi_params_of(ctx),
         timeouts: ctx.server.effective_fastcgi_timeouts(ctx.loc),
+        keep_conn: ctx.server.effective_fastcgi_keep_conn(ctx.loc),
     })
 }
 

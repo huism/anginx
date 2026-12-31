@@ -344,9 +344,9 @@ impl FastcgiTarget {
 /// FastCGI configuration (subset of ngx_http_fastcgi_module — shared by
 /// the server and location levels; v1 scope: an IP-literal or
 /// unix-socket `fastcgi_pass` target, `fastcgi_param` values (literal +
-/// variables), `fastcgi_split_path_info`, `fastcgi_index` and the
-/// `fastcgi_*_timeout` directives; the upstream keepalive pool and the
-/// streaming relay are deferred).
+/// variables), `fastcgi_split_path_info`, `fastcgi_index`, the
+/// `fastcgi_*_timeout` directives and `fastcgi_keep_conn`; the
+/// streaming relay is deferred).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FastcgiConf {
     /// `fastcgi_pass` — the responder target: an IP-literal `host:port`
@@ -370,6 +370,11 @@ pub struct FastcgiConf {
     /// `fastcgi_read_timeout` / `fastcgi_send_timeout` — each inherits
     /// independently; `None` per phase = the 60s default).
     pub timeouts: FastcgiTimeoutOverride,
+    /// `fastcgi_keep_conn` — keep the responder connection alive after
+    /// the response (cf. the vendor's FCGI_KEEP_CONN flag); together
+    /// with the connection pool this enables reuse across requests.
+    /// `None` = unset → inherit (location → server) → default off.
+    pub keep_conn: Option<bool>,
 }
 
 /// A single server in an upstream group (subset of
@@ -1051,6 +1056,14 @@ impl ServerConfig {
             read: pick(lf.and_then(|o| o.read), self.fastcgi.timeouts.read),
             send: pick(lf.and_then(|o| o.send), self.fastcgi.timeouts.send),
         }
+    }
+
+    /// FastCGI keep-connection resolution (location → server
+    /// inheritance; default off).
+    pub fn effective_fastcgi_keep_conn(&self, loc: Option<&LocationConfig>) -> bool {
+        loc.and_then(|l| l.fastcgi.keep_conn)
+            .or(self.fastcgi.keep_conn)
+            .unwrap_or(false)
     }
 
     /// `client_max_body_size` inheritance.
@@ -5008,6 +5021,55 @@ mod tests {
         assert_eq!(t.send, Duration::from_secs(5), "location 覆盖");
         let t2 = s.effective_fastcgi_timeouts(None);
         assert_eq!(t2.send, Duration::from_secs(60), "未配置 → 60s 缺省");
+    }
+
+    /// `fastcgi_keep_conn` parses as a boolean flag and inherits
+    /// location → server (cf. the vendor's ngx_http_fastcgi_module
+    /// keep_conn conf flag); unset defaults to off.
+    #[test]
+    fn fastcgi_keep_conn_parse_and_inheritance() {
+        let block = http_block(
+            r#"
+            server {
+                listen 80;
+                fastcgi_keep_conn on;
+
+                location /php {
+                }
+                location /noremote {
+                    fastcgi_keep_conn off;
+                }
+            }
+        "#,
+        );
+        let cfg = parse_http(&block).unwrap();
+        let s = &cfg.servers[0];
+        let loc = |p: &str| s.locations.iter().find(|l| l.prefix == p).unwrap();
+        assert!(
+            s.effective_fastcgi_keep_conn(Some(loc("/php"))),
+            "server 级 on → location 继承"
+        );
+        assert!(
+            !s.effective_fastcgi_keep_conn(Some(loc("/noremote"))),
+            "location 覆盖 off"
+        );
+        assert!(
+            s.effective_fastcgi_keep_conn(None),
+            "server 级显式 on，无 location 时仍为 on"
+        );
+        // A server with nothing set defaults to off.
+        let block2 = http_block(
+            r#"
+            server {
+                listen 80;
+            }
+        "#,
+        );
+        let cfg2 = parse_http(&block2).unwrap();
+        assert!(
+            !cfg2.servers[0].effective_fastcgi_keep_conn(None),
+            "未配置 → 缺省 off"
+        );
     }
 
     /// fastcgi_param values support variables (cf. the vendor compiling

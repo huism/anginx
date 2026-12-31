@@ -112,8 +112,11 @@ pub enum BuildError {
 
 /// Assemble the request opening (cf. `ngx_http_fastcgi_send_request`):
 ///
-/// 1. BEGIN_REQUEST record — role RESPONDER, flags 0 (v1 does not set
-///    KEEP_CONN: the connection closes after the response)
+/// 1. BEGIN_REQUEST record — role RESPONDER; the KEEP_CONN flag is set
+///    when `keep_conn` (cf. the vendor's `flcf->keep_conn` →
+///    `FCGI_FLAG_KEEP_CONN`), telling the responder to keep the
+///    connection alive after this response so it can be pooled and
+///    reused by the next request
 /// 2. PARAMS record — every name-value pair, padded to the 8-byte
 ///    boundary
 /// 3. an empty PARAMS record — terminates the parameter stream
@@ -124,7 +127,11 @@ pub enum BuildError {
 /// The parameter encoding mirrors the vendor: name-length /
 /// value-length prefixes (1 byte < 128, else 4 bytes with the high
 /// bit set) followed by the raw bytes.
-pub fn build_request(params: &[(String, String)], body: &[u8]) -> Result<Vec<u8>, BuildError> {
+pub fn build_request(
+    params: &[(String, String)],
+    body: &[u8],
+    keep_conn: bool,
+) -> Result<Vec<u8>, BuildError> {
     let mut params_blob: Vec<u8> = Vec::new();
     for (name, value) in params {
         write_nv_len(&mut params_blob, name.len());
@@ -142,7 +149,7 @@ pub fn build_request(params: &[(String, String)], body: &[u8]) -> Result<Vec<u8>
     write_record_header(&mut out, FCGI_BEGIN_REQUEST, 8, 0);
     out.push(0); // role_hi
     out.push(FCGI_ROLE_RESPONDER as u8); // role_lo
-    out.push(0); // flags
+    out.push(if keep_conn { FCGI_FLAG_KEEP_CONN } else { 0 }); // flags
     out.extend_from_slice(&[0u8; 5]); // reserved
                                       // 2. PARAMS (payload + padding)
     write_record_header(&mut out, FCGI_PARAMS, params_blob.len(), pad);
@@ -567,7 +574,7 @@ mod tests {
             ),
             ("REQUEST_METHOD".to_string(), "GET".to_string()),
         ];
-        let req = build_request(&params, b"").unwrap();
+        let req = build_request(&params, b"", false).unwrap();
         let recs = decode_records(&req);
         assert_eq!(recs.len(), 4);
         // 1. BEGIN_REQUEST: role RESPONDER, flags 0
@@ -600,7 +607,7 @@ mod tests {
         // body larger than one chunk → multiple STDIN records, each
         // padded to the 8-byte boundary, then the empty terminator
         let body: Vec<u8> = (0..(STDIN_CHUNK + 100)).map(|i| (i % 251) as u8).collect();
-        let req = build_request(&[], &body).unwrap();
+        let req = build_request(&[], &body, false).unwrap();
         let recs = decode_records(&req);
         // BEGIN + empty PARAMS + empty-PARAMS terminator + 2 body
         // chunks + empty STDIN terminator = 6 records
@@ -627,7 +634,7 @@ mod tests {
     fn build_request_long_values_use_four_byte_lengths() {
         let long_name = "X".repeat(200);
         let long_val = "v".repeat(300);
-        let req = build_request(&[(long_name.clone(), long_val.clone())], b"").unwrap();
+        let req = build_request(&[(long_name.clone(), long_val.clone())], b"", false).unwrap();
         let recs = decode_records(&req);
         let p = &recs[1].1;
         // name length: 4 bytes with the high bit set
@@ -652,8 +659,23 @@ mod tests {
     #[test]
     fn build_request_params_too_large() {
         let big = "v".repeat(MAX_CONTENT_LEN + 1);
-        let err = build_request(&[("K".to_string(), big)], b"").unwrap_err();
+        let err = build_request(&[("K".to_string(), big)], b"", false).unwrap_err();
         assert_eq!(err, BuildError::ParamsTooLarge);
+    }
+
+    /// `keep_conn` sets the FCGI_KEEP_CONN flag in the BEGIN_REQUEST
+    /// record (cf. the vendor's `flcf->keep_conn` → flag), so the
+    /// responder keeps the connection alive for pooling/reuse.
+    #[test]
+    fn build_request_keep_conn_flag() {
+        let req = build_request(&[], b"", true).unwrap();
+        let recs = decode_records(&req);
+        assert_eq!(recs[0].0, FCGI_BEGIN_REQUEST);
+        assert_eq!(recs[0].1[2], FCGI_FLAG_KEEP_CONN, "keep_conn on → 标志置位");
+        // And off by default leaves the flag clear.
+        let req2 = build_request(&[], b"", false).unwrap();
+        let recs2 = decode_records(&req2);
+        assert_eq!(recs2[0].1[2], 0, "keep_conn off → 标志清零");
     }
 
     #[test]
