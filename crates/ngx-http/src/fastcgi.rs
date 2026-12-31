@@ -20,10 +20,16 @@
 //!   status inference mirrors the vendor: status line present → use
 //!   it; otherwise a Location header → 302; otherwise → 200.
 //!
+//! The streaming relay additionally parses the response head
+//! incrementally over the accumulated STDOUT stream ([`HeadParser`])
+//! so the relay can start forwarding before END_REQUEST arrives.
+//!
 //! The io_uring upstream pipeline driving these pieces lives in
 //! `http_server` (decision/execution separation, cf. the proxy module).
 
-use crate::parse::HttpVersion;
+use crate::parse::status_line::{ParsedStatusLine, StatusLineFeed, StatusLineParser};
+use crate::parse::{HeadersFeed, HeadersParser, HttpVersion, Method, ParsedHeader};
+use crate::proxy::BodyFraming;
 
 // ---- FastCGI record types (spec rev. 1.4 §4.1 / the vendor defines) ----
 
@@ -525,6 +531,324 @@ pub fn assemble_response(stream: &[u8]) -> Result<FastcgiResponse, AssembleError
 }
 
 // ---------------------------------------------------------------------------
+// incremental head parse (streaming relay)
+// ---------------------------------------------------------------------------
+
+/// Shape of the STDOUT stream's first line (the FastCGI twist: the
+/// status line is optional — cf. `ngx_http_fastcgi_process_header`,
+/// where the responder may omit it and carry the status in a
+/// `Status:` header instead; the php-fpm shape).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FirstLine {
+    /// Not enough bytes yet to discriminate a status line (the
+    /// "HTTP/" prefix) from a header line.
+    Pending,
+    /// The first line is a status line (`HTTP/x.y CODE [reason]`).
+    StatusLine,
+    /// No status line — every line (including the first) is a header
+    /// line.
+    HeaderLine,
+}
+
+/// Outcome of an incremental head-parse step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeadOutcome {
+    /// The head is incomplete — keep feeding the stream (the caller
+    /// keeps reading the responder).
+    NeedMore,
+    /// The header block is complete: the inferred status / version /
+    /// headers / body framing are ready (see the [`HeadParser`]
+    /// fields).
+    Ready,
+    /// Malformed head — an invalid status line, a header line without
+    /// a name/value colon separator, a malformed `Status:` code, or a
+    /// header-parser error. The caller synthesizes 502 (cf. the
+    /// vendor's NGX_HTTP_UPSTREAM_INVALID_HEADER).
+    BadGateway,
+}
+
+/// Incremental head parse over the accumulated STDOUT stream for the
+/// streaming relay (cf. `ngx_http_fastcgi_process_header`: the status
+/// line (optional) + header block + blank line, then the framing
+/// decision from the parsed headers).
+///
+/// The parse mirrors [`assemble_response`]'s line semantics exactly
+/// (the same line splitting, the same strict colon-separator
+/// validation, the same status inference) so the streaming and the
+/// buffered paths agree on any responder stream; the byte-wise
+/// status-line validator adds the early-failure property (an invalid
+/// status-line byte fails before the line terminator arrives).
+///
+/// Header names come out lowercased (the shared [`HeadersParser`]
+/// product — cf. the proxy streaming relay's forwarding); the buffered
+/// path keeps the responder's casing. HTTP header names are
+/// case-insensitive (RFC 7230 §3.2), so both forms are equivalent
+/// downstream.
+#[derive(Debug, Clone)]
+pub struct HeadParser {
+    first: FirstLine,
+    /// Streaming status-line validator (armed in
+    /// [`FirstLine::StatusLine`] mode)
+    sl_parser: StatusLineParser,
+    /// Bytes already fed to the validator
+    sl_fed: usize,
+    /// The parsed status line (`None` = the responder sent none — the
+    /// php-fpm shape)
+    status_line: Option<ParsedStatusLine>,
+    /// Offset where the header block starts (after the status line
+    /// when present; 0 otherwise)
+    status_consumed: usize,
+    hdr_parser: HeadersParser,
+    /// Parsed header lines (the `Status:` entry is stripped at
+    /// inference — it never rides to the client, cf.
+    /// `ngx_http_fastcgi_hide_headers`)
+    pub headers: Vec<ParsedHeader>,
+    /// Header block complete (blank line seen + lines parsed)
+    pub hdr_done: bool,
+    /// Failure latch: once a feed returned [`HeadOutcome::BadGateway`],
+    /// every further feed returns it too (the parse is monotonic —
+    /// the destructive `Status:` strip in the inference never runs
+    /// twice over a re-fed stream)
+    failed: bool,
+    /// Header-block end offset (including the blank line's
+    /// terminator) — the body starts here
+    pub hdr_end: usize,
+    /// Response version (the status-line version when the responder
+    /// sent one; otherwise 1.1 — cf. [`assemble_response`])
+    pub version: HttpVersion,
+    /// Inferred response status (set with `hdr_done`)
+    pub status: Option<u16>,
+    /// Body framing decision (set with `hdr_done`; `method` is the
+    /// client request method — HEAD carries no body)
+    pub body_expect: Option<BodyFraming>,
+}
+
+impl Default for HeadParser {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HeadParser {
+    /// A fresh parser.
+    pub fn new() -> Self {
+        HeadParser {
+            first: FirstLine::Pending,
+            sl_parser: StatusLineParser::new(),
+            sl_fed: 0,
+            status_line: None,
+            status_consumed: 0,
+            hdr_parser: HeadersParser::new(),
+            headers: Vec::new(),
+            hdr_done: false,
+            failed: false,
+            hdr_end: 0,
+            version: HttpVersion::HTTP_1_1,
+            status: None,
+            body_expect: None,
+        }
+    }
+
+    /// Advance the parse over the accumulated STDOUT stream (`method`
+    /// = the client request method, for the framing decision).
+    /// Idempotent: the parse tracks its own progress (the validator
+    /// feed offset), so calling it after every stream growth is safe;
+    /// the outcome is monotonic — once `hdr_done`, further calls
+    /// return [`HeadOutcome::Ready`], once a failure latched, further
+    /// calls return [`HeadOutcome::BadGateway`], neither re-parses.
+    pub fn feed(&mut self, stdout: &[u8], method: Method) -> HeadOutcome {
+        if self.hdr_done {
+            return HeadOutcome::Ready;
+        }
+        if self.failed {
+            return HeadOutcome::BadGateway;
+        }
+        // 1+2. first-line classification + status-line parse. The
+        // classification may decide within this feed (the whole head
+        // can arrive at once) — the loop re-matches so the status-line
+        // arm runs in the same feed. Discriminator: the "HTTP/" prefix
+        // (5 bytes) or the first LF (a line shorter than the
+        // discriminator cannot be a status line: the shortest valid
+        // one outlengths it).
+        loop {
+            match self.first {
+                FirstLine::Pending => {
+                    let scan = stdout.len().min(5);
+                    if stdout[..scan].contains(&b'\n') {
+                        self.first = FirstLine::HeaderLine;
+                        break; // header-line mode: no status line
+                    } else if scan == 5 {
+                        self.first = if &stdout[..5] == b"HTTP/" {
+                            FirstLine::StatusLine
+                        } else {
+                            FirstLine::HeaderLine
+                        };
+                        // re-match: the StatusLine arm parses in this feed
+                    } else {
+                        return HeadOutcome::NeedMore;
+                    }
+                }
+                FirstLine::StatusLine if self.status_line.is_none() => {
+                    // byte-wise validation (an invalid byte fails
+                    // immediately — no waiting for the line terminator)
+                    // + the parsed product on completion
+                    if self.sl_fed < stdout.len() {
+                        match self.sl_parser.feed(&stdout[self.sl_fed..]) {
+                            Ok(StatusLineFeed::Line(sl)) => {
+                                self.status_consumed = self.sl_parser.consumed();
+                                self.version = sl.version;
+                                self.status_line = Some(sl);
+                            }
+                            Ok(StatusLineFeed::NeedMore) => {}
+                            Err(_) => {
+                                self.failed = true;
+                                return HeadOutcome::BadGateway;
+                            }
+                        }
+                        self.sl_fed = stdout.len();
+                    }
+                    if self.status_line.is_none() {
+                        return HeadOutcome::NeedMore;
+                    }
+                    break; // status line parsed → header block
+                }
+                _ => break, // HeaderLine (or status line parsed) → header block
+            }
+        }
+        // 3. header block: blank-line scan, then the strict parse
+        let hdr_end = match find_header_end(stdout, self.status_consumed) {
+            Some(e) => e,
+            None => return HeadOutcome::NeedMore,
+        };
+        let block = &stdout[self.status_consumed..hdr_end];
+        // strict line validation (cf. assemble_response: every header
+        // line requires a name/value colon separator — the lenient
+        // HeadersParser would accept separator-less lines as
+        // empty-value headers, which the buffered path rejects)
+        if validate_head_lines(block).is_err() {
+            self.failed = true;
+            return HeadOutcome::BadGateway;
+        }
+        match self.hdr_parser.feed_progress(block) {
+            (
+                HeadersFeed::Progress {
+                    headers,
+                    done: true,
+                },
+                _,
+            ) => {
+                self.headers.extend(headers);
+                // status inference (mirrors assemble_response's tail)
+                if self.infer_status(method).is_err() {
+                    self.failed = true;
+                    return HeadOutcome::BadGateway;
+                }
+                self.hdr_end = hdr_end;
+                self.hdr_done = true;
+                HeadOutcome::Ready
+            }
+            (HeadersFeed::Error(_), _) => {
+                self.failed = true;
+                HeadOutcome::BadGateway
+            }
+            // defensive: the block ends with a blank line → the parser
+            // reports done; an incomplete line cannot occur here
+            _ => HeadOutcome::NeedMore,
+        }
+    }
+
+    /// Status inference + `Status:` stripping (mirrors
+    /// [`assemble_response`]'s tail): the `Status:` header never rides
+    /// to the client (cf. `ngx_http_fastcgi_hide_headers`); the status
+    /// source is the status line (when present) → the `Status:` header
+    /// code → a Location header → 302 → 200. Sets `status` +
+    /// `body_expect`.
+    fn infer_status(&mut self, method: Method) -> Result<(), AssembleError> {
+        let status_hdr = self
+            .headers
+            .iter()
+            .position(|h| h.name.eq_ignore_ascii_case(b"status"))
+            .map(|i| self.headers.remove(i).value);
+        let status = match &self.status_line {
+            Some(sl) => sl.status,
+            None => match status_hdr {
+                Some(val) => {
+                    // "CODE [reason]" (cf. the vendor's ngx_atoi on
+                    // the status value — a malformed code is an
+                    // invalid status)
+                    let text = String::from_utf8_lossy(&val);
+                    let code_tok = text.split_whitespace().next().unwrap_or("");
+                    match code_tok.parse::<u16>() {
+                        Ok(c) => c,
+                        Err(_) => return Err(AssembleError::BadStatus),
+                    }
+                }
+                None => {
+                    if self
+                        .headers
+                        .iter()
+                        .any(|h| h.name.eq_ignore_ascii_case(b"location"))
+                    {
+                        302
+                    } else {
+                        200
+                    }
+                }
+            },
+        };
+        self.status = Some(status);
+        self.body_expect = Some(crate::proxy::body_framing(method, status, &self.headers));
+        Ok(())
+    }
+}
+
+/// Header-block end search (same semantics as the http_server's
+/// upstream header-block end search): scan line by line from `from`;
+/// on a blank line, return the block end (including the blank line's
+/// terminator); no complete blank line → None.
+fn find_header_end(buf: &[u8], from: usize) -> Option<usize> {
+    let mut i = from;
+    loop {
+        let (content_end, consumed) = find_line(buf, i)?;
+        if content_end == i {
+            return Some(i + consumed);
+        }
+        i += consumed;
+    }
+}
+
+/// Strict header-line validation (mirrors [`assemble_response`]'s line
+/// contract): every line in the block must carry a name/value colon
+/// separator with a non-empty name; a separator-less (or name-less)
+/// line is a malformed head (`AssembleError::MalformedHeader`). The
+/// lenient [`HeadersParser`] accepts separator-less lines as
+/// empty-value headers — this pre-check keeps the streaming head parse
+/// equivalent to the buffered path.
+fn validate_head_lines(block: &[u8]) -> Result<(), AssembleError> {
+    let mut pos = 0;
+    while pos < block.len() {
+        let (line_end, term_len) = find_line(block, pos).ok_or(AssembleError::Incomplete)?;
+        let line = &block[pos..line_end];
+        pos += term_len;
+        if line.is_empty() {
+            // blank line → the block ends here (find_header_end
+            // guarantees the blank line is present)
+            break;
+        }
+        match line.iter().position(|b| *b == b':') {
+            Some(ci) => {
+                let name = String::from_utf8_lossy(&line[..ci]);
+                if name.trim().is_empty() {
+                    return Err(AssembleError::MalformedHeader);
+                }
+            }
+            None => return Err(AssembleError::MalformedHeader),
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
 // unit tests
 // ---------------------------------------------------------------------------
 
@@ -828,5 +1152,264 @@ mod tests {
         assert_eq!(padding_for(8), 0);
         assert_eq!(padding_for(9), 7);
         assert_eq!(padding_for(65535), 1);
+    }
+
+    // ---- incremental head parse (streaming relay) ----
+
+    /// Feed `stream` to a fresh HeadParser in `chunk`-sized pieces —
+    /// the parser sees the accumulated buffer after every growth (the
+    /// relay's usage pattern: `feed(&scanner.stdout, method)` per read
+    /// completion). Returns the final parser + outcome.
+    fn head_parse_incremental(
+        stream: &[u8],
+        chunk: usize,
+        method: Method,
+    ) -> (HeadParser, HeadOutcome) {
+        let mut p = HeadParser::new();
+        let mut acc: Vec<u8> = Vec::new();
+        let mut i = 0;
+        while i < stream.len() {
+            let end = (i + chunk.max(1)).min(stream.len());
+            acc.extend_from_slice(&stream[i..end]);
+            // intermediate outcomes are not latched (the production
+            // caller tears down on the first BadGateway) — the final
+            // feed over the complete stream is authoritative
+            p.feed(&acc, method);
+            i = end;
+        }
+        let outcome = p.feed(&acc, method);
+        (p, outcome)
+    }
+
+    /// The status-line form (the responder sends `HTTP/x.y ...`):
+    /// status + version from the line, the header block parsed, the
+    /// framing decision from the headers.
+    #[test]
+    fn head_parse_status_line_form() {
+        let stream =
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 5\r\n\r\nhello";
+        for chunk in [1, 3, 7, 64] {
+            let (p, outcome) = head_parse_incremental(stream, chunk, Method::Get);
+            assert_eq!(outcome, HeadOutcome::Ready, "chunk={}", chunk);
+            assert!(p.hdr_done);
+            assert_eq!(p.status, Some(200));
+            assert_eq!(p.version, HttpVersion::HTTP_1_1);
+            assert_eq!(p.hdr_end, stream.len() - 5); // blank line consumed, body follows
+            assert_eq!(&stream[p.hdr_end..], b"hello");
+            assert_eq!(p.body_expect, Some(BodyFraming::Length(5)));
+            let names: Vec<&str> = p
+                .headers
+                .iter()
+                .map(|h| std::str::from_utf8(&h.name).unwrap())
+                .collect();
+            assert_eq!(names, vec!["content-type", "content-length"]);
+        }
+        // HTTP/1.0 version captured
+        let (p, outcome) =
+            head_parse_incremental(b"HTTP/1.0 404 Not Found\r\n\r\n", 1, Method::Get);
+        assert_eq!(outcome, HeadOutcome::Ready);
+        assert_eq!(p.status, Some(404));
+        assert_eq!(p.version, HttpVersion { major: 1, minor: 0 });
+        assert_eq!(p.body_expect, Some(BodyFraming::UntilClose));
+    }
+
+    /// The php-fpm shape (no status line, `Status:` header carries the
+    /// code): the header is stripped from the forwarded set and the
+    /// status is inferred from it; the version defaults to 1.1.
+    #[test]
+    fn head_parse_status_header_form() {
+        let stream = b"Status: 404 Not Found\r\nContent-Type: text/html\r\n\r\nFile not found.";
+        let (p, outcome) = head_parse_incremental(stream, 1, Method::Get);
+        assert_eq!(outcome, HeadOutcome::Ready);
+        assert_eq!(p.status, Some(404));
+        assert_eq!(p.version, HttpVersion::HTTP_1_1);
+        // Status stripped — only Content-Type remains
+        assert_eq!(p.headers.len(), 1);
+        assert_eq!(&p.headers[0].name, b"content-type");
+        assert_eq!(&stream[p.hdr_end..], b"File not found.");
+        assert_eq!(p.body_expect, Some(BodyFraming::UntilClose));
+        // a status line + Status header both present: the line wins,
+        // the header stays hidden (cf. assemble_response)
+        let (p, outcome) =
+            head_parse_incremental(b"HTTP/1.1 200 OK\r\nStatus: 404\r\n\r\n", 2, Method::Get);
+        assert_eq!(outcome, HeadOutcome::Ready);
+        assert_eq!(p.status, Some(200));
+        assert!(p.headers.is_empty());
+    }
+
+    /// Status inference + framing decision over the parsed headers
+    /// (mirrors assemble_response's inference + proxy::body_framing).
+    #[test]
+    fn head_parse_inference_and_framing() {
+        // no status line, no Status header, Location → 302
+        let (p, outcome) = head_parse_incremental(b"Location: /x\r\n\r\n", 1, Method::Get);
+        assert_eq!(outcome, HeadOutcome::Ready);
+        assert_eq!(p.status, Some(302));
+        // no framing at all → 200 + UntilClose
+        let (p, _) =
+            head_parse_incremental(b"Content-Type: text/plain\r\n\r\nplain", 5, Method::Get);
+        assert_eq!(p.status, Some(200));
+        assert_eq!(p.body_expect, Some(BodyFraming::UntilClose));
+        // TE: chunked → Chunked (beats CL per RFC 7230)
+        let (p, _) = head_parse_incremental(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 42\r\n\r\n",
+            3,
+            Method::Get,
+        );
+        assert_eq!(p.body_expect, Some(BodyFraming::Chunked));
+        // HEAD → no body (cf. header_only)
+        let (p, _) = head_parse_incremental(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 42\r\n\r\n",
+            3,
+            Method::Head,
+        );
+        assert_eq!(p.body_expect, Some(BodyFraming::None));
+        // 204 / 304 → no body
+        let (p, _) = head_parse_incremental(b"HTTP/1.1 204 No Content\r\n\r\n", 2, Method::Get);
+        assert_eq!(p.body_expect, Some(BodyFraming::None));
+        let (p, _) = head_parse_incremental(b"HTTP/1.1 304 Not Modified\r\n\r\n", 2, Method::Get);
+        assert_eq!(p.body_expect, Some(BodyFraming::None));
+    }
+
+    /// Equivalence with the buffered path: for a corpus of responder
+    /// streams the incremental head parse agrees with
+    /// `assemble_response` on status / version / headers / body start
+    /// (the two relay paths must not diverge on the same stream).
+    #[test]
+    fn head_parse_equivalence_with_assemble() {
+        let corpus: Vec<&[u8]> = vec![
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 5\r\n\r\nhello",
+            b"Status: 404 Not Found\r\nContent-Type: text/html\r\n\r\nFile not found.",
+            b"Location: /x\r\n\r\n",
+            b"Content-Type: text/plain\r\n\r\nplain",
+            b"HTTP/1.0 404 Not Found\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nStatus: 404\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nSet-Cookie: a=1\r\nSet-Cookie: b=2\r\n\r\nx",
+            b"HTTP/1.1 302 Found\r\nLocation: /y\r\n\r\n",
+            b"\r\n",
+            b"HTTP/1.1 200 OK\r\nX-Custom: v   \r\n\r\nbody-with-\r\ncrlf",
+        ];
+        for stream in corpus {
+            let expected = assemble_response(stream).unwrap_or_else(|e| {
+                panic!(
+                    "基准解析失败 {:?}: {:?}",
+                    String::from_utf8_lossy(stream),
+                    e
+                )
+            });
+            for chunk in [1, 2, 7, 64] {
+                let (p, outcome) = head_parse_incremental(stream, chunk, Method::Get);
+                assert_eq!(outcome, HeadOutcome::Ready, "{:?} chunk={}", stream, chunk);
+                assert_eq!(
+                    p.status,
+                    Some(expected.status),
+                    "{:?} chunk={}",
+                    stream,
+                    chunk
+                );
+                assert_eq!(p.version, expected.version, "{:?} chunk={}", stream, chunk);
+                assert_eq!(
+                    &stream[p.hdr_end..],
+                    expected.body.as_slice(),
+                    "{:?} chunk={}",
+                    stream,
+                    chunk
+                );
+                // headers: compare case-insensitively (the streaming
+                // path lowercases names — the buffered path keeps the
+                // responder's casing; RFC 7230 §3.2 equivalent)
+                let got: Vec<(String, String)> = p
+                    .headers
+                    .iter()
+                    .map(|h| {
+                        (
+                            String::from_utf8_lossy(&h.name).to_lowercase(),
+                            String::from_utf8_lossy(&h.value).to_string(),
+                        )
+                    })
+                    .collect();
+                let want: Vec<(String, String)> = expected
+                    .headers
+                    .iter()
+                    .map(|(n, v)| (n.to_lowercase(), v.clone()))
+                    .collect();
+                assert_eq!(got, want, "{:?} chunk={}", stream, chunk);
+            }
+        }
+    }
+
+    /// Malformed heads → BadGateway (the caller synthesizes 502 —
+    /// equivalent to the buffered path's assemble errors).
+    #[test]
+    fn head_parse_errors() {
+        // bad status code on the status line
+        assert_eq!(
+            head_parse_incremental(b"HTTP/1.1 xyz\r\n\r\n", 1, Method::Get).1,
+            HeadOutcome::BadGateway
+        );
+        // malformed Status header code
+        assert_eq!(
+            head_parse_incremental(b"Status: xyz\r\n\r\n", 1, Method::Get).1,
+            HeadOutcome::BadGateway
+        );
+        // header line without a colon separator
+        assert_eq!(
+            head_parse_incremental(b"garbage-line\r\n\r\n", 1, Method::Get).1,
+            HeadOutcome::BadGateway
+        );
+        // short first line (cannot be a status line, no colon)
+        assert_eq!(
+            head_parse_incremental(b"H\n\r\n", 1, Method::Get).1,
+            HeadOutcome::BadGateway
+        );
+        // incomplete status line (no LF, invalid byte mid-line)
+        assert_eq!(
+            head_parse_incremental(b"HTTP/1.1 xyz", 1, Method::Get).1,
+            HeadOutcome::BadGateway
+        );
+    }
+
+    /// Incomplete heads → NeedMore (the head never closes; the blank
+    /// line has not arrived). The relay keeps reading until END_REQUEST
+    /// or the read timeout.
+    #[test]
+    fn head_parse_incomplete() {
+        // header block never closed
+        let (p, outcome) =
+            head_parse_incremental(b"Content-Type: text/html\r\nmore", 1, Method::Get);
+        assert_eq!(outcome, HeadOutcome::NeedMore);
+        assert!(!p.hdr_done);
+        // status line never terminated
+        let (_, outcome) = head_parse_incremental(b"HTTP/1.1 200 OK", 1, Method::Get);
+        assert_eq!(outcome, HeadOutcome::NeedMore);
+        // fewer than 5 bytes, no LF yet (classification pending)
+        let (_, outcome) = head_parse_incremental(b"HTTP", 1, Method::Get);
+        assert_eq!(outcome, HeadOutcome::NeedMore);
+        // empty stream
+        let (_, outcome) = head_parse_incremental(b"", 1, Method::Get);
+        assert_eq!(outcome, HeadOutcome::NeedMore);
+    }
+
+    /// Feed-boundary robustness: a header line split across feeds (the
+    /// FastCGI record-split case — the scanner accumulates, so the
+    /// parse sees contiguous bytes) and the idempotence after Ready.
+    #[test]
+    fn head_parse_split_lines_and_idempotence() {
+        let stream = b"HTTP/1.1 200 OK\r\nContent-Ty\r\npe: text/html\r\n\r\nbody";
+        // "Content-Ty\npe: text/html" — a malformed split (LF inside
+        // the line) is rejected like the buffered path (no colon on
+        // the "pe" fragment)
+        assert_eq!(
+            head_parse_incremental(stream, 1, Method::Get).1,
+            HeadOutcome::BadGateway
+        );
+        let good = b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\nbody";
+        let (mut p, outcome) = head_parse_incremental(good, 2, Method::Get);
+        assert_eq!(outcome, HeadOutcome::Ready);
+        // idempotent after Ready: further feeds change nothing
+        let before = (p.status, p.version, p.hdr_end, p.hdr_done);
+        let outcome2 = p.feed(good, Method::Get);
+        assert_eq!(outcome2, HeadOutcome::Ready);
+        assert_eq!((p.status, p.version, p.hdr_end, p.hdr_done), before);
     }
 }

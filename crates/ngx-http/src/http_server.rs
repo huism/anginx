@@ -58,7 +58,9 @@ use crate::config::{
     ErrorPageConfig, FastcgiTarget, HttpConfig, LocationConfig, LocationKind, ProxyPassConfig,
     ProxyTimeouts, ServerConfig, UpstreamServer,
 };
-use crate::fastcgi::{assemble_response, build_request, BuildError, RecordScanner};
+use crate::fastcgi::{
+    assemble_response, build_request, BuildError, HeadOutcome, HeadParser, RecordScanner,
+};
 use crate::h2::{H2Conn, H2Event, StreamPriority, PREFACE};
 use crate::modules::{
     default_registry, FastcgiPlan, FilterCtx, LogCtx, ModuleRegistry, Phase, PhaseCtx,
@@ -581,6 +583,9 @@ enum ConnState {
     /// proxy streaming forwarding: client write SQE in flight (upstream
     /// reads paused — ping-pong)
     ProxyStreaming,
+    /// fastcgi streaming relay: client write SQE in flight (responder
+    /// reads paused — ping-pong; mirrors the proxy streaming state)
+    FastcgiStreaming,
     /// A write hit EAGAIN (socket buffer full): POLLOUT wait in flight —
     /// the write resumes when the peer drains (cf. ngx_retry_write /
     /// EPOLLOUT; the operation is never dropped on a transient EAGAIN)
@@ -919,11 +924,38 @@ enum FastcgiPhase {
     Reading,
 }
 
+/// Streaming relay state (mirrors [`ProxyStreamState`]: the response
+/// body is delivered to the client in chunks as STDOUT records arrive,
+/// not fully buffered). The terminal signal differs from the proxy:
+/// the END_REQUEST record delimits the response (an until-close-style
+/// body ends at END_REQUEST, not socket EOF) — `end_seen` gates the
+/// connection-pooling insert at finalize (only a cleanly completed
+/// exchange is cached).
+struct FastcgiStreamState {
+    /// Upstream frame mode
+    framing: StreamFraming,
+    /// Body bytes already forwarded (post-decode semantics — cf. the
+    /// body part of r->sent)
+    sent: usize,
+    /// Finishing flag (the terminal decision latched by the last
+    /// relay advance; write complete → finalize)
+    finishing: bool,
+    /// END_REQUEST seen (the clean-completion signal)
+    end_seen: bool,
+    version: HttpVersion,
+    status: u16,
+    /// Filtered response headers (for the finalized log entry)
+    headers: Vec<(String, String)>,
+    keep_alive: bool,
+}
+
 /// FastCGI responder session (cf. the ngx_http_fastcgi_module's
-/// upstream state — fully buffered response; with `fastcgi_keep_conn`
-/// the connection is pooled and reused across requests). The protocol
-/// layer lives in `crate::fastcgi`; this struct carries the connection
-/// lifecycle and the incremental response scanner.
+/// upstream state — the response relays incrementally (streaming) or
+/// buffers to END_REQUEST per the eligibility gate; with
+/// `fastcgi_keep_conn` the connection is pooled and reused across
+/// requests). The protocol layer lives in `crate::fastcgi`; this
+/// struct carries the connection lifecycle, the incremental response
+/// scanner, the incremental head parse, and the streaming relay state.
 struct FastcgiSession {
     /// Address referenced by the Connect SQE (stable address inside
     /// the slab Arc heap object — cf. the ProxySession note).
@@ -950,6 +982,14 @@ struct FastcgiSession {
     /// dropped in favour of a fresh socket), so no stale-reconnect
     /// state is carried here.
     pool_key: Option<String>,
+    /// Incremental head parse of the STDOUT stream (the streaming
+    /// relay parses the head during reads so it can start forwarding
+    /// before END_REQUEST arrives; the buffered path re-parses the
+    /// whole stream with `assemble_response` at completion)
+    head: HeadParser,
+    /// Streaming relay state (Some = relaying the response to the
+    /// client in chunks — mirrors the proxy's `stream` field)
+    stream: Option<FastcgiStreamState>,
 }
 
 impl FastcgiSession {
@@ -2577,6 +2617,7 @@ impl HttpServer {
             SpliceWait,
             WriteWait,
             ProxyStreamWrite,
+            FastcgiStreamWrite,
             H2Stream,
         }
         let action = match self.slab.get(ud) {
@@ -2601,6 +2642,7 @@ impl HttpServer {
                     ConnState::SpliceWait => Action::SpliceWait,
                     ConnState::WriteWait => Action::WriteWait,
                     ConnState::ProxyStreaming => Action::ProxyStreamWrite,
+                    ConnState::FastcgiStreaming => Action::FastcgiStreamWrite,
                 },
             },
             // stale cookie (generation mismatch): ignore — but reap the
@@ -2631,6 +2673,7 @@ impl HttpServer {
             Action::SpliceWait => self.on_splice_wait(res, ud),
             Action::WriteWait => self.on_write_wait(res, ud),
             Action::ProxyStreamWrite => self.on_proxy_stream_write(res, ud),
+            Action::FastcgiStreamWrite => self.on_fastcgi_stream_write(res, ud),
             Action::H2Stream => self.on_h2_stream(res, ud),
         }
     }
@@ -4431,7 +4474,8 @@ impl HttpServer {
             ConnState::Writing
             | ConnState::ProxyStreaming
             | ConnState::ProxySending
-            | ConnState::FastcgiSending => {}
+            | ConnState::FastcgiSending
+            | ConnState::FastcgiStreaming => {}
             // unexpected resume target — drop the task instead of
             // re-registering an unsound operation
             _ => return,
@@ -7594,8 +7638,11 @@ impl HttpServer {
     // ---- FastCGI responder pipeline (cf. ngx_http_fastcgi_module's
     // upstream execution — decision/execution separation: the module
     // produces the FastcgiPlan, this pipeline drives it; v1 scope:
-    // HTTP/1.1 clients, IP-literal or unix-socket targets, fully buffered responses,
-    // no keepalive pool / retry) ----
+    // HTTP/1.1 clients, IP-literal or unix-socket targets, the response
+    // relays incrementally (streaming, mirroring the proxy relay) with
+    // the buffered path as the fallback (gzip-eligible / no-body /
+    // 0.9 / whole-response-in-one-read), connection pooling under
+    // `fastcgi_keep_conn`, no retry) ----
 
     /// FastCGI request start (cf. ngx_http_fastcgi_handler → the
     /// upstream init: socket → connect → send the request opening).
@@ -7681,6 +7728,8 @@ impl HttpServer {
                 scanner: RecordScanner::new(),
                 timeouts,
                 pool_key,
+                head: HeadParser::new(),
+                stream: None,
             }));
             self.fastcgi_send_request(conn);
             return;
@@ -7705,6 +7754,8 @@ impl HttpServer {
             scanner: RecordScanner::new(),
             timeouts,
             pool_key,
+            head: HeadParser::new(),
+            stream: None,
         }));
         conn.state = ConnState::FastcgiConnecting;
         let nc = self.slab.insert(Task::Conn(conn));
@@ -7936,8 +7987,11 @@ impl HttpServer {
     }
 
     /// Responder-read CQE (cf. the vendor's record processing): feed the
-    /// incremental scanner; on completion (END_REQUEST seen) assemble
-    /// the response and finalize.
+    /// incremental scanner. Buffered accumulation: on completion
+    /// (END_REQUEST seen) assemble the response and finalize; during
+    /// accumulation the head parse drives the streaming-relay start.
+    /// Streaming period: the scanner feeds the relay (advance → client
+    /// write → re-arm read), the END_REQUEST record terminating.
     fn on_fastcgi_read(&mut self, res: i32, cookie: Cookie) {
         let task = match self.remove_task(cookie) {
             Some(t) => t,
@@ -7954,6 +8008,122 @@ impl HttpServer {
         if res != -libc::ETIME {
             self.armed_reads.remove(&cookie);
         }
+        // ---- streaming relay period (cf. the proxy's stream branch):
+        // the scanner feeds the relay; no buffered assembly ----
+        if sess.stream.is_some() {
+            if res > 0 {
+                let n = res as usize;
+                // SAFETY: Read completed — the kernel no longer writes read_buf
+                let data: &[u8] = unsafe { std::slice::from_raw_parts(sess.read_buf.as_ptr(), n) };
+                if !sess.scanner.feed(data) {
+                    // protocol violation mid-stream (headers already sent →
+                    // cannot rewrite the status code → close the connection;
+                    // cf. the proxy's stream interruption)
+                    ngx_core::ngx_warn!("fastcgi protocol error during stream");
+                    drop(sess);
+                    return; // conn drop: close client/upstream fds
+                }
+                // END_REQUEST → the terminal signal (latched once)
+                if sess.scanner.end_request.is_some() {
+                    if let Some(st) = sess.stream.as_mut() {
+                        st.end_seen = true;
+                    }
+                }
+                let mut out: Vec<u8> = Vec::new();
+                match Self::fastcgi_stream_advance(&mut sess, &mut out) {
+                    Err(()) => {
+                        // malformed upstream chunked (headers sent → close)
+                        ngx_core::ngx_warn!("fastcgi stream chunked malformed");
+                        drop(sess);
+                        return;
+                    }
+                    Ok(terminal) => {
+                        if let Some(st) = sess.stream.as_mut() {
+                            st.finishing = terminal;
+                        }
+                        let client_chunked = sess
+                            .stream
+                            .as_ref()
+                            .map(|s| s.framing.client_chunked())
+                            .unwrap_or(false);
+                        let buf = stream_frame_buf(&out, client_chunked, terminal);
+                        if !buf.is_empty() {
+                            conn.write_buf = buf;
+                            conn.write_off = 0;
+                            conn.fastcgi = Some(sess);
+                            self.encrypt_write_buf(&mut conn);
+                            conn.state = ConnState::FastcgiStreaming;
+                            let nc = self.slab.insert(Task::Conn(conn));
+                            self.register_write(nc);
+                            return;
+                        }
+                        if terminal {
+                            self.fastcgi_stream_finalize(conn, sess);
+                            return;
+                        }
+                        // no transferable bytes and not terminal → keep reading
+                        conn.fastcgi = Some(sess);
+                        let nc = self.slab.insert(Task::Conn(conn));
+                        self.register_fastcgi_read(nc);
+                        return;
+                    }
+                }
+            }
+            if res == 0 {
+                // EOF: END_REQUEST seen → clean termination (drain the
+                // remaining body + finalize); otherwise a premature close
+                // (headers already sent → close; cf. "upstream prematurely
+                // closed FastCGI stdout")
+                let end_seen = sess.stream.as_ref().map(|s| s.end_seen).unwrap_or(false);
+                if !end_seen {
+                    ngx_core::ngx_warn!(
+                        "fastcgi upstream closed without END_REQUEST during stream"
+                    );
+                    drop(sess);
+                    return;
+                }
+                let mut out: Vec<u8> = Vec::new();
+                match Self::fastcgi_stream_advance(&mut sess, &mut out) {
+                    Err(()) => {
+                        ngx_core::ngx_warn!("fastcgi stream chunked malformed");
+                        drop(sess);
+                        return;
+                    }
+                    Ok(_) => {
+                        // at EOF with END_REQUEST seen the terminal decision
+                        // is always true (the framing is satisfied or the
+                        // body exhausted)
+                        if let Some(st) = sess.stream.as_mut() {
+                            st.finishing = true;
+                        }
+                        let client_chunked = sess
+                            .stream
+                            .as_ref()
+                            .map(|s| s.framing.client_chunked())
+                            .unwrap_or(false);
+                        let buf = stream_frame_buf(&out, client_chunked, true);
+                        if !buf.is_empty() {
+                            conn.write_buf = buf;
+                            conn.write_off = 0;
+                            conn.fastcgi = Some(sess);
+                            self.encrypt_write_buf(&mut conn);
+                            conn.state = ConnState::FastcgiStreaming;
+                            let nc = self.slab.insert(Task::Conn(conn));
+                            self.register_write(nc);
+                            return;
+                        }
+                        self.fastcgi_stream_finalize(conn, sess);
+                        return;
+                    }
+                }
+            }
+            // res < 0: timeout / IO error mid-stream (headers already sent →
+            // close; cf. the proxy's stream interruption)
+            ngx_core::ngx_warn!("fastcgi stream interrupted (res={})", res);
+            drop(sess);
+            return; // conn drop: close client/upstream fds
+        }
+        // ---- buffered accumulation period ----
         if res > 0 {
             let n = res as usize;
             // SAFETY: Read completed — the kernel no longer writes read_buf
@@ -7983,6 +8153,34 @@ impl HttpServer {
                 drop(sess);
                 self.finish_fastcgi(conn, stdout, stderr);
                 return;
+            }
+            // incremental head parse (the streaming eligibility gate): a
+            // head completing mid-accumulation starts the relay when
+            // eligible (mirrors the proxy's streaming fast path)
+            let method = conn
+                .pending_request
+                .as_ref()
+                .map(|r| r.line.method)
+                .unwrap_or(Method::Get);
+            match sess.head.feed(&sess.scanner.stdout, method) {
+                HeadOutcome::BadGateway => {
+                    // malformed head (cf. the vendor's invalid-header →
+                    // NGX_HTTP_UPSTREAM_INVALID_HEADER; the buffered path
+                    // fails the same stream at assemble time)
+                    ngx_core::ngx_warn!("fastcgi invalid response head");
+                    drop(sess);
+                    self.fastcgi_failed(conn, 502);
+                    return;
+                }
+                HeadOutcome::Ready => {
+                    if self.fastcgi_stream_eligible(&conn, &sess) {
+                        self.fastcgi_stream_start(conn, sess);
+                        return;
+                    }
+                    // not eligible (gzip / no-body framing / 0.9) → buffered
+                    // accumulation (the whole response rides to END_REQUEST)
+                }
+                HeadOutcome::NeedMore => {}
             }
             conn.fastcgi = Some(sess);
             let nc = self.slab.insert(Task::Conn(conn));
@@ -8014,6 +8212,348 @@ impl HttpServer {
         let st = if timeout { 504 } else { 502 };
         drop(sess);
         self.fastcgi_failed(conn, st);
+    }
+
+    /// Streaming eligibility (mirrors the proxy's streaming fast-path
+    /// gate): the head parsed, the body framing carries bytes (a
+    /// non-None framing with a non-zero Content-Length), the response
+    /// and request versions are not 0.9 (a 0.9 client receives the
+    /// body only — the buffered path handles it), and gzip does not
+    /// apply (the relay bypasses the filter chain that compresses —
+    /// cf. [`HttpServer::fastcgi_gzip_applies`]).
+    fn fastcgi_stream_eligible(&self, conn: &HttpConn, sess: &FastcgiSession) -> bool {
+        let framing_ok = match sess.head.body_expect {
+            Some(BodyFraming::Length(n)) => n > 0,
+            Some(BodyFraming::Chunked) | Some(BodyFraming::UntilClose) => true,
+            _ => false,
+        };
+        framing_ok
+            && !sess.head.version.is_09()
+            && conn
+                .pending_request
+                .as_ref()
+                .map(|r| !r.line.version.is_09())
+                .unwrap_or(true)
+            && !self.fastcgi_gzip_applies(conn, sess)
+    }
+
+    /// gzip applicability gate for the streaming fast path (mirrors
+    /// [`HttpServer::proxy_gzip_applies`]: the gzip filter header-filter
+    /// guards — status set 200/403/404, GET method, no app
+    /// Content-Encoding, content-type within gzip_types, client offers
+    /// gzip). The streaming relay bypasses the response-filter chain
+    /// that performs the compression, so an eligible response takes the
+    /// buffered path instead — there the gzip filter compresses the
+    /// whole body. Unknown lengths (chunked / UntilClose) assume
+    /// eligible; the buffered path re-checks gzip_min_length against
+    /// the actual body.
+    fn fastcgi_gzip_applies(&self, conn: &HttpConn, sess: &FastcgiSession) -> bool {
+        let status_ok = sess
+            .head
+            .status
+            .map(|s| matches!(s, 200 | 403 | 404))
+            .unwrap_or(false);
+        if !status_ok {
+            return false;
+        }
+        let method = conn
+            .pending_request
+            .as_ref()
+            .map(|r| r.line.method)
+            .unwrap_or(Method::Get);
+        if method != Method::Get {
+            return false;
+        }
+        if sess
+            .head
+            .headers
+            .iter()
+            .any(|h| h.name.eq_ignore_ascii_case(b"content-encoding"))
+        {
+            return false;
+        }
+        let (server, loc) = self.request_ctx(conn);
+        let gz = self.config.effective_gzip(server, loc);
+        let ct = sess
+            .head
+            .headers
+            .iter()
+            .find(|h| h.name.eq_ignore_ascii_case(b"content-type"))
+            .and_then(|h| std::str::from_utf8(&h.value).ok());
+        let ae = conn
+            .pending_request
+            .as_ref()
+            .and_then(|r| r.header("accept-encoding"));
+        let body_len = match sess.head.body_expect {
+            Some(BodyFraming::Length(n)) => n,
+            _ => usize::MAX,
+        };
+        crate::gzip::should_compress(&gz, ct, body_len, ae)
+    }
+
+    /// Streaming relay advance (mirrors [`HttpServer::stream_advance`]
+    /// over the scanner's STDOUT accumulation): extract relayable bytes
+    /// per the framing mode → `out` (client framing not included). The
+    /// terminal decision: the END_REQUEST signal delimits the response
+    /// (an until-close-style body ends at END_REQUEST, not socket EOF;
+    /// a truncated Content-Length body ends at END_REQUEST too —
+    /// mirroring the buffered path's short body); a framing-satisfied
+    /// body (Content-Length complete / the chunked terminating chunk)
+    /// finalizes without waiting for a lagging END_REQUEST (cf. the
+    /// nginx copy loop's length-complete finalize). Ok(terminal) /
+    /// Err(malformed upstream chunked).
+    fn fastcgi_stream_advance(sess: &mut FastcgiSession, out: &mut Vec<u8>) -> Result<bool, ()> {
+        let body_start = sess.head.hdr_end;
+        let avail = sess.scanner.stdout.len().saturating_sub(body_start);
+        let st = sess.stream.as_mut().expect("流态");
+        let end_seen = st.end_seen;
+        match &mut st.framing {
+            StreamFraming::Length { total } => {
+                let take = avail.min(total.saturating_sub(st.sent));
+                if take > 0 {
+                    out.extend_from_slice(&sess.scanner.stdout[body_start..body_start + take]);
+                    sess.scanner.stdout.drain(..body_start + take);
+                    st.sent += take;
+                }
+                // the body region exhausted (everything received relayed)
+                let remaining = sess.scanner.stdout.len();
+                Ok(st.sent >= *total || (end_seen && remaining == 0))
+            }
+            StreamFraming::Chunked(dec) => {
+                // decoder internal cache incomplete chunk — consume the usable region whole
+                let r = dec.feed(&sess.scanner.stdout[body_start..], out);
+                sess.scanner.stdout.drain(..body_start + avail);
+                match r {
+                    Ok(d) => {
+                        st.sent += out.len();
+                        if d {
+                            // the terminating chunk completes the client
+                            // framing — finalize without waiting for a
+                            // lagging END_REQUEST
+                            Ok(true)
+                        } else if end_seen {
+                            // the stream ended without the terminating
+                            // chunk → malformed (headers already sent →
+                            // the caller closes)
+                            Err(())
+                        } else {
+                            Ok(false)
+                        }
+                    }
+                    Err(_) => Err(()),
+                }
+            }
+            StreamFraming::UntilClose => {
+                out.extend_from_slice(&sess.scanner.stdout[body_start..]);
+                sess.scanner.stdout.drain(..);
+                st.sent += out.len();
+                Ok(end_seen)
+            }
+        }
+    }
+
+    /// Streaming relay start (mirrors the proxy's streaming transition):
+    /// the head parsed and eligible → build the client response head
+    /// (filtered headers + the framing re-frame), send it with the
+    /// first body batch, and move the connection to the streaming
+    /// state. The retry / intercept / health machinery of the proxy
+    /// transition is absent — FastCGI v1 has no retry (errors →
+    /// `fastcgi_failed` 502/504).
+    fn fastcgi_stream_start(&mut self, mut conn: HttpConn, mut sess: Box<FastcgiSession>) {
+        let status = sess.head.status.expect("头部解析完成");
+        let version = sess.head.version;
+        let framing = match sess.head.body_expect {
+            Some(BodyFraming::Length(n)) => StreamFraming::Length { total: n },
+            Some(BodyFraming::Chunked) => StreamFraming::Chunked(ChunkDecoder::new()),
+            Some(BodyFraming::UntilClose) => StreamFraming::UntilClose,
+            _ => unreachable!("eligibility 已检"),
+        };
+        let client_chunked = framing.client_chunked();
+        let keep_alive = conn
+            .pending_request
+            .as_ref()
+            .map(decide_keep_alive)
+            .unwrap_or(false);
+        let headers = proxy::filter_response_headers(&sess.head.headers);
+        let mut resp = HttpResponse::new(version, status);
+        resp.headers = headers.clone();
+        resp.keep_alive = keep_alive;
+        if client_chunked {
+            // client chunked (cf. ngx_http_chunked_filter; the app's
+            // TE header does not survive the filter — the push is the
+            // single framing header)
+            if !resp
+                .headers
+                .iter()
+                .any(|(n, _)| n.eq_ignore_ascii_case("transfer-encoding"))
+            {
+                resp.headers
+                    .push(("Transfer-Encoding".into(), "chunked".into()));
+            }
+        } else if !resp
+            .headers
+            .iter()
+            .any(|(n, _)| n.eq_ignore_ascii_case("content-length"))
+        {
+            if let Some(total) = framing.length() {
+                resp.headers
+                    .push(("Content-Length".into(), total.to_string()));
+            }
+        }
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let hdr_bytes = resp.serialize(now);
+        sess.stream = Some(FastcgiStreamState {
+            framing,
+            sent: 0,
+            finishing: false,
+            end_seen: false,
+            version,
+            status,
+            headers,
+            keep_alive,
+        });
+        // first transfer batch (the body region among received bytes)
+        let mut out: Vec<u8> = Vec::new();
+        let terminal = match Self::fastcgi_stream_advance(&mut sess, &mut out) {
+            Ok(t) => t,
+            Err(()) => {
+                // malformed chunked at the first batch — nothing sent yet → 502
+                ngx_core::ngx_warn!("fastcgi stream chunked malformed");
+                drop(sess);
+                self.fastcgi_failed(conn, 502);
+                return;
+            }
+        };
+        if terminal {
+            // the framing completed within the first batch (a lagging
+            // END_REQUEST cannot be waited for without risking a client
+            // hang) — latch the terminal decision for the write path
+            if let Some(st) = sess.stream.as_mut() {
+                st.finishing = true;
+            }
+        }
+        sess.scanner.stdout.clear();
+        sess.head.hdr_end = 0; // during streaming the body region starts at offset 0
+        let client_chunked = sess
+            .stream
+            .as_ref()
+            .map(|s| s.framing.client_chunked())
+            .unwrap_or(false);
+        let mut buf = hdr_bytes;
+        buf.extend_from_slice(&stream_frame_buf(&out, client_chunked, terminal));
+        conn.fastcgi = Some(sess);
+        conn.write_buf = buf;
+        conn.write_off = 0;
+        self.encrypt_write_buf(&mut conn);
+        conn.state = ConnState::FastcgiStreaming;
+        let nc = self.slab.insert(Task::Conn(conn));
+        self.register_write(nc);
+    }
+
+    /// Streaming-relay client-write CQE (mirrors
+    /// [`HttpServer::on_proxy_stream_write`]): partial writes
+    /// resubmit; a chunk fully sent → continue reading the responder
+    /// (ping-pong); terminal → finalize (pool the fd on a clean
+    /// END_REQUEST + LOG + keepalive/close).
+    fn on_fastcgi_stream_write(&mut self, res: i32, cookie: Cookie) {
+        let task = match self.remove_task(cookie) {
+            Some(t) => t,
+            None => return,
+        };
+        let mut conn = match Arc::try_unwrap(task) {
+            Ok(Task::Conn(c)) => c,
+            Ok(_) | Err(_) => return,
+        };
+        if res == -libc::EAGAIN {
+            // client socket buffer full → POLLOUT wait, then retry the
+            // relay write (cf. ngx_retry_write / EPOLLOUT — the write_buf
+            // and write_off survive in the conn; the operation is never
+            // dropped on a transient EAGAIN)
+            let fd = conn.fd;
+            conn.write_wait_from = Some(ConnState::FastcgiStreaming);
+            conn.state = ConnState::WriteWait;
+            let nc = self.slab.insert(Task::Conn(conn));
+            self.register_pollout(nc, fd);
+            return;
+        }
+        if res < 0 {
+            ngx_core::ngx_warn!("fastcgi stream client write error: {}", res);
+            return; // conn/sess drop: close fds
+        }
+        let sess = conn.fastcgi.take().expect("fastcgi 会话");
+        conn.write_off += res as usize;
+        if conn.write_off < conn.write_buf.len() {
+            // partial write: resubmit the remainder (cf. the
+            // ngx_writev_chain loop — the session survives across short
+            // writes; dropping it would close the responder fd mid-stream)
+            conn.fastcgi = Some(sess);
+            let nc = self.slab.insert(Task::Conn(conn));
+            self.register_write(nc);
+            return;
+        }
+        conn.write_buf.clear();
+        conn.write_off = 0;
+        // write complete: the terminal decision latched by the last
+        // relay advance → finalize; otherwise ping-pong back to the
+        // responder read
+        let terminal = sess.stream.as_ref().map(|s| s.finishing).unwrap_or(false);
+        if !terminal {
+            conn.state = ConnState::FastcgiReading;
+            conn.fastcgi = Some(sess);
+            let nc = self.slab.insert(Task::Conn(conn));
+            self.register_fastcgi_read(nc);
+            return;
+        }
+        self.fastcgi_stream_finalize(conn, sess);
+    }
+
+    /// Streaming finalize (mirrors the proxy stream-write completion
+    /// tail): pool the responder fd on a clean END_REQUEST, log the
+    /// responder stderr, synthesize the LOG-phase entry, and finalize
+    /// the client connection (keepalive or close).
+    fn fastcgi_stream_finalize(&mut self, mut conn: HttpConn, mut sess: Box<FastcgiSession>) {
+        // responder stderr logging (cf. the buffered path's "FastCGI
+        // sent in stderr" — the trailing CR/LF/./space scrub mirrors
+        // the vendor's message trimming)
+        if !sess.scanner.stderr.is_empty() {
+            let text = String::from_utf8_lossy(&sess.scanner.stderr);
+            let trimmed = text.trim_end_matches(['\r', '\n', '.', ' ']);
+            ngx_core::ngx_warn!("FastCGI sent in stderr: \"{}\"", trimmed);
+        }
+        // pool the responder fd on a clean END_REQUEST (mirrors the
+        // buffered path's clean-END_REQUEST pooling — a framing-complete
+        // finalize without END_REQUEST closes the fd instead: only a
+        // cleanly completed exchange is cached)
+        if let Some(key) = sess.pool_key.take() {
+            let clean = sess.stream.as_ref().map(|s| s.end_seen).unwrap_or(false);
+            if clean && sess.fd >= 0 && self.fastcgi_pool_has_room(FASTCGI_POOL_CAP, &key) {
+                self.fastcgi_pool.entry(key).or_default().push(sess.fd);
+                sess.fd = -1; // a pooled fd must not be closed by Drop
+            }
+        }
+        let st = sess.stream.take().expect("流态");
+        drop(sess); // close the fd (no-op when pooled)
+                    // client finalization: LOG phase (cf. the finalize logging;
+                    // r->sent semantics via the sent_bytes hint) + keepalive/close
+        let keep_alive = st.keep_alive;
+        let log_line = match conn.pending_request.as_ref() {
+            Some(r) => {
+                let mut lr = HttpResponse::new(st.version, st.status);
+                // the header list moves into the synthesized log response
+                // (keep_alive pre-copied; `st` is not read afterwards)
+                lr.headers = st.headers;
+                lr.keep_alive = keep_alive;
+                lr.sent_bytes = Some(st.sent);
+                self.run_log_phase(&conn, r, &lr)
+            }
+            None => None,
+        };
+        conn.keep_alive = keep_alive;
+        conn.log_line = log_line;
+        self.finish_response(conn);
     }
 
     /// Response completion (cf. the vendor's header-done → body →
@@ -17283,6 +17823,531 @@ mod tests {
         assert_eq!(p("DOCUMENT_URI").as_deref(), Some("/index.php/about"));
         assert_eq!(p("REQUEST_URI").as_deref(), Some("/index.php/about?x=1"));
         assert_eq!(p("QUERY_STRING").as_deref(), Some("x=1"));
+    }
+
+    // ---- fastcgi streaming relay tests (C1: incremental response
+    // relay — the buffered path stays as the fallback) ----
+
+    /// A single STDOUT record wrapping `payload` — no END_REQUEST
+    /// (the premature-close / malformed-head scenarios: the stream
+    /// ends or fails before the terminal record).
+    fn fpm_stdout_record(payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let pad = crate::fastcgi::padding_for(payload.len());
+        crate::fastcgi::write_record_header(
+            &mut out,
+            crate::fastcgi::FCGI_STDOUT,
+            payload.len(),
+            pad,
+        );
+        out.extend_from_slice(payload);
+        out.extend_from_slice(&vec![0u8; pad]);
+        out
+    }
+
+    /// Large response without CL/TE (the typical php-fpm shape) → the
+    /// streaming relay: the client framing is chunked (the buffered
+    /// path would re-frame with Content-Length — the TE marker proves
+    /// the relay path was taken); the body is exact across multiple
+    /// reads.
+    #[test]
+    fn fastcgi_streamed_large_response() {
+        let root = test_root("fcgi-stream-big");
+        let total = 200 * 1024usize;
+        let body: Vec<u8> = (0..total).map(|i| (i % 251) as u8).collect();
+        let head = b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n\r\n";
+        let mut records: Vec<Vec<u8>> = Vec::new();
+        let mut first = head.to_vec();
+        first.extend_from_slice(&body[..4096]);
+        records.push(first);
+        for c in body[4096..].chunks(40960) {
+            records.push(c.to_vec());
+        }
+        let refs: Vec<&[u8]> = records.iter().map(|r| r.as_slice()).collect();
+        let resp = fpm_response(&refs);
+        let (faddr, _capture, fh) = spawn_fake_fpm(resp, false);
+        let config = fcgi_config(faddr.to_string(), root.to_path_buf(), vec![], false);
+        let (jh, handle, addr) = spawn_config(config);
+        let mut s = connect(addr);
+        s.set_read_timeout(Some(std::time::Duration::from_secs(20)))
+            .unwrap();
+        s.write_all(b"GET /big.php HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut r = BufReader::new(s);
+        let mr = read_message(&mut r);
+        assert_eq!(mr.status, 200);
+        assert_eq!(
+            mr.header("transfer-encoding"),
+            Some("chunked"),
+            "流式中继应重帧为 chunked（缓冲路径会给 CL）"
+        );
+        assert_eq!(mr.header("content-length"), None);
+        assert_eq!(mr.body.len(), total);
+        assert_eq!(mr.body, body, "流式分块内容应完整有序");
+        handle.stop();
+        jh.join().unwrap();
+        fh.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// The php-fpm shape (no status line, `Status:` header) with a large
+    /// body → the streaming relay: the status is inferred from the
+    /// header, the header is stripped, the body rides chunked.
+    #[test]
+    fn fastcgi_streamed_status_header_shape() {
+        let root = test_root("fcgi-stream-status");
+        let total = 100 * 1024usize;
+        let body: Vec<u8> = (0..total).map(|i| (i % 251) as u8).collect();
+        let head = b"Status: 200 OK\r\nContent-Type: text/plain\r\n\r\n";
+        let mut records: Vec<Vec<u8>> = Vec::new();
+        let mut first = head.to_vec();
+        first.extend_from_slice(&body[..4096]);
+        records.push(first);
+        for c in body[4096..].chunks(40960) {
+            records.push(c.to_vec());
+        }
+        let refs: Vec<&[u8]> = records.iter().map(|r| r.as_slice()).collect();
+        let resp = fpm_response(&refs);
+        let (faddr, _capture, fh) = spawn_fake_fpm(resp, false);
+        let config = fcgi_config(faddr.to_string(), root.to_path_buf(), vec![], false);
+        let (jh, handle, addr) = spawn_config(config);
+        let mut s = connect(addr);
+        s.set_read_timeout(Some(std::time::Duration::from_secs(20)))
+            .unwrap();
+        s.write_all(b"GET /index.php HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut r = BufReader::new(s);
+        let mr = read_message(&mut r);
+        assert_eq!(mr.status, 200, "Status: 头应推断为响应状态");
+        assert_eq!(mr.header("status"), None, "Status: 头不应转发给客户端");
+        assert_eq!(mr.header("transfer-encoding"), Some("chunked"));
+        assert_eq!(mr.body, body);
+        handle.stop();
+        jh.join().unwrap();
+        fh.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// App-declared `TE: chunked` + a large chunk-encoded body → the
+    /// relay decodes and re-encodes: the client sees one canonical
+    /// `TE: chunked` + the decoded body (the app's TE header does not
+    /// survive the filter — the pushed one is the single framing
+    /// header).
+    #[test]
+    fn fastcgi_streamed_chunked_app() {
+        let root = test_root("fcgi-stream-chunked-app");
+        let total = 100 * 1024usize;
+        let body: Vec<u8> = (0..total).map(|i| (i % 251) as u8).collect();
+        // chunk-encode the body (4096-byte chunks + the terminating chunk)
+        let mut encoded: Vec<u8> = Vec::new();
+        for c in body.chunks(4096) {
+            encoded.extend_from_slice(format!("{:x}\r\n", c.len()).as_bytes());
+            encoded.extend_from_slice(c);
+            encoded.extend_from_slice(b"\r\n");
+        }
+        encoded.extend_from_slice(b"0\r\n\r\n");
+        let head = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+        // the chunk framing spans STDOUT records (the decoder's internal
+        // cache bridges the record boundaries)
+        let mut records: Vec<Vec<u8>> = Vec::new();
+        let mut first = head.to_vec();
+        first.extend_from_slice(&encoded[..4096]);
+        records.push(first);
+        for c in encoded[4096..].chunks(40960) {
+            records.push(c.to_vec());
+        }
+        let refs: Vec<&[u8]> = records.iter().map(|r| r.as_slice()).collect();
+        let resp = fpm_response(&refs);
+        let (faddr, _capture, fh) = spawn_fake_fpm(resp, false);
+        let config = fcgi_config(faddr.to_string(), root.to_path_buf(), vec![], false);
+        let (jh, handle, addr) = spawn_config(config);
+        let mut s = connect(addr);
+        s.set_read_timeout(Some(std::time::Duration::from_secs(20)))
+            .unwrap();
+        s.write_all(b"GET /chunked.php HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut r = BufReader::new(s);
+        let mr = read_message(&mut r);
+        assert_eq!(mr.status, 200);
+        assert_eq!(mr.header("transfer-encoding"), Some("chunked"));
+        assert_eq!(mr.body, body, "chunked 应用输出应解码后重帧转发");
+        handle.stop();
+        jh.join().unwrap();
+        fh.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// The responder sends the head + a partial body (Content-Length
+    /// declared larger) and closes without END_REQUEST → the mid-stream
+    /// premature close (headers already sent → the connection closes;
+    /// cf. "upstream prematurely closed FastCGI stdout").
+    #[test]
+    fn fastcgi_streamed_premature_close() {
+        let root = test_root("fcgi-stream-premature");
+        let head = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 100000\r\n\r\n";
+        let mut payload = head.to_vec();
+        payload.extend_from_slice(&[b'x'; 100]);
+        // one STDOUT record, no END_REQUEST — spawn_fake_fpm writes the
+        // stream then drops (EOF)
+        let resp = fpm_stdout_record(&payload);
+        let (faddr, _capture, fh) = spawn_fake_fpm(resp, false);
+        let config = fcgi_config(faddr.to_string(), root.to_path_buf(), vec![], false);
+        let (jh, handle, addr) = spawn_config(config);
+        let mut s = connect(addr);
+        s.set_read_timeout(Some(std::time::Duration::from_secs(10)))
+            .unwrap();
+        s.write_all(b"GET /x.php HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut r = BufReader::new(s);
+        let (status, headers) = read_head(&mut r);
+        assert_eq!(status, 200, "头部已发出（流式转场先于 premature close）");
+        let cl: usize = headers
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case("content-length"))
+            .map(|(_, v)| v.parse().unwrap())
+            .unwrap();
+        assert_eq!(cl, 100000, "CL 应透传（应用头部）");
+        let mut body = vec![0u8; 100000];
+        let mut filled = 0;
+        let mut eof = false;
+        loop {
+            match r.read(&mut body[filled..]) {
+                Ok(0) => {
+                    eof = true;
+                    break;
+                }
+                Ok(n) => filled += n,
+                Err(_) => break, // timeout/reset — not a clean close
+            }
+        }
+        assert!(eof, "premature close 应关闭连接（FIN）");
+        assert_eq!(filled, 100, "只应收到关闭前已发出的 100 字节");
+        handle.stop();
+        jh.join().unwrap();
+        fh.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A malformed head (a header line without the colon separator, no
+    /// END_REQUEST) → the streaming head parse rejects → 502 (equivalent
+    /// to the buffered path's assemble MalformedHeader).
+    #[test]
+    fn fastcgi_streamed_malformed_head_502() {
+        let root = test_root("fcgi-stream-badhead");
+        // a malformed head inside a well-framed STDOUT record, no
+        // END_REQUEST — the head parse rejects before the terminal record
+        let resp = fpm_stdout_record(b"garbage-line\r\n\r\n");
+        let (faddr, _capture, fh) = spawn_fake_fpm(resp, false);
+        let config = fcgi_config(faddr.to_string(), root.to_path_buf(), vec![], false);
+        let (jh, handle, addr) = spawn_config(config);
+        let mut s = connect(addr);
+        s.set_read_timeout(Some(std::time::Duration::from_secs(10)))
+            .unwrap();
+        s.write_all(b"GET /x.php HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut r = BufReader::new(s);
+        let mr = read_message(&mut r);
+        assert_eq!(mr.status, 502, "非法头部应即时 502（无需等待 END_REQUEST）");
+        handle.stop();
+        jh.join().unwrap();
+        fh.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A gzip-eligible large response (text/html + Accept-Encoding:
+    /// gzip + gzip on) takes the buffered path (the relay bypasses the
+    /// compression filter chain): the output is genuinely compressed
+    /// and re-framed with Content-Length (no chunked TE).
+    #[test]
+    fn fastcgi_streamed_gzip_eligible_buffered() {
+        let root = test_root("fcgi-stream-gzip");
+        let total = 100 * 1024usize;
+        let body: Vec<u8> = std::iter::repeat_n(b'a', total).collect();
+        let mut head = b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n".to_vec();
+        head.extend_from_slice(format!("Content-Length: {}\r\n\r\n", total).as_bytes());
+        // the record cap is 65535 bytes — split the stream into records
+        let mut records: Vec<Vec<u8>> = Vec::new();
+        let mut first = head.clone();
+        first.extend_from_slice(&body[..4096]);
+        records.push(first);
+        for c in body[4096..].chunks(32768) {
+            records.push(c.to_vec());
+        }
+        let refs: Vec<&[u8]> = records.iter().map(|r| r.as_slice()).collect();
+        let resp = fpm_response(&refs);
+        let (faddr, _capture, fh) = spawn_fake_fpm(resp, false);
+        let config = fcgi_config(faddr.to_string(), root.to_path_buf(), vec![], true);
+        let (jh, handle, addr) = spawn_config(config);
+        let mut s = connect(addr);
+        s.set_read_timeout(Some(std::time::Duration::from_secs(20)))
+            .unwrap();
+        s.write_all(b"GET /index.php HTTP/1.1\r\nHost: t\r\nAccept-Encoding: gzip\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut r = BufReader::new(s);
+        let mr = read_message(&mut r);
+        assert_eq!(mr.status, 200);
+        let ce = mr
+            .headers
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case("content-encoding"))
+            .map(|(_, v)| v.clone());
+        assert_eq!(
+            ce.as_deref(),
+            Some("gzip"),
+            "gzip 适用响应应走缓冲路径（过滤器链压缩）"
+        );
+        assert_eq!(&mr.body[..2], &[0x1f, 0x8b], "响应体应真实压缩");
+        assert_eq!(
+            mr.header("transfer-encoding"),
+            None,
+            "缓冲路径不应出现 chunked TE"
+        );
+        handle.stop();
+        jh.join().unwrap();
+        fh.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// `fastcgi_keep_conn` + a large streamed response: the fd is pooled
+    /// at the streaming finalize (clean END_REQUEST) → the second
+    /// request reuses the same responder connection.
+    #[test]
+    fn fastcgi_stream_keep_conn_pooling() {
+        let root = test_root("fcgi-stream-keepalive");
+        let total = 100 * 1024usize;
+        let body: Vec<u8> = (0..total).map(|i| (i % 251) as u8).collect();
+        let head = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\n";
+        let mut records: Vec<Vec<u8>> = Vec::new();
+        let mut first = head.to_vec();
+        first.extend_from_slice(&body[..4096]);
+        records.push(first);
+        for c in body[4096..].chunks(40960) {
+            records.push(c.to_vec());
+        }
+        let refs: Vec<&[u8]> = records.iter().map(|r| r.as_slice()).collect();
+        let resp = fpm_response(&refs);
+        let (faddr, conns, reqs, stop, fh) = spawn_keepalive_fpm(resp);
+        let config = fcgi_config_keep_conn(faddr.to_string(), root.to_path_buf(), vec![], true);
+        let (jh, handle, addr) = spawn_config(config);
+        // request 1: reading the response to completion guarantees the
+        // exchange finished (and the fd was pooled at the finalize) before
+        // request 2 arrives — the write CQE (finalize) completes before the
+        // second request's CQEs (causality: the client reads the response
+        // before sending the next request)
+        {
+            let mut s = connect(addr);
+            s.set_read_timeout(Some(std::time::Duration::from_secs(20)))
+                .unwrap();
+            s.write_all(b"GET /index.php HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+                .unwrap();
+            let mut r = BufReader::new(s);
+            let mr = read_message(&mut r);
+            assert_eq!(mr.status, 200);
+            assert_eq!(mr.body.len(), total);
+            assert_eq!(mr.body, body);
+        }
+        // request 2 on a fresh client connection → anginx must reuse the
+        // pooled responder connection
+        {
+            let mut s = connect(addr);
+            s.set_read_timeout(Some(std::time::Duration::from_secs(20)))
+                .unwrap();
+            s.write_all(b"GET /index.php HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+                .unwrap();
+            let mut r = BufReader::new(s);
+            let mr = read_message(&mut r);
+            assert_eq!(mr.status, 200);
+            assert_eq!(mr.body, body);
+        }
+        assert_eq!(
+            conns.load(Ordering::Relaxed),
+            1,
+            "keep_conn 应复用同一 responder 连接（流式 finalize 回池）"
+        );
+        assert_eq!(reqs.load(Ordering::Relaxed), 2, "两个请求都应被服务");
+        stop.store(true, Ordering::Relaxed);
+        handle.stop();
+        jh.join().unwrap();
+        fh.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Streaming-relay partial-write resubmission must keep the responder
+    /// session alive (mirrors the proxy's partial-write test — dropping
+    /// the session would close the responder fd mid-stream and leave the
+    /// next write CQE panicking on the session expect).
+    #[test]
+    fn fastcgi_stream_write_partial_keeps_session() {
+        let root = test_root("fcgi-stream-partial");
+        let mut server = HttpServer::bind(fcgi_config(
+            "127.0.0.1:1".to_string(),
+            root.clone(),
+            vec![],
+            false,
+        ))
+        .unwrap();
+        let mut sv = [0 as libc::c_int; 2];
+        assert_eq!(
+            unsafe {
+                libc::socketpair(
+                    libc::AF_UNIX,
+                    libc::SOCK_STREAM | libc::SOCK_CLOEXEC,
+                    0,
+                    sv.as_mut_ptr(),
+                )
+            },
+            0
+        );
+        let (up_fd, cl_fd) = (sv[0], sv[1]);
+        let sess = Box::new(FastcgiSession {
+            sockaddr: unsafe { mem::zeroed() },
+            sa_len: 0,
+            fd: up_fd, // a live responder fd — the partial branch must not close it
+            phase: FastcgiPhase::Reading,
+            read_buf: Arc::from(vec![0u8; READ_BUF_CAP].into_boxed_slice()),
+            req_buf: Vec::new(),
+            req_off: 0,
+            scanner: RecordScanner::new(),
+            timeouts: ProxyTimeouts::default(),
+            pool_key: None,
+            head: HeadParser::new(),
+            stream: Some(FastcgiStreamState {
+                framing: StreamFraming::Length { total: 100 },
+                sent: 0,
+                finishing: false,
+                end_seen: false,
+                version: HttpVersion::HTTP_1_1,
+                status: 200,
+                headers: Vec::new(),
+                keep_alive: false,
+            }),
+        });
+        let mut conn = HttpConn::new(cl_fd, "127.0.0.1:1".parse().unwrap());
+        conn.state = ConnState::FastcgiStreaming;
+        conn.fastcgi = Some(sess);
+        conn.write_buf = vec![0u8; 100];
+        let cookie = server.slab.insert(Task::Conn(conn));
+        // partial completion: 40 of 100 bytes sent → resubmit the remainder
+        server.on_fastcgi_stream_write(40, cookie);
+        assert!(
+            unsafe { libc::fcntl(up_fd, libc::F_GETFD) } >= 0,
+            "部分写重提交不得关闭 responder fd（会话丢失 → 下一次写 CQE panic）"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Incremental delivery: the responder sends the head + the first
+    /// body chunk, pauses 500ms, then sends the rest — the client reads
+    /// the first chunk within a 250ms window (the buffered path would
+    /// hold everything until END_REQUEST → the read times out).
+    #[test]
+    fn fastcgi_streamed_incremental_delivery() {
+        let root = test_root("fcgi-stream-incremental");
+        let c1: Vec<u8> = std::iter::repeat_n(b'x', 4096).collect();
+        let c2: Vec<u8> = std::iter::repeat_n(b'y', 4096).collect();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (r1, r2) = (c1.clone(), c2.clone());
+        let fh = std::thread::spawn(move || {
+            let (mut stream, _) = match listener.accept() {
+                Ok(v) => v,
+                Err(_) => return,
+            };
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
+            if !read_fastcgi_request(&mut stream).unwrap_or(false) {
+                return;
+            }
+            // record 1: head + the first body chunk
+            let mut rec = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\n".to_vec();
+            rec.extend_from_slice(&r1);
+            let mut out: Vec<u8> = Vec::new();
+            let pad = crate::fastcgi::padding_for(rec.len());
+            crate::fastcgi::write_record_header(
+                &mut out,
+                crate::fastcgi::FCGI_STDOUT,
+                rec.len(),
+                pad,
+            );
+            out.extend_from_slice(&rec);
+            out.extend_from_slice(&vec![0u8; pad]);
+            if stream.write_all(&out).is_err() {
+                return;
+            }
+            let _ = stream.flush();
+            // the pause: the second write (and END_REQUEST) come later
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            // record 2: the second chunk + END_REQUEST
+            let mut out2: Vec<u8> = Vec::new();
+            let pad = crate::fastcgi::padding_for(r2.len());
+            crate::fastcgi::write_record_header(
+                &mut out2,
+                crate::fastcgi::FCGI_STDOUT,
+                r2.len(),
+                pad,
+            );
+            out2.extend_from_slice(&r2);
+            out2.extend_from_slice(&vec![0u8; pad]);
+            crate::fastcgi::write_record_header(&mut out2, crate::fastcgi::FCGI_END_REQUEST, 8, 0);
+            out2.extend_from_slice(&0u32.to_be_bytes());
+            out2.push(0);
+            out2.extend_from_slice(&[0u8; 3]);
+            let _ = stream.write_all(&out2);
+            let _ = stream.flush();
+            drop(stream);
+        });
+        let config = fcgi_config(addr.to_string(), root.to_path_buf(), vec![], false);
+        let (jh, handle, addr) = spawn_config(config);
+        let mut s = connect(addr);
+        // the 250ms window: the first chunk must arrive well within it
+        // (the responder pauses 500ms before the second write)
+        s.set_read_timeout(Some(std::time::Duration::from_millis(250)))
+            .unwrap();
+        s.write_all(b"GET /x.php HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut r = BufReader::new(s.try_clone().unwrap());
+        let (status, headers) = read_head(&mut r);
+        assert_eq!(status, 200);
+        assert!(
+            headers
+                .iter()
+                .any(|(n, v)| n.eq_ignore_ascii_case("transfer-encoding") && v == "chunked"),
+            "无 CL/TE 应用输出应流式重帧为 chunked"
+        );
+        // the first chunk: readable within the window (incremental proof)
+        let mut line = String::new();
+        r.read_line(&mut line)
+            .expect("首块应在 responder 停顿结束前送达（增量中继）");
+        let size = usize::from_str_radix(line.trim(), 16).expect("chunk 尺寸行");
+        let mut data = vec![0u8; size + 2];
+        r.read_exact(&mut data).expect("chunk 数据");
+        assert_eq!(&data[..size], &c1[..size.min(c1.len())]);
+        // drain the rest (the timeout lifts — the second write comes after
+        // the pause; SO_RCVTIMEO is socket-wide, the clone shares it)
+        s.set_read_timeout(Some(std::time::Duration::from_secs(10)))
+            .unwrap();
+        let mut out: Vec<u8> = Vec::new();
+        loop {
+            let mut line = String::new();
+            r.read_line(&mut line).unwrap();
+            let size = usize::from_str_radix(line.trim(), 16).unwrap();
+            if size == 0 {
+                let mut t = String::new();
+                r.read_line(&mut t).unwrap();
+                break;
+            }
+            let mut data = vec![0u8; size + 2];
+            r.read_exact(&mut data).unwrap();
+            out.extend_from_slice(&data[..size]);
+        }
+        let mut body = c1.clone();
+        body.extend_from_slice(&out);
+        let mut want = c1.clone();
+        want.extend_from_slice(&c2);
+        assert_eq!(body, want, "增量送达的完整体应精确有序");
+        handle.stop();
+        jh.join().unwrap();
+        fh.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

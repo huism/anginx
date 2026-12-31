@@ -16,7 +16,14 @@
   (no functional gap under the buffered architecture; throughput
   superseded by session 22 — see the report's session-22 section
   and the "Last updated" bullet below)
-- **Last updated**: 2026-12-31 (session 42: **FastCGI keepalive —
+- **Last updated**: 2026-12-31 (session 43: **FastCGI streaming
+  relay (residual C1) — the incremental response relay mirroring the
+  proxy relay: the incremental head parse (the optional status line /
+  the php-fpm `Status:`-header shape), END_REQUEST-keyed termination,
+  the gzip-gated buffered fallback, keep_conn pooling at stream
+  finalize; test-driven + dual-environment real php-fpm e2e;
+  workspace 770 → 786, clippy/fmt clean — details in the session-43
+  record below**. Session 42: **FastCGI keepalive —
   `fastcgi_keep_conn` + the responder connection pool (single-target
   reuse, an enhancement over nginx's upstream-group-only caching),
   test-driven + dual-environment real php-fpm e2e; workspace 765 →
@@ -345,12 +352,13 @@
 > verification (remote configured via SSH — confirm Actions
 > enabled + ci.yml runs on PR/push) and wrk/wrk2 benchmarking
 > (external repo builds restricted); open code/doc issues are
-> tracked in ISSUES.md (open as of session 42: the FastCGI v1 scope
-> residuals — streaming relay (design recorded in
-> [`fastcgi-streaming.md`](fastcgi-streaming.md); implementation is the
-> next task, deferred to a fresh session) / h2 clients — plus the B/D hot-path
+> tracked in ISSUES.md (open as of session 43: the FastCGI v1 scope
+> residual — h2 clients (h2 + fastcgi → 501) — plus the B/D hot-path
 > residual (~1.0µs ut-side user-space constants
-> + ~0.7µs st-side ring structure, perf-profile-driven); session 42
+> + ~0.7µs st-side ring structure, perf-profile-driven); session 43
+> closed the streaming-relay residual (C1 — branch
+> `feat/fastcgi-streaming`; design + implementation record in
+> [`fastcgi-streaming.md`](fastcgi-streaming.md)); session 42
 > closed the FastCGI upstream-keepalive-pool residual (`fastcgi_keep_conn`
 > + the responder connection pool); session 41
 > closed four FastCGI ledger residuals — `fastcgi_index`, per-phase
@@ -569,6 +577,79 @@ Below are historical "next steps" records (all completed/closed):
     still dropped
 - Test growth: Linux 326 → 336 (http 230 → 240); host-side pure
   logic 179
+
+## Session 43 record (2026-12-31: FastCGI streaming relay (residual C1) — incremental response relay mirroring the proxy relay; branch `feat/fastcgi-streaming`)
+
+The FastCGI residual ledger's streaming-relay item — implemented from
+the session-42 design record ([`fastcgi-streaming.md`](fastcgi-streaming.md),
+§8 the implementation record), re-verified against the vendor source
+before editing. One PR, test-driven with dual-environment (dev VM
+aarch64 + demo server x86_64) real php-fpm e2e; workspace 770 → 786,
+clippy/fmt clean.
+
+- **Incremental head parse (`HeadParser`, fastcgi.rs)** — parses the
+  response head over the growing STDOUT stream: first-line
+  classification (the status line is optional — discriminator: the
+  `HTTP/` prefix at 5 bytes or the first LF), the byte-wise
+  status-line validator (the early-502 property), the blank-line scan
+  and the one-shot strict block parse. Equivalence guards over the
+  shared lenient parser: strict colon-separator pre-validation
+  (mirrors `assemble_response`'s MalformedHeader) + a monotonic
+  failure latch (test-exposed non-idempotence: the destructive
+  `Status:` strip). The status inference mirrors the buffered path
+  (status line → `Status:` → Location→302 → 200); `body_framing`
+  decides the relay framing.
+- **Streaming relay (http_server.rs)** — mirrors the proxy relay:
+  `FastcgiStreamState` on `FastcgiSession` +
+  `ConnState::FastcgiStreaming` (dispatch / write-wait resume
+  wiring); the eligibility gate (framing carries bytes + non-0.9 +
+  `fastcgi_gzip_applies` — gzip-eligible responses take the buffered
+  path, the relay bypasses the compression filter chain); the
+  streaming transition builds the client head (filtered headers +
+  the canonical TE/CL push) and relays the first batch; the
+  ping-pong write/read cycle; `on_fastcgi_stream_write` (EAGAIN →
+  POLLOUT; partial → resubmit; complete → re-arm or finalize).
+- **Termination semantics** — END_REQUEST delimits the response (an
+  until-close-style body ends at END_REQUEST, not socket EOF — pooled
+  connections never EOF; a truncated Content-Length body ends at
+  END_REQUEST — buffered-path equivalence). The framing-completion
+  safety valve: a length-satisfied / chunked-terminating body
+  finalizes without waiting for a lagging END_REQUEST (the nginx copy
+  loop's equivalence — avoids a client hang on a dead responder); a
+  chunked decoder left incomplete at END_REQUEST → close. Mid-stream
+  errors / premature close → connection close (headers already sent).
+- **keep_conn pooling at stream finalize** — the fd returns to the
+  pool on a clean END_REQUEST (the gate mirrors the buffered path's
+  pooling); a framing-complete finalize without END_REQUEST closes
+  the fd instead.
+- **Vendor re-check finding** — nginx's `ngx_http_parse_header_line`
+  ignores `HTTP/` status lines on upstream responses (the IIS special
+  case → `sw_ignore_line`); nginx's FastCGI status comes solely from
+  the `Status:` header / the inference. anginx's buffered path extends
+  the vendor (the status line is honored) — the streaming head parse
+  mirrors anginx's buffered inference, keeping the two paths
+  equivalent on any stream.
+
+Tests: 7 head-parse units (both status forms + inference/framing +
+the assemble-equivalence corpus across feed chunkings + errors +
+incomplete heads + split lines/idempotence); 9 streaming integrations
+(large until-close / chunked-app / Status-header shapes, premature
+close, malformed head, the gzip gate, keep_conn pooling at finalize,
+partial-write session survival, incremental delivery under a
+responder pause). Dual-environment live e2e against real php-fpm (VM
+aarch64 + demo server x86_64): streaming chunked re-framing + exact
+bodies, keep_conn pooling/reuse (the pooled connection observable via
+the responder-side established-connection count), the gzip-eligible
+buffered fallback (compressed), the `Status:`-header 404 inference,
+incremental delivery (the first chunk readable before a 1s responder
+pause). The server side ran a scratch instance (the running demo
+deployment untouched — the redeploy stays an external-dependency
+item).
+
+Remaining open (ISSUES ledger): the FastCGI v1 scope residual — h2
+clients (h2 + fastcgi → 501) — and the B/D hot-path residual
+(perf-profile-driven); external dependencies (demo server redeploy on
+the latest main, CI remote verification, wrk benchmarks) unchanged.
 
 ## Session 42 record (2026-12-31: FastCGI keepalive — `fastcgi_keep_conn` + the responder connection pool (single-target reuse); branch `feat/fastcgi-keepalive`)
 
