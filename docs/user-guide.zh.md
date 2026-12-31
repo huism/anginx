@@ -142,7 +142,7 @@ server 级（对照 nginx 合并语义；gzip/client_max_body_size/error_page
 | `listen` | `addr[:port] [ssl] [reuseport]` | 监听地址；ssl 标志启用 TLS（须配证书指令）；`reuseport` 置位监听 socket 的 SO_REUSEPORT（对照 ngx_listening_t.reuseport——偏差：本项目 worker 共享 master 监听 fd、io_uring 唤醒天然分发，无需 per-worker socket 克隆；标志置位为正确性）。多 listener 已实现（对照 ngx_open_listening_sockets 数组：地址去重、同地址多 server 共享 socket 由 Host/SNI 路由；ssl 按该地址首 server 归组——偏差：同地址 ssl 混配取首 server） |
 | `ssl_certificate` | `path` | PEM 证书链（rustls + ring；bind 期加载，失败宽容回退明文——§8） |
 | `ssl_certificate_key` | `path` | PEM 私钥 |
-| `server_name` | `name... [default_server]` | Host 路由参与（对照 ngx_http_find_virtual_server：精确 > 前导通配 `*.suffix` > 尾通配 `prefix.*`（候选间最长后缀/前缀优先——对照 wc_head/wc_tail 链）> 正则 `~pat` > 默认 server；大小写不敏感；配置期校验 EMERG）。`default_server` 标志使本 server 成为该 address:port 的默认（对照 ngx_http.c:1305-1317；重复 → EMERG；无标志时首个声明 server 为默认）。TLS SNI 证书选择参与（精确/首段通配，§8）；偏差：TLS 连接 server 选择按 Host（nginx 以 SNI 优先） |
+| `server_name` | `name... [default_server]` | Host 路由参与（对照 ngx_http_find_virtual_server：精确 > 前导通配 `*.suffix` > 尾通配 `prefix.*`（候选间最长后缀/前缀优先——对照 wc_head/wc_tail 链）> 正则 `~pat` > 默认 server；大小写不敏感；配置期校验 EMERG）。`default_server` 标志使本 server 成为该 address:port 的默认（对照 ngx_http.c:1305-1317；重复 → EMERG；无标志时首个声明 server 为默认）。匹配作用域限定于接受监听的 server 组（对照 nginx per-addr_conf virtual_names 树——他监听器的 server_name 不会劫持本连接），且 Host/`:authority` 值在匹配前去端口（对照 ngx_http_validate_host——`name:port` 匹配 `name`）。TLS SNI 证书与 server 偏好参与（§8） |
 | `root` | `path`，缺省 **html** | 静态根 |
 | `index` | `file...`，缺省 **index.html** | 目录默认文件 |
 | `etag` | `on\|off`，缺省 off | ETag（"%xT-%xO" 格式对照 nginx） |
@@ -265,7 +265,7 @@ TLS-h2 与流任务共享 rustls 会话——对照 ssl 会话随连接模型）
 |---|---|---|
 | 流式架构 | 大部分实现 | 静态文件 io_uring 异步读（+ `sendfile on` splice 零拷贝路径）+ proxy 流式回传（CL 透传 / chunked 增量解码重编码 / UntilClose EOF 定界→客户端 chunked）已实现；gzip 适用静态文件流式增量压缩（常量内存；Content-Length 清除 → `Transfer-Encoding: chunked` + `Content-Encoding: gzip`——对照 gzip filter 链；206 Range 响应不压缩——对照 vendor 状态集 {200,403,404}）；偏差：无体状态（204/304/1xx）与 0.9 缓冲转发；h2 物化全量——见 `docs/benchmarks/m9-report.md` |
 | h2 × proxy | 已实现（scoped） | 独立 slab 流任务承载上游状态机（单活跃流 + 排队串行；单写者纪律：SETTINGS 先行通道 + busy 期帧延迟代刷；TLS-h2 响应帧经共享 rustls 会话由流任务加密）。上游 keepalive 池复用（命名组 `keepalive N`）与异步主机名解析（resolver 线程 + 缓存——对照 ngx_resolver；解析多地址间连接级失败切换——对照 round_robin naddrs 对等预算，受 `proxy_next_upstream` error 类门禁——对照 ngx_http_upstream_next，off 关闭切换）已实现。偏差：单活跃流（nginx 每流并发上游）；RST_STREAM 中止活跃流 |
-| SNI 多证书 | 已实现 | 精确 > 通配（最长后缀/前缀优先——对照 ngx_hash_find_wc_head/wc_tail 链）> 正则 server_name > default 回退（对照 ngx_http_ssl_module）；**SNI server 偏好已实现**：SNI 命中的 server 成为该连接默认虚拟主机（Host 未命中请求回退此 server；未命中 → listener 默认） |
+| SNI 多证书 | 已实现 | 精确 > 通配（最长后缀/前缀优先——对照 ngx_hash_find_wc_head/wc_tail 链）> 正则 server_name > default 回退（对照 ngx_http_ssl_module）；解析器按监听器组构建（对照 ngx_http_ssl_servername 的 per-addr_conf 查找——跨监听器 SNI 回落本监听器默认证书）；**SNI server 偏好已实现**（监听器作用域）：连接所在监听器组内 SNI 命中的 server 成为该连接默认虚拟主机（Host 未命中请求回退此 server；未命中 → listener 默认） |
 | close_notify 送达 | best-effort | 连接销毁前发 alert；非阻塞 fd EAGAIN/短写容忍（对照 nginx 亦不保证送达） |
 | daemon 模式 | 已实现（-d） | 对照 ngx_daemon 双 fork/setsid/stdio 重定向；bind 错误在 daemon 内静默退出（偏差） |
 | USR2 | 已实现（scoped） | 对照 ngx_exec_new_binary：pid 文件 .oldbin 让位 + listen fd 继承（不重绑）+ 新代自 fork worker；旧代 WINCH/QUIT 让位。偏差：单 listener、无 upgrade lock、execv 经 std Command::exec、argv[0] 不解析 PATH |
@@ -273,7 +273,7 @@ TLS-h2 与流任务共享 rustls 会话——对照 ssl 会话随连接模型）
 | worker_connections | 已强制 | 缺省 1024（nginx 512/768/1024 随构建——偏差）；accept_mutex 不需要（共享 listen fd + 内核分发） |
 | pipelining | 已实现 | CL 与 chunked 终止块后的超出字节均留存重喂（对照 keepalive handler） |
 | location 匹配 | 精确/^~/正则/命名已实现 | 命名 location `@name`（error_page/try_files 内部重定向）与正则捕获变量（alias `$1..$9`）已实现；偏差：捕获变量仅 alias（proxy_pass 正则 URI 本禁）；多字符形式支持连续数字（`$10`）与花括号（`${1}`）——字母名变量（`${host}` 等）需变量解析层，暂不支持 |
-| server_name 路由 | 已实现 | 精确/通配/正则/默认全语义（对照 ngx_hash_find_combined 序），含 `default_server` 标志（标志 server 优先于声明序缺省；重复 → EMERG）与通配最长后缀/前缀优先（对照 wc_head/wc_tail 链）；TLS SNI server 偏好已实现；偏差：跨 server 正则全局声明序（本项目按 server 序展平） |
+| server_name 路由 | 已实现 | 精确/通配/正则/默认全语义（对照 ngx_hash_find_combined 序），含 `default_server` 标志（标志 server 优先于声明序缺省；重复 → EMERG）与通配最长后缀/前缀优先（对照 wc_head/wc_tail 链）；匹配限定于接受监听的 server 组 + Host/`:authority` 去端口（对照 ngx_http_validate_host）；TLS SNI server 偏好已实现（监听器作用域）；偏差：跨 server 正则全局声明序（本项目按 server 序展平） |
 | upstream weight | 已调度 | 加权轮询（rr_pick 忠实移植 ngx_http_upstream_get_round_robin_peer；等权 = 严格交替）；偏差：least_conn/hash 等其它算法未实现 |
 | upstream 死连接重试 | 已实现 | 对照 ngx_http_upstream_test_next/next：响应头未达前的 error/timeout → 换下一对等（组内轮询推进）或同主机重连（陈旧 keepalive 静默重试——cached → tries 递增）；POST/LOCK/PATCH 全发后不重试（除非 `non_idempotent`）。`proxy_next_upstream`/`_tries`/`_timeout` 指令组已实现（FT 位标志；状态码类在响应未送客户端前重试）；健康标记已实现（`max_fails`/`fail_timeout` 窗口剔除 + 自动恢复、`down` 标志、全不可用 → 502；单服务器组不计失败——对照 nginx single 分支）。偏差：无 `backup` 角色；h2 流任务不参与健康标记；存在不可用对等时按简单取模轮转（加权状态不参与） |
 | proxy_pass URI 构造 | 已实现（有偏差） | 变量模板：求值 URI 原样使用——不追加 location 尾段（对照 ngx_http_proxy_create_request 变量分支）；URI 含 `?` 时丢弃原始请求 args（proxy_pass 文档语义）。偏差：变量模板不含 `?` 时 nginx 原样丢弃原始 args，anginx 仍透传（有意保留） |

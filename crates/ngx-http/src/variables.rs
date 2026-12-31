@@ -90,9 +90,11 @@ pub fn resolve(name: &str, ctx: &VarCtx<'_>) -> Option<String> {
             Some(v)
         }
         "host" => {
-            // cf. $host: Host header (lowercased) > server name > fallback
+            // cf. $host: Host header (port-stripped, lowercased — cf.
+            // ngx_http_validate_host's colon truncation) > server name >
+            // fallback
             if let Some(h) = ctx.host_header {
-                let h = h.trim();
+                let h = crate::config::strip_host_port(h.trim());
                 if !h.is_empty() {
                     return Some(h.to_lowercase());
                 }
@@ -294,6 +296,10 @@ mod tests {
         let mut c2 = ctx(b"/", b"/", None, &hdr);
         c2.host_header = None;
         assert_eq!(resolve("host", &c2).unwrap(), "srv.local");
+        // Host with port → $host strips the port (cf. ngx_http_validate_host)
+        let mut c3 = ctx(b"/", b"/", None, &hdr);
+        c3.host_header = Some("Example.COM:8080");
+        assert_eq!(resolve("host", &c3).unwrap(), "example.com");
         // cf. ngx_http_variable_args: no ? → empty string
         assert_eq!(resolve("args", &c2).unwrap(), "");
         assert_eq!(resolve("query_string", &c2).unwrap(), "");

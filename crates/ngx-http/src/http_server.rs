@@ -279,6 +279,11 @@ struct H2Shared {
     /// from the request's :authority; carried here the same way as
     /// remote_addr — the listener/SNI preference lives on the conn)
     server_idx: usize,
+    /// Accepting listener index (the stream tasks scope the :authority
+    /// matching to this listener's server group — cf. the nginx
+    /// per-addr_conf virtual_names trees; set alongside server_idx at
+    /// dispatch)
+    listener_idx: usize,
     /// Idle stamp of the connection (cf. the ngx_http_v2_handle_connection
     /// keepalive arm): set when the last stream completes with an empty
     /// queue, cleared on every stream spawn. The heartbeat sweep reaps the
@@ -334,6 +339,7 @@ impl H2Shared {
             client_fd: -1,
             remote_addr: String::new(),
             server_idx: 0,
+            listener_idx: 0,
             idle_since: None,
             abort: Arc::new(AtomicBool::new(false)),
             queue: VecDeque::new(),
@@ -1730,6 +1736,11 @@ pub struct HttpServer {
     /// criterion when Host misses, mirroring ngx_http_find_virtual_server's
     /// DECLINED fallback)
     default_server_idx: Vec<usize>,
+    /// Per-listener server groups (global server indices sharing each
+    /// listener address — mirrors the nginx per-addr_conf virtual_names
+    /// trees: Host/SNI name matching is scoped to the accepting
+    /// listener's group)
+    listener_groups: Vec<Vec<usize>>,
 }
 
 impl Drop for HttpServer {
@@ -1780,6 +1791,26 @@ fn compute_default_server_idx(servers: &[crate::config::ServerConfig]) -> Vec<us
         idx[slot] = f;
     }
     idx
+}
+
+/// Per-listener server groups (aligned with the listeners construction
+/// order — the same bind dedup rule as compute_default_server_idx:
+/// each `:0` ephemeral declaration is an independent listener; equal
+/// non-zero addresses share one slot). Mirrors the nginx per-addr_conf
+/// server sets — the virtual_names trees ngx_http_find_virtual_server /
+/// ngx_http_ssl_servername search.
+fn compute_listener_groups(servers: &[crate::config::ServerConfig]) -> Vec<Vec<usize>> {
+    let mut groups: Vec<(SocketAddr, Vec<usize>)> = Vec::new();
+    for (i, s) in servers.iter().enumerate() {
+        if s.listen.port() == 0 {
+            groups.push((s.listen, vec![i]));
+        } else if let Some((_, g)) = groups.iter_mut().find(|g| g.0 == s.listen) {
+            g.push(i);
+        } else {
+            groups.push((s.listen, vec![i]));
+        }
+    }
+    groups.into_iter().map(|(_, g)| g).collect()
 }
 
 impl HttpServer {
@@ -1934,29 +1965,37 @@ impl HttpServer {
             .map(|u| vec![PeerHealth::default(); u.servers.len()])
             .collect();
 
-        // TLS server config (cf. ngx_http_ssl_module: SNI multi-cert selection
-        // via [`build_sni_tls_config`] — server_name exact/wildcard matching +
-        // default fallback. Load-failure tolerance: warn and run plaintext — cf. the nginx
-        // config-time error, simplification kept). Grouped per listener: the first
-        // declaring server's ssl flag decides (listener index ↔ deduped server
-        // declaration order — bind/master construction order consistent)
-        let sni_config = if config.servers.iter().any(|s| s.ssl) {
-            match build_sni_tls_config(&config.servers) {
-                Ok(c) => Some(c),
-                Err(e) => {
-                    ngx_core::ngx_warn!("ssl: cannot load cert/key: {} (plaintext fallback)", e);
-                    None
-                }
-            }
-        } else {
-            None
-        };
         // per-listener default server index (cf. compute_default_server_idx)
         let default_server_idx = compute_default_server_idx(&config.servers);
+        // per-listener server groups (the same dedup rule — slot order
+        // aligns with the listener order)
+        let listener_groups = compute_listener_groups(&config.servers);
+        // TLS server config (cf. ngx_http_ssl_module: SNI multi-cert selection
+        // via [`build_sni_tls_config`] — server_name exact/wildcard matching +
+        // default fallback. Built per listener (cf. ngx_http_ssl_servername's
+        // per-addr_conf certificate lookup: a listener's resolver only knows
+        // its own group's server_names — a cross-listener SNI falls back to
+        // this listener's default cert). Load-failure tolerance: warn and run
+        // plaintext — cf. the nginx config-time error, simplification kept).
+        // Grouped per listener: the first declaring server's ssl flag decides
+        // (listener index ↔ deduped server declaration order — bind/master
+        // construction order consistent)
         let tls_listeners: Vec<Option<Arc<rustls::ServerConfig>>> = default_server_idx
             .iter()
-            .map(|&i| match config.servers[i].ssl {
-                true => sni_config.clone(),
+            .enumerate()
+            .map(|(slot, &i)| match config.servers[i].ssl {
+                true => match build_sni_tls_config(
+                    listener_groups[slot].iter().map(|&j| &config.servers[j]),
+                ) {
+                    Ok(c) => Some(c),
+                    Err(e) => {
+                        ngx_core::ngx_warn!(
+                            "ssl: cannot load cert/key: {} (plaintext fallback)",
+                            e
+                        );
+                        None
+                    }
+                },
                 false => None,
             })
             .collect();
@@ -2005,6 +2044,7 @@ impl HttpServer {
             idle_sweep_phase: 0,
             tls_listeners,
             default_server_idx,
+            listener_groups,
         };
 
         for i in 0..srv.listeners.len() {
@@ -2027,6 +2067,18 @@ impl HttpServer {
             .get(conn.listener_idx)
             .copied()
             .unwrap_or(0)
+    }
+
+    /// The servers sharing a listener (cf. the nginx per-addr_conf
+    /// virtual_names scoping — ngx_http_find_virtual_server /
+    /// ngx_http_ssl_servername search `hc->addr_conf->virtual_names`, so
+    /// another listener's server_name can never capture this connection).
+    /// Out-of-range index → empty (the scoped finder falls back to the
+    /// default server).
+    fn listener_group(&self, listener_idx: usize) -> &[usize] {
+        self.listener_groups
+            .get(listener_idx)
+            .map_or(&[], |g| g.as_slice())
     }
 
     /// The actual listening address (for the `:0` port scenario,
@@ -3020,18 +3072,24 @@ impl HttpServer {
         // SNI server preference (cf. ngx_http_ssl_servername — the SNI-hit
         // server becomes the connection's default virtual host (Host-miss requests
         // fall back to it); matching order same as server_name routing: exact >
-        // wildcard (longest suffix/prefix first) > regex. Read before sess moves in)
+        // wildcard (longest suffix/prefix first) > regex; scoped to the
+        // accepting listener's server group (cf. the addr_conf virtual_names
+        // search). Read before sess moves in)
         if done {
             if let Some(name) = sess.sni.as_deref().filter(|n| !n.is_empty()) {
                 let ln = name.to_lowercase();
+                let group = self.listener_group(conn.listener_idx);
                 let mut idx = config::match_wildcard_names(
-                    self.config.servers.iter().map(|s| &s.server_name[..]),
+                    group
+                        .iter()
+                        .map(|&i| &self.config.servers[i].server_name[..]),
                     &ln,
-                );
+                )
+                .map(|rel| group[rel]);
                 if idx.is_none() {
                     // regex server_name (declaration order — cf. the flattening approximation)
-                    for (i, s) in self.config.servers.iter().enumerate() {
-                        let hit = s.server_name.iter().any(|n| {
+                    for &i in group {
+                        let hit = self.config.servers[i].server_name.iter().any(|n| {
                             n.strip_prefix('~')
                                 .and_then(crate::config::server_name_regex)
                                 .map(|re| re.is_match(&ln))
@@ -3285,9 +3343,11 @@ impl HttpServer {
                 let path = utf8_view(&normalized);
                 let path_str = path.as_ref();
                 let host = req.header("host").map(utf8_view);
-                let server = self
-                    .config
-                    .find_server_for(host.as_deref(), self.default_idx_for(&conn));
+                let server = self.config.find_server_in_group(
+                    self.listener_group(conn.listener_idx),
+                    host.as_deref(),
+                    self.default_idx_for(&conn),
+                );
                 let loc = self.config.find_location(server, path_str);
 
                 // semantic validation (header processing + handler method)
@@ -3736,9 +3796,11 @@ impl HttpServer {
         let host = req
             .header("host")
             .map(|v| String::from_utf8_lossy(v).into_owned());
-        let server = self
-            .config
-            .find_server_for(host.as_deref(), self.default_idx_for(conn));
+        let server = self.config.find_server_in_group(
+            self.listener_group(conn.listener_idx),
+            host.as_deref(),
+            self.default_idx_for(conn),
+        );
         let orig_uri = String::from_utf8_lossy(&req.line.uri).into_owned();
         // error_page through the location inheritance chain (cf. the
         // comment above: the selected server's error_page applies); the
@@ -3802,7 +3864,8 @@ impl HttpServer {
         };
         // postprocessing chain (error_page → filters → HEAD; the LOG phase runs in the caller
         // — h2 logs at response-construction time, deviation)
-        let resp = self.postprocess_response(&req, plan, self.default_idx_for(conn));
+        let resp =
+            self.postprocess_response(&req, plan, self.default_idx_for(conn), conn.listener_idx);
         // streaming file → materialize as full body (deviation note: h2 streaming send deferred;
         // frame construction needs the full body)
         let resp = static_mod::materialize(resp);
@@ -3972,7 +4035,11 @@ impl HttpServer {
             .and_then(|r| r.header("host"))
             .map(|v| String::from_utf8_lossy(v).into_owned());
         let default_idx = self.default_idx_for(&conn);
-        let server = self.config.find_server_for(host.as_deref(), default_idx);
+        let server = self.config.find_server_in_group(
+            self.listener_group(conn.listener_idx),
+            host.as_deref(),
+            default_idx,
+        );
         let orig = conn
             .pending_request
             .as_ref()
@@ -4445,8 +4512,11 @@ impl HttpServer {
             // the listener/SNI default-server preference — refreshed per
             // dispatch (SNI is fixed by the handshake, before any request;
             // the stream tasks read it for the synthesized-error error_page
-            // lookup, cf. remote_addr above)
+            // lookup, cf. remote_addr above); the listener index rides along
+            // so the stream tasks scope the :authority matching to this
+            // listener's server group (cf. the per-addr_conf virtual_names)
             sh.server_idx = self.default_idx_for(conn);
+            sh.listener_idx = conn.listener_idx;
             // TLS sharing (cf. the ngx_http_v2 ssl session passed along with c —
             // response frames encrypted when the stream task writes on behalf)
             if let Some(t) = conn.tls.as_ref() {
@@ -4902,18 +4972,22 @@ impl HttpServer {
             // interception (cf. ngx_http_upstream_finalize_request's
             // `!u->header_sent` → ngx_http_finalize_request →
             // ngx_http_special_response_handler): the list resolves
-            // through the location inheritance chain; the server
-            // fallback index rides in shared (cf. remote_addr)
+            // through the location inheritance chain; the server fallback
+            // index + listener index ride in shared (cf. remote_addr)
             let version = HttpVersion { major: 2, minor: 0 };
             let host = t
                 .req
                 .header("host")
                 .map(|v| String::from_utf8_lossy(v).into_owned());
-            let server_idx = {
+            let (server_idx, listener_idx) = {
                 let sh = t.shared.lock().unwrap_or_else(|e| e.into_inner());
-                sh.server_idx
+                (sh.server_idx, sh.listener_idx)
             };
-            let server = self.config.find_server_for(host.as_deref(), server_idx);
+            let server = self.config.find_server_in_group(
+                self.listener_group(listener_idx),
+                host.as_deref(),
+                server_idx,
+            );
             let orig = String::from_utf8_lossy(&t.req.line.uri).into_owned();
             let path = normalize(&t.req.line.uri, t.req.line.uri_flags)
                 .ok()
@@ -4940,17 +5014,21 @@ impl HttpServer {
 
     /// The proxy_intercept_errors decision for an h2 stream — the
     /// server/loc resolve the same way as h2_fail's error-page chain
-    /// (the shared server_idx + the request's host/uri).
+    /// (the shared server_idx/listener_idx + the request's host/uri).
     fn h2_intercept_hit(&self, t: &H2ProxyStream, status: u16) -> bool {
         let host = t
             .req
             .header("host")
             .map(|v| String::from_utf8_lossy(v).into_owned());
-        let server_idx = {
+        let (server_idx, listener_idx) = {
             let sh = t.shared.lock().unwrap_or_else(|e| e.into_inner());
-            sh.server_idx
+            (sh.server_idx, sh.listener_idx)
         };
-        let server = self.config.find_server_for(host.as_deref(), server_idx);
+        let server = self.config.find_server_in_group(
+            self.listener_group(listener_idx),
+            host.as_deref(),
+            server_idx,
+        );
         let loc = normalize(&t.req.line.uri, t.req.line.uri_flags)
             .ok()
             .map(|n| String::from_utf8_lossy(&n).into_owned())
@@ -7283,9 +7361,11 @@ impl HttpServer {
         let host = req
             .and_then(|r| r.header("host"))
             .map(|v| String::from_utf8_lossy(v).into_owned());
-        let server = self
-            .config
-            .find_server_for(host.as_deref(), self.default_idx_for(conn));
+        let server = self.config.find_server_in_group(
+            self.listener_group(conn.listener_idx),
+            host.as_deref(),
+            self.default_idx_for(conn),
+        );
         let loc = req
             .and_then(|r| normalize(&r.line.uri, r.line.uri_flags).ok())
             .map(|n| String::from_utf8_lossy(&n).into_owned())
@@ -7391,7 +7471,11 @@ impl HttpServer {
             .and_then(|r| r.header("host"))
             .map(|v| String::from_utf8_lossy(v).into_owned());
         let default_idx = self.default_idx_for(&conn);
-        let server = self.config.find_server_for(host.as_deref(), default_idx);
+        let server = self.config.find_server_in_group(
+            self.listener_group(conn.listener_idx),
+            host.as_deref(),
+            default_idx,
+        );
         let orig = req.map(|r| String::from_utf8_lossy(&r.line.uri).into_owned());
         let path = req
             .and_then(|r| normalize(&r.line.uri, r.line.uri_flags).ok())
@@ -7846,7 +7930,11 @@ impl HttpServer {
             .and_then(|r| r.header("host"))
             .map(|v| String::from_utf8_lossy(v).into_owned());
         let default_idx = self.default_idx_for(&conn);
-        let server = self.config.find_server_for(host.as_deref(), default_idx);
+        let server = self.config.find_server_in_group(
+            self.listener_group(conn.listener_idx),
+            host.as_deref(),
+            default_idx,
+        );
         let orig = req.map(|r| String::from_utf8_lossy(&r.line.uri).into_owned());
         let path = req
             .and_then(|r| normalize(&r.line.uri, r.line.uri_flags).ok())
@@ -8092,6 +8180,7 @@ impl HttpServer {
         req: &ParsedRequest,
         mut resp: HttpResponse,
         default_idx: usize,
+        listener_idx: usize,
     ) -> HttpResponse {
         let version = req.line.version;
         let normalized = match normalize(&req.line.uri, req.line.uri_flags) {
@@ -8104,7 +8193,11 @@ impl HttpServer {
         let path = utf8_view(&normalized);
         let path_str = path.as_ref();
         let host = req.header("host").map(utf8_view);
-        let server = self.config.find_server_for(host.as_deref(), default_idx);
+        let server = self.config.find_server_in_group(
+            self.listener_group(listener_idx),
+            host.as_deref(),
+            default_idx,
+        );
         let loc = self.config.find_location(server, path_str);
 
         // error_page postprocessing (cf. ngx_http_special_response_handler:
@@ -8207,7 +8300,8 @@ impl HttpServer {
     /// file writing/buffering is a transport-layer responsibility
     /// (log_file/log_buf).
     fn finalize_response(&mut self, conn: HttpConn, req: &ParsedRequest, resp: HttpResponse) {
-        let mut resp = self.postprocess_response(req, resp, self.default_idx_for(&conn));
+        let mut resp =
+            self.postprocess_response(req, resp, self.default_idx_for(&conn), conn.listener_idx);
         // LOG phase (cf. NGX_HTTP_LOG_PHASE: ngx_http_log_handler
         // finalize logging)
         let log_line = self.run_log_phase(&conn, req, &resp);
@@ -8983,9 +9077,14 @@ impl rustls::server::ResolvesServerCert for SniResolver {
 
 /// SNI multi-certificate TLS config assembly (mirrors
 /// ngx_http_ssl_module: iterate the ssl servers' certificate/key +
-/// server_name lists). Failure (file read / key mismatch) → Err (the
-/// caller degrades to plaintext leniently — deviation kept).
-fn build_sni_tls_config(servers: &[ServerConfig]) -> io::Result<Arc<rustls::ServerConfig>> {
+/// server_name lists). Called per listener with that listener's server
+/// group (cf. ngx_http_ssl_servername's per-addr_conf certificate
+/// lookup — the resolver knows only its own group's names). Failure
+/// (file read / key mismatch) → Err (the caller degrades to plaintext
+/// leniently — deviation kept).
+fn build_sni_tls_config<'a>(
+    servers: impl IntoIterator<Item = &'a ServerConfig>,
+) -> io::Result<Arc<rustls::ServerConfig>> {
     let mut entries: Vec<SniEntry> = Vec::new();
     for s in servers {
         if !s.ssl {
@@ -9694,6 +9793,22 @@ mod tests {
         s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         s.set_nodelay(true).unwrap();
         s
+    }
+
+    /// Spawn on a pre-bound listener (shared-listener scenario — several
+    /// servers declare the listener's actual address, forming one
+    /// listener group; cf. the nginx per-addr_conf virtual-server set).
+    fn spawn_with_listener(
+        config: Arc<HttpConfig>,
+        listener: Listener,
+    ) -> (std::thread::JoinHandle<()>, ServerHandle, SocketAddr) {
+        let addr = listener.addr;
+        let mut server = HttpServer::with_listener(config, listener).unwrap();
+        let handle = server.handle();
+        let jh = std::thread::spawn(move || {
+            server.run().expect("server run failed");
+        });
+        (jh, handle, addr)
     }
 
     struct Resp {
@@ -15155,6 +15270,60 @@ mod tests {
         assert_eq!(compute_default_server_idx(&servers), vec![0, 1]);
     }
 
+    /// Listener-group computation (the bind dedup rule shared with
+    /// compute_default_server_idx: `:0` declarations are independent;
+    /// equal non-zero addresses share one slot — group order aligns
+    /// with the listener order).
+    #[test]
+    fn listener_groups_follow_bind_dedup_rule() {
+        fn sc(listen: &str) -> crate::config::ServerConfig {
+            crate::config::ServerConfig {
+                listen: listen.parse().unwrap(),
+                fastcgi: Default::default(),
+                server_name: vec![],
+                default_server: false,
+                root: Default::default(),
+                index: vec![],
+                locations: vec![],
+                etag: false,
+                if_modified_since: Default::default(),
+                autoindex: false,
+                error_pages: None,
+                client_max_body_size: None,
+                gzip: Default::default(),
+                proxy_pass: None,
+                proxy_timeout: Default::default(),
+                ssl: false,
+                reuseport: false,
+                ssl_certificate: None,
+                ssl_certificate_key: None,
+                keepalive_timeout: None,
+                client_header_timeout: None,
+                sendfile: None,
+                proxy_intercept_errors: None,
+                sub_filter: Default::default(),
+                resolver: None,
+                resolver_timeout: None,
+                max_ranges: None,
+                next_upstream: None,
+                next_upstream_tries: None,
+                next_upstream_timeout: None,
+            }
+        }
+        let servers = vec![
+            sc("127.0.0.1:0"),
+            sc("127.0.0.1:8080"),
+            sc("127.0.0.1:8080"),
+            sc("127.0.0.2:8080"),
+            sc("127.0.0.1:0"),
+            sc("127.0.0.1:8080"),
+        ];
+        assert_eq!(
+            compute_listener_groups(&servers),
+            vec![vec![0], vec![1, 2, 5], vec![3], vec![4]]
+        );
+    }
+
     /// peer_excluded exclusion decision (mirrors get_peer: down is
     /// always excluded; fails >= max_fails within the window
     /// excludes; window expiry recovers).
@@ -15659,11 +15828,16 @@ mod tests {
         fs::write(root_a.join("who.txt"), b"EXACT").unwrap();
         fs::write(root_w.join("who.txt"), b"WILD").unwrap();
         fs::write(root_d.join("who.txt"), b"DEFAULT").unwrap();
+        // shared listener: every server declares the pre-bound address —
+        // one listener group (a `:0` declaration per server would split
+        // them onto independent listeners)
+        let listener = Listener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = listener.addr;
         let srv = |names: &[&str], root: &Path| ServerConfig {
             sub_filter: Default::default(),
 
             if_modified_since: None,
-            listen: "127.0.0.1:0".parse().unwrap(),
+            listen: addr,
             fastcgi: Default::default(),
             server_name: names.iter().map(|s| s.to_string()).collect(),
             default_server: false,
@@ -15720,7 +15894,7 @@ mod tests {
             next_upstream_tries: 0,
             next_upstream_timeout: std::time::Duration::ZERO,
         });
-        let (jh, handle, addr) = spawn_config(config);
+        let (jh, handle, addr) = spawn_with_listener(config, listener);
 
         let get = |host: &str| -> Vec<u8> {
             let mut s = connect(addr);
@@ -15831,6 +16005,186 @@ mod tests {
         jh.join().unwrap();
         let _ = fs::remove_dir_all(&root_a);
         let _ = fs::remove_dir_all(&root_b);
+    }
+
+    /// Cross-listener Host matching is scoped (cf. ngx_http_find_virtual_server
+    /// searching `hc->addr_conf->virtual_names`): a Host naming another
+    /// listener's server must not capture this connection — it falls back
+    /// to this listener's default server.
+    #[test]
+    fn cross_listener_host_scoped() {
+        let root_p = test_root("xhost_p");
+        let root_q = test_root("xhost_q");
+        fs::write(root_p.join("who.txt"), b"P-body").unwrap();
+        fs::write(root_q.join("who.txt"), b"Q-body").unwrap();
+        let srv = |names: &[&str], root: &Path| ServerConfig {
+            sub_filter: Default::default(),
+
+            if_modified_since: None,
+            listen: "127.0.0.1:0".parse().unwrap(),
+            fastcgi: Default::default(),
+            server_name: names.iter().map(|s| s.to_string()).collect(),
+            default_server: false,
+            root: root.to_path_buf(),
+            index: vec!["index.html".into()],
+            locations: vec![],
+            etag: false,
+            autoindex: false,
+            error_pages: None,
+            client_max_body_size: None,
+            gzip: crate::config::GzipOverride::default(),
+            proxy_pass: None,
+            proxy_timeout: Default::default(),
+            ssl: false,
+            reuseport: false,
+            ssl_certificate: None,
+            ssl_certificate_key: None,
+            keepalive_timeout: None,
+            client_header_timeout: None,
+            sendfile: None,
+            proxy_intercept_errors: None,
+            resolver: None,
+            resolver_timeout: None,
+            max_ranges: None,
+            next_upstream: None,
+            next_upstream_tries: None,
+            next_upstream_timeout: None,
+        };
+        let config = Arc::new(HttpConfig {
+            sub_filter: Default::default(),
+
+            if_modified_since: Default::default(),
+            servers: vec![srv(&["p.host"], &root_p), srv(&[], &root_q)],
+            access_log: None,
+            log_formats: Vec::new(),
+            error_pages: vec![],
+            client_max_body_size: crate::config::DEFAULT_CLIENT_MAX_BODY_SIZE,
+            gzip: crate::gzip::GzipConfig::default(),
+            upstreams: vec![],
+            module_kv: Vec::new(),
+            keepalive_timeout: None,
+            client_header_timeout: None,
+            sendfile: None,
+            proxy_intercept_errors: None,
+            resolver: None,
+            resolver_timeout: None,
+            max_ranges: crate::config::DEFAULT_MAX_RANGES,
+            next_upstream: crate::config::DEFAULT_NEXT_UPSTREAM,
+            next_upstream_tries: 0,
+            next_upstream_timeout: std::time::Duration::ZERO,
+        });
+        let mut server = HttpServer::bind(config).unwrap();
+        let addrs = server.local_addrs();
+        assert_eq!(addrs.len(), 2, "两个独立 :0 监听器");
+        let handle = server.handle();
+        let jh = std::thread::spawn(move || {
+            server.run().expect("server run failed");
+        });
+
+        let get = |addr: SocketAddr, host: &str| -> Vec<u8> {
+            let mut s = connect(addr);
+            let req = format!("GET /who.txt HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+            s.write_all(req.as_bytes()).unwrap();
+            let mut r = BufReader::new(s);
+            read_message(&mut r).body
+        };
+
+        // same listener: name routing works; miss → listener default
+        assert_eq!(get(addrs[0], "p.host"), b"P-body", "同监听器 Host 路由");
+        assert_eq!(get(addrs[0], "q.host"), b"P-body", "未匹配 → 监听器默认");
+        // cross-listener: p.host names listener 0's server — listener 1
+        // must not serve it (scoped virtual-name matching)
+        assert_eq!(get(addrs[1], "p.host"), b"Q-body", "跨监听器 Host 不应劫持");
+        assert_eq!(get(addrs[1], "x.test"), b"Q-body", "跨监听器未匹配 → 默认");
+
+        handle.stop();
+        jh.join().unwrap();
+        let _ = fs::remove_dir_all(&root_p);
+        let _ = fs::remove_dir_all(&root_q);
+    }
+
+    /// Host with a port matches the named server (cf. ngx_http_validate_host's
+    /// colon truncation — browsers/curl send `Host: name:port` on every
+    /// non-default port).
+    #[test]
+    fn host_with_port_matches_named_server() {
+        let listener = Listener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = listener.addr;
+        let root_p = test_root("hport_p");
+        let root_q = test_root("hport_q");
+        fs::write(root_p.join("who.txt"), b"P-body").unwrap();
+        fs::write(root_q.join("who.txt"), b"Q-body").unwrap();
+        let srv = |names: &[&str], root: &Path| ServerConfig {
+            sub_filter: Default::default(),
+
+            if_modified_since: None,
+            listen: addr,
+            fastcgi: Default::default(),
+            server_name: names.iter().map(|s| s.to_string()).collect(),
+            default_server: false,
+            root: root.to_path_buf(),
+            index: vec!["index.html".into()],
+            locations: vec![],
+            etag: false,
+            autoindex: false,
+            error_pages: None,
+            client_max_body_size: None,
+            gzip: crate::config::GzipOverride::default(),
+            proxy_pass: None,
+            proxy_timeout: Default::default(),
+            ssl: false,
+            reuseport: false,
+            ssl_certificate: None,
+            ssl_certificate_key: None,
+            keepalive_timeout: None,
+            client_header_timeout: None,
+            sendfile: None,
+            proxy_intercept_errors: None,
+            resolver: None,
+            resolver_timeout: None,
+            max_ranges: None,
+            next_upstream: None,
+            next_upstream_tries: None,
+            next_upstream_timeout: None,
+        };
+        let config = Arc::new(HttpConfig {
+            sub_filter: Default::default(),
+
+            if_modified_since: Default::default(),
+            servers: vec![srv(&[], &root_q), srv(&["p.host"], &root_p)],
+            access_log: None,
+            log_formats: Vec::new(),
+            error_pages: vec![],
+            client_max_body_size: crate::config::DEFAULT_CLIENT_MAX_BODY_SIZE,
+            gzip: crate::gzip::GzipConfig::default(),
+            upstreams: vec![],
+            module_kv: Vec::new(),
+            keepalive_timeout: None,
+            client_header_timeout: None,
+            sendfile: None,
+            proxy_intercept_errors: None,
+            resolver: None,
+            resolver_timeout: None,
+            max_ranges: crate::config::DEFAULT_MAX_RANGES,
+            next_upstream: crate::config::DEFAULT_NEXT_UPSTREAM,
+            next_upstream_tries: 0,
+            next_upstream_timeout: std::time::Duration::ZERO,
+        });
+        let (jh, handle, addr) = spawn_with_listener(config, listener);
+        let get = |host: &str| -> Vec<u8> {
+            let mut s = connect(addr);
+            let req = format!("GET /who.txt HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+            s.write_all(req.as_bytes()).unwrap();
+            let mut r = BufReader::new(s);
+            read_message(&mut r).body
+        };
+        let with_port = format!("p.host:{}", addr.port());
+        assert_eq!(get(&with_port), b"P-body", "带端口 Host 应匹配命名 server");
+        assert_eq!(get("p.host"), b"P-body", "无端口 Host 同样匹配");
+        handle.stop();
+        jh.join().unwrap();
+        let _ = fs::remove_dir_all(&root_p);
+        let _ = fs::remove_dir_all(&root_q);
     }
 
     // ---- chunked request body e2e ----
@@ -17172,6 +17526,286 @@ mod tests {
         jh.join().unwrap();
     }
 
+    /// h2c on a shared listener: :authority (Host) routes within the
+    /// listener group (cf. ngx_http_v2 → ngx_http_find_virtual_server).
+    #[test]
+    fn h2c_shared_listener_host_routing() {
+        let listener = Listener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = listener.addr;
+        let root_p = test_root("h2host_p");
+        let root_q = test_root("h2host_q");
+        fs::write(root_p.join("who.txt"), b"P-body").unwrap();
+        fs::write(root_q.join("who.txt"), b"Q-body").unwrap();
+        let srv = |names: &[&str], root: &Path| ServerConfig {
+            sub_filter: Default::default(),
+
+            if_modified_since: None,
+            listen: addr,
+            fastcgi: Default::default(),
+            server_name: names.iter().map(|s| s.to_string()).collect(),
+            default_server: false,
+            root: root.to_path_buf(),
+            index: vec!["index.html".into()],
+            locations: vec![],
+            etag: false,
+            autoindex: false,
+            error_pages: None,
+            client_max_body_size: None,
+            gzip: crate::config::GzipOverride::default(),
+            proxy_pass: None,
+            proxy_timeout: Default::default(),
+            ssl: false,
+            reuseport: false,
+            ssl_certificate: None,
+            ssl_certificate_key: None,
+            keepalive_timeout: None,
+            client_header_timeout: None,
+            sendfile: None,
+            proxy_intercept_errors: None,
+            resolver: None,
+            resolver_timeout: None,
+            max_ranges: None,
+            next_upstream: None,
+            next_upstream_tries: None,
+            next_upstream_timeout: None,
+        };
+        let config = Arc::new(HttpConfig {
+            sub_filter: Default::default(),
+
+            if_modified_since: Default::default(),
+            servers: vec![srv(&[], &root_q), srv(&["p.host"], &root_p)],
+            access_log: None,
+            log_formats: Vec::new(),
+            error_pages: vec![],
+            client_max_body_size: crate::config::DEFAULT_CLIENT_MAX_BODY_SIZE,
+            gzip: crate::gzip::GzipConfig::default(),
+            upstreams: vec![],
+            module_kv: Vec::new(),
+            keepalive_timeout: None,
+            client_header_timeout: None,
+            sendfile: None,
+            proxy_intercept_errors: None,
+            resolver: None,
+            resolver_timeout: None,
+            max_ranges: crate::config::DEFAULT_MAX_RANGES,
+            next_upstream: crate::config::DEFAULT_NEXT_UPSTREAM,
+            next_upstream_tries: 0,
+            next_upstream_timeout: std::time::Duration::ZERO,
+        });
+        let (jh, handle, addr) = spawn_with_listener(config, listener);
+        let resolve = format!("p.host:{}:127.0.0.1", addr.port());
+        let url = format!("http://p.host:{}/who.txt", addr.port());
+        let body = curl_h2(
+            &["--http2-prior-knowledge", "--resolve", resolve.as_str()],
+            &url,
+        );
+        assert!(
+            body.contains("P-body"),
+            "h2 同监听器 Host 路由异常: {:?}",
+            body
+        );
+        let resolve_q = format!("q.host:{}:127.0.0.1", addr.port());
+        let url_q = format!("http://q.host:{}/who.txt", addr.port());
+        let body_q = curl_h2(
+            &["--http2-prior-knowledge", "--resolve", resolve_q.as_str()],
+            &url_q,
+        );
+        assert!(body_q.contains("Q-body"), "h2 默认路由异常: {:?}", body_q);
+        handle.stop();
+        jh.join().unwrap();
+        let _ = fs::remove_dir_all(&root_p);
+        let _ = fs::remove_dir_all(&root_q);
+    }
+
+    /// h2c cross-listener: :authority naming another listener's server must
+    /// not hijack (the h2 request path resolves the virtual server within
+    /// the connection's listener group).
+    #[test]
+    fn h2c_cross_listener_host_scoped() {
+        let root_p = test_root("h2x_p");
+        let root_q = test_root("h2x_q");
+        fs::write(root_p.join("who.txt"), b"P-body").unwrap();
+        fs::write(root_q.join("who.txt"), b"Q-body").unwrap();
+        let srv = |names: &[&str], root: &Path| ServerConfig {
+            sub_filter: Default::default(),
+
+            if_modified_since: None,
+            listen: "127.0.0.1:0".parse().unwrap(),
+            fastcgi: Default::default(),
+            server_name: names.iter().map(|s| s.to_string()).collect(),
+            default_server: false,
+            root: root.to_path_buf(),
+            index: vec!["index.html".into()],
+            locations: vec![],
+            etag: false,
+            autoindex: false,
+            error_pages: None,
+            client_max_body_size: None,
+            gzip: crate::config::GzipOverride::default(),
+            proxy_pass: None,
+            proxy_timeout: Default::default(),
+            ssl: false,
+            reuseport: false,
+            ssl_certificate: None,
+            ssl_certificate_key: None,
+            keepalive_timeout: None,
+            client_header_timeout: None,
+            sendfile: None,
+            proxy_intercept_errors: None,
+            resolver: None,
+            resolver_timeout: None,
+            max_ranges: None,
+            next_upstream: None,
+            next_upstream_tries: None,
+            next_upstream_timeout: None,
+        };
+        let config = Arc::new(HttpConfig {
+            sub_filter: Default::default(),
+
+            if_modified_since: Default::default(),
+            servers: vec![srv(&["p.host"], &root_p), srv(&[], &root_q)],
+            access_log: None,
+            log_formats: Vec::new(),
+            error_pages: vec![],
+            client_max_body_size: crate::config::DEFAULT_CLIENT_MAX_BODY_SIZE,
+            gzip: crate::gzip::GzipConfig::default(),
+            upstreams: vec![],
+            module_kv: Vec::new(),
+            keepalive_timeout: None,
+            client_header_timeout: None,
+            sendfile: None,
+            proxy_intercept_errors: None,
+            resolver: None,
+            resolver_timeout: None,
+            max_ranges: crate::config::DEFAULT_MAX_RANGES,
+            next_upstream: crate::config::DEFAULT_NEXT_UPSTREAM,
+            next_upstream_tries: 0,
+            next_upstream_timeout: std::time::Duration::ZERO,
+        });
+        let mut server = HttpServer::bind(config).unwrap();
+        let addrs = server.local_addrs();
+        assert_eq!(addrs.len(), 2, "两个独立 :0 监听器");
+        let handle = server.handle();
+        let jh = std::thread::spawn(move || {
+            server.run().expect("server run failed");
+        });
+        let resolve = format!("p.host:{}:127.0.0.1", addrs[1].port());
+        let url = format!("http://p.host:{}/who.txt", addrs[1].port());
+        let body = curl_h2(
+            &["--http2-prior-knowledge", "--resolve", resolve.as_str()],
+            &url,
+        );
+        assert!(
+            body.contains("Q-body"),
+            "h2 跨监听器 Host 不应劫持: {:?}",
+            body
+        );
+        handle.stop();
+        jh.join().unwrap();
+        let _ = fs::remove_dir_all(&root_p);
+        let _ = fs::remove_dir_all(&root_q);
+    }
+
+    /// h2 synthesized upstream failure: the error_page lookup resolves the
+    /// virtual server scoped to the connection's listener (H2Shared carries
+    /// the listener index — the stream tasks have no conn access).
+    #[test]
+    fn h2c_upstream_failure_error_page_scoped() {
+        // dead port: bind then drop → connect refused
+        let dead_port = {
+            let l = Listener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+            l.addr.port()
+        };
+        let root_p = test_root("h2err_p");
+        let root_q = test_root("h2err_q");
+        fs::write(root_p.join("err502.html"), b"P-ERR").unwrap();
+        fs::write(root_q.join("err502.html"), b"Q-ERR").unwrap();
+        let srv = |names: &[&str], root: &Path| ServerConfig {
+            sub_filter: Default::default(),
+
+            if_modified_since: None,
+            listen: "127.0.0.1:0".parse().unwrap(),
+            fastcgi: Default::default(),
+            server_name: names.iter().map(|s| s.to_string()).collect(),
+            default_server: false,
+            root: root.to_path_buf(),
+            index: vec!["index.html".into()],
+            locations: vec![],
+            etag: false,
+            autoindex: false,
+            error_pages: Some(vec![ErrorPageConfig {
+                codes: vec![502],
+                overwrite: None,
+                target: "/err502.html".into(),
+            }]),
+            client_max_body_size: None,
+            gzip: crate::config::GzipOverride::default(),
+            proxy_pass: Some(pp("127.0.0.1", dead_port, None)),
+            proxy_timeout: Default::default(),
+            ssl: false,
+            reuseport: false,
+            ssl_certificate: None,
+            ssl_certificate_key: None,
+            keepalive_timeout: None,
+            client_header_timeout: None,
+            sendfile: None,
+            proxy_intercept_errors: None,
+            resolver: None,
+            resolver_timeout: None,
+            max_ranges: None,
+            next_upstream: None,
+            next_upstream_tries: None,
+            next_upstream_timeout: None,
+        };
+        let config = Arc::new(HttpConfig {
+            sub_filter: Default::default(),
+
+            if_modified_since: Default::default(),
+            servers: vec![srv(&["p.host"], &root_p), srv(&[], &root_q)],
+            access_log: None,
+            log_formats: Vec::new(),
+            error_pages: vec![],
+            client_max_body_size: crate::config::DEFAULT_CLIENT_MAX_BODY_SIZE,
+            gzip: crate::gzip::GzipConfig::default(),
+            upstreams: vec![],
+            module_kv: Vec::new(),
+            keepalive_timeout: None,
+            client_header_timeout: None,
+            sendfile: None,
+            proxy_intercept_errors: None,
+            resolver: None,
+            resolver_timeout: None,
+            max_ranges: crate::config::DEFAULT_MAX_RANGES,
+            next_upstream: crate::config::DEFAULT_NEXT_UPSTREAM,
+            next_upstream_tries: 0,
+            next_upstream_timeout: std::time::Duration::ZERO,
+        });
+        let mut server = HttpServer::bind(config).unwrap();
+        let addrs = server.local_addrs();
+        assert_eq!(addrs.len(), 2, "两个独立 :0 监听器");
+        let handle = server.handle();
+        let jh = std::thread::spawn(move || {
+            server.run().expect("server run failed");
+        });
+        // h2c to listener 1 with :authority naming listener 0's server →
+        // the synthesized 502 must resolve listener 1's default server
+        let resolve = format!("p.host:{}:127.0.0.1", addrs[1].port());
+        let url = format!("http://p.host:{}/x", addrs[1].port());
+        let body = curl_h2(
+            &["--http2-prior-knowledge", "--resolve", resolve.as_str()],
+            &url,
+        );
+        assert!(
+            body.contains("Q-ERR"),
+            "h2 合成错误的 error_page 应按监听器解析: {:?}",
+            body
+        );
+        handle.stop();
+        jh.join().unwrap();
+        let _ = fs::remove_dir_all(&root_p);
+        let _ = fs::remove_dir_all(&root_q);
+    }
+
     /// TLS-h2 proxy (mirrors the ALPN-h2 ssl proxy path): stream
     /// tasks write encrypted response frames via the shared rustls
     /// session (H2Shared.tls).
@@ -17707,11 +18341,16 @@ mod tests {
         let (cd, kd) = write_cert("d", &cert_d.cert, &cert_d.key_pair);
         let (ct, kt) = write_cert("t", &cert_t.cert, &cert_t.key_pair);
         let (cr, kr) = write_cert("r", &cert_r.cert, &cert_r.key_pair);
+        // shared listener: all vhosts declare the pre-bound address — one
+        // listener group (a `:0` declaration per server would split them
+        // onto independent listeners)
+        let listener = Listener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = listener.addr;
         let server = |names: Vec<&str>, cert: PathBuf, key: PathBuf| ServerConfig {
             sub_filter: Default::default(),
 
             if_modified_since: None,
-            listen: "127.0.0.1:0".parse().unwrap(),
+            listen: addr,
             fastcgi: Default::default(),
             server_name: names.into_iter().map(String::from).collect(),
             default_server: false,
@@ -17771,7 +18410,7 @@ mod tests {
             next_upstream_tries: 0,
             next_upstream_timeout: std::time::Duration::ZERO,
         });
-        let (jh, handle, addr) = spawn_config(config);
+        let (jh, handle, addr) = spawn_with_listener(config, listener);
 
         let check_cert = |sni: &str, expect: &rcgen::Certificate| {
             let mut stream = TcpStream::connect(addr).unwrap();
@@ -17848,10 +18487,15 @@ mod tests {
         };
         let (ca, ka) = write_cert("a", &cert_a.cert, &cert_a.key_pair);
         let (cb, kb) = write_cert("b", &cert_b.cert, &cert_b.key_pair);
+        // shared listener: both vhosts declare the pre-bound address — one
+        // listener group (a `:0` declaration per server would split them
+        // onto independent listeners)
+        let listener = Listener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = listener.addr;
         let server = |names: Vec<&str>, root: PathBuf, cert: PathBuf, key: PathBuf| ServerConfig {
             sub_filter: Default::default(),
             if_modified_since: None,
-            listen: "127.0.0.1:0".parse().unwrap(),
+            listen: addr,
             fastcgi: Default::default(),
             server_name: names.into_iter().map(String::from).collect(),
             default_server: false,
@@ -17906,7 +18550,7 @@ mod tests {
             next_upstream_tries: 0,
             next_upstream_timeout: std::time::Duration::ZERO,
         });
-        let (jh, handle, addr) = spawn_config(config);
+        let (jh, handle, addr) = spawn_with_listener(config, listener);
 
         // custom SNI client (cf. tls_client — ServerName parameterized)
         let tls_client_sni = |sni: &str| -> (std::net::TcpStream, rustls::ClientConnection) {
@@ -17952,5 +18596,173 @@ mod tests {
         let _ = fs::remove_file("/tmp/anginx-snipay-a.key");
         let _ = fs::remove_file("/tmp/anginx-snipay-b.pem");
         let _ = fs::remove_file("/tmp/anginx-snipay-b.key");
+    }
+
+    /// Cross-listener SNI is scoped (cf. ngx_http_ssl_servername searching
+    /// `hc->addr_conf->virtual_names`): a connection on one TLS listener
+    /// never selects another listener's server — neither the virtual host
+    /// nor its certificate (the resolver is per-listener too).
+    #[test]
+    fn cross_listener_tls_sni_scoped() {
+        let cert_b0 = rcgen::generate_simple_self_signed(vec!["b0.local".to_string()]).unwrap();
+        let cert_a1 = rcgen::generate_simple_self_signed(vec!["a1.local".to_string()]).unwrap();
+        let root_b0 = test_root("xssl_b0");
+        let root_a1 = test_root("xssl_a1");
+        fs::write(root_b0.join("marker.txt"), b"B0-body").unwrap();
+        fs::write(root_a1.join("marker.txt"), b"A1-body").unwrap();
+        let write_cert = |name: &str, c: &rcgen::Certificate, kp: &rcgen::KeyPair| {
+            let cp = Path::new("/tmp").join(format!("anginx-xssl-{}.pem", name));
+            let kpath = Path::new("/tmp").join(format!("anginx-xssl-{}.key", name));
+            fs::write(&cp, c.pem()).unwrap();
+            fs::write(&kpath, kp.serialize_pem()).unwrap();
+            (cp, kpath)
+        };
+        let (cb0, kb0) = write_cert("b0", &cert_b0.cert, &cert_b0.key_pair);
+        let (ca1, ka1) = write_cert("a1", &cert_a1.cert, &cert_a1.key_pair);
+        let server = |names: Vec<&str>, root: PathBuf, cert: PathBuf, key: PathBuf| ServerConfig {
+            sub_filter: Default::default(),
+            if_modified_since: None,
+            listen: "127.0.0.1:0".parse().unwrap(), // intentional: one listener per vhost
+            fastcgi: Default::default(),
+            server_name: names.into_iter().map(String::from).collect(),
+            default_server: false,
+            root,
+            index: vec!["index.html".into()],
+            locations: vec![],
+            etag: false,
+            autoindex: false,
+            error_pages: None,
+            client_max_body_size: None,
+            gzip: crate::config::GzipOverride::default(),
+            proxy_pass: None,
+            proxy_timeout: Default::default(),
+            ssl: true,
+            reuseport: false,
+            ssl_certificate: Some(cert),
+            ssl_certificate_key: Some(key),
+            keepalive_timeout: None,
+            client_header_timeout: None,
+            sendfile: None,
+            proxy_intercept_errors: None,
+            resolver: None,
+            resolver_timeout: None,
+            max_ranges: None,
+            next_upstream: None,
+            next_upstream_tries: None,
+            next_upstream_timeout: None,
+        };
+        let config = Arc::new(HttpConfig {
+            sub_filter: Default::default(),
+            if_modified_since: Default::default(),
+            servers: vec![
+                server(vec!["b0.local"], root_b0.clone(), cb0, kb0),
+                server(vec!["a1.local"], root_a1.clone(), ca1, ka1),
+            ],
+            access_log: None,
+            log_formats: Vec::new(),
+            error_pages: vec![],
+            client_max_body_size: crate::config::DEFAULT_CLIENT_MAX_BODY_SIZE,
+            gzip: crate::gzip::GzipConfig::default(),
+            upstreams: vec![],
+            module_kv: Vec::new(),
+            keepalive_timeout: None,
+            client_header_timeout: None,
+            sendfile: None,
+            proxy_intercept_errors: None,
+            resolver: None,
+            resolver_timeout: None,
+            max_ranges: crate::config::DEFAULT_MAX_RANGES,
+            next_upstream: crate::config::DEFAULT_NEXT_UPSTREAM,
+            next_upstream_tries: 0,
+            next_upstream_timeout: std::time::Duration::ZERO,
+        });
+        let mut srv = HttpServer::bind(config).unwrap();
+        let addrs = srv.local_addrs();
+        assert_eq!(addrs.len(), 2, "两个独立 TLS 监听器");
+        let handle = srv.handle();
+        let jh = std::thread::spawn(move || {
+            srv.run().expect("server run failed");
+        });
+
+        // handshake + peer-certificate capture + request exchange
+        let probe = |addr: SocketAddr, sni: &str| -> (u16, Vec<u8>, Option<Vec<u8>>) {
+            let mut stream = TcpStream::connect(addr).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            #[allow(deprecated)]
+            let provider = rustls::crypto::ring::default_provider();
+            let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(AcceptAnyVerifier))
+                .with_no_client_auth();
+            let mut client = rustls::ClientConnection::new(
+                Arc::new(cfg),
+                rustls::pki_types::ServerName::try_from(sni.to_string()).unwrap(),
+            )
+            .unwrap();
+            client.write_tls(&mut stream).unwrap();
+            let mut tmp = [0u8; 4096];
+            while client.is_handshaking() {
+                let n = stream.read(&mut tmp).unwrap();
+                assert!(n > 0, "SNI {} 握手中断", sni);
+                client.read_tls(&mut &tmp[..n]).unwrap();
+                client.process_new_packets().unwrap();
+                client.write_tls(&mut stream).unwrap();
+            }
+            let cert_der = client
+                .peer_certificates()
+                .and_then(|p| p.first())
+                .map(|c| c.as_ref().to_vec());
+            let req =
+                b"GET /marker.txt HTTP/1.1\r\nHost: unknown.example\r\nConnection: close\r\n\r\n";
+            let (status, body) = tls_exchange(&mut stream, &mut client, req);
+            (status, body, cert_der)
+        };
+
+        // same listener: SNI hit serves its own vhost + certificate
+        let (status, body, cert) = probe(addrs[0], "b0.local");
+        assert_eq!(status, 200);
+        assert_eq!(body, b"B0-body", "同监听器 SNI 命中");
+        assert_eq!(
+            cert.as_deref(),
+            Some(cert_b0.cert.der().as_ref()),
+            "同监听器证书"
+        );
+
+        // cross-listener: SNI names listener 1's server — must not hijack
+        // the virtual host nor leak its certificate
+        let (status, body, cert) = probe(addrs[0], "a1.local");
+        assert_eq!(status, 200);
+        assert_eq!(
+            body, b"B0-body",
+            "跨监听器 SNI 不应劫持 server（应回落本监听器默认）"
+        );
+        assert_eq!(
+            cert.as_deref(),
+            Some(cert_b0.cert.der().as_ref()),
+            "跨监听器 SNI 不应泄漏他监听器证书"
+        );
+
+        // positive control on listener 1
+        let (status, body, cert) = probe(addrs[1], "a1.local");
+        assert_eq!(status, 200);
+        assert_eq!(body, b"A1-body");
+        assert_eq!(
+            cert.as_deref(),
+            Some(cert_a1.cert.der().as_ref()),
+            "监听器 1 证书"
+        );
+
+        handle.stop();
+        jh.join().unwrap();
+        let _ = fs::remove_dir_all(&root_b0);
+        let _ = fs::remove_dir_all(&root_a1);
+        let _ = fs::remove_file("/tmp/anginx-xssl-b0.pem");
+        let _ = fs::remove_file("/tmp/anginx-xssl-b0.key");
+        let _ = fs::remove_file("/tmp/anginx-xssl-a1.pem");
+        let _ = fs::remove_file("/tmp/anginx-xssl-a1.key");
     }
 }
