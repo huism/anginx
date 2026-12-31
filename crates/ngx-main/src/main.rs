@@ -178,7 +178,6 @@ fn run_http(opts: &Options, cfg: &config::LoadedConfig) -> Result<i32, String> {
     }
     master::run(master::MasterParams {
         config: built.config,
-        listen_reuseport: built.listen_reuseport,
         listeners,
         pid_path,
         worker_processes: n,

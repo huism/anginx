@@ -31,7 +31,9 @@ pub const NGX_LISTEN_BACKLOG: i32 = 511;
 
 /// A listening socket — the core subset of nginx `ngx_listening_t`.
 ///
-/// Owns the fd; dropping closes it.
+/// Owns the fd; dropping closes it — unless ownership was handed over
+/// via [`Listener::detach`] (the reload fd-reuse path, cf.
+/// `ngx_listening_t.remain`).
 pub struct Listener {
     fd: RawFd,
     /// Actual bound address (read back after the kernel assigns a
@@ -124,12 +126,22 @@ impl Listener {
     pub fn fd(&self) -> RawFd {
         self.fd
     }
+
+    /// Relinquish ownership of the fd without closing it — the socket
+    /// outlives this object (cf. `ngx_listening_t.remain`: a reload-reused
+    /// old entry no longer owns the socket; the inheriting new entry takes
+    /// ownership via [`Listener::from_raw_fd`]).
+    pub fn detach(&mut self) {
+        self.fd = -1;
+    }
 }
 
 impl Drop for Listener {
     fn drop(&mut self) {
-        unsafe {
-            libc::close(self.fd);
+        if self.fd >= 0 {
+            unsafe {
+                libc::close(self.fd);
+            }
         }
     }
 }

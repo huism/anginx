@@ -226,7 +226,7 @@ Mirrors ngx_master_process_cycle / ngx_worker_process_cycle:
 |---|---|
 | `TERM` / `stop` | fast stop: workers exit immediately, master reaps then removes the pid file and exits. Escalation implemented (mirrors ngx_master_process_cycle): 50ms-start setitimer exponential backoff (SIGALRM via signalfd) re-sends TERM, delay > 1000ms → one-shot SIGKILL fallback — hung workers get reaped too |
 | `QUIT` / `quit` | graceful stop: worker stops accepting, closes idle keepalive connections, exits after in-flight requests drain (mirrors ngx_worker_process_cycle) |
-| `HUP` / `reload` | smooth restart: re-read config (failure keeps old workers and reports the error) → fork new generation → 100ms → old generation QUIT; unchanged listen addresses reuse fds, changed ones rebind; pid path change creates new / removes old |
+| `HUP` / `reload` | smooth restart: re-read config (failure keeps old workers and reports the error) → fork new generation → 100ms → old generation QUIT; listen addresses reconcile per socket (mirrors ngx_init_cycle's listening reuse): matching addresses inherit their fds, new addresses bind fresh, removed ones close before the new generation forks; pid path change creates new / removes old |
 | `USR1` / `reopen` | reopen logs: access/error logs close+open by path (rotation scenario: old content stays in the renamed file) |
 | `USR2` | binary upgrade: fork+execv the new binary (NGINX environment inherits listen fds; `.oldbin` pid yields — §8 deviation row) |
 | `WINCH` | noaccept: master broadcasts → workers stop accepting new connections, in-flight served as usual (mirrors ngx_noaccepting; the USR2→WINCH→HUP handover semantics) |

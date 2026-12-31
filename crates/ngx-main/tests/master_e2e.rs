@@ -390,6 +390,137 @@ mod e2e {
         env.cleanup();
     }
 
+    /// Reload with a changed listen address set (mirrors ngx_init_cycle's
+    /// per-socket listening reuse): an added address must not rebind the
+    /// unchanged ones — the old generation still holds them (the EADDRINUSE
+    /// regression); the added address binds fresh; a removed address's master
+    /// fd closes once the old generation drains.
+    #[test]
+    fn reload_listen_set_change() {
+        let dir = std::env::temp_dir().join(format!(
+            "ioring-master-e2e-{}-listenchange",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let www = dir.join("www");
+        fs::create_dir_all(&www).unwrap();
+        fs::write(www.join("hello.txt"), b"hello world").unwrap();
+        let pid_path = dir.join("run").join("nginx.pid");
+        fs::create_dir_all(pid_path.parent().unwrap()).unwrap();
+        let stderr_path = dir.join("stderr.log");
+        let conf = dir.join("nginx.conf");
+        let p1 = free_port();
+        let p2 = free_port();
+        let err_file = fs::File::create(&stderr_path).unwrap();
+
+        let pid_disp = pid_path.display().to_string();
+        let www_disp = www.display().to_string();
+        // one listen address per server block (the conf model carries a
+        // single listen per server) — two servers for the two-address set
+        let srv = move |port: u16| {
+            format!(
+                "    server {{\n        listen 127.0.0.1:{};\n        root {};\n    }}\n",
+                port, www_disp
+            )
+        };
+        let conf_text = move |servers: &str| {
+            format!(
+                "worker_processes 1;\npid {};\nhttp {{\n{}\n}}\n",
+                pid_disp, servers
+            )
+        };
+
+        // L1: single listen
+        fs::write(&conf, conf_text(&srv(p1))).unwrap();
+        let child = Command::new(BIN)
+            .arg("-c")
+            .arg(&conf)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::from(err_file))
+            .spawn()
+            .expect("spawn anginx");
+        let log_path = dir.join("logs").join("access.log");
+        let mut env = Env {
+            dir,
+            conf,
+            pid_path,
+            log_path,
+            port: p1,
+            child,
+            stderr_path,
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if env.pid_path.exists() && TcpStream::connect(("127.0.0.1", p1)).is_ok() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "master 未就绪；stderr: {}",
+                env.stderr_tail()
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(curl_get(p1, "/hello.txt").contains("hello world"));
+
+        // L2: add p2 — the unchanged p1 must be reused, not rebound
+        fs::write(&env.conf, conf_text(&(srv(p1) + &srv(p2)))).unwrap();
+        signal_master(&env, "HUP");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let ok1 = curl_get(p1, "/hello.txt").contains("hello world");
+            let ok2 = curl_get(p2, "/hello.txt").contains("hello world");
+            if ok1 && ok2 {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "监听集变更后双端口未就绪: p1={} p2={}",
+                ok1,
+                ok2
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(
+            env.stderr_tail().contains("reconfiguring"),
+            "reload 应发生；stderr: {}",
+            env.stderr_tail()
+        );
+        assert!(
+            !env.stderr_tail().contains("reconfiguring failed"),
+            "reload 不应失败；stderr: {}",
+            env.stderr_tail()
+        );
+
+        // L3: drop p2 — its master fd closes once the old generation drains
+        fs::write(&env.conf, conf_text(&srv(p1))).unwrap();
+        signal_master(&env, "HUP");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let p1_ok = curl_get(p1, "/hello.txt").contains("hello world");
+            let p2_gone = TcpStream::connect(("127.0.0.1", p2)).is_err();
+            if p1_ok && p2_gone {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "L3: p1_ok={} p2_gone={}",
+                p1_ok,
+                p2_gone
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(
+            !env.stderr_tail().contains("reconfiguring failed"),
+            "L3 reload 不应失败；stderr: {}",
+            env.stderr_tail()
+        );
+
+        signal_master(&env, "QUIT");
+        env.wait_exit(Duration::from_secs(5));
+        env.cleanup();
+    }
+
     /// USR1 log rotation reopen (mirrors ngx_reopen): after the
     /// rename the new file is recreated, old content stays in the
     /// renamed file; buffered lines flush on worker exit

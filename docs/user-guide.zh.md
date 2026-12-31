@@ -213,7 +213,7 @@ ngx_http_core_location：`location = /x` 与 `location =/x` 等价；
 |---|---|
 | `TERM` / `stop` | 快速停止：worker 即时退出，master 收尸后删 pid 文件退出。escalation 已实现（对照 ngx_master_process_cycle）：50ms 起步 setitimer 指数退避（SIGALRM 经 signalfd）重发 TERM，delay > 1000ms → SIGKILL 一次性兜底——挂死 worker 也能收掉 |
 | `QUIT` / `quit` | 优雅停止：worker 停止接受、关闭空闲 keepalive 连接、在途请求排空后退出（对照 ngx_worker_process_cycle） |
-| `HUP` / `reload` | 平滑重启：重读配置（失败保留旧 worker 并报错）→ fork 新一代 → 100ms → 旧代 QUIT；listen 地址不变复用 fd、变化重绑；pid 路径变化创新删旧 |
+| `HUP` / `reload` | 平滑重启：重读配置（失败保留旧 worker 并报错）→ fork 新一代 → 100ms → 旧代 QUIT；listen 地址逐 socket 复用（对照 ngx_init_cycle 的 listening 复用）：匹配地址继承 fd、新地址全新绑定、被移除地址在新一代 fork 前关闭；pid 路径变化创新删旧 |
 | `USR1` / `reopen` | 重开日志：access/error log 按路径 close+open（轮转场景旧内容留存改名文件） |
 | `USR2` | 二进制升级：fork+execv 新二进制（NGINX 环境继承 listen fd；`.oldbin` pid 让位——§8 偏差行） |
 | `WINCH` | noaccept：master 广播 → worker 停止接受新连接、在途照常服务（对照 ngx_noaccepting；USR2→WINCH→HUP 升级让位语义） |
