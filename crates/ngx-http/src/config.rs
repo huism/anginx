@@ -1045,6 +1045,36 @@ where
     tail_best.map(|(i, _)| i)
 }
 
+/// Port-stripped host for name matching (mirrors ngx_http_validate_host's
+/// truncation rules: the first `:` outside an IPv6 literal ends the host;
+/// `[::1]:port` keeps the bracketed address and drops everything after
+/// `]`; a single trailing dot is dropped). Matching-only — stored header
+/// values stay raw (cf. $http_host keeping the port). Malformed-host
+/// validation (the DECLINED → 400 path) is not implemented — an empty
+/// stripped value falls back to the default server instead.
+pub fn strip_host_port(host: &str) -> &str {
+    let mut literal = false;
+    let mut end = host.len();
+    for (i, b) in host.bytes().enumerate() {
+        match b {
+            b'[' if i == 0 => literal = true,
+            b']' if literal => {
+                end = i + 1;
+                break;
+            }
+            b':' if !literal => {
+                end = i;
+                break;
+            }
+            _ => {}
+        }
+    }
+    if end > 0 && host.as_bytes()[end - 1] == b'.' {
+        end -= 1;
+    }
+    &host[..end]
+}
+
 /// ASCII case-insensitive string equality (mirrors the ngx_strlow
 /// A-Z range — zero-allocation comparison).
 fn ci_eq(a: &str, b: &str) -> bool {
@@ -1284,6 +1314,9 @@ impl HttpConfig {
 
     /// Server selection (mirrors ngx_http_find_virtual_server +
     /// ngx_hash_find_combined + ngx_http_core_server_name).
+    /// Unscoped variant (scans all servers — single-listener semantics;
+    /// production routing scopes to the accepting listener's group via
+    /// [`Self::find_server_in_group`]).
     /// Priority: exact (case-insensitive) → leading wildcard
     /// `*.suffix` (the suffix itself and subdomains) → trailing
     /// wildcard `prefix.*` (at least one subdomain label) → regex
@@ -1296,6 +1329,10 @@ impl HttpConfig {
         let Some(h) = host else {
             return &self.servers[default_idx];
         };
+        // port-stripped matching host (cf. ngx_http_validate_host —
+        // "name:port" matches server_name "name"; the stored header
+        // value stays raw, cf. $http_host)
+        let h = strip_host_port(h);
         if h.is_empty() {
             return &self.servers[default_idx];
         }
@@ -1319,6 +1356,56 @@ impl HttpConfig {
                 if let Some(re) = server_name_regex(pat) {
                     if re.is_match(&hl) {
                         return s;
+                    }
+                }
+            }
+        }
+        // 5. default server (per-listener: default_idx)
+        &self.servers[default_idx]
+    }
+
+    /// Listener-scoped server selection (mirrors the nginx per-addr_conf
+    /// virtual_names scoping — ngx_http_find_virtual_server and
+    /// ngx_http_ssl_servername search `hc->addr_conf->virtual_names`, so
+    /// another listener's server_name can never capture this connection).
+    /// `group` holds the global server indices sharing the connection's
+    /// listener; `default_idx` is the fallback (a global index — the
+    /// listener's default server). Same priority as find_server_for:
+    /// exact → leading wildcard → trailing wildcard → regex (declaration
+    /// order) → default.
+    pub fn find_server_in_group(
+        &self,
+        group: &[usize],
+        host: Option<&str>,
+        default_idx: usize,
+    ) -> &ServerConfig {
+        let default_idx = default_idx.min(self.servers.len() - 1);
+        let Some(raw) = host else {
+            return &self.servers[default_idx];
+        };
+        // port-stripped matching host (cf. ngx_http_validate_host)
+        let h = strip_host_port(raw);
+        if h.is_empty() {
+            return &self.servers[default_idx];
+        }
+        // 1-3. exact/wildcard within the group (match indices are relative
+        // to the group iteration — remapped to global server indices)
+        if let Some(rel) =
+            match_wildcard_names(group.iter().map(|&i| &self.servers[i].server_name[..]), h)
+        {
+            return &self.servers[group[rel]];
+        }
+        // 4. regex server_name within the group (declaration order — the
+        // lowercase copy is built only here, cold path, as find_server_for)
+        let hl = h.to_lowercase();
+        for &i in group {
+            for n in &self.servers[i].server_name {
+                let Some(pat) = n.strip_prefix('~') else {
+                    continue;
+                };
+                if let Some(re) = server_name_regex(pat) {
+                    if re.is_match(&hl) {
+                        return &self.servers[i];
                     }
                 }
             }
@@ -2639,6 +2726,113 @@ mod tests {
             cfg.find_server(None).server_name,
             vec!["first.example"],
             "无 Host → 默认 server"
+        );
+    }
+
+    /// Host port stripping (cf. ngx_http_validate_host's colon truncation).
+    #[test]
+    fn strip_host_port_rules() {
+        assert_eq!(strip_host_port("example.com"), "example.com");
+        assert_eq!(strip_host_port("example.com:8080"), "example.com");
+        assert_eq!(strip_host_port("[::1]:8080"), "[::1]");
+        assert_eq!(strip_host_port("[::1]"), "[::1]");
+        assert_eq!(strip_host_port("example.com."), "example.com");
+        assert_eq!(strip_host_port(""), "");
+        assert_eq!(strip_host_port(":8080"), "");
+    }
+
+    /// Listener-scoped selection (mirrors ngx_http_find_virtual_server's
+    /// per-addr_conf virtual_names scoping — another listener's
+    /// server_name can never capture this connection).
+    #[test]
+    fn find_server_in_group_scopes_to_listener() {
+        let block = http_block(
+            r#"
+            server {
+                listen 8080;
+                server_name exact.test;
+            }
+            server {
+                listen 8080;
+            }
+            server {
+                listen 8081;
+                server_name other.test;
+            }
+            server {
+                listen 8080;
+                server_name *.wild.test;
+            }
+            server {
+                listen 8081;
+                server_name ~^re\.test$;
+            }
+        "#,
+        );
+        let cfg = parse_http(&block).unwrap();
+        // the 8080 listener group [0, 1, 3]
+        let g8080 = [0usize, 1, 3];
+        assert_eq!(
+            cfg.find_server_in_group(&g8080, Some("exact.test"), 1)
+                .server_name,
+            vec!["exact.test"],
+            "精确命中"
+        );
+        assert_eq!(
+            cfg.find_server_in_group(&g8080, Some("EXACT.TEST"), 1)
+                .server_name,
+            vec!["exact.test"],
+            "大小写不敏感"
+        );
+        assert_eq!(
+            cfg.find_server_in_group(&g8080, Some("x.wild.test"), 1)
+                .server_name,
+            vec!["*.wild.test"],
+            "前导通配子域"
+        );
+        assert_eq!(
+            cfg.find_server_in_group(&g8080, Some("wild.test"), 1)
+                .server_name,
+            vec!["*.wild.test"],
+            "前导通配本体"
+        );
+        assert!(
+            cfg.find_server_in_group(&g8080, Some("other.test"), 1)
+                .server_name
+                .is_empty(),
+            "他监听器名不应命中（作用域外）→ 默认"
+        );
+        assert!(
+            cfg.find_server_in_group(&g8080, None, 1)
+                .server_name
+                .is_empty(),
+            "无 Host → 默认"
+        );
+        assert!(
+            cfg.find_server_in_group(&g8080, Some(""), 1)
+                .server_name
+                .is_empty(),
+            "空 Host → 默认"
+        );
+        // the 8081 listener group [2, 4]
+        let g8081 = [2usize, 4];
+        assert_eq!(
+            cfg.find_server_in_group(&g8081, Some("other.test"), 2)
+                .server_name,
+            vec!["other.test"],
+            "精确命中"
+        );
+        assert_eq!(
+            cfg.find_server_in_group(&g8081, Some("re.test"), 2)
+                .server_name,
+            vec!["~^re\\.test$"],
+            "正则命中"
+        );
+        assert_eq!(
+            cfg.find_server_in_group(&g8081, Some("exact.test"), 2)
+                .server_name,
+            vec!["other.test"],
+            "组外名 → 默认"
         );
     }
 
