@@ -3394,6 +3394,18 @@ impl HttpServer {
                 if let Some(h2) = conn.h2.as_mut() {
                     h2.absorb_relay_spent(spent.0, spent.1, spent.2);
                 }
+                if std::env::var_os("ANGINX_H2_TRACE").is_some() {
+                    eprintln!(
+                        "[h2trace] 吸收 sid={} 连接消耗={} 流消耗={} 吸收后连接窗={}",
+                        spent.0,
+                        spent.1,
+                        spent.2,
+                        conn.h2
+                            .as_ref()
+                            .map(|h| h.send_window_value())
+                            .unwrap_or(-1)
+                    );
+                }
                 let mut sh = sh.lock().unwrap_or_else(|e| e.into_inner());
                 sh.relay_spent_conn = 0;
                 sh.relay_spent_stream = 0;
@@ -3511,9 +3523,13 @@ impl HttpServer {
         // (the wake lands as a synthetic CQE — the WindowWait arm of
         // on_h2_stream resumes the relay)
         if let Some(sh_ref) = conn.h2_shared.as_ref() {
+            let trace = std::env::var_os("ANGINX_H2_TRACE").is_some();
             let wake = {
                 let mut sh = sh_ref.lock().unwrap_or_else(|e| e.into_inner());
                 if !sh.busy && !sh.win_blocked {
+                    if trace {
+                        eprintln!("[h2trace] 同步跳过: busy=false win_blocked=false");
+                    }
                     None
                 } else {
                     let sid = sh.active;
@@ -3527,7 +3543,14 @@ impl HttpServer {
                     };
                     sh.win_conn = wc;
                     sh.win_stream = ws;
-                    if sh.win_blocked && wc.min(ws) > 0 {
+                    let do_wake = sh.win_blocked && wc.min(ws) > 0;
+                    if trace {
+                        eprintln!(
+                            "[h2trace] 同步: busy={} win_blocked={} sid={} 连接窗={} 流窗={} 镜像=({},{}) 唤醒={}",
+                            sh.busy, sh.win_blocked, sid, wc, ws, sh.win_conn, sh.win_stream, do_wake
+                        );
+                    }
+                    if do_wake {
                         sh.win_blocked = false;
                         sh.wake_cookie.take()
                     } else {
@@ -3536,6 +3559,9 @@ impl HttpServer {
                 }
             };
             if let Some(cookie) = wake {
+                if trace {
+                    eprintln!("[h2trace] 唤醒 NOP cookie={}", cookie);
+                }
                 let sqe = opcode::Nop::new().build().user_data(cookie);
                 unsafe {
                     self.ring.push(sqe);
@@ -4927,6 +4953,7 @@ impl HttpServer {
             let sh = t.shared.lock().unwrap_or_else(|e| e.into_inner());
             sh.win_conn.min(sh.win_stream).max(0) as usize
         };
+        let budget0 = budget;
         let mut off = 0;
         while off < data.len() {
             let n = MAXF.min(data.len() - off).min(budget);
@@ -4974,6 +5001,17 @@ impl HttpServer {
                 &mut t.out_pending,
             );
             t.end_stream_sent = true;
+        }
+        if std::env::var_os("ANGINX_H2_TRACE").is_some() {
+            eprintln!(
+                "[h2trace] 发射 sid={} 输入={} 预算={} 已发={} 持留={} done={}",
+                t.stream_id,
+                data.len(),
+                budget0,
+                off,
+                t.relay_hold.len(),
+                done
+            );
         }
         !t.relay_hold.is_empty()
     }
@@ -5174,6 +5212,9 @@ impl HttpServer {
                 }
             }
             H2Op::UpstreamRead => {
+                if std::env::var_os("ANGINX_H2_TRACE").is_some() {
+                    eprintln!("[h2trace] 上游读取 sid={} res={}", t.stream_id, res);
+                }
                 if res > 0 {
                     let n = res as usize;
                     // SAFETY: Read completed — the kernel no longer writes read_buf
@@ -5355,6 +5396,9 @@ impl HttpServer {
                 // increase — cf. the waiting-stream walk of ngx_http_v2):
                 // re-check the credit and resume the relay; a stale wake
                 // (credit gone again) re-parks under the fresh cookie
+                if std::env::var_os("ANGINX_H2_TRACE").is_some() {
+                    eprintln!("[h2trace] WindowWait CQE res={} sid={}", res, t.stream_id);
+                }
                 self.h2_resume_or_park(t);
             }
             H2Op::WriteWait => {
@@ -5363,6 +5407,9 @@ impl HttpServer {
                 // remaining bytes (the TLS encryption pass of
                 // register_h2_client_write applies to the first pass
                 // only, where out_pending is still plaintext).
+                if std::env::var_os("ANGINX_H2_TRACE").is_some() {
+                    eprintln!("[h2trace] WriteWait CQE res={} sid={}", res, t.stream_id);
+                }
                 if res <= 0 {
                     return; // conn gone — drop the task (abort-path cleanup)
                 }
@@ -5376,6 +5423,14 @@ impl HttpServer {
                     // resume the remaining frames (cf. ngx_retry_write —
                     // the relay write is never dropped on a transient
                     // EAGAIN)
+                    if std::env::var_os("ANGINX_H2_TRACE").is_some() {
+                        eprintln!(
+                            "[h2trace] ClientWrite EAGAIN sid={} write_off={}/{} → WriteWait",
+                            t.stream_id,
+                            t.write_off,
+                            t.out_pending.len()
+                        );
+                    }
                     let fd = {
                         let sh = t.shared.lock().unwrap_or_else(|e| e.into_inner());
                         sh.client_fd
@@ -5634,6 +5689,15 @@ impl HttpServer {
             let sh = t.shared.lock().unwrap_or_else(|e| e.into_inner());
             sh.win_conn.min(sh.win_stream).max(0)
         };
+        if std::env::var_os("ANGINX_H2_TRACE").is_some() {
+            eprintln!(
+                "[h2trace] 恢复决策 sid={} op={:?} credit={} 持留={}",
+                t.stream_id,
+                t.op,
+                credit,
+                t.relay_hold.len()
+            );
+        }
         if credit > 0 {
             let parked = self.h2_append_data_frames(&mut t, &[]);
             if parked && t.out_pending.is_empty() {
@@ -5657,11 +5721,15 @@ impl HttpServer {
     fn h2_park_window_wait(&mut self, t: H2ProxyStream) {
         let shared = t.shared.clone();
         let mut t = t;
+        let sid = t.stream_id;
         t.op = H2Op::WindowWait;
         let nc = self.slab.insert(Task::H2Stream(Box::new(t)));
         let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
         sh.win_blocked = true;
         sh.wake_cookie = Some(nc);
+        if std::env::var_os("ANGINX_H2_TRACE").is_some() {
+            eprintln!("[h2trace] 停放 sid={} cookie={}", sid, nc);
+        }
     }
 
     fn h2_begin_client_write(&mut self, mut t: H2ProxyStream) {
@@ -11036,39 +11104,16 @@ mod tests {
         let (jh, handle, addr) = spawn_config(cfg);
 
         let url = format!("http://{}/big", addr);
-        // Output goes to a temp file, not a captured stdout pipe: under
-        // CPU oversubscription the 64 KiB pipe can stay full while the
-        // client writer is backpressured, and curl >= 8.16 skips the
-        // stream WINDOW_UPDATE while its transfer stays writer-paused
-        // (the pause only re-evaluates on the next data chunk — which a
-        // correctly gated relay never sends before the replenishment).
-        // The gated server then waits for a WINDOW_UPDATE that never
-        // comes: exactly one window delivered, then silence until the
-        // max-time timeout (CI-only flake — older curl replenishes
-        // eagerly). File output never backpressures, so the client
-        // always replenishes; the gating semantics under test are
-        // unchanged. -sS: silent but surface transfer errors — on a
-        // timeout curl's stderr reports the received byte count
-        // (elapsed + bytes-received land in the panic).
-        let out_path = std::env::temp_dir().join(format!(
-            "anginx_h2_window_test_{}_{}.bin",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
+        // -sS: silent but surface transfer errors — on a timeout curl's
+        // stderr reports the received byte count (diagnostics for the
+        // CI-only flake: elapsed + bytes-received land in the panic)
         let t0 = std::time::Instant::now();
         let out = std::process::Command::new("curl")
             .args(["-sS", "--max-time", "20", "--http2-prior-knowledge"])
-            .arg("-o")
-            .arg(&out_path)
             .arg(&url)
             .output()
             .expect("curl 不可用");
         let elapsed = t0.elapsed();
-        let got = fs::read(&out_path).unwrap_or_default();
-        let _ = fs::remove_file(&out_path);
         assert!(
             out.status.success(),
             "curl 失败: {:?} 耗时 {:.1}s stderr: {}",
@@ -11076,8 +11121,12 @@ mod tests {
             elapsed.as_secs_f64(),
             String::from_utf8_lossy(&out.stderr)
         );
-        assert_eq!(got.len(), big.len(), "h2 大响应应在窗口门控下完整到达");
-        assert_eq!(got, big, "h2 大响应内容不一致");
+        assert_eq!(
+            out.stdout.len(),
+            big.len(),
+            "h2 大响应应在窗口门控下完整到达"
+        );
+        assert_eq!(out.stdout, big, "h2 大响应内容不一致");
 
         handle.stop();
         jh.join().unwrap();

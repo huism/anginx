@@ -1,9 +1,10 @@
 # Temporary diagnostic workflow (branch ci/diagnose-h2-window-flake only):
-# measures the CI-only flake of h2_proxy_large_response_respects_window in
-# three load modes (single / busy / full-suite) and adds a fourth mode that
-# snapshots OS-level stall state (socket queues, per-thread wchan, curl
-# children) to pinpoint which side stops making progress. Removed once the
-# flake is fixed.
+# runs the flaky h2 window test under CPU load with the server-side h2
+# window trace enabled (ANGINX_H2_TRACE) and dumps the full trace of
+# every failing round — the trace shows WINDOW_UPDATE arrivals, the
+# sync/wake decision, park/resume decisions and emission progress, to
+# pinpoint which side of the stall (client vs server) stops making
+# progress. Removed once the flake is fixed.
 name: Diagnose h2 window flake
 
 on:
@@ -53,82 +54,25 @@ jobs:
           " | tail -1)
           echo "BIN=$BIN" >> "$GITHUB_ENV"
           echo "binary: $BIN"
-      - name: Mode 1 — single test, no load (x15)
-        run: |
-          fails=0
-          for i in $(seq 1 15); do
-            if timeout 120 "$BIN" h2_proxy_large_response_respects_window --nocapture > /tmp/single_$i.log 2>&1; then
-              echo "round $i: ok"
-            else
-              fails=$((fails + 1))
-              echo "round $i: FAILED"
-              tail -12 /tmp/single_$i.log
-            fi
-          done
-          echo "MODE1-SINGLE failures: $fails/15"
-      - name: Mode 2 — single test under busy load (x10, 3 spinners)
+      - name: Trace mode — server h2 trace under busy load (x5, dump failures)
         run: |
           for s in 1 2 3; do
             timeout 600 bash -c 'while :; do :; done' &
           done
           sleep 0.5
           fails=0
-          for i in $(seq 1 10); do
-            if timeout 120 "$BIN" h2_proxy_large_response_respects_window --nocapture > /tmp/busy_$i.log 2>&1; then
+          for i in $(seq 1 5); do
+            if ANGINX_H2_TRACE=1 timeout 120 "$BIN" h2_proxy_large_response_respects_window --nocapture > /tmp/trace_$i.log 2>&1; then
               echo "round $i: ok"
             else
               fails=$((fails + 1))
-              echo "round $i: FAILED"
-              tail -12 /tmp/busy_$i.log
+              echo "round $i: FAILED — full log:"
+              cat /tmp/trace_$i.log
+              if [ "$fails" -ge 2 ]; then
+                echo "two failure traces captured — stopping"
+                break
+              fi
             fi
           done
           pkill -f 'while :' 2>/dev/null || true
-          echo "MODE2-BUSY failures: $fails/10"
-      - name: Mode 3 — full workspace suite (x2, oversubscribed)
-        run: |
-          fails=0
-          for i in $(seq 1 2); do
-            out=$(cargo test --workspace 2>&1 || true)
-            if echo "$out" | grep -q "h2_proxy_large_response_respects_window ... FAILED"; then
-              fails=$((fails + 1))
-              echo "suite round $i: our test FAILED"
-              echo "$out" | grep -A6 "panicked at" | head -20
-            else
-              echo "suite round $i: our test ok"
-            fi
-            echo "$out" | grep -E "test result: FAILED" | head -6 || true
-          done
-          echo "MODE3-SUITE failures: $fails/2"
-      - name: Mode 4 — stall-state snapshots (which side is stuck?)
-        run: |
-          for i in $(seq 1 3); do
-            for s in 1 2 3; do
-              timeout 90 bash -c 'while :; do :; done' &
-            done
-            "$BIN" h2_proxy_large_response_respects_window --nocapture > /tmp/m4_$i.log 2>&1 &
-            TESTPID=$!
-            sleep 5
-            echo "===== round $i snapshot t=5s ====="
-            echo "[ss -tnpm]"; ss -tnpm 2>/dev/null | head -30
-            echo "[test threads]"; for t in /proc/$TESTPID/task/*; do
-              printf "  %s %s %s\n" "$(basename "$t")" "$(cat "$t/comm" 2>/dev/null)" "$(cat "$t/wchan" 2>/dev/null)"
-            done | head -16
-            CPID=$(pgrep -P "$TESTPID" -x curl 2>/dev/null | head -1)
-            if [ -n "$CPID" ]; then
-              echo "[curl pid $CPID]"; for t in /proc/$CPID/task/*; do
-                printf "  %s %s %s\n" "$(basename "$t")" "$(cat "$t/comm" 2>/dev/null)" "$(cat "$t/wchan" 2>/dev/null)"
-              done
-              echo "[curl fds]"; ls -l /proc/$CPID/fd 2>/dev/null | head -8
-            fi
-            sleep 7
-            echo "===== round $i snapshot t=12s ====="
-            echo "[ss -tnpm]"; ss -tnpm 2>/dev/null | head -30
-            echo "[test threads]"; for t in /proc/$TESTPID/task/*; do
-              printf "  %s %s %s\n" "$(basename "$t")" "$(cat "$t/comm" 2>/dev/null)" "$(cat "$t/wchan" 2>/dev/null)"
-            done | head -16
-            wait "$TESTPID"; echo "round $i exit=$?"
-            tail -4 /tmp/m4_$i.log
-            pkill -f 'while :' 2>/dev/null || true
-            sleep 2
-          done
-          echo "MODE4-DONE"
+          echo "TRACE failures: $fails/5"

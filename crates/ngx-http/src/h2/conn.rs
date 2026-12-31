@@ -405,12 +405,29 @@ impl H2Conn {
                     // nonzero = stream level (cf. the hirc/hws window updates; unknown streams
                     // ignored — RFC §6.9 discards updates arriving after stream close)
                     if let Some(inc) = parse_window_update(&frame.payload) {
+                        // TEMPORARY diagnostic trace (CI flake hunt — env-gated,
+                        // removed once the stall mechanism is confirmed)
+                        let known = frame.stream_id == 0
+                            || self.send_windows.contains_key(&frame.stream_id);
                         if frame.stream_id == 0 {
                             self.send_window = (self.send_window as i64 + inc as i64)
                                 .min(MAX_WINDOW as i64)
                                 as i32;
                         } else if let Some(w) = self.send_windows.get_mut(&frame.stream_id) {
                             *w = (*w as i64 + inc as i64).min(MAX_WINDOW as i64) as i32;
+                        }
+                        if std::env::var_os("ANGINX_H2_TRACE").is_some() {
+                            eprintln!(
+                                "[h2trace] WU sid={} inc={} 表项存在={} 连接窗口={} 流窗口={}",
+                                frame.stream_id,
+                                inc,
+                                known,
+                                self.send_window,
+                                self.send_windows
+                                    .get(&frame.stream_id)
+                                    .copied()
+                                    .unwrap_or(-1)
+                            );
                         }
                         self.flush_pending(out);
                     }
