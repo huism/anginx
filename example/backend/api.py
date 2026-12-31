@@ -7,6 +7,9 @@
                                 keepalive 池的连接复用效果）
   POST       /api/stats/reset   计数清零
   GET        /api/chunked       chunked 流式响应（5 块 x 1KiB）
+  GET        /api/data?bytes=N  确定性大数据量响应（bin/json 格式、可选
+                                chunked 流式——数据量中继完整性/流控/gzip
+                                测试，test.sh J 组）
   GET        /slow?ms=3000      睡眠（演示 proxy_read_timeout → 504）
   POST|...   /upload            回显 body 长度（配合 client_max_body_size）
   GET        /status/<code>     返回指定状态码（≥300 透传演示）
@@ -100,6 +103,66 @@ class Handler(BaseHTTPRequestHandler):
             },
         )
 
+    # ---- deterministic bulk payload (data-volume demos: relay integrity /
+    #      flow-control / gzip checks — test.sh group J) ----
+    #
+    # Content is a fixed deterministic pattern so the test side can
+    # regenerate the same bytes and compare sha256:
+    #   format=bin  (default): 0..255 byte cycle, octet-stream
+    #   format=json: {"size": n, "pad": "<printable 16-char cycle>"}
+    # chunked=1 sends the payload as 64KiB chunked frames (streaming
+    # relay path instead of Content-Length).
+    DATA_MAX = 16 * 1024 * 1024
+
+    def _data(self):
+        global REQUESTS
+        with _lock:
+            REQUESTS += 1
+        qs = self.path.split("?", 1)[1] if "?" in self.path else ""
+        params = {}
+        for kv in qs.split("&"):
+            if "=" in kv:
+                k, v = kv.split("=", 1)
+                params[k] = v
+        try:
+            n = int(params.get("bytes", "65536"))
+        except ValueError:
+            return self._json(400, {"error": "bad bytes parameter"})
+        if n <= 0 or n > self.DATA_MAX:
+            return self._json(400, {"error": "bytes out of range (1..16MiB)"})
+        fmt = params.get("format", "bin")
+        if fmt == "json":
+            unit = b"0123456789abcdef"
+            pad = (unit * (n // len(unit) + 1))[:n].decode("ascii")
+            body = json.dumps({"size": n, "pad": pad}).encode("utf-8")
+            ctype = "application/json; charset=utf-8"
+        elif fmt == "bin":
+            unit = bytes(range(256))
+            body = (unit * (n // 256 + 1))[:n]
+            ctype = "application/octet-stream"
+        else:
+            return self._json(400, {"error": "format must be bin or json"})
+        if params.get("chunked") == "1":
+            # streaming mode: 64KiB chunked frames (no Content-Length)
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            step = 65536
+            for i in range(0, len(body), step):
+                c = body[i : i + step]
+                self.wfile.write(b"%x\r\n" % len(c) + c + b"\r\n")
+                self.wfile.flush()
+            self.wfile.write(b"0\r\n\r\n")
+            self.wfile.flush()
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
     def do_GET(self):
         global REQUESTS
         path = self.path.split("?", 1)[0]
@@ -125,6 +188,8 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(b"0\r\n\r\n")
             self.wfile.flush()
             return
+        if path == "/api/data":
+            return self._data()
         if path == "/slow" or path.startswith("/slow/"):
             with _lock:
                 REQUESTS += 1

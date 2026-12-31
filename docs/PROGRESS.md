@@ -16,7 +16,21 @@
   (no functional gap under the buffered architecture; throughput
   superseded by session 22 — see the report's session-22 section
   and the "Last updated" bullet below)
-- **Last updated**: 2026-12-30 (session 38: **CI h2 window-test
+- **Last updated**: 2026-12-30 (session 39: **example
+  data-volume test expansion — backend `/api/data` deterministic
+  bulk endpoint + test.sh group J (13 assertions: 1MiB proxied
+  response sha256 over h1/h2c/TLS-h2, 256KiB chunked streaming,
+  gzip on a large proxied JSON, 1MiB request bodies CL/chunked/h2c,
+  client_max_body_size boundary, concurrent 4×1MiB downloads, h2
+  multiplexing) → suite 88 → 101 all pass; the new tests surfaced
+  three real defects, all fixed: the h2 stream-level receive window
+  was never replenished (uploads > 64KiB per stream stalled), the
+  chunked request-body limit was measured against the raw encoded
+  buffer (nginx applies it to the decoded total), gzip was never
+  applied to proxied responses (filter chain bypassed — streaming
+  gate + finish_proxy chain + CL/TE clearing); workspace 719 → 722
+  tests, all pass; details in the session-39 record below**.
+  Session 38: **CI h2 window-test
   flake root-caused and fixed — curl ≥ 8.16 replenishes its stream
   window at setup (two WINDOW_UPDATEs in the opening batch, +10420225
   each); anginx's lazily-created (dispatch-time) stream-window entry
@@ -520,6 +534,35 @@ Below are historical "next steps" records (all completed/closed):
     still dropped
 - Test growth: Linux 326 → 336 (http 230 → 240); host-side pure
   logic 179
+
+## Session 39 record (2026-12-30: example data-volume test expansion — three real defects surfaced by the new tests fixed (h2 stream-window replenish / chunked body limit basis / gzip on proxied responses); branch `feat/example-data-volume-tests`)
+
+> Trigger: user directive — "整理分析example，基于当前项目的功能特性补充测试功能。增加API有数据量的测试。你也可以增加认为有用的测试或功能。" (analyze the example site, expand its test coverage per the current feature set; add API data-volume tests; anything else deemed useful is welcome).
+
+### Example analysis
+
+- The suite stood at 88 assertions (groups A–I); the proxy data path was thin on volume — request/response bodies of a few bytes plus the 5×1KiB chunked demo. Untested at volume: the h2 window-relay path (the area just fixed in session 38), large request bodies (CL / chunked / h2 DATA), the client_max_body_size boundary, h2 multiplexing, concurrent large downloads.
+
+### Expansion (LANDED)
+
+- **Backend** (`example/backend/api.py`): `/api/data?bytes=N&format=bin|json&chunked=1` — a deterministic bulk-payload endpoint (bin: 0..255 byte cycle, octet-stream; json: printable-cycle pad; chunked: 64KiB frames). The test side regenerates the identical pattern with the same formula for sha256 comparison.
+- **test.sh group J** (13 new assertions → 101 total): 1MiB proxied-response sha256 over h1 / h2c / TLS-h2; 256KiB chunked over h2c; gzip on a large proxied JSON (announce + `--compressed` roundtrip); 1MiB request bodies (h1 CL / h1 chunked / h2c DATA → `body_len` intact); client_max_body_size boundary (exactly 64k → 200; 64k+1 → 413 — strict greater-than semantics); concurrent 4×1MiB downloads (sendfile/splice under parallelism); h2 multiplexing (one curl invocation, 8 URLs multiplexed as concurrent streams on a single connection; each URL carries its own `-o /dev/null` — a single global `-o` only applies to the first transfer).
+- **README (EN/zh)**: feature-map rows + assertion counts + groups A–J.
+
+### Defects surfaced by the new tests (all fixed — ledger rows added)
+
+1. **h2 stream-level receive window never replenished** — the server acked consumed request DATA only at the connection level (sid=0 WINDOW_UPDATE); a peer uploading more than 65535 bytes per stream stalled forever (the 1MiB h2c POST deadlocked until timeout — empty response). Fix: per-stream `pending_stream_wu` accumulation in `on_data` + a batched flush at feed end (streams closed within the batch are skipped — RFC §6.9); the local stream window is raised in step (mirroring the connection-level pattern). Unit test `stream_recv_window_replenish`.
+2. **chunked request-body limit measured against the raw encoded buffer** — nginx applies client_max_body_size to the **decoded** total per parsed chunk (ngx_http_request_body.c); chunk-framing overhead made a body exactly filling the limit a 413 (the 1MiB chunked upload). Fix: `chunked::decoded_upto` replaces the raw check; the raw buffer keeps a safety bound (6×limit + 64 — worst-case 1-byte-chunk framing) against unbounded accumulation. Tests: `decoded_upto_counts_complete_chunks_only` + `chunked_request_at_limit_ok`.
+3. **gzip never applied to proxied responses** — the buffered proxy completion (`finish_proxy`) bypassed the response-filter chain, and the streaming relay bypassed it too. Fix: (i) the streaming eligibility gate skips gzip-eligible responses (`proxy_gzip_applies`) so they take the buffered path where the filter compresses the whole body; (ii) `finish_proxy` runs the filter chain before the LOG phase; (iii) `gzip_filter` clears Content-Length / Transfer-Encoding on successful compression. Remaining deviation: the h1/h2 streaming relays still bypass the filter chain for non-gzip-eligible responses (consistent with the documented streaming/gzip mutual exclusion).
+
+### Verification
+
+- workspace **722/722** (719 → 722); clippy zero warnings; fmt clean; comment-language self-checks 0.
+- example suite **101/101** on the colima VM (88 → 101) — every group-J assertion green, including the three defect regressions end-to-end.
+
+### Status & next
+
+- The example data-volume coverage is closed. The B/D residual remains the only open ledger item (perf-profile-driven, deferred); external deps unchanged (CI remote-ization, wrk benchmark).
 
 ## Session 38 record (2026-12-30: CI h2 window-test flake — root-caused and fixed: the client's early stream WINDOW_UPDATEs were dropped at the lazily-created stream-window entry; branch `fix/h2-window-flake`)
 

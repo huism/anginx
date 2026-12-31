@@ -14,7 +14,7 @@ toolchain + python3 + curl/openssl — see `docs/development.md`).
 
 ```bash
 example/deploy.sh    # one-click: build → certs/large file → start backend → start server → self-check
-example/test.sh      # feature test suite (70 assertions)
+example/test.sh      # feature test suite (100+ assertions)
 example/stop.sh      # stop
 ```
 
@@ -30,7 +30,7 @@ independent of the demo deployment.
 example/
 ├── deploy.sh          one-click deploy (runs directly on Linux)
 ├── stop.sh            stop (TERM → fallback KILL; idempotent)
-├── test.sh            feature test suite (curl assertions, groups A–H)
+├── test.sh            feature test suite (curl assertions, groups A–J)
 ├── conf/nginx.conf    demo config (each line commented with its feature)
 ├── backend/api.py     demo backend API (Python stdlib, no dependencies)
 ├── www/               static site (homepage/styles/scripts/error pages/directory/avatar)
@@ -70,6 +70,11 @@ example/
 | client_max_body_size | `curl -i -X POST --data-binary @largefile …/upload/x` (>64k) | 413 |
 | Chunked response | http://127.0.0.1:18080/api/chunked | 5×1KiB streaming chunks |
 | Upstream status pass-through | `curl -i …/api/status/418` | 418 passed through as-is (≥300 streamed) |
+| API data volume relay | `curl …/api/data?bytes=1048576` (deterministic payload; group J checks sha256 parity over h1 / h2c / TLS-h2, plus a chunked 256KiB streaming variant) | byte-exact relay across all protocols |
+| Large request body | `curl -X POST --data-binary @1MiB-file …/api/echo` (h1 Content-Length / h1 chunked / h2c DATA) | `body_len: 1048576` intact (test.sh group J) |
+| client_max_body_size boundary | POST exactly 64k → 200; 64k+1 → 413 (strict greater-than semantics) | boundary exact (test.sh group J) |
+| h2 multiplexing | one curl invocation with 8 URLs (curl multiplexes them as concurrent streams on a single h2 connection) | all 200 (test.sh group J) |
+| Concurrent large downloads | 4 parallel 1MiB `/downloads/large.bin` fetches (sendfile/splice under parallelism) | all sha256-identical (test.sh group J) |
 | server_name routing | `curl -H 'Host: alt.local' http://127.0.0.1:18080/` | alternate site (multiple servers on one socket) |
 | Multiple listeners | http://127.0.0.1:18081/ | second-port site |
 | HTTP/2 (h2c) | `curl -s --http2-prior-knowledge -o /dev/null -w '%{http_version}\n' http://127.0.0.1:18080/` | `2` |

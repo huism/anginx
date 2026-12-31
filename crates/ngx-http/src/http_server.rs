@@ -52,7 +52,7 @@ use ngx_event::listener::{from_sockaddr, to_sockaddr, Listener};
 use ngx_event::ring::EventLoop;
 use ngx_event::signal::SignalWatcher;
 
-use crate::chunked::{decode_chunked, ChunkDecoder, ChunkedError};
+use crate::chunked::{decode_chunked, decoded_upto, ChunkDecoder, ChunkedError};
 use crate::config;
 use crate::config::{
     ErrorPageConfig, HttpConfig, LocationConfig, LocationKind, ProxyPassConfig, ProxyTimeouts,
@@ -3814,7 +3814,21 @@ impl HttpServer {
     /// the decoded bytes — mirrors proxy_request_buffering's default
     /// -on decode-and-forward semantics).
     fn advance_chunked(&self, conn: &mut HttpConn) -> ChunkedOutcome {
-        if conn.body_buf.len() as u64 > conn.body_limit {
+        // decoded-total accounting (cf. the ngx_http_request_body
+        // per-chunk limit check: client_max_body_size applies to the
+        // DECODED body — chunk-framing overhead must not count toward
+        // the limit, so a body exactly filling it is accepted exactly
+        // as the Content-Length path accepts it)
+        if decoded_upto(&conn.body_buf) > conn.body_limit {
+            return ChunkedOutcome::TooLarge;
+        }
+        // raw-buffer safety bound (fully-buffered accumulation
+        // deviation): worst-case framing overhead is 6 raw bytes per
+        // decoded byte (1-byte chunks: "1\r\n" + data + "\r\n"); an
+        // incomplete trailing chunk growing past that bound is a
+        // stall/abuse pattern → reject (the decoded check above keeps
+        // legitimate bodies within the bound)
+        if conn.body_buf.len() as u64 > conn.body_limit.saturating_mul(6) + 64 {
             return ChunkedOutcome::TooLarge;
         }
         match decode_chunked(&conn.body_buf) {
@@ -6202,6 +6216,50 @@ impl HttpServer {
         sess.meta.retry.flags & bit != 0 && Self::proxy_retry_budget_ok(sess, 0)
     }
 
+    /// gzip applicability gate for the proxy streaming fast path (cf.
+    /// the gzip filter header-filter guards: status set 200/403/404,
+    /// GET method, no upstream Content-Encoding, content-type within
+    /// gzip_types, client offers gzip). The streaming relay bypasses
+    /// the response-filter chain that performs the compression, so an
+    /// eligible response takes the buffered path instead — there the
+    /// gzip filter compresses the whole body (cf. the
+    /// ngx_http_gzip_filter buffering the upstream body). Unknown
+    /// lengths (chunked / UntilClose) assume eligible; the buffered
+    /// path re-checks gzip_min_length against the actual body.
+    fn proxy_gzip_applies(&self, conn: &HttpConn, sess: &ProxySession) -> bool {
+        let status_ok = sess
+            .status
+            .as_ref()
+            .map(|s| matches!(s.status, 200 | 403 | 404))
+            .unwrap_or(false);
+        if !status_ok || sess.method != Method::Get {
+            return false;
+        }
+        if sess
+            .headers
+            .iter()
+            .any(|h| h.name.eq_ignore_ascii_case(b"content-encoding"))
+        {
+            return false;
+        }
+        let (server, loc) = self.request_ctx(conn);
+        let gz = self.config.effective_gzip(server, loc);
+        let ct = sess
+            .headers
+            .iter()
+            .find(|h| h.name.eq_ignore_ascii_case(b"content-type"))
+            .and_then(|h| std::str::from_utf8(&h.value).ok());
+        let ae = conn
+            .pending_request
+            .as_ref()
+            .and_then(|r| r.header("accept-encoding"));
+        let body_len = match sess.body_expect {
+            Some(BodyFraming::Length(n)) => n,
+            _ => usize::MAX,
+        };
+        crate::gzip::should_compress(&gz, ct, body_len, ae)
+    }
+
     /// Failure health counting (mirrors
     /// ngx_http_upstream_free_round_robin_peer: FT_ERROR/TIMEOUT/
     /// INVALID_HEADER → peer->fails++ + checked = now; the exclusion
@@ -6668,7 +6726,12 @@ impl HttpServer {
                         .status
                         .as_ref()
                         .map(|s| !s.version.is_09())
-                        .unwrap_or(false);
+                        .unwrap_or(false)
+                    // gzip-eligible responses take the buffered path:
+                    // the streaming relay bypasses the response-filter
+                    // chain that performs the compression (cf.
+                    // proxy_gzip_applies)
+                    && !self.proxy_gzip_applies(&conn, &sess);
                 if eligible {
                     // status-class retry at streaming start (cf.
                     // ngx_http_upstream_process_header: the status >= 300
@@ -7152,6 +7215,21 @@ impl HttpServer {
         // keepalive: client connection decision (cf. r->keepalive; upstream always
         // close, does not affect the client phase)
         resp.keep_alive = req.map(decide_keep_alive).unwrap_or(false);
+        // response filter chain (cf. ngx_http_output_filter: the buffered
+        // proxy completion runs the same filter chain as internally
+        // generated responses — gzip / sub_filter apply to proxied
+        // bodies too; the chain runs before the LOG phase so
+        // $body_bytes_sent reflects the filtered body)
+        if let Some(r) = req {
+            let (server, loc) = self.request_ctx(&conn);
+            let fctx = FilterCtx {
+                req: r,
+                http: &self.config,
+                server,
+                loc,
+            };
+            self.registry.run_filters(&fctx, &mut resp);
+        }
         // No error_page postprocessing here: a real upstream response
         // (headers received) passes through as-is for any status — cf.
         // `proxy_intercept_errors` defaulting off (the streaming path
@@ -15280,7 +15358,9 @@ mod tests {
         });
         let (jh, handle, addr) = spawn_config(config);
         let mut s = connect(addr);
-        // raw accumulation 20 bytes > 4 → 413; GET (method validation precedes the body phase)
+        // decoded total 10 bytes > limit 4 → 413 (the limit applies to
+        // the decoded body, cf. the nginx per-chunk check); GET (method
+        // validation precedes the body phase)
         s.write_all(
             b"GET /x HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\n\r\na\r\n0123456789\r\n0\r\n\r\n",
         )
@@ -15290,6 +15370,39 @@ mod tests {
         assert_eq!(resp.status, 413);
         handle.stop();
         jh.join().unwrap();
+    }
+
+    #[test]
+    fn chunked_request_at_limit_ok() {
+        // decoded total exactly filling client_max_body_size (default
+        // 1m) is accepted — the raw chunk-framed buffer runs past the
+        // limit by the framing overhead, which must not count (cf. the
+        // nginx per-chunk decoded check; the raw-based accounting once
+        // rejected this shape with 413)
+        let root = test_root("chunked-limit");
+        let config = test_config(&root);
+        let (jh, handle, addr) = spawn_config(config);
+        let mut body = Vec::new();
+        let unit = 65536usize; // 16 chunks of 64KiB → decoded exactly 1MiB
+        for _ in 0..(1048576 / unit) {
+            body.extend_from_slice(format!("{:x}\r\n", unit).as_bytes());
+            body.extend_from_slice(&vec![b'z'; unit]);
+            body.extend_from_slice(b"\r\n");
+        }
+        body.extend_from_slice(b"0\r\n\r\n");
+        let mut s = connect(addr);
+        let mut req = b"GET /x HTTP/1.1\r\nHost: t\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n".to_vec();
+        req.extend_from_slice(&body);
+        s.write_all(&req).unwrap();
+        let mut r = BufReader::new(s);
+        let resp = read_message(&mut r);
+        assert_ne!(
+            resp.status, 413,
+            "decoded == limit must pass the body phase"
+        );
+        handle.stop();
+        jh.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

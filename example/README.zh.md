@@ -12,7 +12,7 @@ curl/openssl，见 `docs/development.md`）。
 
 ```bash
 example/deploy.sh    # 一键：构建 → 证书/大文件 → 启动后端 → 启动服务 → 自检
-example/test.sh      # 功能测试套件（70 项断言）
+example/test.sh      # 功能测试套件（100+ 项断言）
 example/stop.sh      # 停止
 ```
 
@@ -27,7 +27,7 @@ example/stop.sh      # 停止
 example/
 ├── deploy.sh          一键部署（Linux 直接执行）
 ├── stop.sh            停止（TERM → 兜底 KILL；幂等）
-├── test.sh            功能测试套件（curl 断言，A–H 八组）
+├── test.sh            功能测试套件（curl 断言，A–J 十组）
 ├── conf/nginx.conf    演示配置（逐条注释对应特性）
 ├── backend/api.py     演示后端 API（Python 标准库，无依赖）
 ├── www/               静态站点（首页/样式/脚本/错误页/目录/头像）
@@ -67,6 +67,11 @@ example/
 | client_max_body_size | `curl -i -X POST --data-binary @大文件 …/upload/x`（>64k） | 413 |
 | chunked 响应 | http://127.0.0.1:18080/api/chunked | 5×1KiB 流式分块 |
 | 上游状态透传 | `curl -i …/api/status/418` | 418 原样透传（≥300 流式回传） |
+| API 数据量中继 | `curl …/api/data?bytes=1048576`（确定性载荷；J 组在 h1 / h2c / TLS-h2 下比对 sha256，另有 256KiB chunked 流式变体） | 各协议下字节级一致中继 |
+| 大请求体 | `curl -X POST --data-binary @1MiB文件 …/api/echo`（h1 Content-Length / h1 chunked / h2c DATA） | `body_len: 1048576` 完整（test.sh J 组） |
+| client_max_body_size 边界 | 恰 64k POST → 200；64k+1 → 413（严格大于语义） | 边界精确（test.sh J 组） |
+| h2 多路复用 | 单条 curl 命令 8 个 URL（curl 将其复用为单 h2 连接上的并发流） | 全 200（test.sh J 组） |
+| 并发大文件下载 | 4 路并发拉取 1MiB `/downloads/large.bin`（sendfile/splice 并行路径） | sha256 全部一致（test.sh J 组） |
 | server_name 路由 | `curl -H 'Host: alt.local' http://127.0.0.1:18080/` | alternate 站点（同 socket 多 server） |
 | 多 listener | http://127.0.0.1:18081/ | 第二端口站点 |
 | HTTP/2 (h2c) | `curl -s --http2-prior-knowledge -o /dev/null -w '%{http_version}\n' http://127.0.0.1:18080/` | `2` |
