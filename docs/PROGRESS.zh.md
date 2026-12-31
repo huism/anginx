@@ -115,7 +115,8 @@
 > 解锁——harness `GEN=wrk`（keep-alive 原生 B/D 交叉验证）+ `ONLY=`
 > 场景过滤已落地，同日 ab 交叉核对记入基准报告会话 45 节；开放
 > 代码/文档问题跟踪于 ISSUES.zh.md（截至会话 45 开放：B/D 热路径余差（~1.0µs 用户侧常数 + ~0.7µs
-> 环形结构侧，需 perf 剖析驱动）；会话 44 了结 FastCGI h2 客户端
+> 环形结构侧，需 perf 剖析驱动）；sub_filter 流式中继绕过（会话 45
+> 补遗——开放，修复方向已注）；会话 44 了结 FastCGI h2 客户端
 > 余留（分支 `feat/h2-fastcgi`；设计 + 实现记录见
 > [`h2-fastcgi.zh.md`](h2-fastcgi.zh.md)）——FastCGI v1 范围余留
 > 全部了结；会话 43 了结流式中继余留（C1——分支
@@ -317,6 +318,12 @@
   基准报告会话 45 节。
 - workspace 不变（798 测试——无 Rust 代码改动；本会话为 harness +
   运维 + 文档；`sh -n` 清洁）。
+- 记录后补遗（同会话）：响应投递诊断发现一项 anginx 偏差——
+  sub_filter 替换仅在缓冲完成路径生效；流式中继（fastcgi h1/h2、
+  代理）绕过响应过滤链，在 nginx 有状态 sub body filter 仍会替换的
+  场景下替换被静默跳过。已记入 ISSUES 新开放条目（机制证据 + 修复
+  方向：三处流式资格判定按既有 gzip 门先例扩展"sub_filter 激活 →
+  缓冲路径"检查）。
 
 ## 会话 44 记录（2026-12-31：FastCGI h2 客户端支持——FastCGI v1 的最后余留项；h2 流任务携带 fastcgi 后端；分支 `feat/h2-fastcgi`）
 
