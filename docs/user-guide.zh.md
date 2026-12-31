@@ -157,6 +157,7 @@ server 级（对照 nginx 合并语义；gzip/client_max_body_size/error_page
 | `fastcgi_pass` | `addr:port`（IP 字面量；无 URI 部分） | FastCGI 中继目标（对照 ngx_http_fastcgi_module）：TCP 连接 + FastCGI 请求/响应管线——响应全量缓冲、END_REQUEST 时组装；仅 HTTP/1.1 客户端（h2 → 501，§8）；连接/发送/读取固定 60s 超时 |
 | `fastcgi_param` | `name value` | 发给响应端的 CGI 参数（对照同名指令；v1 范围：仅字面量值——变量展开延后）；server 级条目在前、location 级条目追加在后 |
 | `fastcgi_split_path_info` | `regex` | 将 URI 拆分为脚本名 + PATH_INFO（对照 ngx_http_fastcgi_split：捕获 1 = 脚本、捕获 2 = path info；不匹配的 URI 整体作为脚本、无 path info；配置期编译） |
+| `fastcgi_index` | `name` | 当脚本 URI 以 `/` 结尾时将 index 追加至脚本（对照 ngx_http_fastcgi_module `$fastcgi_script_name` 变量的尾斜杠追加——标准 conf 经该变量映射 SCRIPT_FILENAME/SCRIPT_NAME，故追加覆盖两参数；split_path_info 捕获同样适用；location 覆盖 server） |
 
 ### location 上下文
 
@@ -187,7 +188,7 @@ ngx_http_core_location：`location = /x` 与 `location =/x` 等价；
 | `concat_unique` | `on\|off`，缺省 **on** | on = 重复文件仅合并一次 |
 | `concat_delimiter` | `string`，缺省 **空** | 文件间隔符 |
 | `proxy_pass` + `proxy_*_timeout` | 同 server 级语义 |
-| `fastcgi_pass` / `fastcgi_param` / `fastcgi_split_path_info` | 同 server 级语义 |
+| `fastcgi_pass` / `fastcgi_param` / `fastcgi_split_path_info` / `fastcgi_index` | 同 server 级语义 |
 
 ### error_page 语义（对照 ngx_http_error_page）
 
@@ -286,7 +287,7 @@ TLS-h2 与流任务共享 rustls 会话——对照 ssl 会话随连接模型）
 | 模块自定义 conf | `module_kv` 扩展槽 | nginx `void*` conf 槽的过渡替代（`docs/modules.md` D2） |
 | sub_filter | 已实现（scoped） | 对照 ngx_http_sub_filter_module：types/once/声明序逐对替换、HEAD 不替换（header_only）、Content-Type 媒体段匹配。偏差：流式文件响应物化全量再替换（同步读——nginx 为输出过滤链全缓冲）；替换串不递归重扫（与 nginx 一致）；变量替换（`sub_filter $var`）不支持 |
 | concat | 已实现（scoped） | 对照 ngx_http_concat_module：concat_files 列表合并交付（root 相对拼接）、unique 去重、delimiter 间隔、缺失文件 404。偏差：物化合并（同步读拼接单 body——nginx 为子请求链流式合并）；指令仅 location 级（nginx 的 unique/delimiter 允许 http/server）；Content-Type 取首文件、Last-Modified 取最新 mtime、无 ETag；子请求语义（gzip 各文件独立压缩等）不参与 |
-| FastCGI 中继 | 已实现（scoped） | 对照 ngx_http_fastcgi_module：BEGIN_REQUEST/PARAMS/STDIN 请求组装（32KiB STDIN 分块、8 字节记录帧、NV 长度编码 + padding）、响应记录扫描器（STDOUT/STDERR/END_REQUEST）、状态推断（状态行 → `Status:` 头 → Location→302 → 200——`Status`/`X-Accel-*` 对客户端隐藏，对照 ngx_http_fastcgi_hide_headers）、STDERR → 错误日志（"FastCGI sent in stderr"）、split_path_info（对照 ngx_http_fastcgi_split）。偏差（v1 范围）：仅 HTTP/1.1 客户端（h2 + fastcgi → 501）；仅 TCP IP 字面量目标（无 unix socket）；响应全量缓冲（无流式中继——缓冲 body 进过滤器链，gzip 可用）；无 keepalive 池/重试/`fastcgi_*_timeout` 指令（每阶段固定 60s）；`fastcgi_index` 未实现；`fastcgi_param` 值仅字面量（无变量） |
+| FastCGI 中继 | 已实现（scoped） | 对照 ngx_http_fastcgi_module：BEGIN_REQUEST/PARAMS/STDIN 请求组装（32KiB STDIN 分块、8 字节记录帧、NV 长度编码 + padding）、响应记录扫描器（STDOUT/STDERR/END_REQUEST）、状态推断（状态行 → `Status:` 头 → Location→302 → 200——`Status`/`X-Accel-*` 对客户端隐藏，对照 ngx_http_fastcgi_hide_headers）、STDERR → 错误日志（"FastCGI sent in stderr"）、split_path_info（对照 ngx_http_fastcgi_split）、fastcgi_index（脚本尾 '/' 追加——对照 vendor `$fastcgi_script_name` 变量的尾斜杠分支）。偏差（v1 范围）：仅 HTTP/1.1 客户端（h2 + fastcgi → 501）；仅 TCP IP 字面量目标（无 unix socket）；响应全量缓冲（无流式中继——缓冲 body 进过滤器链，gzip 可用）；无 keepalive 池/重试/`fastcgi_*_timeout` 指令（每阶段固定 60s）；`fastcgi_param` 值仅字面量（无变量） |
 
 ## 9. 测试与基准
 

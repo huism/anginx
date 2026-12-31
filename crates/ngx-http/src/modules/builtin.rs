@@ -16,9 +16,10 @@ use super::{
     ModuleRegistry, Phase, PhaseCtx, PhaseHandlers, PhaseOutcome, ProxyPlan, ScopeMut,
 };
 use crate::config::{
-    self, parse_access_log, parse_bool_flag, parse_error_page, parse_fastcgi_param,
-    parse_fastcgi_pass, parse_fastcgi_split_path_info, parse_listen, parse_proxy_pass, parse_size,
-    parse_try_files, parse_upstream, ConfigError, LocationKind, ServerConfig,
+    self, parse_access_log, parse_bool_flag, parse_error_page, parse_fastcgi_index,
+    parse_fastcgi_param, parse_fastcgi_pass, parse_fastcgi_split_path_info, parse_listen,
+    parse_proxy_pass, parse_size, parse_try_files, parse_upstream, ConfigError, LocationKind,
+    ServerConfig,
 };
 use crate::parse::Method;
 use crate::response::{error_page, HttpResponse};
@@ -1269,8 +1270,9 @@ fn proxy_content_handler(ctx: &PhaseCtx<'_>) -> PhaseOutcome {
 // fastcgi (cf. ngx_http_fastcgi_module.c)
 // ---------------------------------------------------------------------------
 
-/// FastCGI module: the `fastcgi_pass` / `fastcgi_param` directives plus
-/// a CONTENT-phase handler producing a `FastcgiPlan`; the io_uring
+/// FastCGI module: the `fastcgi_pass` / `fastcgi_param` /
+/// `fastcgi_split_path_info` / `fastcgi_index` directives plus a
+/// CONTENT-phase handler producing a `FastcgiPlan`; the io_uring
 /// responder pipeline is executed by `http_server` (decision/execution
 /// separation, cf. the proxy module). v1 scope: HTTP/1.1 clients,
 /// IP-literal targets, fully buffered responses, literal param values.
@@ -1287,6 +1289,10 @@ const FASTCGI_COMMANDS: &[CommandDef] = &[
     },
     CommandDef {
         name: "fastcgi_split_path_info",
+        contexts: &[CmdContext::Server, CmdContext::Location],
+    },
+    CommandDef {
+        name: "fastcgi_index",
         contexts: &[CmdContext::Server, CmdContext::Location],
     },
 ];
@@ -1340,6 +1346,15 @@ impl HttpModule for FastcgiModule {
                 }
                 Ok(())
             }
+            "fastcgi_index" => {
+                let idx = parse_fastcgi_index(d)?;
+                if let Some(s) = scope.server.as_mut() {
+                    s.fastcgi.index = Some(idx);
+                } else if let Some(l) = scope.location.as_mut() {
+                    l.fastcgi.index = Some(idx);
+                }
+                Ok(())
+            }
             other => Err(ConfigError::LocationInvalid(format!(
                 "fastcgi: unhandled directive '{}'",
                 other
@@ -1382,6 +1397,17 @@ fn fastcgi_params_of(ctx: &PhaseCtx<'_>) -> Vec<(String, String)> {
             None => (uri.clone(), String::new()),
         },
         None => (uri.clone(), String::new()),
+    };
+    // fastcgi_index (cf. the vendor's `$fastcgi_script_name` trailing-'/'
+    // append — the standard conf maps SCRIPT_FILENAME/SCRIPT_NAME through
+    // that variable; a split script capture ending with '/' takes it too)
+    let script = if script.ends_with('/') {
+        match ctx.server.effective_fastcgi_index(ctx.loc) {
+            Some(idx) if !idx.is_empty() => format!("{script}{idx}"),
+            _ => script,
+        }
+    } else {
+        script
     };
     let script_path = ctx.root.join(script.trim_start_matches('/'));
     p.push((
@@ -2130,5 +2156,66 @@ mod tests {
         let line9 = log_handler(&ctx3).unwrap();
         assert!(line9.contains("\"GET /y\""), "{line9}");
         assert!(!line9.contains("HTTP/"), "{line9}");
+    }
+
+    /// fastcgi_index (cf. the vendor's `$fastcgi_script_name` trailing-'/'
+    /// append — the standard conf maps SCRIPT_FILENAME/SCRIPT_NAME through
+    /// that variable; a split script ending with '/' takes the index too).
+    #[test]
+    fn fastcgi_params_index_appends_on_trailing_slash() {
+        let http = base_http();
+        let root = PathBuf::from("/srv/www");
+        let params_for = |server: &ServerConfig, uri: &str| -> Vec<(String, String)> {
+            let r = req(Method::Get, HttpVersion::HTTP_1_1, uri, &[]);
+            let normalized: Vec<u8> = uri.as_bytes().to_vec();
+            let ctx = PhaseCtx {
+                req: &r,
+                normalized: &normalized,
+                http: &http,
+                server,
+                loc: None,
+                keep_alive: false,
+                remote_addr: "127.0.0.1",
+                root: &root,
+                index: &server.index,
+                etag: false,
+                autoindex: false,
+            };
+            fastcgi_params_of(&ctx)
+        };
+        let get = |params: &[(String, String)], name: &str| -> String {
+            params
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default()
+        };
+
+        // trailing '/' + index configured → appended to both script params
+        let mut s = base_server();
+        s.fastcgi.index = Some("index.php".into());
+        let params = params_for(&s, "/dir/");
+        assert_eq!(get(&params, "SCRIPT_FILENAME"), "/srv/www/dir/index.php");
+        assert_eq!(get(&params, "SCRIPT_NAME"), "/dir/index.php");
+
+        // no index → the script passes through unchanged
+        let s2 = base_server();
+        let params2 = params_for(&s2, "/dir/");
+        assert_eq!(get(&params2, "SCRIPT_FILENAME"), "/srv/www/dir/");
+        assert_eq!(get(&params2, "SCRIPT_NAME"), "/dir/");
+
+        // non-trailing '/' → no append
+        let params3 = params_for(&s, "/a.php");
+        assert_eq!(get(&params3, "SCRIPT_FILENAME"), "/srv/www/a.php");
+        assert_eq!(get(&params3, "SCRIPT_NAME"), "/a.php");
+
+        // split_path_info: a script capture ending with '/' takes the index
+        let mut s4 = base_server();
+        s4.fastcgi.index = Some("index.php".into());
+        s4.fastcgi.split = Some(crate::config::CompiledRegex::new(r"^(.+/)(.*)$", false).unwrap());
+        let params4 = params_for(&s4, "/dir/x");
+        assert_eq!(get(&params4, "SCRIPT_FILENAME"), "/srv/www/dir/index.php");
+        assert_eq!(get(&params4, "SCRIPT_NAME"), "/dir/index.php");
+        assert_eq!(get(&params4, "PATH_INFO"), "x");
     }
 }
