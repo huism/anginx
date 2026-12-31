@@ -1295,6 +1295,18 @@ const FASTCGI_COMMANDS: &[CommandDef] = &[
         name: "fastcgi_index",
         contexts: &[CmdContext::Server, CmdContext::Location],
     },
+    CommandDef {
+        name: "fastcgi_connect_timeout",
+        contexts: &[CmdContext::Server, CmdContext::Location],
+    },
+    CommandDef {
+        name: "fastcgi_read_timeout",
+        contexts: &[CmdContext::Server, CmdContext::Location],
+    },
+    CommandDef {
+        name: "fastcgi_send_timeout",
+        contexts: &[CmdContext::Server, CmdContext::Location],
+    },
 ];
 
 impl HttpModule for FastcgiModule {
@@ -1352,6 +1364,14 @@ impl HttpModule for FastcgiModule {
                     s.fastcgi.index = Some(idx);
                 } else if let Some(l) = scope.location.as_mut() {
                     l.fastcgi.index = Some(idx);
+                }
+                Ok(())
+            }
+            "fastcgi_connect_timeout" | "fastcgi_read_timeout" | "fastcgi_send_timeout" => {
+                if let Some(s) = scope.server.as_mut() {
+                    config::apply_fastcgi_timeout(d, &mut s.fastcgi.timeouts)?;
+                } else if let Some(l) = scope.location.as_mut() {
+                    config::apply_fastcgi_timeout(d, &mut l.fastcgi.timeouts)?;
                 }
                 Ok(())
             }
@@ -1511,6 +1531,7 @@ fn fastcgi_content_handler(ctx: &PhaseCtx<'_>) -> PhaseOutcome {
     PhaseOutcome::Fastcgi(FastcgiPlan {
         target: pass.to_string(),
         params: fastcgi_params_of(ctx),
+        timeouts: ctx.server.effective_fastcgi_timeouts(ctx.loc),
     })
 }
 
@@ -2217,5 +2238,53 @@ mod tests {
         assert_eq!(get(&params4, "SCRIPT_FILENAME"), "/srv/www/dir/index.php");
         assert_eq!(get(&params4, "SCRIPT_NAME"), "/dir/index.php");
         assert_eq!(get(&params4, "PATH_INFO"), "x");
+    }
+
+    /// FastcgiPlan carries the resolved phase timeouts (the
+    /// `fastcgi_*_timeout` directives land in the pipeline through the
+    /// plan — decision/execution separation).
+    #[test]
+    fn fastcgi_plan_timeouts_resolution() {
+        let http = base_http();
+        let root = PathBuf::from("/srv/www");
+        let r = req(Method::Get, HttpVersion::HTTP_1_1, "/x.php", &[]);
+        let normalized: Vec<u8> = b"/x.php".to_vec();
+        let plan_timeouts = |server: &ServerConfig| -> config::ProxyTimeouts {
+            let ctx = PhaseCtx {
+                req: &r,
+                normalized: &normalized,
+                http: &http,
+                server,
+                loc: None,
+                keep_alive: false,
+                remote_addr: "127.0.0.1",
+                root: &root,
+                index: &server.index,
+                etag: false,
+                autoindex: false,
+            };
+            match fastcgi_content_handler(&ctx) {
+                PhaseOutcome::Fastcgi(p) => p.timeouts,
+                other => panic!("期望 Fastcgi 计划: {other:?}"),
+            }
+        };
+        let d60 = std::time::Duration::from_secs(60);
+        // unset directives → 60s per phase
+        let mut s = base_server();
+        s.fastcgi.pass = Some("127.0.0.1:9000".into());
+        let t = plan_timeouts(&s);
+        assert_eq!((t.connect, t.read, t.send), (d60, d60, d60));
+        // custom per phase; unset phases keep the default
+        let mut s2 = base_server();
+        s2.fastcgi.pass = Some("127.0.0.1:9000".into());
+        s2.fastcgi.timeouts = config::FastcgiTimeoutOverride {
+            connect: Some(std::time::Duration::from_secs(30)),
+            read: Some(std::time::Duration::from_secs(90)),
+            send: None,
+        };
+        let t2 = plan_timeouts(&s2);
+        assert_eq!(t2.connect, std::time::Duration::from_secs(30));
+        assert_eq!(t2.read, std::time::Duration::from_secs(90));
+        assert_eq!(t2.send, d60);
     }
 }

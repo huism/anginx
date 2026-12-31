@@ -116,6 +116,9 @@ pub struct FastcgiPlan {
     /// Parameter list (standard CGI set + user `fastcgi_param`
     /// entries, in order).
     pub params: Vec<(String, String)>,
+    /// Resolved phase timeouts (the `fastcgi_*_timeout` directives —
+    /// unset phases keep the 60s default; cf. the proxy plan).
+    pub timeouts: ProxyTimeouts,
 }
 
 /// Phase handler output (the NGX_DECLINED/NGX_OK/NGX_ERROR/NGX_DONE
