@@ -126,21 +126,28 @@ http_server/
                   ngx_http_special_response.c）
   tls.rs        — TlsSession、握手完成、SNI 解析与配置构建、TLS
                   材料加载、加密路径（cf. ngx_http_ssl_module.c）
-  proxy.rs      — ProxySession/phase/流状态、peer meta/health、
+  upstream.rs   — ProxySession/phase/流状态、peer meta/health、
                   上游 RR + least-conn + hash 调度、上游连接池、
                   代理状态机全部方法（connect/send/receive/relay/
                   retry/finalize）（cf. ngx_http_upstream.c/.h +
-                  ngx_http_upstream_round_robin.c）——超 ~2k 行则
-                  拆为 proxy/ 子目录
+                  ngx_http_upstream_round_robin.c）——命名取
+                  upstream 而非 proxy（规避与 crate::proxy 模块别名
+                  冲突 E0255，且更贴近 ngx_http_upstream.c 对照）；
+                  ~2.2k 行保持单文件（单一职责——nginx 自身
+                  ngx_http_upstream.c ~3.9k 行先例，判断优先于
+                  行数阈值）
   fastcgi.rs    — FastcgiSession/phase/流状态、responder 池、
                   fastcgi 状态机（connect/send/receive/stream/
                   finalize）（cf. ngx_http_fastcgi_module.c）
-  h2.rs         — h2 任务/流类型（H2Shared、H2Op、H2Up、
+  h2/           — 已落地为子目录（该域超 ~2k 行阈值）：
+    mod.rs      — h2 任务/流类型（H2Shared、H2Op、H2Up、
                   H2UpstreamStream、H2Queued、H2ReqOutcome、
-                  H2Backend）、流 spawn/ready/complete/park/窗口
-                  机制、h2 读中继（proxy/fastcgi 后端）
+                  H2Backend）、dispatch_h2/feed_h2/
+                  serve_h2_request/write_h2_frames 布线
+    stream.rs   — 流 spawn/ready/complete/park/窗口机制
+    upstream.rs — h2 读中继（proxy/fastcgi 后端）
                   （cf. src/http/v2/ngx_http_v2_stream.c + v2 请求
-                  处理器）——超 ~2k 行则拆为 h2/ 子目录
+                  处理器）
   file_io.rs    — FileSess/SpliceSess、文件读与 splice 波、同步
                   文件快路径、流式启动（cf. sendfile-off 静态处理
                   路径 + ngx_http_copy_filter_module.c）
@@ -150,16 +157,24 @@ http_server/
   util.rs       — socket/地址助手、fnv1a、小型自由函数
                   （peer_addr_of、set_nodelay、make_upstream_socket、
                   ci_contains、utf8_view ...）
-  tests/
+  tests/        — 已落地为 12 文件树（193 个内联测试全数归位：
+                  显式域分配表 + helper 跨域使用分析；测试零逻辑
+                  变化，共享 harness 留 mod.rs——测试树仍为父模块
+                  后代，私有项访问全保留）
     mod.rs      — 共享 harness（服务器构建器、HTTP 客户端助手、
-                  临时目录/夹具）
+                  临时目录/夹具）+ 全部域模块声明
     h1.rs       — HTTP/1.x 处理、keepalive、pipelining
     h2.rs       — HTTP/2 帧、多路复用、h2c 上游
-    proxy.rs    — 代理/上游/轮询/重试/连接池
+    upstream.rs — 代理/上游/轮询/重试/连接池
     fastcgi.rs  — fastcgi 中继/池/参数/流式
     tls.rs      — TLS 握手/SNI/材料
     static_file.rs — 静态服务、range、autoindex、etag
+    filters.rs  — 头部/体过滤链（gzip、sub_filter、chunked、
+                  headers-last 等）
     timeout.rs  — deadline、keepalive/请求头超时、drain
+    request.rs  — 请求行/头部解析边界、方法/URI 处理、错误页
+    server.rs   — 服务器级行为（虚拟主机、listen 选项、
+                  worker/生命周期面）
     misc.rs     — 工具、日志、池、杂项单元级测试
 ```
 
@@ -247,3 +262,15 @@ modules/                    （cf. src/http/modules/——每模块一文件）
 - **会话 46（2026-12-31）**：盘点（§3）+ 设计 + 纪律记录；改动前
   在开发 VM 复跑基线 workspace 套件。阶段 A 启动：`http_server.rs`
   向 §5.2 子树分解。
+- **会话 46，阶段 A 落地**：`refactor/split-http-server` 上 6 切片
+  （脚手架 → 叶子域 → 大域 → 测试迁移 → 测试按域拆分 → h2 细分）；
+  最终形态 `http_server/` 下 25 文件（最大 2,325 =
+  `tests/upstream.rs`），mod.rs 1,071 行。相对 §5.2 目标树的偏差
+  均已在上方记录：`upstream.rs` 命名（E0255 vs `crate::proxy` 别名，
+  ~2.2k 行保持单文件）、`h2/` 按计划细分、`tests/` 落地多 3 个域
+  文件（filters/request/server）。每切片门禁：workspace 套件
+  803/803 ×6、lib/unittests 双模式零警告、clippy
+  `--all-targets -D warnings`、fmt 清洁。双环境验证通过：VM（套件 +
+  example 101/101 + 演示站重启冒烟）与演示服务器（重建 + 套件
+  101/101 + 演示站重启 + 部署冒烟含公网端点）。完整叙事见
+  `docs/PROGRESS.md` 会话 46 记录；PR #45。

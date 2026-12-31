@@ -146,24 +146,32 @@ http_server/
   tls.rs        — TlsSession, handshake completion, SNI resolution
                   and config building, TLS material loading, encrypt
                   path (cf. ngx_http_ssl_module.c)
-  proxy.rs      — ProxySession/phases/stream state, peer
+  upstream.rs   — ProxySession/phases/stream state, peer
                   meta/health, upstream RR + least-conn + hash
                   scheduling, upstream pool, the whole proxy state
                   machine (connect/send/receive/relay/retry/finalize)
                   (cf. ngx_http_upstream.c/.h +
-                  ngx_http_upstream_round_robin.c) — splits into a
-                  proxy/ subdir if it passes ~2k lines
+                  ngx_http_upstream_round_robin.c) — named
+                  `upstream` rather than `proxy` to avoid colliding
+                  with the `crate::proxy` module alias (E0255) and
+                  to mirror ngx_http_upstream.c more closely; kept
+                  as a single file at ~2.2k lines (single
+                  responsibility, nginx's own ngx_http_upstream.c
+                  is ~3.9k lines — judgment over a line threshold)
   fastcgi.rs    — FastcgiSession/phases/stream state, responder
                   pool, the fastcgi state machine (connect/send/
                   receive/stream/finalize) (cf.
                   ngx_http_fastcgi_module.c)
-  h2.rs         — h2 task/stream types (H2Shared, H2Op, H2Up,
+  h2/           — realized as a subdirectory (the domain passed the
+                  ~2k-line threshold):
+    mod.rs      — h2 task/stream types (H2Shared, H2Op, H2Up,
                   H2UpstreamStream, H2Queued, H2ReqOutcome,
-                  H2Backend), stream spawn/ready/complete/park/
-                  window machinery, h2 read relays (proxy/fastcgi
-                  backends) (cf. src/http/v2/ngx_http_v2_stream.c +
-                  the v2 request handlers) — splits into an h2/
-                  subdir if it passes ~2k lines
+                  H2Backend), dispatch_h2/feed_h2/serve_h2_request/
+                  write_h2_frames wiring
+    stream.rs   — stream spawn/ready/complete/park/window machinery
+    upstream.rs — h2 read relays (proxy/fastcgi backends)
+                  (cf. src/http/v2/ngx_http_v2_stream.c + the v2
+                  request handlers)
   file_io.rs    — FileSess/SpliceSess, file-read and splice waves,
                   sync file fast path, streaming start
                   (cf. the sendfile-off static handler path +
@@ -174,16 +182,27 @@ http_server/
   util.rs       — socket/address helpers, fnv1a, small free
                   functions (peer_addr_of, set_nodelay,
                   make_upstream_socket, ci_contains, utf8_view ...)
-  tests/
+  tests/        — realized as a 12-file tree (all 193 inline tests
+                  placed via an explicit domain table + helper
+                  cross-domain usage analysis; zero test-logic
+                  changes, shared harness stays in mod.rs so the
+                  tree keeps full access to the parent's private
+                  items)
     mod.rs      — shared harness (server builders, HTTP client
-                  helpers, tempdir/fixtures)
+                  helpers, tempdir/fixtures) + all domain modules
     h1.rs       — HTTP/1.x handling, keepalive, pipelining
     h2.rs       — HTTP/2 framing, multiplexing, h2c upstreams
-    proxy.rs    — proxy/upstream/round-robin/retry/pool
+    upstream.rs — proxy/upstream/round-robin/retry/pool
     fastcgi.rs  — fastcgi relay/pool/params/streaming
     tls.rs      — TLS handshake/SNI/material
     static_file.rs — static serving, range, autoindex, etag
+    filters.rs  — header/body filter chains (gzip, sub_filter,
+                  chunked, headers-last, ...)
     timeout.rs  — deadlines, keepalive/client-header timeouts, drains
+    request.rs  — request-line/header parsing edge cases, method/
+                  URI handling, error pages
+    server.rs   — server-level behaviors (vhosts, listen options,
+                  worker/lifecycle surface)
     misc.rs     — utils, logging, pools, misc unit-level tests
 ```
 
@@ -276,3 +295,17 @@ slice is cross-checked with the bench harness when feasible.
   recorded; baseline workspace suite re-run in the dev VM before
   changes. Phase A started: `http_server.rs` decomposition into the
   §5.2 subtree.
+- **Session 46, Phase A landed**: 6 slices on `refactor/split-http-server`
+  (scaffold → leaf domains → large domains → test migration →
+  per-domain test split → h2 subdivision); final shape 25 files
+  under `http_server/` (largest 2,325 = `tests/upstream.rs`), mod.rs
+  1,071 lines. Deviations from the §5.2 target, all recorded above:
+  `upstream.rs` naming (E0255 vs `crate::proxy` alias, kept single
+  file at ~2.2k), `h2/` subdivided as planned, `tests/` realized with
+  3 extra domain files (filters/request/server). Gates per slice:
+  workspace suite 803/803 ×6, dual-mode (lib + unittests) zero
+  warnings, clippy `--all-targets -D warnings`, fmt clean. Dual-
+  environment verification passed: VM (suite + example 101/101 +
+  demo-site restart smoke) and demo server (rebuild + suite 101/101 +
+  demo-site restart + deploy smoke incl. public endpoints). Full
+  narrative in `docs/PROGRESS.md` session-46 record; PR #45.
