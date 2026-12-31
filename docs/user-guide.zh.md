@@ -126,7 +126,7 @@ server 级（对照 nginx 合并语义；gzip/client_max_body_size/error_page
 | `gzip_min_length` | `size`，缺省 **20** | 小于此长度不压缩 |
 | `gzip_comp_level` | `1..9`，缺省 **1** | flate2 压缩级别 |
 | `gzip_vary` | `on\|off`，缺省 **off** | 压缩响应附加 `Vary: Accept-Encoding`（对照 ngx_http_header_filter 的 gzip_vary；未压缩响应不附加） |
-| `sub_filter` | `string replacement;`（可多条，声明序应用） | 响应体文本替换（对照 ngx_http_sub_filter_module；三级继承） |
+| `sub_filter` | `string replacement;`（可多条，声明序应用） | 响应体文本替换（对照 ngx_http_sub_filter_module；三级继承；替换激活时清除 Content-Length / Last-Modified / ETag——nginx 对齐） |
 | `sub_filter_types` | `type...`，缺省 **text/html** | 参与替换的 MIME 列表；`*` = 全类型 |
 | `sub_filter_once` | `on\|off`，缺省 **on** | on = 仅替换首处；off = 全部替换 |
 | `upstream` | `upstream name { server addr[:port] [weight=N] [max_fails=N] [fail_timeout=T] [down]; least_conn; \| ip_hash; \| hash key [consistent]; \| random; keepalive N; }` | 上游组；调度算法（缺省加权轮询——对照 ngx_http_upstream_get_round_robin_peer；每块至多一条方法指令，重复 → 报错）：`least_conn`（相对权重连接数最少）、`ip_hash`（客户端地址哈希，粘性）、`hash key`（键限定 `$uri`/`$request_uri`/`$remote_addr`/`$host`；`consistent` ketama 环未实现——取模）、`random`（均匀；`two`/`max_fails` 加权未实现）；keepalive 空闲连接池；健康标记：`max_fails`（缺省 **1**）连续失败达阈值且处于 `fail_timeout`（缺省 **10s**）窗口内剔除该对等（窗口过期自动恢复）；`down` = 恒不可用；全不可用 → 502 "no live upstreams"（单服务器组不计失败——对照 nginx single 分支） |
@@ -287,14 +287,14 @@ TLS-h2 与流任务共享 rustls 会话——对照 ssl 会话随连接模型）
 | PQ 加密套件 | 无 | ring 后端（aws-lc 需 cmake，未引入） |
 | keepalive_timeout | 已实现 | 空闲超时关闭已执行（对照 ngx_http_keepalive 的 idle 定时器；io_uring Timeout SQE + shutdown 发 FIN）。三级继承（location→server→http，缺省 75s 对照 nginx）。偏差：空闲定时器时长按 accept 时 listener 默认 server 取值（Host 路由的 server/location 级覆盖不参与定时器）；h2 连接不适用（多路复用空闲语义不同）。`0` 值禁用 keepalive（Connection: close、不复用——按请求以完整 server/location 解析强制） |
 | 模块自定义 conf | `module_kv` 扩展槽 | nginx `void*` conf 槽的过渡替代（`docs/modules.md` D2） |
-| sub_filter | 已实现（scoped） | 对照 ngx_http_sub_filter_module：types/once/声明序逐对替换、HEAD 不替换（header_only）、Content-Type 媒体段匹配。偏差：流式文件响应物化全量再替换（同步读——nginx 为输出过滤链全缓冲）；替换串不递归重扫（与 nginx 一致）；变量替换（`sub_filter $var`）不支持 |
+| sub_filter | 已实现（scoped） | 对照 ngx_http_sub_filter_module：types/once/声明序逐对替换、HEAD 不替换（header_only）、Content-Type 媒体段匹配；替换激活时清除 Content-Length / Last-Modified / ETag（对照 ngx_http_sub_header_filter——变长改写不得遗留陈旧框架/验证头）。流式交互（会话 45 修复）：流式中继（fastcgi h1/h2、代理）绕过响应过滤链，其资格判定检查 sub_filter 适用性（gzip 门先例——GET + 生效替换非空 + content-type 匹配），激活替换时改走缓冲路径；nginx 以有状态 sub body filter（`ctx->in` 累积 + busy 尾）对流式 body 亦替换——anginx 缓冲回落为设计选择。偏差：流式文件响应物化全量再替换（同步读——nginx 为输出过滤链全缓冲）；替换串不递归重扫（与 nginx 一致）；变量替换（`sub_filter $var`）不支持 |
 | concat | 已实现（scoped） | 对照 ngx_http_concat_module：concat_files 列表合并交付（root 相对拼接）、unique 去重、delimiter 间隔、缺失文件 404。偏差：物化合并（同步读拼接单 body——nginx 为子请求链流式合并）；指令仅 location 级（nginx 的 unique/delimiter 允许 http/server）；Content-Type 取首文件、Last-Modified 取最新 mtime、无 ETag；子请求语义（gzip 各文件独立压缩等）不参与 |
 | FastCGI 中继 | 已实现（scoped） | 对照 ngx_http_fastcgi_module：BEGIN_REQUEST/PARAMS/STDIN 请求组装（32KiB STDIN 分块、8 字节记录帧、NV 长度编码 + padding）、响应记录扫描器（STDOUT/STDERR/END_REQUEST）、状态推断（状态行 → `Status:` 头 → Location→302 → 200——`Status` 头两路径均对客户端隐藏，对照 ngx_http_fastcgi_hide_headers）、STDERR → 错误日志（"FastCGI sent in stderr"）、split_path_info（对照 ngx_http_fastcgi_split）、fastcgi_index（脚本尾 '/' 追加——对照 vendor `$fastcgi_script_name` 变量的尾斜杠分支）。**流式中继会话 43 落地**（余留 C1——设计 + 实现记录：[`fastcgi-streaming.zh.md`](fastcgi-streaming.zh.md)）：合格响应增量中继（头部增量解析——可选状态行 / php-fpm `Status:` 头形态延迟推断；body 随 STDOUT 记录到达即转发；END_REQUEST 记录终止——until-close 形态 body 以 END_REQUEST 定界而非 socket EOF；框架完成的 body 无需等待迟到的 END_REQUEST 即 finalize）。缓冲回落保留：gzip 适用响应（中继绕过压缩过滤链——`fastcgi_gzip_applies` 门）、无 body 框架（HEAD/204/304）、HTTP/0.9、整响应单批到达。流式重 framed（偏差）：未知长度 body 到客户端为 chunked（推送 `Transfer-Encoding: chunked`——缓冲路径给 Content-Length）；应用的 `Transfer-Encoding` 不过滤器（单一规范框架头）；头部名小写化转发（流式解析器产物——RFC 7230 大小写不敏感；缓冲路径保留 responder 原 casing）；应用的框架/逐跳头（`X-Accel-*`/`Connection` 等）流式路径隐藏（共享响应过滤器）、缓冲路径透传（nginx 两者均隐藏——对照 ngx_http_fastcgi_hide_headers）。**h2 客户端支持会话 44 落地**（FastCGI v1 的最后余留项——设计 + 实现记录：[`h2-fastcgi.zh.md`](h2-fastcgi.zh.md)）：h2 流任务携带 fastcgi 后端（与代理后端共享的后端无关 h2 线级管线——窗口门控、停泊/唤醒、TLS、单一优先队列），中继镜像 HTTP/1 流式路径（同一合格性门；END_REQUEST 键控终止 + 安全阀；`HeadParser` 推断含 php-fpm `Status:` 形态），缓冲回落 assemble + 过滤链并经同一门控漏斗发射；h2 线级头部规则：连接相关五件套移除、名称小写化、`Content-Length` 仅 Length 框架携带（TE 从不——nginx 的 chunked 过滤器在 h2 下亦从不运行）；`fastcgi_keep_conn` 回池在 h2 完成处亦生效（干净 END_REQUEST 门）。偏差（h2 路径）：应用的框架/逐跳头（`X-Accel-*`/`Connection` 等）在 h2 两路径均隐藏（nginx 对齐——h1 缓冲路径透传）；流式头部名小写化转发（RFC 7540 线级要求小写）。其余 v1 范围偏差：单活动流 + 队列（h2 全局偏差）；无重试（v1 fastcgi 范围）。会话 41–44 已落地：`fastcgi_index`、`fastcgi_*_timeout` 指令、变量 `fastcgi_param` 值、unix socket 目标（`fastcgi_pass unix:/path`）、`fastcgi_keep_conn` + 响应端连接池（单目标复用——相对 nginx 的增强，nginx 将缓存保留给上游组；空闲期间关闭的池连接经存活探测捕获；流式 finalize 亦回池——干净 END_REQUEST 门）、流式中继与 h2 客户端支持 |
 
 ## 9. 测试与基准
 
 ```bash
-cargo test --workspace         # Linux 全量测试（当前基线 746）
+cargo test --workspace         # Linux 全量测试（当前基线 803）
 scripts/ci.sh                  # 本地 CI 流水线：fetch → fmt（并行）→
                                # test → clippy -D warnings → release →
                                # 打包 ∥ 冒烟（--skip-package 跳过打包）

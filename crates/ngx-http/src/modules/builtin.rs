@@ -802,10 +802,14 @@ impl HttpModule for SubFilterModule {
 /// handler: response-body text replacement — types default to
 /// text/html, `*` means all types; once replaces only the first
 /// occurrence; pairs applied in declaration order. Streamed file
-/// responses are materialized in full before replacement — cf.
-/// nginx sub_filter requiring full buffering (deviation:
-/// synchronous read). Registered before gzip so the replacement
-/// operates on the uncompressed body).
+/// responses are materialized in full before replacement — nginx's
+/// own sub module filters the output chain statefully (a busy tail
+/// carries matches across writes); anginx materializes so the `once`
+/// semantics apply to the whole body (deviation: synchronous read).
+/// Registered before gzip so the replacement operates on the
+/// uncompressed body. When the replacement is active for a response
+/// the original framing/validator headers are cleared, mirroring
+/// ngx_http_sub_header_filter — the body length can change).
 fn sub_filter_filter(ctx: &FilterCtx<'_>, resp: &mut HttpResponse) {
     // HEAD: no replacement (cf. header_only — the body does not pass through the filter, CL keeps the original length)
     if ctx.req.line.method != Method::Get {
@@ -833,8 +837,9 @@ fn sub_filter_filter(ctx: &FilterCtx<'_>, resp: &mut HttpResponse) {
     if !matched {
         return;
     }
-    // streaming file response: materialize the full body (cf. the nginx full-buffering requirement — deviation:
-    // synchronous read; after explicit CL removal, serialize auto-fills from the new body length — cf. the gzip chain)
+    // streaming file response: materialize the full body (synchronous
+    // read — cf. the doc comment; the framing-header clear below lets
+    // serialize re-derive the length from the final body)
     if let Some(f) = resp.file.take() {
         // read through the carried handle when present (open-first
         // carrier — no second path open); None → the path-based read
@@ -845,8 +850,6 @@ fn sub_filter_filter(ctx: &FilterCtx<'_>, resp: &mut HttpResponse) {
         match read {
             Ok(data) => {
                 resp.body = data;
-                resp.headers
-                    .retain(|(n, _)| !n.eq_ignore_ascii_case("content-length"));
             }
             Err(e) => {
                 ngx_core::ngx_warn!("sub_filter materialize failed: {}", e);
@@ -858,6 +861,19 @@ fn sub_filter_filter(ctx: &FilterCtx<'_>, resp: &mut HttpResponse) {
     if resp.body.is_empty() {
         return;
     }
+    // ngx_http_sub_header_filter parity: with the replacement active the
+    // body length can change — the original framing and validator
+    // headers no longer describe the output. Clear Content-Length
+    // (serialize re-derives it from the final body — the mechanism the
+    // file-materialize path already relied on) and Last-Modified / ETag
+    // (a stale validator would answer 304 for changed content; the
+    // vendor clears both — or weakens the ETag when last_modified is
+    // kept — anginx clears).
+    resp.headers.retain(|(n, _)| {
+        !n.eq_ignore_ascii_case("content-length")
+            && !n.eq_ignore_ascii_case("last-modified")
+            && !n.eq_ignore_ascii_case("etag")
+    });
     // per-pair replacement (declaration order — cf. applying the subs array in order)
     for (from, to) in &sf.subs {
         if from.is_empty() || from.len() > resp.body.len() {
@@ -2023,6 +2039,69 @@ mod tests {
     }
 
     // ---- sub_filter_filter guard branches ----
+
+    /// ngx_http_sub_header_filter parity: an active replacement clears
+    /// the original framing/validator headers (the body length can
+    /// change) — Content-Length (serialize re-derives it from the final
+    /// body), Last-Modified and ETag — while the replacement itself
+    /// still applies.
+    #[test]
+    fn sub_filter_clears_framing_headers() {
+        let http = base_http();
+        let server = base_server();
+        let r = req(Method::Get, HttpVersion::HTTP_1_1, "/", &[]);
+        let sf = SubFilterOverride {
+            subs: Some(vec![("foo".to_string(), "foooo".to_string())]),
+            once: None,
+            types: None,
+        };
+        let loc = crate::config::LocationConfig {
+            concat: Default::default(),
+            sub_filter: sf,
+            ..loc_base()
+        };
+        let mut resp = crate::response::HttpResponse::new(HttpVersion::HTTP_1_1, 200);
+        resp.headers
+            .push(("Content-Type".into(), "text/html".into()));
+        resp.headers.push(("Content-Length".into(), "7".into()));
+        resp.headers.push((
+            "Last-Modified".into(),
+            "Tue, 31 Dec 2030 23:59:59 GMT".into(),
+        ));
+        resp.headers.push(("ETag".into(), "\"abc123\"".into()));
+        resp.body = b"foo foo".to_vec();
+        sub_filter_filter(
+            &FilterCtx {
+                req: &r,
+                http: &http,
+                server: &server,
+                loc: Some(&loc),
+            },
+            &mut resp,
+        );
+        assert_eq!(resp.body, b"foooo foo", "替换应应用");
+        assert!(
+            !resp
+                .headers
+                .iter()
+                .any(|(n, _)| n.eq_ignore_ascii_case("content-length")),
+            "Content-Length 应清除（serialize 按最终体长派生）"
+        );
+        assert!(
+            !resp
+                .headers
+                .iter()
+                .any(|(n, _)| n.eq_ignore_ascii_case("last-modified")),
+            "Last-Modified 应清除"
+        );
+        assert!(
+            !resp
+                .headers
+                .iter()
+                .any(|(n, _)| n.eq_ignore_ascii_case("etag")),
+            "ETag 应清除（陈旧验证器会对变更内容回 304）"
+        );
+    }
 
     #[test]
     fn sub_filter_guard_branches() {

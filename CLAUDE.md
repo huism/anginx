@@ -36,7 +36,7 @@
   插件化、流式架构、h2c proxy_pass、USR2 升级链、死连接重试、
   multipart range、h2 双层流控/PRIORITY 等），详见
   `docs/ROADMAP.md`
-- 测试基线：Linux 内 798 测试全过（会话 44）；覆盖率（行）91.99% /（区域）
+- 测试基线：Linux 内 803 测试全过（会话 45）；覆盖率（行）91.99% /（区域）
   91.77%（会话 28 llvm-cov 复测，分支基）
 - 进度日志：`docs/PROGRESS.md`（每次开发结束必须更新）
 - 下一步：见 `docs/PROGRESS.md` 顶部"下一步"一节（会话 45 已处理
@@ -46,7 +46,11 @@
   + wrk 基准解锁（发行版官方包——历史阻碍为外部仓库构建）：harness
   `GEN=wrk`（keep-alive 原生 B/D 交叉验证，时长制）+ `ONLY=` 场景
   过滤落地、ab 保留默认全覆盖生成器；基准报告会话 45 节），
-  workspace 798 不变（纯 shell harness + 文档）；会话 44 处理
+  workspace 798 不变（纯 shell harness + 文档）；同会话补遗落地
+  sub_filter 流式中继绕过修复（响应投递诊断发现——三处流式资格
+  判定扩展 sub_filter 适用检查（gzip 门先例）+ `sub_filter_filter`
+  头部清除对齐 nginx；分支 `fix/subfilter-streaming-gate`；
+  workspace 798 → 803）；会话 44 处理
   ——FastCGI h2 客户端支持（v1 最后余留项）：h2 流任务携带 fastcgi
   后端（共享 h2 线级管线的后端枚举）+ 流式中继对齐 + 缓冲回落
   （h2 线级头部规则）+ h2 完成处 keep_conn 回池 + 上游写 EAGAIN
@@ -62,9 +66,8 @@
   虚拟主机监听器作用域（#31）、FastCGI 模块补全：`fastcgi_index`
   （#32）/ 分阶段超时（#33）/ 变量参数（#34）/ unix socket 目标
   （#35））。
-  余 B/D 残差刻画（需 perf 剖析驱动）与 sub_filter 流式中继绕过
-  开放条目（会话 45 补遗，修复方向已注；FastCGI v1 余留项与外部
-  依赖项已全部了结）
+  余 B/D 残差刻画（需 perf 剖析驱动）开放条目（FastCGI v1 余留项、
+  外部依赖项与会话 45 补遗的 sub_filter 流式中继绕过已全部了结）
 
 ## 开发约定（必须遵守）
 

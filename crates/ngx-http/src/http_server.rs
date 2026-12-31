@@ -6509,9 +6509,10 @@ impl HttpServer {
     /// Streaming eligibility (mirrors [`HttpServer::fastcgi_stream_eligible`]
     /// over the stream-task context): the head parsed, the body framing
     /// carries bytes, and the responder version is not 0.9 (the h2
-    /// request is never 0.9); gzip does not apply (the relay bypasses
-    /// the filter chain that compresses — cf.
-    /// [`HttpServer::h2_fastcgi_gzip_applies`]).
+    /// request is never 0.9); neither gzip nor sub_filter applies (the
+    /// relay bypasses the filter chain that compresses / replaces —
+    /// cf. [`HttpServer::h2_fastcgi_gzip_applies`] and
+    /// [`HttpServer::h2_fastcgi_sub_applies`]).
     fn h2_fastcgi_stream_eligible(&self, t: &H2UpstreamStream) -> bool {
         let (framing_ok, not_09) = match &t.backend {
             H2Up::Fastcgi(s) => (
@@ -6524,7 +6525,7 @@ impl HttpServer {
             ),
             H2Up::Proxy(_) => (false, false),
         };
-        framing_ok && not_09 && !self.h2_fastcgi_gzip_applies(t)
+        framing_ok && not_09 && !self.h2_fastcgi_gzip_applies(t) && !self.h2_fastcgi_sub_applies(t)
     }
 
     /// gzip applicability gate for the h2 streaming fast path (mirrors
@@ -6597,6 +6598,60 @@ impl HttpServer {
             H2Up::Proxy(_) => usize::MAX,
         };
         crate::gzip::should_compress(&gz, ct, body_len, ae)
+    }
+
+    /// sub_filter applicability gate for the h2 streaming fast path
+    /// (mirrors [`HttpServer::h2_fastcgi_gzip_applies`]'s resolution, but
+    /// against the replacement module's activation guards: GET method +
+    /// content-type within sub_filter_types — default text/html, the
+    /// media-type segment participating). The streaming relay bypasses
+    /// the response-filter chain that performs the replacement, so an
+    /// active sub_filter takes the buffered path instead — there the
+    /// replacement applies to the whole body (cf. docs/ISSUES.md).
+    fn h2_fastcgi_sub_applies(&self, t: &H2UpstreamStream) -> bool {
+        if t.req.line.method != Method::Get {
+            return false;
+        }
+        let host = t
+            .req
+            .header("host")
+            .map(|v| String::from_utf8_lossy(v).into_owned());
+        let (server_idx, listener_idx) = {
+            let sh = t.shared.lock().unwrap_or_else(|e| e.into_inner());
+            (sh.server_idx, sh.listener_idx)
+        };
+        let server = self.config.find_server_in_group(
+            self.listener_group(listener_idx),
+            host.as_deref(),
+            server_idx,
+        );
+        let loc = normalize(&t.req.line.uri, t.req.line.uri_flags)
+            .ok()
+            .map(|n| String::from_utf8_lossy(&n).into_owned())
+            .as_deref()
+            .and_then(|p| self.config.find_location(server, p));
+        let sf = self.config.effective_sub_filter(server, loc);
+        if sf.subs.is_empty() {
+            return false;
+        }
+        let ct_val = match &t.backend {
+            H2Up::Fastcgi(s) => s
+                .head
+                .headers
+                .iter()
+                .find(|h| h.name.eq_ignore_ascii_case(b"content-type"))
+                .and_then(|h| std::str::from_utf8(&h.value).ok()),
+            H2Up::Proxy(_) => None,
+        };
+        match ct_val {
+            Some(v) => {
+                let main = v.split(';').next().unwrap_or("").trim().to_lowercase();
+                sf.types
+                    .iter()
+                    .any(|ty| ty == "*" || ty.eq_ignore_ascii_case(&main))
+            }
+            None => false,
+        }
     }
 
     /// Streaming relay start (mirrors the HTTP/1 `fastcgi_stream_start`
@@ -7638,6 +7693,39 @@ impl HttpServer {
         crate::gzip::should_compress(&gz, ct, body_len, ae)
     }
 
+    /// sub_filter applicability gate for the streaming fast path
+    /// (mirrors [`HttpServer::proxy_gzip_applies`]' resolution, but
+    /// against the replacement module's activation guards: GET method +
+    /// content-type within sub_filter_types — default text/html, the
+    /// media-type segment participating). The streaming relay bypasses
+    /// the response-filter chain that performs the replacement, so an
+    /// active sub_filter takes the buffered path instead — there the
+    /// replacement applies to the whole body (cf. docs/ISSUES.md).
+    fn proxy_sub_applies(&self, conn: &HttpConn, sess: &ProxySession) -> bool {
+        if sess.method != Method::Get {
+            return false;
+        }
+        let (server, loc) = self.request_ctx(conn);
+        let sf = self.config.effective_sub_filter(server, loc);
+        if sf.subs.is_empty() {
+            return false;
+        }
+        let ct = sess
+            .headers
+            .iter()
+            .find(|h| h.name.eq_ignore_ascii_case(b"content-type"))
+            .and_then(|h| std::str::from_utf8(&h.value).ok());
+        match ct {
+            Some(v) => {
+                let main = v.split(';').next().unwrap_or("").trim().to_lowercase();
+                sf.types
+                    .iter()
+                    .any(|ty| ty == "*" || ty.eq_ignore_ascii_case(&main))
+            }
+            None => false,
+        }
+    }
+
     /// Failure health counting (mirrors
     /// ngx_http_upstream_free_round_robin_peer: FT_ERROR/TIMEOUT/
     /// INVALID_HEADER → peer->fails++ + checked = now; the exclusion
@@ -8105,11 +8193,13 @@ impl HttpServer {
                         .as_ref()
                         .map(|s| !s.version.is_09())
                         .unwrap_or(false)
-                    // gzip-eligible responses take the buffered path:
-                    // the streaming relay bypasses the response-filter
-                    // chain that performs the compression (cf.
-                    // proxy_gzip_applies)
-                    && !self.proxy_gzip_applies(&conn, &sess);
+                    // gzip-eligible (or sub_filter-active) responses take
+                    // the buffered path: the streaming relay bypasses the
+                    // response-filter chain that performs the compression
+                    // / replacement (cf. proxy_gzip_applies /
+                    // proxy_sub_applies)
+                    && !self.proxy_gzip_applies(&conn, &sess)
+                    && !self.proxy_sub_applies(&conn, &sess);
                 if eligible {
                     // status-class retry at streaming start (cf.
                     // ngx_http_upstream_process_header: the status >= 300
@@ -9271,9 +9361,10 @@ impl HttpServer {
     /// gate): the head parsed, the body framing carries bytes (a
     /// non-None framing with a non-zero Content-Length), the response
     /// and request versions are not 0.9 (a 0.9 client receives the
-    /// body only — the buffered path handles it), and gzip does not
-    /// apply (the relay bypasses the filter chain that compresses —
-    /// cf. [`HttpServer::fastcgi_gzip_applies`]).
+    /// body only — the buffered path handles it), and neither gzip nor
+    /// sub_filter applies (the relay bypasses the filter chain that
+    /// compresses / replaces — cf. [`HttpServer::fastcgi_gzip_applies`]
+    /// and [`HttpServer::fastcgi_sub_applies`]).
     fn fastcgi_stream_eligible(&self, conn: &HttpConn, sess: &FastcgiSession) -> bool {
         let framing_ok = match sess.head.body_expect {
             Some(BodyFraming::Length(n)) => n > 0,
@@ -9288,6 +9379,7 @@ impl HttpServer {
                 .map(|r| !r.line.version.is_09())
                 .unwrap_or(true)
             && !self.fastcgi_gzip_applies(conn, sess)
+            && !self.fastcgi_sub_applies(conn, sess)
     }
 
     /// gzip applicability gate for the streaming fast path (mirrors
@@ -9342,6 +9434,46 @@ impl HttpServer {
             _ => usize::MAX,
         };
         crate::gzip::should_compress(&gz, ct, body_len, ae)
+    }
+
+    /// sub_filter applicability gate for the streaming fast path
+    /// (mirrors [`HttpServer::fastcgi_gzip_applies`]' resolution, but
+    /// against the replacement module's activation guards: GET method +
+    /// content-type within sub_filter_types — default text/html, the
+    /// media-type segment participating; no status/encoding guards —
+    /// the module runs on every matched GET body). The streaming relay
+    /// bypasses the response-filter chain that performs the replacement,
+    /// so an active sub_filter takes the buffered path instead — there
+    /// the replacement applies to the whole body (cf. docs/ISSUES.md).
+    fn fastcgi_sub_applies(&self, conn: &HttpConn, sess: &FastcgiSession) -> bool {
+        let method = conn
+            .pending_request
+            .as_ref()
+            .map(|r| r.line.method)
+            .unwrap_or(Method::Get);
+        if method != Method::Get {
+            return false;
+        }
+        let (server, loc) = self.request_ctx(conn);
+        let sf = self.config.effective_sub_filter(server, loc);
+        if sf.subs.is_empty() {
+            return false;
+        }
+        let ct = sess
+            .head
+            .headers
+            .iter()
+            .find(|h| h.name.eq_ignore_ascii_case(b"content-type"))
+            .and_then(|h| std::str::from_utf8(&h.value).ok());
+        match ct {
+            Some(v) => {
+                let main = v.split(';').next().unwrap_or("").trim().to_lowercase();
+                sf.types
+                    .iter()
+                    .any(|ty| ty == "*" || ty.eq_ignore_ascii_case(&main))
+            }
+            None => false,
+        }
     }
 
     /// Streaming relay advance (mirrors [`HttpServer::stream_advance`]
@@ -15966,8 +16098,35 @@ mod tests {
         server_pp: Option<crate::config::ProxyPassConfig>,
         locs: Vec<(String, Option<crate::config::ProxyPassConfig>)>,
     ) -> Arc<HttpConfig> {
+        proxy_config_inner(None, upstreams, server_pp, locs)
+    }
+
+    /// `proxy_config` with an http-level `sub_filter` pair (for the
+    /// replacement-vs-streaming gate tests).
+    fn proxy_config_sub(
+        server_pp: Option<crate::config::ProxyPassConfig>,
+        locs: Vec<(String, Option<crate::config::ProxyPassConfig>)>,
+        sub: (String, String),
+    ) -> Arc<HttpConfig> {
+        proxy_config_inner(
+            Some(crate::config::SubFilterOverride {
+                subs: Some(vec![sub]),
+                ..Default::default()
+            }),
+            Vec::new(),
+            server_pp,
+            locs,
+        )
+    }
+
+    fn proxy_config_inner(
+        sub: Option<crate::config::SubFilterOverride>,
+        upstreams: Vec<crate::config::UpstreamConfig>,
+        server_pp: Option<crate::config::ProxyPassConfig>,
+        locs: Vec<(String, Option<crate::config::ProxyPassConfig>)>,
+    ) -> Arc<HttpConfig> {
         Arc::new(HttpConfig {
-            sub_filter: Default::default(),
+            sub_filter: sub.unwrap_or_default(),
             if_modified_since: Default::default(),
             servers: vec![ServerConfig {
                 sub_filter: Default::default(),
@@ -17467,6 +17626,55 @@ mod tests {
         jh.join().unwrap();
     }
 
+    /// An active sub_filter forces the buffered path on a
+    /// streaming-eligible proxy response (the relay bypasses the
+    /// response-filter chain that performs the replacement): the
+    /// substitution applies to the whole body.
+    #[test]
+    fn proxy_streamed_sub_filter_buffered() {
+        // 200k body of 'a' — over READ_BUF_CAP the upstream body spans
+        // multiple reads (the streaming-eligible shape)
+        let big: Vec<u8> = std::iter::repeat_n(b'a', 200_000).collect();
+        let big2 = big.clone();
+        let (backend_addr, _rx) = spawn_backend(move |_req| {
+            let mut v = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\r\n",
+                big2.len()
+            )
+            .into_bytes();
+            v.extend_from_slice(&big2);
+            v
+        });
+        let cfg = proxy_config_sub(
+            None,
+            vec![(
+                "/".to_string(),
+                Some(pp("127.0.0.1", backend_addr.port(), None)),
+            )],
+            // sub ("aaa" → "b"): once → the body shortens by 2
+            ("aaa".to_string(), "b".to_string()),
+        );
+        let (jh, handle, addr) = spawn_config(cfg);
+        let mut s = connect(addr);
+        s.write_all(b"GET /big HTTP/1.1\r\nHost: t\r\n\r\n")
+            .unwrap();
+        let mut r = BufReader::new(s.try_clone().unwrap());
+        let resp = read_message(&mut r);
+        assert_eq!(resp.status, 200);
+        assert_eq!(
+            resp.body.len(),
+            200_000 - 2,
+            "替换后体长应为 199998（aaa→b 缩短 2）"
+        );
+        assert_eq!(&resp.body[..1], b"b", "替换应已应用（首处 aaa → b）");
+        assert!(
+            resp.body[1..].iter().all(|&b| b == b'a'),
+            "其余字节应保持原样（once 语义）"
+        );
+        handle.stop();
+        jh.join().unwrap();
+    }
+
     #[test]
     fn rr_weighted_round_robin_nginx_algorithm() {
         use crate::config::UpstreamServer;
@@ -18343,7 +18551,7 @@ mod tests {
         params: Vec<(String, String)>,
         gzip_on: bool,
     ) -> Arc<HttpConfig> {
-        fcgi_config_inner(target, root, params, gzip_on, None, None)
+        fcgi_config_inner(target, root, params, gzip_on, None, None, None)
     }
 
     /// `fcgi_config` with a server-level split regex (for
@@ -18355,7 +18563,7 @@ mod tests {
         split_pat: &str,
     ) -> Arc<HttpConfig> {
         let rx = crate::config::CompiledRegex::new(split_pat, false).unwrap();
-        fcgi_config_inner(target, root, params, false, Some(rx), None)
+        fcgi_config_inner(target, root, params, false, Some(rx), None, None)
     }
 
     /// `fcgi_config` with `fastcgi_keep_conn` set (for the connection
@@ -18366,7 +18574,29 @@ mod tests {
         params: Vec<(String, String)>,
         keep_conn: bool,
     ) -> Arc<HttpConfig> {
-        fcgi_config_inner(target, root, params, false, None, Some(keep_conn))
+        fcgi_config_inner(target, root, params, false, None, Some(keep_conn), None)
+    }
+
+    /// `fcgi_config` with an http-level `sub_filter` pair (for the
+    /// replacement-vs-streaming gate tests).
+    fn fcgi_config_sub(
+        target: String,
+        root: PathBuf,
+        params: Vec<(String, String)>,
+        sub: (String, String),
+    ) -> Arc<HttpConfig> {
+        fcgi_config_inner(
+            target,
+            root,
+            params,
+            false,
+            None,
+            None,
+            Some(crate::config::SubFilterOverride {
+                subs: Some(vec![sub]),
+                ..Default::default()
+            }),
+        )
     }
 
     fn fcgi_config_inner(
@@ -18376,9 +18606,10 @@ mod tests {
         gzip_on: bool,
         split: Option<crate::config::CompiledRegex>,
         keep_conn: Option<bool>,
+        sub: Option<crate::config::SubFilterOverride>,
     ) -> Arc<HttpConfig> {
         Arc::new(HttpConfig {
-            sub_filter: Default::default(),
+            sub_filter: sub.unwrap_or_default(),
             sendfile: None,
             proxy_intercept_errors: None,
             if_modified_since: Default::default(),
@@ -19161,6 +19392,115 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    /// An active sub_filter forces the buffered path on a
+    /// streaming-eligible fastcgi response (the relay bypasses the
+    /// response-filter chain that performs the replacement): the body
+    /// arrives with the substitution applied, Content-Length derived
+    /// from the final body, and no chunked re-framing.
+    #[test]
+    fn fastcgi_streamed_sub_filter_buffered() {
+        let root = test_root("fcgi-stream-sub");
+        let total = 100 * 1024usize;
+        let body: Vec<u8> = std::iter::repeat_n(b'A', total).collect();
+        let mut head = b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n".to_vec();
+        head.extend_from_slice(format!("Content-Length: {}\r\n\r\n", total).as_bytes());
+        // the record cap is 65535 bytes — split the stream into records
+        let mut records: Vec<Vec<u8>> = Vec::new();
+        let mut first = head.clone();
+        first.extend_from_slice(&body[..4096]);
+        records.push(first);
+        for c in body[4096..].chunks(32768) {
+            records.push(c.to_vec());
+        }
+        let refs: Vec<&[u8]> = records.iter().map(|r| r.as_slice()).collect();
+        let resp = fpm_response(&refs);
+        let (faddr, _capture, fh) = spawn_fake_fpm(resp, false);
+        // sub ("AAAA" → "BB"): once → the first run shortens by 2
+        let config = fcgi_config_sub(
+            faddr.to_string(),
+            root.to_path_buf(),
+            vec![],
+            ("AAAA".to_string(), "BB".to_string()),
+        );
+        let (jh, handle, addr) = spawn_config(config);
+        let mut s = connect(addr);
+        s.set_read_timeout(Some(std::time::Duration::from_secs(20)))
+            .unwrap();
+        s.write_all(b"GET /index.php HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut r = BufReader::new(s);
+        let mr = read_message(&mut r);
+        assert_eq!(mr.status, 200);
+        assert_eq!(
+            mr.header("transfer-encoding"),
+            None,
+            "sub_filter 激活响应应走缓冲路径（无流式 chunked 重框架）"
+        );
+        assert_eq!(mr.body.len(), total - 2, "替换后体长 = 原长 - 2（AAAA→BB）");
+        assert_eq!(&mr.body[..2], b"BB", "替换应已应用（首处 AAAA → BB）");
+        assert!(
+            mr.body[2..].iter().all(|&b| b == b'A'),
+            "其余字节应保持原样（once 语义）"
+        );
+        assert_eq!(
+            mr.header("content-length")
+                .and_then(|v| v.parse::<usize>().ok()),
+            Some(total - 2),
+            "Content-Length 应为替换后的体长（serialize 派生）"
+        );
+        handle.stop();
+        jh.join().unwrap();
+        fh.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Content-Length consistency when the replacement changes the body
+    /// length: the responder's own CL header must not survive the splice
+    /// (nginx parity — ngx_http_sub_header_filter clears it; a stale CL
+    /// would truncate the delivery).
+    #[test]
+    fn fastcgi_sub_filter_content_length() {
+        let root = test_root("fcgi-sub-cl");
+        // body "foo foo" (7 bytes), the responder declares Content-Length: 7
+        let resp = canned(
+            "HTTP/1.1 200 OK",
+            &["Content-Type: text/html", "Content-Length: 7"],
+            b"foo foo",
+        );
+        let (faddr, _capture, fh) = spawn_fake_fpm(resp, false);
+        // sub ("foo" → "foooo"): once → the body grows 7 → 9
+        let config = fcgi_config_sub(
+            faddr.to_string(),
+            root.to_path_buf(),
+            vec![],
+            ("foo".to_string(), "foooo".to_string()),
+        );
+        let (jh, handle, addr) = spawn_config(config);
+        let mut s = connect(addr);
+        s.set_read_timeout(Some(std::time::Duration::from_secs(10)))
+            .unwrap();
+        s.write_all(b"GET /index.php HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut r = BufReader::new(s);
+        let mr = read_message(&mut r);
+        assert_eq!(mr.status, 200);
+        assert_eq!(
+            mr.body,
+            b"foooo foo".to_vec(),
+            "替换后的完整体应送达（CL 不得截断）"
+        );
+        assert_eq!(
+            mr.header("content-length")
+                .and_then(|v| v.parse::<usize>().ok()),
+            Some(9),
+            "Content-Length 应为替换后的体长 9（非上游陈旧的 7）"
+        );
+        handle.stop();
+        jh.join().unwrap();
+        fh.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
     /// `fastcgi_keep_conn` + a large streamed response: the fd is pooled
     /// at the streaming finalize (clean END_REQUEST) → the second
     /// request reuses the same responder connection.
@@ -19547,6 +19887,60 @@ mod tests {
         assert_eq!(
             out.stdout, body,
             "h2 流式中继应精确送达解码体（DATA 帧重框架）"
+        );
+        handle.stop();
+        jh.join().unwrap();
+        fh.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// An active sub_filter forces the buffered path on a
+    /// streaming-eligible h2 fastcgi response (the relay bypasses the
+    /// response-filter chain that performs the replacement): the DATA
+    /// frames carry the replaced body (CL derived from the final
+    /// length).
+    #[test]
+    fn h2c_fastcgi_streamed_sub_filter_buffered() {
+        let root = test_root("h2-fcgi-sub");
+        let total = 100 * 1024usize;
+        let body: Vec<u8> = std::iter::repeat_n(b'A', total).collect();
+        let mut head = b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n".to_vec();
+        head.extend_from_slice(format!("Content-Length: {}\r\n\r\n", total).as_bytes());
+        let mut records: Vec<Vec<u8>> = Vec::new();
+        let mut first = head.clone();
+        first.extend_from_slice(&body[..4096]);
+        records.push(first);
+        for c in body[4096..].chunks(32768) {
+            records.push(c.to_vec());
+        }
+        let refs: Vec<&[u8]> = records.iter().map(|r| r.as_slice()).collect();
+        let resp = fpm_response(&refs);
+        let (faddr, _capture, fh) = spawn_fake_fpm(resp, false);
+        // sub ("AAAA" → "BB"): once → the first run shortens by 2
+        let config = fcgi_config_sub(
+            faddr.to_string(),
+            root.to_path_buf(),
+            vec![],
+            ("AAAA".to_string(), "BB".to_string()),
+        );
+        let (jh, handle, addr) = spawn_config(config);
+        let url = format!("http://{}/index.php", addr);
+        let out = std::process::Command::new("curl")
+            .args(["-sS", "--max-time", "20", "--http2-prior-knowledge"])
+            .arg(&url)
+            .output()
+            .expect("curl 不可用");
+        assert!(
+            out.status.success(),
+            "curl 失败: stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        // expected body: "BB" + the remaining A's (the first AAAA run replaced)
+        let mut expected = b"BB".to_vec();
+        expected.extend_from_slice(&body[4..]);
+        assert_eq!(
+            out.stdout, expected,
+            "h2 缓冲路径应送达替换后的完整体（DATA 帧重框架）"
         );
         handle.stop();
         jh.join().unwrap();
