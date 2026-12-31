@@ -48,15 +48,15 @@ use libc::{signalfd_siginfo, sockaddr, sockaddr_storage, socklen_t};
 use rustls::ServerConnection;
 
 use ngx_core::slab::{Cookie, Slab};
-use ngx_event::listener::{from_sockaddr, to_sockaddr, Listener};
+use ngx_event::listener::{from_sockaddr, to_sockaddr, to_sockaddr_unix, Listener};
 use ngx_event::ring::EventLoop;
 use ngx_event::signal::SignalWatcher;
 
 use crate::chunked::{decode_chunked, decoded_upto, ChunkDecoder, ChunkedError};
 use crate::config;
 use crate::config::{
-    ErrorPageConfig, HttpConfig, LocationConfig, LocationKind, ProxyPassConfig, ProxyTimeouts,
-    ServerConfig, UpstreamServer,
+    ErrorPageConfig, FastcgiTarget, HttpConfig, LocationConfig, LocationKind, ProxyPassConfig,
+    ProxyTimeouts, ServerConfig, UpstreamServer,
 };
 use crate::fastcgi::{assemble_response, build_request, BuildError, RecordScanner};
 use crate::h2::{H2Conn, H2Event, StreamPriority, PREFACE};
@@ -7502,7 +7502,7 @@ impl HttpServer {
     // ---- FastCGI responder pipeline (cf. ngx_http_fastcgi_module's
     // upstream execution — decision/execution separation: the module
     // produces the FastcgiPlan, this pipeline drives it; v1 scope:
-    // HTTP/1.1 clients, IP-literal targets, fully buffered responses,
+    // HTTP/1.1 clients, IP-literal or unix-socket targets, fully buffered responses,
     // no keepalive pool / retry) ----
 
     /// FastCGI request start (cf. ngx_http_fastcgi_handler → the
@@ -7513,10 +7513,13 @@ impl HttpServer {
         // phase timeouts ride in the plan (the fastcgi_*_timeout
         // directives — unset phases keep the 60s default)
         let timeouts = plan.timeouts;
-        let target: std::net::SocketAddr = match plan.target.parse() {
-            Ok(a) => a,
-            Err(_) => {
-                // config-time validation should have caught this — defensive
+        // the responder target: an IP-literal TCP endpoint or a
+        // unix-socket path (cf. the vendor's ngx_sockaddr_t family) —
+        // config-time validation should have caught a bad spec, the 502
+        // fallback is defensive
+        let target = match FastcgiTarget::parse(&plan.target) {
+            Some(t) => t,
+            None => {
                 ngx_core::ngx_warn!("fastcgi target parse failed: {}", plan.target);
                 self.fastcgi_failed(conn, 502);
                 return;
@@ -7532,9 +7535,16 @@ impl HttpServer {
                 return;
             }
         };
-        let domain = match target {
-            SocketAddr::V4(_) => libc::AF_INET,
-            SocketAddr::V6(_) => libc::AF_INET6,
+        // socket family + address from the target (unix → AF_UNIX)
+        let (domain, sa_res) = match &target {
+            FastcgiTarget::Tcp(addr) => {
+                let domain = match addr {
+                    SocketAddr::V4(_) => libc::AF_INET,
+                    SocketAddr::V6(_) => libc::AF_INET6,
+                };
+                (domain, to_sockaddr(*addr))
+            }
+            FastcgiTarget::Unix(path) => (libc::AF_UNIX, to_sockaddr_unix(path)),
         };
         // make_upstream_socket: socket/fcntl failure unified as -1 (fd
         // already closed internally) — blocking fds never enter the
@@ -7545,7 +7555,7 @@ impl HttpServer {
             self.fastcgi_failed(conn, 502);
             return;
         }
-        let (sa_domain, sa, sa_len) = match to_sockaddr(target) {
+        let (sa_domain, sa, sa_len) = match sa_res {
             Ok(v) => v,
             Err(e) => {
                 ngx_core::ngx_warn!("fastcgi sockaddr failed: {}", e);

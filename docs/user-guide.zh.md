@@ -154,7 +154,7 @@ server 级（对照 nginx 合并语义；gzip/client_max_body_size/error_page
 | `proxy_next_upstream` | `error\|timeout\|invalid_header\|http_500\|http_502\|http_503\|http_504\|http_403\|http_404\|non_idempotent\|off ...`，缺省 **error timeout** | 触发换对等重试的失败类别（对照 ngx_http_upstream_module；重复指令 OR 累积；`off` 禁用重试）。状态码类仅在响应未送客户端前重试；`non_idempotent` 允许 POST/LOCK/PATCH 全发后重试 |
 | `proxy_next_upstream_tries` | `number`，缺省 **0**（无限 → peer 预算） | 单请求最大重试次数 |
 | `proxy_next_upstream_timeout` | `time`，缺省 **0**（无限） | 重试总时长预算（自首次可重试失败起算） |
-| `fastcgi_pass` | `addr:port`（IP 字面量；无 URI 部分） | FastCGI 中继目标（对照 ngx_http_fastcgi_module）：TCP 连接 + FastCGI 请求/响应管线——响应全量缓冲、END_REQUEST 时组装；仅 HTTP/1.1 客户端（h2 → 501，§8）；连接/发送/读取分阶段超时（`fastcgi_connect_timeout`/`_send_timeout`/`_read_timeout`，缺省 60s） |
+| `fastcgi_pass` | `addr:port`（IP 字面量）或 `unix:/path` | FastCGI 中继目标（对照 ngx_http_fastcgi_module）：TCP/unix socket 连接 + FastCGI 请求/响应管线——响应全量缓冲、END_REQUEST 时组装；仅 HTTP/1.1 客户端（h2 → 501，§8）；连接/发送/读取分阶段超时（`fastcgi_connect_timeout`/`_send_timeout`/`_read_timeout`，缺省 60s） |
 | `fastcgi_param` | `name value` | 发给响应端的 CGI 参数（对照同名指令；**值支持变量**——已知子集，对照 proxy_pass 变量集；未知变量配置期报错，对照 ngx_http_script 编译期查找）；server 级条目在前、location 级条目追加在后 |
 | `fastcgi_split_path_info` | `regex` | 将 URI 拆分为脚本名 + PATH_INFO（对照 ngx_http_fastcgi_split：捕获 1 = 脚本、捕获 2 = path info；不匹配的 URI 整体作为脚本、无 path info；配置期编译） |
 | `fastcgi_index` | `name` | 当脚本 URI 以 `/` 结尾时将 index 追加至脚本（对照 ngx_http_fastcgi_module `$fastcgi_script_name` 变量的尾斜杠追加——标准 conf 经该变量映射 SCRIPT_FILENAME/SCRIPT_NAME，故追加覆盖两参数；split_path_info 捕获同样适用；location 覆盖 server） |
@@ -288,7 +288,7 @@ TLS-h2 与流任务共享 rustls 会话——对照 ssl 会话随连接模型）
 | 模块自定义 conf | `module_kv` 扩展槽 | nginx `void*` conf 槽的过渡替代（`docs/modules.md` D2） |
 | sub_filter | 已实现（scoped） | 对照 ngx_http_sub_filter_module：types/once/声明序逐对替换、HEAD 不替换（header_only）、Content-Type 媒体段匹配。偏差：流式文件响应物化全量再替换（同步读——nginx 为输出过滤链全缓冲）；替换串不递归重扫（与 nginx 一致）；变量替换（`sub_filter $var`）不支持 |
 | concat | 已实现（scoped） | 对照 ngx_http_concat_module：concat_files 列表合并交付（root 相对拼接）、unique 去重、delimiter 间隔、缺失文件 404。偏差：物化合并（同步读拼接单 body——nginx 为子请求链流式合并）；指令仅 location 级（nginx 的 unique/delimiter 允许 http/server）；Content-Type 取首文件、Last-Modified 取最新 mtime、无 ETag；子请求语义（gzip 各文件独立压缩等）不参与 |
-| FastCGI 中继 | 已实现（scoped） | 对照 ngx_http_fastcgi_module：BEGIN_REQUEST/PARAMS/STDIN 请求组装（32KiB STDIN 分块、8 字节记录帧、NV 长度编码 + padding）、响应记录扫描器（STDOUT/STDERR/END_REQUEST）、状态推断（状态行 → `Status:` 头 → Location→302 → 200——`Status`/`X-Accel-*` 对客户端隐藏，对照 ngx_http_fastcgi_hide_headers）、STDERR → 错误日志（"FastCGI sent in stderr"）、split_path_info（对照 ngx_http_fastcgi_split）、fastcgi_index（脚本尾 '/' 追加——对照 vendor `$fastcgi_script_name` 变量的尾斜杠分支）。偏差（v1 范围）：仅 HTTP/1.1 客户端（h2 + fastcgi → 501）；仅 TCP IP 字面量目标（无 unix socket）；响应全量缓冲（无流式中继——缓冲 body 进过滤器链，gzip 可用）；无 keepalive 池/重试；`fastcgi_param` 值仅字面量（无变量） |
+| FastCGI 中继 | 已实现（scoped） | 对照 ngx_http_fastcgi_module：BEGIN_REQUEST/PARAMS/STDIN 请求组装（32KiB STDIN 分块、8 字节记录帧、NV 长度编码 + padding）、响应记录扫描器（STDOUT/STDERR/END_REQUEST）、状态推断（状态行 → `Status:` 头 → Location→302 → 200——`Status`/`X-Accel-*` 对客户端隐藏，对照 ngx_http_fastcgi_hide_headers）、STDERR → 错误日志（"FastCGI sent in stderr"）、split_path_info（对照 ngx_http_fastcgi_split）、fastcgi_index（脚本尾 '/' 追加——对照 vendor `$fastcgi_script_name` 变量的尾斜杠分支）。偏差（v1 范围）：仅 HTTP/1.1 客户端（h2 + fastcgi → 501）；响应全量缓冲（无流式中继——缓冲 body 进过滤器链，gzip 可用）；无 keepalive 池/重试。会话 41 已落地：`fastcgi_index`、`fastcgi_*_timeout` 指令、变量 `fastcgi_param` 值与 unix socket 目标（`fastcgi_pass unix:/path`） |
 
 ## 9. 测试与基准
 
