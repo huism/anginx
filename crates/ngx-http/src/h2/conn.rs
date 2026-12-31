@@ -706,6 +706,17 @@ impl H2Conn {
         let id = s.id;
         let done = s.headers_done && s.end_stream_seen;
         self.streams.insert(id, s);
+        // Send-window entry at stream open: a stream-level WINDOW_UPDATE
+        // may arrive in the same batch as — or immediately after — the
+        // opening HEADERS, before any server-side dispatch registers the
+        // stream. From this point the stream is known, so the entry must
+        // exist for the update delta to land (RFC §6.9 discards updates
+        // only for unknown streams). Clients that replenish their receive
+        // window at stream setup — before any response data flows — rely
+        // on this: dropping those updates leaves the relay parked at the
+        // default window while the client believes its replenishment was
+        // delivered (it will not send another one).
+        self.send_windows.entry(id).or_insert(self.initial_window);
         // priority_limit replenish (cf. line 3099: stream creation += concurrent_streams)
         self.priority_budget += V2_CONCURRENT_STREAMS;
         if done {
