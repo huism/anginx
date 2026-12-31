@@ -16,7 +16,13 @@
   (no functional gap under the buffered architecture; throughput
   superseded by session 22 — see the report's session-22 section
   and the "Last updated" bullet below)
-- **Last updated**: 2026-12-31 (session 45: **external-dependency
+- **Last updated**: 2026-12-31 (session 46: **refactoring program
+  kickoff — Phase A: http_server.rs (22,438 lines) decomposed into the
+  nginx-mirrored module tree (25 files, largest 2,325 lines; pure code
+  movement, zero logic change; workspace suite 803/803 at every slice;
+  dual-environment verification passed); design + discipline saved in
+  docs/refactoring.md (PR #44) — details in the session-46 record
+  below**. Session 45: **external-dependency
   closure — CI remote-ization verified (Actions enabled; ci.yml runs
   on every PR and main push); demo suite redeployed on the latest
   main binary in both environments (example suites 101/101 + deploy
@@ -336,6 +342,16 @@
 
 ## Next steps
 
+> **Session 46 (refactoring program)**: Phase A landed on branch
+> `refactor/split-http-server` — http_server.rs (22,438 lines) decomposed
+> into the nginx-mirrored module tree (25 files; the 193 inline tests
+> split into http_server/tests/ by domain; PR pending merge). Next per
+> the program (docs/refactoring.md): Phase B `refactor/split-config-modules`
+> (config.rs 5.2k → config/ subtree; modules/builtin.rs 2.5k → per-module
+> files), then C (remaining large files, evidence-driven), D (server-state
+> decoupling), E (rust-idiomatic pass + coverage re-measure). The
+> feature/perf priority queue below remains valid.
+>
 > **The candidate development task pool is fully completed
 > (session 14): P0 #1–#6, P1 #7–#11, P2 #12–#16, P3 #17–#18 all
 > landed** — see the ROADMAP.md pool table and the session-14 record
@@ -605,6 +621,94 @@ Below are historical "next steps" records (all completed/closed):
     still dropped
 - Test growth: Linux 326 → 336 (http 230 → 240); host-side pure
   logic 179
+
+## Session 46 record (2026-12-31: refactoring program kickoff — Phase A: http_server.rs (22.4k lines) decomposed into the nginx-mirrored module tree; branch `refactor/split-http-server`)
+
+The user approved the refactoring program (2026-12-31) and granted
+autonomous execution (no per-step confirmation): nginx-mirrored
+module/code organization, low coupling / high cohesion between
+functional modules, avoiding large files, more Rust-idiomatic expression
+under unchanged functionality, necessary module abstractions, tests
+modularized alongside features with high coverage; the rust-code-review
+skill checklist serves as supplementary review input. Design + discipline
+(goals / bottom lines / baseline inventory / phase plan A–E / slice
+workflow & verification matrix) saved in [`refactoring.md`](refactoring.md)
+(docs branch, PR #44). Bottom lines: no behavior change (behavior lock =
+the existing suite); research before every code change (nginx source +
+web search, evidence-recorded); dual-environment verification (dev VM +
+demo server).
+
+**Key constraint (found during research, governs the split strategy)**:
+`HttpServer` carries ~35 private fields spanning the event core / DNS /
+timeout / log / upstream-scheduling / connection-pool / TLS / vhost
+domains — Rust privacy (private items visible only in the defining module
+and its descendants) keeps `impl HttpServer` methods inside the
+http_server module tree. Phase A is therefore **pure code motion inside
+the tree**: descendant modules retain full access to the parent's private
+items; visibility widens only where tree boundaries require (`pub(super)`
+/ `pub(in crate::http_server)`); the external surface is unchanged (only
+`HttpServer`/`ServerHandle`/`WORKER_SIGNAL_SET`).
+
+**Slices (each gated: VM workspace suite 803/803 + lib/unittests
+dual-mode zero warnings + clippy --all-targets -D warnings + fmt --check)**:
+
+1. Scaffold: http_server.rs → http_server/mod.rs (pure file move; git
+   rename 100%).
+2. Leaf-domain decomposition (2a): deadline/util/dns/tls/file_io/request
+   — six children (~2.1k lines moved).
+3. Big-domain decomposition (2b): conn (1,436) / upstream (2,233) /
+   fastcgi (1,277) / h2 (3,247). Naming note: the child is named
+   `upstream`, not `proxy` — avoids the E0255 collision with mod.rs's
+   `use crate::proxy::{self}` alias and stays closer to the
+   ngx_http_upstream.c mirror (the proxy module's directive/pure-function
+   layer remains crate::proxy).
+4. Test wholesale move (3a): the 11,304-line inline `mod tests` →
+   http_server/tests/mod.rs (mod.rs 12,374 → 1,073 lines).
+5. Test domain split (3b): 12 files (shared harness 885 lines +
+   h1/h2/upstream/fastcgi/tls/static_file/filters/timeout/request/
+   server/misc) — all 193 tests placed via script-driven classification
+   (explicit domain table + helper cross-domain usage analysis +
+   shared-references-domain-local promotion).
+6. h2 subdirectory subdivision (2c): h2/ (mod 849 types + connection-level
+   wiring / stream 1,598 stream lifecycle / upstream 851 upstream relays).
+   upstream.rs (2,233) kept as a single file — slightly over the ~2k
+   threshold but single-responsibility, mirroring the nginx
+   ngx_http_upstream.c (~3.9k lines) precedent (review criterion:
+   judgment over line-count thresholds).
+
+**Final shape**: 25 files under http_server/ (largest 2,325 =
+tests/upstream.rs); mod.rs 1,071 lines (lifecycle / registration /
+dispatch / attach). Zero test-logic changes (the test tree stays a
+descendant of http_server — all private-item access preserved); the test
+baseline is unchanged at 803 (moved, not added).
+
+**Mechanism & lesson records** (the surgery scripts are local /tmp
+tooling, not in the repo): script-driven block extraction (doc/attr/
+blank/comment walk-back + brace-matched method ends; trait-impl methods
+take no visibility injection — E0449 lesson); per-file import distribution
+by need analysis with the **trait-scope trap** (method-call forms are
+invisible to name analysis: ToSocketAddrs via `.to_socket_addrs()`,
+BufRead via `.read_line()` — twice, fixed per file); dual-mode warning
+capture (cargo check lib + test --lib --no-run) separating test-only
+imports (moved to test-local use blocks) from truly unused ones (pruned);
+E0624 lesson (pub(super) on h2 children is visible only to h2 and
+descendants — calls from the http_server grandparent (dispatch/heartbeat)
+require `pub(in crate::http_server)`); glob-chain uncertainty → child test
+files carry explicit `crate::http_server` surface imports.
+
+**Dual-environment verification (bottom line 3)**: VM — cargo workspace
+803/803 (re-run after fmt per slice) + example suite 101/101 on the
+refactored binary + demo-site instances restarted (smoke passed); demo
+server — latest tree rsync + release rebuild + example suite 101/101 +
+demo-site instances QUIT→restart + deploy smoke passed + fresh process
+inodes. Redeploy-hygiene lesson (details in local memory, not the repo):
+a green suite is not verification of the new binary — check the deploy
+exit code and running-process inode freshness (a stale binary can mask a
+build failure).
+
+**Next**: Phase B `refactor/split-config-modules` (config.rs 5.2k →
+config/ subtree; modules/builtin.rs 2.5k → modules/<name>.rs per module);
+the phase plan lives in docs/refactoring.md §6.
 
 ## Session 45 record (2026-12-31: external-dependency closure — CI remote verification + demo-suite redeploy on both environments + wrk benchmark unblocked; branch `feat/bench-wrk`)
 

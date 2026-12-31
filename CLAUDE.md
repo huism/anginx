@@ -36,10 +36,16 @@
   插件化、流式架构、h2c proxy_pass、USR2 升级链、死连接重试、
   multipart range、h2 双层流控/PRIORITY 等），详见
   `docs/ROADMAP.md`
-- 测试基线：Linux 内 803 测试全过（会话 45）；覆盖率（行）91.99% /（区域）
+- 测试基线：Linux 内 803 测试全过（会话 45；会话 46 重构后复验——
+  纯搬移计数不变）；覆盖率（行）91.99% /（区域）
   91.77%（会话 28 llvm-cov 复测，分支基）
 - 进度日志：`docs/PROGRESS.md`（每次开发结束必须更新）
-- 下一步：见 `docs/PROGRESS.md` 顶部"下一步"一节（会话 45 已处理
+- 下一步：见 `docs/PROGRESS.md` 顶部"下一步"一节（会话 46 已处理
+  ——**重构专项开启**：阶段 A http_server.rs（22,438 行）分解为
+  nginx 对照模块树（25 文件、纯搬移零逻辑变化、每切片 803/803 +
+  双环境验证通过；分支 `refactor/split-http-server`；设计+纪律
+  `docs/refactoring.md`，设计文档 PR #44 待合并）；后续阶段 B–E
+  排队；会话 45 已处理
   ——外部依赖项全部了结：CI remote 化验证（Actions 启用、ci.yml
   于每个 PR 与 main push 运行，run 历史核实）+ 演示套件两环境
   （VM + 演示服务器）以最新 main 二进制重跑（example 套件 101/101 + 部署冒烟）
@@ -206,7 +212,9 @@ bash scripts/bench-m9.sh          # 基准压测
 
 ## 续作提示
 
-用户会说"继续开发"或类似提示。此时：
+用户会说"继续开发"或类似提示。此时（若续作重构专项：先读
+`docs/refactoring.md`——设计+纪律+阶段计划 A–E+进度日志，再按
+阶段队列推进）：
 
 1. 读 `docs/PROGRESS.md` 找到"下一步"
 2. 读 `docs/ROADMAP.md` 确认当前里程碑的未完成任务
