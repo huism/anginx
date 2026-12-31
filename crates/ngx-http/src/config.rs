@@ -314,9 +314,10 @@ pub struct ProxyPassConfig {
 /// FastCGI configuration (subset of ngx_http_fastcgi_module — shared by
 /// the server and location levels; v1 scope: an IP-literal
 /// `fastcgi_pass` target, literal `fastcgi_param` values,
-/// `fastcgi_split_path_info` and `fastcgi_index`; unix-socket targets,
-/// variable-valued params, the timeout directives, the upstream
-/// keepalive pool and the streaming relay are deferred).
+/// `fastcgi_split_path_info`, `fastcgi_index` and the
+/// `fastcgi_*_timeout` directives; unix-socket targets, variable-valued
+/// params, the upstream keepalive pool and the streaming relay are
+/// deferred).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FastcgiConf {
     /// `fastcgi_pass host:port` — the responder target (IP literal,
@@ -333,6 +334,10 @@ pub struct FastcgiConf {
     /// with '/' (cf. the vendor's `$fastcgi_script_name` trailing-slash
     /// append; `None` = unset, no append).
     pub index: Option<String>,
+    /// Phase-timeout overrides (`fastcgi_connect_timeout` /
+    /// `fastcgi_read_timeout` / `fastcgi_send_timeout` — each inherits
+    /// independently; `None` per phase = the 60s default).
+    pub timeouts: FastcgiTimeoutOverride,
 }
 
 /// A single server in an upstream group (subset of
@@ -510,6 +515,17 @@ impl Default for ProxyTimeouts {
 /// semantics — each directive inherits independently).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ProxyTimeoutOverride {
+    pub connect: Option<Duration>,
+    pub read: Option<Duration>,
+    pub send: Option<Duration>,
+}
+
+/// Level-wise partial override of the FastCGI phase-timeout
+/// directives (`fastcgi_connect_timeout` / `fastcgi_read_timeout` /
+/// `fastcgi_send_timeout` — the directive set mirrors the proxy triple;
+/// each inherits independently, ngx_conf_merge semantics).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FastcgiTimeoutOverride {
     pub connect: Option<Duration>,
     pub read: Option<Duration>,
     pub send: Option<Duration>,
@@ -989,6 +1005,20 @@ impl ServerConfig {
     ) -> Option<&'a str> {
         loc.and_then(|l| l.fastcgi.index.as_deref())
             .or(self.fastcgi.index.as_deref())
+    }
+
+    /// FastCGI phase-timeout resolution (per-directive location →
+    /// server inheritance — mirrors effective_proxy_timeouts; unset
+    /// phases fall back to the 60s default).
+    pub fn effective_fastcgi_timeouts(&self, loc: Option<&LocationConfig>) -> ProxyTimeouts {
+        let pick =
+            |lf: Option<Duration>, sf: Option<Duration>| lf.or(sf).unwrap_or(DEFAULT_PROXY_TIMEOUT);
+        let lf = loc.map(|l| &l.fastcgi.timeouts);
+        ProxyTimeouts {
+            connect: pick(lf.and_then(|o| o.connect), self.fastcgi.timeouts.connect),
+            read: pick(lf.and_then(|o| o.read), self.fastcgi.timeouts.read),
+            send: pick(lf.and_then(|o| o.send), self.fastcgi.timeouts.send),
+        }
     }
 
     /// `client_max_body_size` inheritance.
@@ -2191,6 +2221,24 @@ pub(crate) fn apply_proxy_timeout(
         "proxy_connect_timeout" => over.connect = Some(v),
         "proxy_read_timeout" => over.read = Some(v),
         "proxy_send_timeout" => over.send = Some(v),
+        _ => unreachable!(),
+    }
+    Ok(())
+}
+
+/// FastCGI timeout directive dispatch (mirrors
+/// fastcgi_connect_timeout/read/send — the ngx_http_fastcgi_module
+/// timeout conf).
+pub(crate) fn apply_fastcgi_timeout(
+    d: &Directive,
+    over: &mut FastcgiTimeoutOverride,
+) -> Result<(), ConfigError> {
+    let what = d.name.as_str();
+    let v = parse_time_value(&first_arg(d, what)?, what)?;
+    match what {
+        "fastcgi_connect_timeout" => over.connect = Some(v),
+        "fastcgi_read_timeout" => over.read = Some(v),
+        "fastcgi_send_timeout" => over.send = Some(v),
         _ => unreachable!(),
     }
     Ok(())
@@ -4904,6 +4952,34 @@ mod tests {
         // unset → None（无追加）
         let cfg2 = parse_http(&http_block("server { listen 80; }")).unwrap();
         assert_eq!(cfg2.servers[0].effective_fastcgi_index(None), None);
+    }
+
+    /// FastCGI phase-timeout directives (parse + per-directive location
+    /// inheritance — mirrors the proxy trio; unset phases → 60s).
+    #[test]
+    fn fastcgi_timeouts_parse_and_inheritance() {
+        let block = http_block(
+            r#"
+            server {
+                listen 80;
+                fastcgi_connect_timeout 30s;
+                fastcgi_read_timeout 90s;
+
+                location /php {
+                    fastcgi_send_timeout 5s;
+                }
+            }
+        "#,
+        );
+        let cfg = parse_http(&block).unwrap();
+        let s = &cfg.servers[0];
+        let loc = |p: &str| s.locations.iter().find(|l| l.prefix == p).unwrap();
+        let t = s.effective_fastcgi_timeouts(Some(loc("/php")));
+        assert_eq!(t.connect, Duration::from_secs(30), "server 级");
+        assert_eq!(t.read, Duration::from_secs(90), "server 级");
+        assert_eq!(t.send, Duration::from_secs(5), "location 覆盖");
+        let t2 = s.effective_fastcgi_timeouts(None);
+        assert_eq!(t2.send, Duration::from_secs(60), "未配置 → 60s 缺省");
     }
 
     #[test]

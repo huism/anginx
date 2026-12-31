@@ -143,12 +143,11 @@ enum DeadlineKind {
     ProxySend,
     /// upstream response-read phase (proxy_read_timeout)
     ProxyRead,
-    /// fastcgi responder connect phase (v1: fixed 60s — the
-    /// fastcgi_*_timeout directives are deferred)
+    /// fastcgi responder connect phase (fastcgi_connect_timeout)
     FastcgiConnect,
-    /// fastcgi responder request-send phase
+    /// fastcgi responder request-send phase (fastcgi_send_timeout)
     FastcgiSend,
-    /// fastcgi responder response-read phase
+    /// fastcgi responder response-read phase (fastcgi_read_timeout)
     FastcgiRead,
     /// h2 stream upstream connect phase
     H2Connect,
@@ -7511,13 +7510,9 @@ impl HttpServer {
     /// The plan carries the config-validated target + the assembled
     /// parameter list; the stored request body feeds the STDIN stream.
     fn start_fastcgi(&mut self, mut conn: HttpConn, plan: FastcgiPlan) {
-        // v1: fixed 60s phase timeouts (the fastcgi_*_timeout
-        // directives are deferred — cf. the DeadlineKind note)
-        let timeouts = ProxyTimeouts {
-            connect: config::DEFAULT_PROXY_TIMEOUT,
-            read: config::DEFAULT_PROXY_TIMEOUT,
-            send: config::DEFAULT_PROXY_TIMEOUT,
-        };
+        // phase timeouts ride in the plan (the fastcgi_*_timeout
+        // directives — unset phases keep the 60s default)
+        let timeouts = plan.timeouts;
         let target: std::net::SocketAddr = match plan.target.parse() {
             Ok(a) => a,
             Err(_) => {
@@ -7861,8 +7856,13 @@ impl HttpServer {
             return;
         }
         // res < 0: timeout → 504, error → 502 (v1: no retry)
-        let st = if res == -libc::ETIME { 504 } else { 502 };
-        ngx_core::ngx_warn!("fastcgi read error: {}", res);
+        let timeout = res == -libc::ETIME;
+        if timeout {
+            ngx_core::ngx_warn!("fastcgi read timeout");
+        } else {
+            ngx_core::ngx_warn!("fastcgi read error: {}", res);
+        }
+        let st = if timeout { 504 } else { 502 };
         drop(sess);
         self.fastcgi_failed(conn, st);
     }
@@ -16541,6 +16541,7 @@ mod tests {
                     params,
                     split,
                     index: None,
+                    timeouts: crate::config::FastcgiTimeoutOverride::default(),
                 },
                 server_name: vec![],
                 default_server: false,
