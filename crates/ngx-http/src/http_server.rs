@@ -7449,7 +7449,14 @@ impl HttpServer {
             // Read failure → 404 (mirrors the streaming path's open-failure
             // semantics, log phase re-run on the error response).
             if f.len <= SYNC_FILE_MAX && f.gzip_level.is_none() && !f.sendfile {
-                match static_mod::read_range(&f.path, f.offset, f.len) {
+                // read through the carried handle when present (the
+                // open-first carrier — one path walk per request);
+                // None → the path-based read
+                let read = match f.fh.as_ref() {
+                    Some(fh) => static_mod::read_at_all(fh, f.offset, f.len),
+                    None => static_mod::read_range(&f.path, f.offset, f.len),
+                };
+                match read {
                     Ok(data) => {
                         let mut r = resp;
                         r.file = None;
@@ -7487,13 +7494,29 @@ impl HttpServer {
         resp: HttpResponse,
         body_only: bool,
         log_line: Option<String>,
-        f: crate::response::StreamedFile,
+        mut f: crate::response::StreamedFile,
         req: &ParsedRequest,
     ) {
-        let c_path =
-            std::ffi::CString::new(std::os::unix::ffi::OsStrExt::as_bytes(f.path.as_os_str()))
+        // the carried handle (open-first carrier of the handler
+        // context) transfers ownership of its raw fd to the FileSess
+        // (which closes it with libc::close at session end — the
+        // existing discipline); the handle is forgotten so its Drop
+        // does not double-close. None → open by path here.
+        let fd = match f.fh.take() {
+            Some(fh) => {
+                use std::os::unix::io::AsRawFd;
+                let fd = fh.as_raw_fd();
+                std::mem::forget(fh);
+                fd
+            }
+            None => unsafe {
+                let c_path = std::ffi::CString::new(std::os::unix::ffi::OsStrExt::as_bytes(
+                    f.path.as_os_str(),
+                ))
                 .expect("路径无 NUL");
-        let fd = unsafe { libc::open(c_path.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC, 0) };
+                libc::open(c_path.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC, 0)
+            },
+        };
         if fd < 0 {
             ngx_core::ngx_warn!(
                 "open {} failed: {}",

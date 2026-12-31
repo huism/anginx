@@ -94,7 +94,7 @@ pub fn reason_phrase(status: u16) -> &'static str {
 /// memory — http_server reads it in chunks via io_uring async reads;
 /// Content-Length must equal `len` and is set explicitly by the
 /// producer).
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct StreamedFile {
     /// File to read from.
     pub path: std::path::PathBuf,
@@ -111,6 +111,28 @@ pub struct StreamedFile {
     /// the three-way decision; when true, http_server takes the
     /// io_uring splice zero-copy path)
     pub sendfile: bool,
+    /// Open handle carried from the handler context (cf.
+    /// ngx_http_static_handler: the file is opened once and the fstat
+    /// on the open handle supplies type/size/mtime — a single path
+    /// walk per request). Byte consumers read through this handle
+    /// when present; `None` → the consumer opens `path` itself.
+    pub fh: Option<std::fs::File>,
+}
+
+impl Clone for StreamedFile {
+    /// The open handle is not duplicated: the clone carries `fh: None`
+    /// and consumers fall back to the path-based open — the fd is a
+    /// hot-path carrier, never a correctness requirement.
+    fn clone(&self) -> Self {
+        Self {
+            path: self.path.clone(),
+            offset: self.offset,
+            len: self.len,
+            gzip_level: self.gzip_level,
+            sendfile: self.sendfile,
+            fh: None,
+        }
+    }
 }
 
 /// An HTTP response.

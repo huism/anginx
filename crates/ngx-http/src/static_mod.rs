@@ -168,13 +168,18 @@ pub fn serve(root: &Path, index: &[String], uri_path: &[u8], req: &StaticRequest
 /// carry raw bytes under an already-announced `Content-Encoding:
 /// gzip` (browser inflate failure → blank page).
 pub fn materialize(resp: HttpResponse) -> HttpResponse {
-    let f = match resp.file.clone() {
+    let mut resp = resp;
+    // taken, not cloned: the open handle (if carried) rides into the
+    // read below — the clone would drop it and re-open by path
+    let f = match resp.file.take() {
         Some(f) => f,
         None => return resp,
     };
-    let mut resp = resp;
-    resp.file = None;
-    match read_range(&f.path, f.offset, f.len) {
+    let read = match f.fh.as_ref() {
+        Some(fh) => read_at_all(fh, f.offset, f.len),
+        None => read_range(&f.path, f.offset, f.len),
+    };
+    match read {
         Ok(data) => {
             resp.body = match f.gzip_level {
                 Some(level) => match crate::gzip::compress(&data, level) {
@@ -208,13 +213,20 @@ pub fn materialize(resp: HttpResponse) -> HttpResponse {
 /// assert!(read_range(Path::new("/nonexistent-file"), 0, 1).is_err());
 /// ```
 pub fn read_range(path: &Path, offset: u64, len: u64) -> std::io::Result<Vec<u8>> {
-    use std::os::unix::fs::FileExt;
     let fh = std::fs::File::open(path)?;
+    read_at_all(&fh, offset, len)
+}
+
+/// Reads `[offset, offset+len)` through an open handle (the
+/// open-first carrier of the handler context — cf.
+/// ngx_http_static_handler reading through the ngx_open_cached_file
+/// result). pread at the offset (consolidates the former lseek+read
+/// pair into one syscall — cf. the ngx_open_cached_file +
+/// ngx_read_file single-fd model); short reads are looped to preserve
+/// the read_exact semantics (EOF before len → UnexpectedEof).
+pub fn read_at_all(fh: &std::fs::File, offset: u64, len: u64) -> std::io::Result<Vec<u8>> {
+    use std::os::unix::fs::FileExt;
     let mut buf = vec![0u8; len as usize];
-    // pread at the offset (consolidates the former lseek+read pair into
-    // one syscall — cf. the ngx_open_cached_file + ngx_read_file
-    // single-fd model); short reads are looped to preserve the
-    // read_exact semantics (EOF before len → UnexpectedEof)
     let mut done = 0usize;
     while done < buf.len() {
         let n = fh.read_at(&mut buf[done..], offset + done as u64)?;
@@ -331,6 +343,44 @@ pub fn expand_alias_captures(
     PathBuf::from(out)
 }
 
+/// The attribute set the static branches consume (cf. the
+/// S_ISDIR/S_ISREG type checks, of.size and of.mtime of
+/// ngx_http_static_handler): (is_dir, is_file, size, mtime seconds).
+type FileAttrs = (bool, bool, u64, u64);
+
+/// fstat on an open handle (cf. the ngx_open_cached_file model — the
+/// handler stats the file it opened; a plain `fstat` is the cheapest
+/// equivalent, where std's `File::metadata` goes through
+/// statx(AT_EMPTY_PATH)).
+fn fstat_attrs(fh: &std::fs::File) -> Option<FileAttrs> {
+    use std::os::unix::io::AsRawFd;
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(AsRawFd::as_raw_fd(fh), &mut st) } != 0 {
+        return None;
+    }
+    let t = st.st_mode & libc::S_IFMT;
+    Some((
+        t == libc::S_IFDIR,
+        t == libc::S_IFREG,
+        st.st_size as u64,
+        u64::try_from(st.st_mtime).unwrap_or(0),
+    ))
+}
+
+/// Path stat probe (the cold fallback — a failing open keeps the
+/// former stat-based branch structure, e.g. an unreadable directory
+/// still reaches the directory branch).
+fn path_attrs(p: &Path) -> Option<FileAttrs> {
+    let m = std::fs::metadata(p).ok()?;
+    let mtime = m
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    Some((m.is_dir(), m.is_file(), m.len(), mtime))
+}
+
 /// Path → response main flow (shared by root/alias; mirrors the part
 /// of ngx_http_static_handler after mapping: directory branch →
 /// metadata → conditional requests → Range → file read).
@@ -342,19 +392,41 @@ pub fn serve_path(
 ) -> HttpResponse {
     let path = fs_path.to_path_buf();
 
-    // single metadata probe (consolidates the former is_dir + is_file +
-    // metadata triple into one stat — cf. the ngx_open_cached_file
-    // single-probe model; type, size and mtime all come from it). A
-    // failing probe folds into the 404 branch (the former probes all
-    // failed the same way on unstatable paths).
-    let meta = match std::fs::metadata(&path) {
-        Ok(m) => m,
-        Err(_) => return error_page(req.version, 404, req.keep_alive),
+    // open-first file access (cf. ngx_http_static_handler:
+    // ngx_open_cached_file opens the file and the fstat on the open
+    // handle supplies type/size/mtime — one path walk per request; the
+    // former stat probe walked the path again on the send-side open).
+    // The open handle rides the response (`StreamedFile.fh`) so the
+    // byte consumers read through it instead of re-opening. O_NONBLOCK
+    // keeps the open non-blocking for FIFOs (the former stat probe
+    // never blocked; a plain open on a FIFO would wait for a writer) —
+    // the flag is inert for regular files, directories and sockets. A
+    // failing open (or fstat) falls back to the path stat probe so the
+    // observable branch structure is preserved (e.g. an unreadable
+    // directory still takes the directory branch); a failing probe
+    // folds into the 404 branch.
+    let mut fh = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&path)
+            .ok()
+    };
+    let (is_dir, is_reg_file, size, mtime) = match fh.as_ref().and_then(fstat_attrs) {
+        Some(a) => a,
+        None => match path_attrs(&path) {
+            Some(a) => a,
+            None => return error_page(req.version, 404, req.keep_alive),
+        },
     };
 
     // directory branch (cf. the static module: no trailing slash → 301; with trailing slash →
     // index lookup → autoindex → 403)
-    let file_path = if meta.is_dir() {
+    let file_path = if is_dir {
+        // the directory handle is not consumed (index candidates are
+        // probed as before) — drop it to keep the fd table clean
+        fh = None;
         if !uri_path.ends_with(b"/") {
             return redirect_dir(req, uri_path);
         }
@@ -375,7 +447,7 @@ pub fn serve_path(
                 return error_page(req.version, 403, req.keep_alive); // autoindex off by default
             }
         }
-    } else if !meta.is_file() {
+    } else if !is_reg_file {
         return error_page(req.version, 404, req.keep_alive);
     } else {
         path
@@ -387,25 +459,18 @@ pub fn serve_path(
         return error_page(req.version, 405, false);
     }
 
-    // file metadata (cf. of.size / of.mtime) — the consolidated probe
-    // above described the directory itself when the index branch
-    // resolved a different candidate, so re-probe the resolved file
-    // there (cold path; the direct-file case reuses the probe)
-    let meta = if file_path.as_path() != fs_path {
-        match std::fs::metadata(&file_path) {
-            Ok(m) => m,
-            Err(_) => return error_page(req.version, 404, req.keep_alive),
+    // file attributes (cf. of.size / of.mtime) — the fstat above
+    // described the directory itself when the index branch resolved a
+    // different candidate, so re-probe the resolved file there (cold
+    // path; the direct-file case reuses the fstat attrs)
+    let (size, mtime) = if file_path.as_path() != fs_path {
+        match path_attrs(&file_path) {
+            Some((_, _, s, m)) => (s, m),
+            None => return error_page(req.version, 404, req.keep_alive),
         }
     } else {
-        meta
+        (size, mtime)
     };
-    let size = meta.len();
-    let mtime = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
 
     // ETag (cf. ngx_http_set_etag: `"<mtime hex>-<size hex>"` (with quotes,
     // cf. the format string "\"%xT-%xO\""), directive default off)
@@ -489,6 +554,7 @@ pub fn serve_path(
                         len,
                         gzip_level: None,
                         sendfile: false,
+                        fh,
                     });
                     return resp;
                 }
@@ -532,6 +598,7 @@ pub fn serve_path(
                             len: size,
                             gzip_level: None,
                             sendfile: false,
+                            fh,
                         });
                         return resp;
                     };
@@ -603,6 +670,7 @@ pub fn serve_path(
         len: size,
         gzip_level: None,
         sendfile: false,
+        fh,
     });
     resp
 }
@@ -1682,6 +1750,7 @@ mod tests {
             len: content.len() as u64,
             gzip_level: Some(4),
             sendfile: false,
+            fh: None,
         });
         let out = materialize(resp);
         assert!(out.file.is_none());
@@ -1704,9 +1773,52 @@ mod tests {
             len: 11,
             gzip_level: None,
             sendfile: false,
+            fh: None,
         });
         let out = materialize(resp);
         assert_eq!(out.body, b"<h1>hi</h1>");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Open-first handle carry (cf. ngx_http_static_handler opening the
+    /// file once in the handler context): a direct-file response carries
+    /// the open handle and the carried handle reads the right bytes; the
+    /// directory branch releases it; a missing file folds into 404 (the
+    /// stat fallback also fails).
+    #[test]
+    fn serve_path_carries_open_handle() {
+        let dir = test_dir("open-first");
+        fs::write(dir.join("f.txt"), b"hello").unwrap();
+        fs::create_dir(dir.join("d")).unwrap();
+        let req = base_req();
+        let resp = serve_path(&dir.join("f.txt"), b"/f.txt", &[], &req);
+        let f = resp.file.expect("直接文件应有 file 源");
+        assert!(f.fh.is_some(), "直接文件应携带打开句柄");
+        assert_eq!(f.len, 5);
+        let data = read_at_all(f.fh.as_ref().unwrap(), 0, 5).unwrap();
+        assert_eq!(data, b"hello");
+        drop(f);
+        // directory branch: 403 (autoindex off), no file source
+        let resp2 = serve_path(&dir.join("d"), b"/d/", &[], &req);
+        assert_eq!(resp2.status, 403);
+        assert!(resp2.file.is_none());
+        // missing file → 404
+        let resp3 = serve_path(&dir.join("nope.txt"), b"/nope.txt", &[], &req);
+        assert_eq!(resp3.status, 404);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// materialize reads through the carried handle when present (no
+    /// second path open) — body identical to the path-based read.
+    #[test]
+    fn materialize_uses_carried_handle() {
+        let dir = test_dir("mat-fh");
+        fs::write(dir.join("x.txt"), b"xyz").unwrap();
+        let req = base_req();
+        let resp = serve_path(&dir.join("x.txt"), b"/x.txt", &[], &req);
+        let out = materialize(resp);
+        assert!(out.file.is_none());
+        assert_eq!(out.body, b"xyz");
         let _ = fs::remove_dir_all(&dir);
     }
 }
