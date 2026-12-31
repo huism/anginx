@@ -3,7 +3,9 @@
 # anginx demo-site feature test suite (runs directly on Linux, curl assertions).
 # Coverage: static/cache/Range/multipart/max_ranges/gzip/sendfile/routing/
 #       proxy (variable URI/retry policy)/sub_filter/concat/h2/TLS/
-#       connection behavior/concurrency/logging/ops signals.
+#       connection behavior/concurrency/logging/ops signals/
+#       data-volume relay (large bodies h1/h2c/TLS-h2, request streaming,
+#       body-size boundary, h2 multiplexing).
 # Prerequisite: run example/deploy.sh first.
 # ============================================================
 set -u
@@ -396,6 +398,89 @@ if [ "$c" = "200" ]; then
 else
     bad "代理前缀替换 → 控制面 /api/status" "非 200（$c）——压测控制面未运行？（deploy.sh 应已启动）"
 fi
+
+# ============================================================
+head2 "J. API 数据量与大 body 中继"
+# ============================================================
+# deterministic payload generator on the backend (/api/data?bytes=N):
+# content = 0..255 byte cycle — the test side regenerates the same
+# pattern with the identical formula for sha256 comparison
+pattern_sha() {  # pattern_sha <bytes> — sha256 of the bin-cycle payload
+    python3 -c 'import hashlib,sys; n=int(sys.argv[1]); print(hashlib.sha256((bytes(range(256))*(n//256+1))[:n]).hexdigest())' "$1"
+}
+DATA_N=1048576
+exp_big=$(pattern_sha "$DATA_N")
+
+# 1MiB proxied response — HTTP/1.1 relay integrity (Content-Length path)
+curl -s -m 20 -o /tmp/ngx-demo-api-big-h1.bin "$BASE/api/data?bytes=$DATA_N"
+expect_eq "代理 1MiB 响应（h1）sha256 一致" "$(sha256 /tmp/ngx-demo-api-big-h1.bin | awk '{print $1}')" "$exp_big"
+
+# 1MiB proxied response — h2c: response window relay across multiple
+# 64KiB windows (regression area: early stream WINDOW_UPDATE handling /
+# relay parking — cf. the h2 window-flow-control fix)
+curl -s --http2-prior-knowledge -m 20 -o /tmp/ngx-demo-api-big-h2c.bin "$BASE/api/data?bytes=$DATA_N"
+expect_eq "代理 1MiB 响应（h2c）sha256 一致（窗口中继）" "$(sha256 /tmp/ngx-demo-api-big-h2c.bin | awk '{print $1}')" "$exp_big"
+
+# 1MiB proxied response — TLS-h2 (encrypted stream-task write path)
+curl -sk --http2 -m 20 -o /tmp/ngx-demo-api-big-tls.bin "$TLS/api/data?bytes=$DATA_N"
+expect_eq "代理 1MiB 响应（TLS-h2）sha256 一致" "$(sha256 /tmp/ngx-demo-api-big-tls.bin | awk '{print $1}')" "$exp_big"
+
+# chunked streaming large response (64KiB chunks) — h2c incremental relay
+CH_N=262144
+exp_chunk=$(pattern_sha "$CH_N")
+curl -s --http2-prior-knowledge -m 20 -o /tmp/ngx-demo-api-big-chunk.bin "$BASE/api/data?bytes=$CH_N&chunked=1"
+expect_eq "代理 256KiB chunked 响应（h2c）sha256 一致" "$(sha256 /tmp/ngx-demo-api-big-chunk.bin | awk '{print $1}')" "$exp_chunk"
+
+# gzip on a large proxied JSON response (application/json is in
+# gzip_types; body passes gzip_min_length) — announce + decompress roundtrip
+gzj=$(gethdrs -H 'Accept-Encoding: gzip' "$BASE/api/data?bytes=65536&format=json")
+expect "gzip 大 JSON 代理响应宣告（Content-Encoding）" "$gzj" "gzip"
+gj=$(curl -s --compressed -m 20 -H 'Accept-Encoding: gzip' "$BASE/api/data?bytes=65536&format=json")
+expect "gzip 大 JSON 代理响应解压回环（pad 模式完整）" "$gj" '"pad": "0123456789abcdef0123456789abcdef'
+
+# ---- request-body direction (client → backend streaming) ----
+head -c 1048576 /dev/urandom > /tmp/ngx-demo-req-big.bin
+bj=$(body -X POST --data-binary @/tmp/ngx-demo-req-big.bin "$BASE/api/echo")
+expect "代理 1MiB 请求体（h1 Content-Length）body_len 完整" "$bj" '"body_len": 1048576'
+
+cj=$(curl -s -m 20 -X POST -H 'Transfer-Encoding: chunked' --data-binary @/tmp/ngx-demo-req-big.bin "$BASE/api/echo")
+expect "代理 1MiB chunked 请求体（解码）body_len 完整" "$cj" '"body_len": 1048576'
+
+# 1MiB request body over h2c: DATA frames + server-side receive-window
+# advancement (the request-side counterpart of the response-window relay)
+hj=$(curl -s --http2-prior-knowledge -m 20 -X POST --data-binary @/tmp/ngx-demo-req-big.bin "$BASE/api/echo")
+expect "代理 1MiB 请求体（h2c DATA）body_len 完整" "$hj" '"body_len": 1048576'
+
+# client_max_body_size boundary: exactly 64k passes (> limit → 413 —
+# strict greater-than semantics, cf. the nginx content_length_n check)
+head -c 65536 /dev/urandom > /tmp/ngx-demo-req-exact.bin
+c=$(code -X POST --data-binary @/tmp/ngx-demo-req-exact.bin "$BASE/upload/x"); expect_eq "client_max_body_size：恰 64k → 200" "$c" "200"
+head -c 65537 /dev/urandom > /tmp/ngx-demo-req-over.bin
+c=$(code -X POST --data-binary @/tmp/ngx-demo-req-over.bin "$BASE/upload/x"); expect_eq "client_max_body_size：64k+1 → 413" "$c" "413"
+
+# concurrent large downloads (sendfile/splice paths under parallelism) —
+# 4x 1MiB static, all sha256-identical to the source file
+par_ok=1
+for i in 1 2 3 4; do
+    curl -s -m 20 -o "/tmp/ngx-demo-par-$i.bin" "$BASE/downloads/large.bin" &
+done
+wait
+for i in 1 2 3 4; do
+    [ "$(sha256 "/tmp/ngx-demo-par-$i.bin" | awk '{print $1}')" = "$h_src" ] || par_ok=0
+    rm -f "/tmp/ngx-demo-par-$i.bin"
+done
+if [ "$par_ok" = "1" ]; then ok "并发 4x 1MiB 下载 sha256 全部一致"; else bad "并发 4x 1MiB 下载 sha256 全部一致" "存在不一致的下载"; fi
+
+# h2 multiplexing: one curl invocation with 8 URLs to the same host —
+# curl multiplexes the transfers as concurrent streams on a single h2
+# connection (all must complete with 200). Each URL carries its own
+# -o /dev/null: a single global -o only applies to the first transfer,
+# the remaining bodies would land on stdout and pollute the code stream
+mux_args=()
+for i in 1 2 3 4 5 6 7 8; do mux_args+=(-o /dev/null "$BASE/api/echo?m=$i"); done
+mux=$(curl -s --http2-prior-knowledge -m 15 -w '%{http_code}\n' "${mux_args[@]}")
+muniq=$(echo "$mux" | sort -u | tr '\n' ' ')
+expect_eq "h2 多路复用（单调用 8 流并发）全 200" "$muniq" "200 "
 
 # ============================================================
 printf '\n============================================================\n'

@@ -125,6 +125,56 @@ pub fn decode_chunked(data: &[u8]) -> Result<(Vec<u8>, usize), ChunkedError> {
     Ok((out, i))
 }
 
+/// Decoded total of the COMPLETE chunks at the head of `data`.
+///
+/// A chunk counts only when both its data and its post-chunk
+/// delimiter are fully present; the scan stops at the first
+/// incomplete chunk (or a malformed size line / delimiter — error
+/// reporting belongs to [`decode_chunked`], which the caller runs
+/// separately). Used for `client_max_body_size` accounting: nginx
+/// applies the limit to the decoded total per parsed chunk
+/// (ngx_http_request_body.c: `client_max_body_size -
+/// content_length_n < chunked->size`), so chunk-framing overhead
+/// must not count toward the limit.
+pub fn decoded_upto(data: &[u8]) -> u64 {
+    let mut total: u64 = 0;
+    let mut i = 0;
+    loop {
+        let (size, ext_done) = match parse_size_line(data, i) {
+            Ok(v) => v,
+            Err(_) => return total,
+        };
+        i = ext_done;
+        if size == 0 {
+            // terminator reached — every chunk before it counted
+            return total;
+        }
+        // chunk data fully present? (wrap-independent guard mirroring
+        // decode_chunked's size comparison)
+        if size > (data.len() - i) as u64 {
+            return total;
+        }
+        let mut j = i + size as usize;
+        // post-chunk delimiter fully present? (bare LF tolerated —
+        // cf. decode_chunked's sw_after_data LF branch)
+        if j >= data.len() {
+            return total;
+        }
+        if data[j] == b'\r' {
+            if j + 1 >= data.len() || data[j + 1] != b'\n' {
+                return total;
+            }
+            j += 2;
+        } else if data[j] == b'\n' {
+            j += 1;
+        } else {
+            return total;
+        }
+        total += size;
+        i = j;
+    }
+}
+
 /// Parse the size line (hex digits + optional chunk-ext); returns
 /// `(size, offset past end of line)`.
 ///
@@ -223,6 +273,23 @@ fn find_line_end(data: &[u8], from: usize) -> Option<(usize, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decoded_upto_counts_complete_chunks_only() {
+        // two complete chunks + a third whose data arrived but whose
+        // delimiter is still missing → only the complete ones count
+        assert_eq!(decoded_upto(b"3\r\nabc\r\n3\r\ndef\r\n2\r\nab"), 6);
+        // incomplete chunk data → stops before it
+        assert_eq!(decoded_upto(b"3\r\nabc\r\n9\r\nxy"), 3);
+        // terminator stops the scan (trailer section ignored)
+        assert_eq!(decoded_upto(b"3\r\nabc\r\n0\r\nX-T: 1\r\n\r\n"), 3);
+        // bare-LF delimiters tolerated (same leniency as decode)
+        assert_eq!(decoded_upto(b"3\nabc\n0\n\r\n"), 3);
+        // malformed size line → total up to that point
+        assert_eq!(decoded_upto(b"zz\r\n"), 0);
+        // empty input
+        assert_eq!(decoded_upto(b""), 0);
+    }
 
     #[test]
     fn basic_decode() {

@@ -188,6 +188,12 @@ pub struct H2Conn {
     /// Consumed bytes awaiting a WINDOW_UPDATE return (connection-level,
     /// batched)
     pending_window: u32,
+    /// Consumed request DATA awaiting a stream-level WINDOW_UPDATE
+    /// return (stream_id → accumulated increment, batched to the end
+    /// of the frame batch — mirrors the ngx_http_v2 per-stream request
+    /// body window update path: without it the peer stalls at the
+    /// initial stream window when uploading more than 65535 bytes)
+    pending_stream_wu: HashMap<u32, u32>,
     /// Connection-level send window (mirrors the ngx_http_v2 send
     /// window; constrains DATA)
     send_window: i32,
@@ -240,6 +246,7 @@ impl H2Conn {
             settings_sent: false,
             streams: HashMap::new(),
             pending_window: 0,
+            pending_stream_wu: HashMap::new(),
             send_window: DEFAULT_WINDOW,
             recv_window: DEFAULT_WINDOW,
             send_windows: HashMap::new(),
@@ -436,6 +443,30 @@ impl H2Conn {
             let mut p = Vec::with_capacity(4);
             p.extend_from_slice(&inc.to_be_bytes());
             write_frame(FrameType::WindowUpdate, 0, 0, &p, out);
+        }
+        // batched stream-level WINDOW_UPDATE (consumed request DATA
+        // replenished per stream; the local stream receive window is
+        // raised in step — the peer's send credit grows by the same
+        // delta. Streams closed within the batch are skipped: the peer
+        // ignores updates for closed streams (RFC §6.9), and the
+        // accounting dies with the stream entry)
+        if !self.pending_stream_wu.is_empty() && !self.closed {
+            let takes = std::mem::take(&mut self.pending_stream_wu);
+            for (sid, inc) in takes {
+                if inc == 0 {
+                    continue;
+                }
+                // a stream closed within the batch (END_STREAM / RST)
+                // keeps no entry: the accounting dies with it and the
+                // peer would ignore the update anyway (RFC §6.9)
+                if let Some(s) = self.streams.get_mut(&sid) {
+                    s.recv_window =
+                        (s.recv_window as i64 + inc as i64).min(MAX_WINDOW as i64) as i32;
+                    let mut p = Vec::with_capacity(4);
+                    p.extend_from_slice(&inc.to_be_bytes());
+                    write_frame(FrameType::WindowUpdate, 0, sid, &p, out);
+                }
+            }
         }
         // pending DATA resume (within window headroom)
         if !self.closed {
@@ -757,6 +788,12 @@ impl H2Conn {
                     self.pending_window = self
                         .pending_window
                         .saturating_add(frame.payload.len() as u32);
+                    // stream-level replenish accounting (flushed at
+                    // batch end next to the connection-level one)
+                    self.pending_stream_wu
+                        .entry(s.id)
+                        .and_modify(|acc| *acc = acc.saturating_add(frame.payload.len() as u32))
+                        .or_insert(frame.payload.len() as u32);
                     if frame.has_end_stream() {
                         s.end_stream_seen = true;
                     }
@@ -1639,6 +1676,59 @@ mod tests {
             events
         );
         assert!(c.is_closed(), "超窗后连接应关闭");
+    }
+
+    /// Stream-level receive-window replenish: consumed request DATA is
+    /// acked with a per-stream WINDOW_UPDATE at batch end (alongside
+    /// the connection-level one), so the peer may keep sending beyond
+    /// the initial window during large uploads (mirrors the
+    /// ngx_http_v2 request-body window update path; without it a peer
+    /// stalls after 65535 bytes per stream). The local window is
+    /// raised in step — a follow-up DATA chunk stays in-window.
+    #[test]
+    fn stream_recv_window_replenish() {
+        let mut c = H2Conn::new();
+        c.preface_seen = true;
+        let mut out = Vec::new();
+        let hdrs: Vec<(&[u8], &[u8])> = vec![(b":method", b"POST"), (b":path", b"/up")];
+        let block = hpack_encode(&hdrs);
+        let mut data = Vec::new();
+        write_frame(FrameType::Headers, flags::END_HEADERS, 1, &block, &mut data);
+        // 3 x 16KiB = 49152 — within the default 65535 windows
+        for _ in 0..3 {
+            write_frame(FrameType::Data, 0, 1, &vec![b'y'; 16_384], &mut data);
+        }
+        let events = c.feed(&data, &mut out);
+        assert!(events.is_empty(), "窗内应无错误: {:?}", events);
+        // expect both-level replenish WUs: sid=0 (connection) and
+        // sid=1 (stream), each carrying 49152
+        let mut wu0 = None;
+        let mut wu1 = None;
+        let mut buf = &out[..];
+        while let Ok(Some(fr)) = super::super::frame::parse_frame(buf) {
+            if fr.kind == FrameType::WindowUpdate && fr.payload.len() == 4 {
+                let inc = u32::from_be_bytes([
+                    fr.payload[0],
+                    fr.payload[1],
+                    fr.payload[2],
+                    fr.payload[3],
+                ]);
+                if fr.stream_id == 0 {
+                    wu0 = Some(inc);
+                } else if fr.stream_id == 1 {
+                    wu1 = Some(inc);
+                }
+            }
+            let l = ((buf[0] as usize) << 16) | ((buf[1] as usize) << 8) | buf[2] as usize;
+            buf = &buf[super::super::frame::FRAME_HEADER_LEN + l..];
+        }
+        assert_eq!(wu0, Some(49_152), "连接级补给");
+        assert_eq!(wu1, Some(49_152), "流级补给");
+        // local windows raised in step: a follow-up 16KiB DATA stays in-window
+        let mut data2 = Vec::new();
+        write_frame(FrameType::Data, 0, 1, &vec![b'y'; 16_384], &mut data2);
+        let events2 = c.feed(&data2, &mut out);
+        assert!(events2.is_empty(), "补给后应无错误: {:?}", events2);
     }
 
     /// Stream-level window: INITIAL_WINDOW_SIZE takes effect (initial

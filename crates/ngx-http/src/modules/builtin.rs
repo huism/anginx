@@ -722,8 +722,16 @@ fn gzip_filter(ctx: &FilterCtx<'_>, resp: &mut HttpResponse) {
                 if gz.vary {
                     resp.headers.push(("Vary".into(), "Accept-Encoding".into()));
                 }
-                // Content-Length is auto-filled by serialize from the compressed body length
-                // (cf. the gzip chain replacing content_length)
+                // Content-Length / Transfer-Encoding cleared (cf. the
+                // gzip chain replacing content_length): serialize
+                // refills Content-Length from the compressed body
+                // length; an upstream explicit CL would otherwise
+                // survive with a stale value, and a surviving TE would
+                // mis-frame the now-complete buffered body
+                resp.headers.retain(|(n, _)| {
+                    !n.eq_ignore_ascii_case("content-length")
+                        && !n.eq_ignore_ascii_case("transfer-encoding")
+                });
             }
             Err(e) => ngx_core::ngx_warn!("gzip failed: {}", e),
         }
