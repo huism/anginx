@@ -111,7 +111,8 @@
 > 其余外部依赖项：CI remote 验证（remote
 > 已经 SSH 配置——确认 Actions 启用 + ci.yml 运行）与 wrk/wrk2
 > 基准（外部仓库构建受限）；开放代码/文档问题跟踪于 ISSUES.zh.md
-> （截至会话 42 开放：FastCGI v1 范围余留——流式中继 / h2 客户端——
+> （截至会话 42 开放：FastCGI v1 范围余留——流式中继（设计记录于
+> [`fastcgi-streaming.zh.md`](fastcgi-streaming.zh.md)；实现为下一任务、延至全新会话）/ h2 客户端——
 > 加 B/D 热路径余差（~1.0µs 用户侧常数 + ~0.7µs 环形
 > 结构侧，需 perf 剖析驱动）；会话 42 了结 FastCGI 上游 keepalive 池
 > 余留（`fastcgi_keep_conn` + 响应端连接池）；会话 41 了结四项
@@ -292,7 +293,7 @@ FastCGI 余留台账的上游 keepalive 池项——经深入调研（vendor 源
 
 测试：`fastcgi_keep_conn_parse_and_inheritance`（解析+继承+未配置）、`build_request_keep_conn_flag`（标志置位/清零）、`fastcgi_conn_alive_probe`（socketpair：空闲存活/对端关闭陈旧）、`fastcgi_keep_conn_reuses_connection`（keep-alive 感知假响应端计数一连接服务两请求）+ `fastcgi_no_keep_conn_opens_fresh_connection`（负对照：两连接）。双环境真实 php-fpm 活体 e2e：`fastcgi_keep_conn on` → 三顺序请求全 200 + 脚本标记、经一持久响应端连接（临时端口贯穿——经 `ss` 观察复用）；负对照（`fastcgi_keep_conn off`）→ 无残留连接（每请求关闭）。
 
-余留开放（ISSUES 台账）：FastCGI v1 范围余留——流式中继、h2 客户端——与 B/D 热路径余差（perf 剖析驱动）；外部依赖项（演示服务器以最新 main 重部署、CI remote 验证、wrk 基准）不变。
+余留开放（ISSUES 台账）：FastCGI v1 范围余留——流式中继（本会话设计记录于 [`fastcgi-streaming.zh.md`](fastcgi-streaming.zh.md)；实现按用户决定延至全新会话）、h2 客户端——与 B/D 热路径余差（perf 剖析驱动）；外部依赖项（演示服务器以最新 main 重部署、CI remote 验证、wrk 基准）不变。
 
 ## 会话 41 记录（2026-12-31：reload 监听集修复 + fork 测试挂起根因 + 虚拟主机监听器作用域 + FastCGI 模块补全——`fastcgi_index` / 分阶段超时 / 变量参数 / unix socket 目标；PR #29–#35）
 

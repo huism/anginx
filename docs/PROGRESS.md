@@ -346,7 +346,9 @@
 > enabled + ci.yml runs on PR/push) and wrk/wrk2 benchmarking
 > (external repo builds restricted); open code/doc issues are
 > tracked in ISSUES.md (open as of session 42: the FastCGI v1 scope
-> residuals — streaming relay / h2 clients — plus the B/D hot-path
+> residuals — streaming relay (design recorded in
+> [`fastcgi-streaming.md`](fastcgi-streaming.md); implementation is the
+> next task, deferred to a fresh session) / h2 clients — plus the B/D hot-path
 > residual (~1.0µs ut-side user-space constants
 > + ~0.7µs st-side ring structure, perf-profile-driven); session 42
 > closed the FastCGI upstream-keepalive-pool residual (`fastcgi_keep_conn`
@@ -620,9 +622,12 @@ control (`fastcgi_keep_conn off`) → no lingering connection (closed
 per request).
 
 Remaining open (ISSUES ledger): the FastCGI v1 scope residuals —
-streaming relay, h2 clients — and the B/D hot-path residual
-(perf-profile-driven); external dependencies (demo server redeploy on
-the latest main, CI remote verification, wrk benchmarks) unchanged.
+streaming relay (design recorded this session in
+[`fastcgi-streaming.md`](fastcgi-streaming.md); implementation deferred
+to a fresh session per user decision), h2 clients — and the B/D hot-path
+residual (perf-profile-driven); external dependencies (demo server
+redeploy on the latest main, CI remote verification, wrk benchmarks)
+unchanged.
 
 ## Session 41 record (2026-12-31: reload listen-set fix + fork-test hang root-cause + virtual-host listener scoping + FastCGI module completions — `fastcgi_index` / per-phase timeouts / variable params / unix-socket targets; PRs #29–#35)
 
