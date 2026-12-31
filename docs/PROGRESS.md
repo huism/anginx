@@ -23,8 +23,14 @@
   smoke); wrk benchmark unblocked via the distro official package —
   harness `GEN=wrk` (keep-alive-native B/D cross-validation) + `ONLY=`
   filter landed; same-day 3-round medians: B 74-79% / D 89-92% of
-  nginx, the two generators agreeing within ~4.5pp — details in the
-  session-45 record below**. Session 44: **FastCGI h2 client
+  nginx, the two generators agreeing within ~4.5pp; the same session
+  landed the sub_filter fix (the three streaming-relay eligibility
+  gates — fastcgi h1/h2, proxy — check sub_filter applicability,
+  gzip-gate precedent, so an active replacement routes those
+  responses through the buffered path instead of being silently
+  skipped; `sub_filter_filter` header clearing reaches nginx parity;
+  +5 tests, workspace 798 → 803) — details in the session-45 record
+  below**. Session 44: **FastCGI h2 client
   support — the last FastCGI v1 residual: the h2 stream task carries
   the fastcgi backend (a backend enum over the shared h2 wire
   plumbing), the streaming relay parity + the buffered fallback with
@@ -374,9 +380,7 @@
 > benchmark report's session-45 section; open code/doc issues are
 > tracked in ISSUES.md (open as of session 45: the B/D hot-path
 > residual (~1.0µs ut-side user-space constants
-> + ~0.7µs st-side ring structure, perf-profile-driven); the
-> sub_filter streaming-relay bypass (session-45 addendum — open, fix
-> direction noted); session 44
+> + ~0.7µs st-side ring structure, perf-profile-driven); session 44
 > closed the FastCGI h2-client residual (branch `feat/h2-fastcgi`;
 > design + implementation record in [`h2-fastcgi.md`](h2-fastcgi.md))
 > — the FastCGI v1 scope residuals are fully closed; session 43
@@ -647,6 +651,28 @@ Below are historical "next steps" records (all completed/closed):
   Recorded as a new open ISSUES entry with mechanism evidence and the
   fix direction (extend the three streaming eligibility gates with the
   sub_filter-active check, following the existing gzip-gate precedent).
+- Post-record addendum (same session, fix landed): the deviation was
+  fixed the same day on branch `fix/subfilter-streaming-gate` — the
+  three streaming eligibility gates (`fastcgi_stream_eligible`,
+  `h2_fastcgi_stream_eligible`, the proxy inline gate) gained a
+  sub_filter-applicability check mirroring the gzip-gate precedent
+  (GET + effective subs non-empty + content-type match against
+  `sub_filter_types`), so an active replacement routes those
+  responses through the buffered path where the filter chain
+  applies. The same branch brought `sub_filter_filter` to nginx
+  parity on header clearing — an active replacement drops
+  Content-Length / Last-Modified / ETag (mirrors
+  ngx_http_sub_header_filter), with serialize re-deriving the final
+  body length (vendor contrast: nginx's sub module is a stateful body
+  filter — `ctx->in` accumulation + the busy tail — applying to
+  streaming bodies too; anginx's buffered fallback is the design
+  choice, consistent with the existing gzip gate). Tests: +4
+  integration (h1 fastcgi streaming shape + sub → buffered /
+  replaced / CL derived from the final body / no chunked TE; proxy
+  200k streaming shape + sub → replaced; h2c fastcgi streaming shape
+  + sub → replaced; red-check — disabling the gate fails the h1 test
+  as predicted) + 1 unit (header clearing + replacement applies).
+  Workspace 798 → 803; fmt / clippy / full suite green.
 
 ## Session 44 record (2026-12-31: FastCGI h2 client support — the last FastCGI v1 residual; the h2 stream task carries the fastcgi backend; branch `feat/h2-fastcgi`)
 
