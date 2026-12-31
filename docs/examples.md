@@ -573,18 +573,18 @@ short-circuit, removal consequences, ordering semantics).
 ## 16. FastCGI relay: fastcgi_pass
 
 Serving PHP (or any FastCGI responder) through php-fpm — the shape
-verified end-to-end with a complete Typecho site behind anginx:
+verified end-to-end with a complete PHP site behind anginx:
 
 ```nginx
 server {
     listen 8098;
-    root /srv/typecho;
+    root /srv/www;
 
     # homepage: direct script dispatch (php-fpm takes the LAST
     # duplicate fastcgi_param — verified empirically)
     location = / {
         fastcgi_pass 127.0.0.1:9000;
-        fastcgi_param SCRIPT_FILENAME /srv/typecho/index.php;
+        fastcgi_param SCRIPT_FILENAME /srv/www/index.php;
         fastcgi_param SCRIPT_NAME /index.php;
     }
 

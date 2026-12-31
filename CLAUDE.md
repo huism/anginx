@@ -46,9 +46,9 @@
   补给 / chunked 限制解码量口径 / gzip 代理响应）；会话 40：FastCGI
   模块（形态B）落地（fastcgi_pass / fastcgi_param /
   fastcgi_split_path_info + FastcgiSession 管线，workspace 746）+
-  Typecho v1.3 演示部署于开发 VM（不入库）；余 B/D 残差刻画（需
+  演示站点部署于开发 VM（不入库）；余 B/D 残差刻画（需
   perf 剖析驱动）、FastCGI v1 余留（台账开放条目）与外部依赖项：
-  服务器重部署 + Typecho 服务器部署、CI remote 化、wrk 基准）
+  服务器重部署 + 演示站点服务器部署、CI remote 化、wrk 基准）
 
 ## 开发约定（必须遵守）
 

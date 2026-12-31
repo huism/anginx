@@ -545,19 +545,19 @@ let reg = ModuleRegistry::new(
 
 ## 16. FastCGI 中继：fastcgi_pass
 
-经 php-fpm 服务 PHP（或任意 FastCGI 响应端）——完整 Typecho 站点经
+经 php-fpm 服务 PHP（或任意 FastCGI 响应端）——完整 PHP 站点经
 anginx 端到端验证所用的形态：
 
 ```nginx
 server {
     listen 8098;
-    root /srv/typecho;
+    root /srv/www;
 
     # homepage: direct script dispatch (php-fpm takes the LAST
     # duplicate fastcgi_param — verified empirically)
     location = / {
         fastcgi_pass 127.0.0.1:9000;
-        fastcgi_param SCRIPT_FILENAME /srv/typecho/index.php;
+        fastcgi_param SCRIPT_FILENAME /srv/www/index.php;
         fastcgi_param SCRIPT_NAME /index.php;
     }
 
