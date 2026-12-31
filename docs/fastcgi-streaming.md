@@ -2,16 +2,17 @@
 
 > 🌐 **English** (default) | [中文](fastcgi-streaming.zh.md)
 
-> **Status**: design recorded 2026-12-31 (session 42); implementation
-> deferred to a fresh session per user decision — development starts on
-> a dedicated branch (`feat/fastcgi-streaming`, from the latest main)
-> on top of this record. Researched against `vendor/nginx-1.27.4`
-> (`ngx_http_fastcgi_module.c` + the shared `ngx_http_upstream` /
-> `ngx_event_pipe` response path) and the anginx architecture (the
-> proxy streaming relay as the template), cross-checked with a web
-> survey of the nginx upstream streaming model. All anchors are
-> `file:line` on the tree at the time of writing (main @ the session-42
-> merge); re-locate before editing if the tree has moved.
+> **Status**: design recorded 2026-12-31 (session 42); **implementation
+> landed 2026-12-31 (session 43, branch `feat/fastcgi-streaming`)** —
+> the implementation record (§8) captures the decisions made during the
+> build and the verification results. Researched against
+> `vendor/nginx-1.27.4` (`ngx_http_fastcgi_module.c` + the shared
+> `ngx_http_upstream` / `ngx_event_pipe` response path) and the anginx
+> architecture (the proxy streaming relay as the template),
+> cross-checked with a web survey of the nginx upstream streaming
+> model. All anchors are `file:line` on the tree at the time of writing
+> (main @ the session-42 merge); re-locate before editing if the tree
+> has moved.
 
 ## 1. Background & goal
 
@@ -215,3 +216,69 @@ Mirroring the proxy pattern, the concrete wiring:
 
 Each stage compiles + tests green before the next (the head parse is
 the most intricate — it gets the deepest unit coverage first).
+
+## 8. Implementation record (session 43)
+
+The relay landed on `feat/fastcgi-streaming` following the §5 wiring
+checklist (stages 2+3 merged in practice — the gzip gate and the
+framing-header re-frame are inseparable from the streaming transition).
+Decisions and findings recorded during the build:
+
+1. **Vendor re-check — the status line is ignored by nginx's upstream
+   head parse.** `ngx_http_parse_header_line`'s `sw_name` state carries
+   the IIS special case (`ngx_http_parse.c`: an upstream line starting
+   `HTTP` + `/` at offset 4 → `sw_ignore_line` — the line is dropped),
+   so nginx's FastCGI status comes solely from the `Status:` header /
+   Location → 302 / 200 inference. anginx's buffered path extends the
+   vendor (the status line is honored — `assemble_response`); the
+   streaming head parse mirrors anginx's buffered inference (§3.2 as
+   designed), keeping the two paths equivalent on any stream. The
+   nginx non-buffered copy loop also informed the terminal semantics:
+   a length-satisfied body finalizes without waiting for the upstream
+   EOF.
+2. **`HeadParser` (fastcgi.rs)** — incremental first-line
+   classification (the `HTTP/` prefix at 5 bytes, or the first LF — a
+   shorter line cannot be a status line), the byte-wise status-line
+   validator (the early-502 property of the proxy path), the blank-line
+   scan, and the one-shot strict block parse. Two equivalence guards
+   over the shared `HeadersParser`: a strict colon-separator
+   pre-validation (`validate_head_lines` mirrors `assemble_response`'s
+   MalformedHeader — the lenient parser accepts separator-less lines as
+   empty-value headers, which the buffered path rejects) and the
+   failure latch (the outcome is monotonic; a test-exposed
+   non-idempotence: the inference destructively strips `Status:`, so a
+   re-fed stream would default to 200 without the latch). The
+   classification and the status-line parse re-match in one feed (the
+   whole head can arrive at once).
+3. **Terminal semantics (§4.2 as built)** — END_REQUEST delimits the
+   Length/UntilClose bodies (a truncated Content-Length body ends at
+   END_REQUEST — the buffered path's short-body equivalence); a
+   framing-satisfied body (Content-Length complete / the chunked
+   terminating chunk) finalizes without waiting for a lagging
+   END_REQUEST (the nginx copy loop's length-complete finalize — avoids
+   a client hang on a dead responder); a chunked decoder left
+   incomplete at END_REQUEST → malformed → close (headers already
+   sent). The pooling insert stays gated on the clean END_REQUEST at
+   finalize (§4.5) — a framing-complete finalize without it closes the
+   fd instead.
+4. **Deviations recorded** (user-guide §8): the streaming path
+   forwards header names lowercased (the shared parser's product — the
+   buffered path keeps the responder's casing; RFC 7230 §3.2
+   equivalent); the framing headers re-frame proxy-style (the app's
+   `Transfer-Encoding` does not survive the filter — one canonical
+   framing header is pushed; an unknown-length body goes chunked to
+   the client where the buffered path would send Content-Length).
+5. **Verification** — 7 head-parse unit tests (both status forms +
+   inference/framing + an assemble-equivalence corpus across feed
+   chunkings + errors + incomplete heads + split lines/idempotence);
+   9 streaming integration tests (large until-close / chunked-app /
+   Status-header shapes, premature close, malformed head, the gzip
+   gate, keep_conn pooling at finalize, partial-write session survival,
+   incremental delivery under a responder pause); live e2e against
+   real php-fpm on both environments (VM aarch64 + demo server
+   x86_64): streaming chunked re-framing + exact bodies, keep_conn
+   pooling/reuse (the pooled connection observable via the responder's
+   established-connection count), the gzip-eligible buffered fallback
+   (compressed), the `Status:`-header 404 inference, and incremental
+   delivery (the first chunk readable before a 1s responder pause).
+   Workspace 770 → 786.

@@ -2,13 +2,14 @@
 
 > 🌐 **English** (default): [fastcgi-streaming](fastcgi-streaming.md) | 中文
 
-> **状态**：设计记录于 2026-12-31（会话 42）；实现按用户决定延至全新会话
-> ——开发在本记录之上、于专用分支（`feat/fastcgi-streaming`，源自最新
-> main）开始。经 `vendor/nginx-1.27.4`（`ngx_http_fastcgi_module.c` +
-> 共享 `ngx_http_upstream` / `ngx_event_pipe` 响应路径）与 anginx 架构
-> （代理流式中继为模板）调研、并以 nginx upstream 流式模型的网络综述
-> 交叉验证。所有锚点为撰写时树（main @ 会话 42 合并）上的
-> `file:line`；编辑前若树已移动需重新定位。
+> **状态**：设计记录于 2026-12-31（会话 42）；**实现已落地
+> 2026-12-31（会话 43，分支 `feat/fastcgi-streaming`）**——实现记录
+> （§8）收录构建期决策与验证结果。经 `vendor/nginx-1.27.4`
+> （`ngx_http_fastcgi_module.c` + 共享 `ngx_http_upstream` /
+> `ngx_event_pipe` 响应路径）与 anginx 架构（代理流式中继为模板）
+> 调研、并以 nginx upstream 流式模型的网络综述交叉验证。所有锚点为
+> 撰写时树（main @ 会话 42 合并）上的 `file:line`；编辑前若树已移动
+> 需重新定位。
 
 ## 1. 背景与目标
 
@@ -186,3 +187,50 @@ body）；`ngx_http_fastcgi_process_header` 解析头部、框架由头部而定
 
 每阶段编译 + 测试绿后进入下一阶段（头部解析最 intricate——最先获最深
 单元覆盖）。
+
+## 8. 实现记录（会话 43）
+
+中继已按 §5 接线清单落地于 `feat/fastcgi-streaming`（阶段 2+3 实际
+合并——gzip 门与框架头重 framed 同流式转换不可分割）。构建期决策与
+发现记录如下：
+
+1. **vendor 复核——状态行被 nginx 上游头部解析忽略**。
+   `ngx_http_parse_header_line` 的 `sw_name` 状态带 IIS 特例
+   （`ngx_http_parse.c`：上游响应中以 `HTTP` + `/`（偏移 4）开头的行
+   → `sw_ignore_line`——该行被丢弃），故 nginx 的 FastCGI 状态仅来自
+   `Status:` 头 / Location→302 / 200 推断。anginx 缓冲路径扩展了
+   vendor（状态行被采纳——`assemble_response`）；流式头部解析镜像
+   anginx 缓冲推断（§3.2 如设计），使两路径在任意流上等价。nginx
+   非缓冲 copy loop 亦影响终止语义：框架满足的 body 无需等待上游
+   EOF 即 finalize。
+2. **`HeadParser`（fastcgi.rs）**——增量首行分类（5 字节处的 `HTTP/`
+   前缀，或首个 LF——更短的行不可能是状态行）、逐字节状态行校验器
+   （代理路径的即时 502 特性）、空行扫描与一次性严格块解析。针对共享
+   `HeadersParser` 的两道等价性守卫：严格冒号分隔符预校验
+   （`validate_head_lines` 镜像 `assemble_response` 的
+   MalformedHeader——宽容解析器把无分隔符行当空值头收下，缓冲路径
+   则拒绝）与失败闩锁（结果单调；测试暴露的非幂等：推断破坏性剥离
+   `Status:`，无闩锁时重喂的流会回落 200）。分类与状态行解析在同一次
+   feed 内重匹配（整个头部可能一次到达）。
+3. **终止语义（§4.2 实现形态）**——END_REQUEST 定界 Length/UntilClose
+   body（截断的 Content-Length body 以 END_REQUEST 结束——缓冲路径的
+   短 body 等价）；框架满足的 body（Content-Length 足量 / chunked 终止
+   块）无需等待迟到的 END_REQUEST 即 finalize（nginx copy loop 的长度
+   完成 finalize——避免死响应挂起客户端）；chunked 解码器在
+   END_REQUEST 时未完成的 → 畸形 → 关闭（头部已发出）。回池插入仍以
+   finalize 时的干净 END_REQUEST 为门（§4.5）——无它的框架完成 finalize
+   改为关闭 fd。
+4. **偏差记录**（user-guide §8）：流式路径转发的头部名小写化（共享
+   解析器产物——缓冲路径保留 responder 原 casing；RFC 7230 §3.2
+   等价）；框架头按代理方式重 framed（应用的 `Transfer-Encoding` 不过
+   滤器——推送单一规范框架头；未知长度 body 到客户端为 chunked，缓冲
+   路径则给 Content-Length）。
+5. **验证**——7 个头部解析单元测试（两种状态形态 + 推断/框架 + 跨 feed
+   分块的 assemble 等价语料 + 错误 + 不完整头部 + 断行/幂等）；9 个流式
+   集成测试（大体量 until-close / chunked 应用 / Status 头形态、过早
+   关闭、畸形头部、gzip 门、finalize 时 keep_conn 回池、部分写会话
+   存活、responder 停顿下的增量送达）；双环境活体 e2e（VM aarch64 +
+   演示服务器 x86_64，真实 php-fpm）：流式 chunked 重 framed + 体精确、
+   keep_conn 回池/复用（responder 侧 established 连接数可观测）、
+   gzip 适用缓冲回落（压缩）、`Status:` 头 404 推断、增量送达（首块在
+   1s responder 停顿前可读）。workspace 770 → 786。

@@ -116,6 +116,7 @@ enum Step {
 }
 
 /// Incremental header line parser (see the [module docs](self)).
+#[derive(Debug, Clone)]
 pub struct HeadersParser {
     state: State,
     name: Vec<u8>,
