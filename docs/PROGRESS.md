@@ -16,7 +16,16 @@
   (no functional gap under the buffered architecture; throughput
   superseded by session 22 — see the report's session-22 section
   and the "Last updated" bullet below)
-- **Last updated**: 2026-12-30 (session 40: **FastCGI
+- **Last updated**: 2026-12-31 (session 41: **seven-PR arc — the
+  reload listen-set EADDRINUSE fix + the fork-test hang root-cause
+  (PR #29/#30), virtual-host SNI/Host listener scoping + port
+  stripping (#31), and the FastCGI module completions: `fastcgi_index`
+  (#32), the `fastcgi_*_timeout` per-phase directives (#33), variable
+  `fastcgi_param` values (#34) and unix-socket `fastcgi_pass` targets
+  (#35); workspace 746 → 765, clippy/fmt clean; dual-environment
+  (dev VM + demo server) real php-fpm e2e per item where applicable —
+  details in the session-41 record below**.
+  Session 40: **FastCGI
   module (形态B) landed — the full protocol layer (record framing /
   request assembly / incremental response scanner / status inference
   incl. the php-fpm `Status:`-header shape), `fastcgi_pass` /
@@ -332,9 +341,12 @@
 > verification (remote configured via SSH — confirm Actions
 > enabled + ci.yml runs on PR/push) and wrk/wrk2 benchmarking
 > (external repo builds restricted); open code/doc issues are
-> tracked in ISSUES.md (one open as of session 37: the B/D hot-path
-> residual — re-characterized: ~1.0µs ut-side user-space constants +
-> ~0.7µs st-side ring structure, perf-profile-driven; the gzip flake
+> tracked in ISSUES.md (open as of session 41: the FastCGI v1 scope
+> residuals — streaming relay / upstream keepalive pool / h2 clients —
+> plus the B/D hot-path residual (~1.0µs ut-side user-space constants
+> + ~0.7µs st-side ring structure, perf-profile-driven); session 41
+> closed four FastCGI ledger residuals — `fastcgi_index`, per-phase
+> timeouts, variable params, unix-socket targets; the gzip flake
 > observation closed as not reproducible — 10 full-suite rounds).
 > HTTP/3 awaits re-evaluation; dynamic modules/kqueue declined;
 > PQ excluded.
@@ -549,6 +561,70 @@ Below are historical "next steps" records (all completed/closed):
     still dropped
 - Test growth: Linux 326 → 336 (http 230 → 240); host-side pure
   logic 179
+
+## Session 41 record (2026-12-31: reload listen-set fix + fork-test hang root-cause + virtual-host listener scoping + FastCGI module completions — `fastcgi_index` / per-phase timeouts / variable params / unix-socket targets; PRs #29–#35)
+
+Seven PRs across three themes, each test-driven with dual-environment
+(dev VM + demo server) real php-fpm e2e where applicable; workspace
+746 → 765, clippy/fmt clean throughout. Per-item details live in the
+ISSUES ledger (Fixed table); the arc:
+
+- **Process/reload hygiene (PR #29 `fix/reload-listen-set`, PR #30
+  `fix/test-process-hygiene`)**: the HUP reload failed with
+  EADDRINUSE when the listen-address set changed (any set change
+  rebound every address while the old generation still held the
+  unchanged ones) — fixed with per-socket incremental fd reuse
+  mirroring ngx_init_cycle's listening-socket handling
+  (`Listener::detach` ownership hand-over; the old vec dropped before
+  the new generation forks to prevent an fd leak into the new fd
+  table). The fork-test hang (a 36-minute suite stall + the CI
+  flakes) was root-caused: `assert!(pid > 0)` preceded the child
+  branch in all four fork tests, so every child (pid==0) panicked
+  before reaching `_exit`; the panic path (stdio/malloc locks) runs
+  in a forked child of a multi-threaded binary where fork snapshots
+  locks held by sibling threads — a child blocking on a snapshotted
+  lock never dies. Fix: the child branch runs a bare `libc::_exit`
+  before any other statement; plus the master_e2e `Env` gained a
+  `Drop` (QUIT-first cleanup) so a panicking test no longer leaks its
+  instance.
+- **Virtual-host listener scoping (PR #31 `fix/sni-listener-scope`)**:
+  name matching was global — any server's `server_name`/SNI could
+  capture connections arriving on another listener. nginx scopes both
+  searches to the listening socket's `addr_conf->virtual_names`; fixed
+  with per-listener server groups (`compute_listener_groups` +
+  `find_server_in_group`) + `strip_host_port` (cf.
+  ngx_http_validate_host's colon truncation, applied to matching and
+  `$host`). Three pre-existing tests had cemented the hijack behavior
+  (`:0` per server split them onto independent listeners) — rewritten
+  to the intended shared-listener topology with negative controls.
+- **FastCGI module completions (PR #32 `feat/fastcgi-index`, PR #33
+  `feat/fastcgi-timeouts`, PR #34 `feat/fastcgi-param-variables`,
+  PR #35 `feat/fastcgi-unix-target`)**: the v1-scope residuals worked
+  through the ledger — `fastcgi_index` (the trailing-`/` script
+  append, cf. the vendor's `$fastcgi_script_name`), the
+  `fastcgi_connect/send/read_timeout` per-phase directives (mirror
+  the proxy trio's merge semantics; 60s defaults), variable
+  `fastcgi_param` values (request-time expansion via the existing
+  `variables::expand`, config-time unknown-variable rejection), and
+  unix-socket `fastcgi_pass` targets (`FastcgiTarget` enum +
+  `to_sockaddr_unix` AF_UNIX connect through the family-agnostic
+  io_uring pipeline).
+
+Cross-cutting learnings recorded: the fork lock-snapshot mechanism
+(above); the squash-merge commit subject gets the PR reference
+appended by the merge — branch commit subjects must omit `(#N)` (a
+doubled reference resulted from amending it in on PR #33); `c_char`
+signedness varies by target (i8 on x86_64, u8 on aarch64) so
+cross-architecture raw-pointer copies must use `.cast()` rather than
+an `as` cast (which clippy flags as a same-type no-op on one arch);
+and the background-task timeout discipline (bounded waits / periodic
+checks — never passive waiting).
+
+Remaining open (ISSUES ledger): the FastCGI v1 scope residuals —
+streaming relay, upstream keepalive pool, h2 clients — and the B/D
+hot-path residual (perf-profile-driven); external dependencies (demo
+server redeploy on the latest main, CI remote verification, wrk
+benchmarks) unchanged.
 
 ## Session 40 record (2026-12-30: FastCGI module (形态B) — full protocol layer + split_path_info, real php-fpm e2e verified; demo site deployed in the dev VM; branch `feat/fastcgi-module`)
 
