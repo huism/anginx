@@ -437,6 +437,10 @@ enum H2Op {
     /// Parked on an exhausted send window (the wake NOP SQE resumes
     /// the relay — cf. h2_park_window_wait)
     WindowWait,
+    /// Client socket buffer full (write EAGAIN): a POLLOUT wait
+    /// resumes the interrupted client write (cf. ngx_retry_write —
+    /// the relay write is never dropped on a transient EAGAIN)
+    WriteWait,
 }
 
 /// h2 proxy stream task (mirrors ngx_http_v2's stream →
@@ -550,6 +554,10 @@ enum ConnState {
     /// proxy streaming forwarding: client write SQE in flight (upstream
     /// reads paused — ping-pong)
     ProxyStreaming,
+    /// A write hit EAGAIN (socket buffer full): POLLOUT wait in flight —
+    /// the write resumes when the peer drains (cf. ngx_retry_write /
+    /// EPOLLOUT; the operation is never dropped on a transient EAGAIN)
+    WriteWait,
 }
 
 /// Proxy session phase (fine-grained inner state of ProxySession;
@@ -965,6 +973,11 @@ struct HttpConn {
     /// (request complete / idle wait — the KaIdle deadline takes over)
     ch_deadline: Option<Instant>,
     state: ConnState,
+    /// Resume target of a `WriteWait` (EAGAIN → POLLOUT wait): the state
+    /// the connection returns to when the socket becomes writable
+    /// (cf. ngx_retry_write's write-event retry — the pending operation
+    /// is re-registered, never dropped)
+    write_wait_from: Option<ConnState>,
     /// Read target buffer. No-alias discipline: the state machine does
     /// not access it while the Read SQE is in flight. Task-owned Arc
     /// (same shape as ProxySession::read_buf): the armed_reads registry
@@ -1064,6 +1077,7 @@ impl HttpConn {
             ch_timeout: crate::config::DEFAULT_CLIENT_HEADER_TIMEOUT,
             ch_deadline: None,
             state: ConnState::Reading,
+            write_wait_from: None,
             read_buf: Arc::from(vec![0u8; READ_BUF_CAP].into_boxed_slice()),
             parser: RequestParser::new(),
             write_buf: Vec::new(),
@@ -2386,6 +2400,7 @@ impl HttpServer {
             SpliceFile,
             SpliceSock,
             SpliceWait,
+            WriteWait,
             ProxyStreamWrite,
             H2Stream,
         }
@@ -2406,6 +2421,7 @@ impl HttpServer {
                     ConnState::SpliceFile => Action::SpliceFile,
                     ConnState::SpliceSock => Action::SpliceSock,
                     ConnState::SpliceWait => Action::SpliceWait,
+                    ConnState::WriteWait => Action::WriteWait,
                     ConnState::ProxyStreaming => Action::ProxyStreamWrite,
                 },
             },
@@ -2432,6 +2448,7 @@ impl HttpServer {
             Action::SpliceFile => self.on_splice_file(res, ud),
             Action::SpliceSock => self.on_splice_sock(res, ud),
             Action::SpliceWait => self.on_splice_wait(res, ud),
+            Action::WriteWait => self.on_write_wait(res, ud),
             Action::ProxyStreamWrite => self.on_proxy_stream_write(res, ud),
             Action::H2Stream => self.on_h2_stream(res, ud),
         }
@@ -3732,6 +3749,15 @@ impl HttpServer {
                 let nc = self.slab.insert(Task::Conn(conn));
                 self.register_write(nc);
             }
+        } else if res == -libc::EAGAIN {
+            // socket buffer full → POLLOUT wait, then retry the write
+            // (cf. ngx_retry_write / EPOLLOUT — a transient EAGAIN is
+            // never a delivery failure)
+            let fd = conn.fd;
+            conn.write_wait_from = Some(ConnState::Writing);
+            conn.state = ConnState::WriteWait;
+            let nc = self.slab.insert(Task::Conn(conn));
+            self.register_pollout(nc, fd);
         } else {
             ngx_core::ngx_warn!("connection write error: {}", res);
         }
@@ -4103,6 +4129,39 @@ impl HttpServer {
         self.register_splice_sock(nc);
     }
 
+    /// Write-wait (POLLOUT) CQE: the socket became writable → resume
+    /// the write that hit EAGAIN in its recorded state (cf. the
+    /// ngx_retry_write semantics of the nginx writer — the operation is
+    /// re-registered, never dropped). `res <= 0` → the connection is
+    /// gone (closed/error) — the task drop runs the cleanup paths.
+    fn on_write_wait(&mut self, res: i32, cookie: Cookie) {
+        if res <= 0 {
+            return; // anomaly/close → state kept (later cleanup via drop)
+        }
+        let task = match self.remove_task(cookie) {
+            Some(t) => t,
+            None => return,
+        };
+        let mut conn = match Arc::try_unwrap(task) {
+            Ok(Task::Conn(c)) => c,
+            Ok(_) | Err(_) => return,
+        };
+        let from = conn.write_wait_from.take().unwrap_or(ConnState::Writing);
+        match from {
+            ConnState::Writing | ConnState::ProxyStreaming | ConnState::ProxySending => {}
+            // unexpected resume target — drop the task instead of
+            // re-registering an unsound operation
+            _ => return,
+        }
+        conn.state = from;
+        let nc = self.slab.insert(Task::Conn(conn));
+        if from == ConnState::ProxySending {
+            self.register_proxy_write(nc);
+        } else {
+            self.register_write(nc);
+        }
+    }
+
     /// splice file → pipe SQE (mirrors splice(2)'s file_in form:
     /// single-chunk serialization — non-blocking within pipe
     /// capacity).
@@ -4170,9 +4229,17 @@ impl HttpServer {
             },
             None => return,
         };
+        self.register_pollout(cookie, fd);
+    }
+
+    /// POLLOUT writability wait (cf. ngx_set_write_event / EPOLLOUT):
+    /// the socket buffer is full — wait until the peer drains, then the
+    /// CQE handler resumes the pending write.
+    fn register_pollout(&mut self, cookie: Cookie, fd: RawFd) {
         let sqe = opcode::PollAdd::new(Fd(fd), libc::POLLOUT as u32)
             .build()
             .user_data(cookie);
+        // SAFETY: PollAdd references the fd only (no buffer).
         unsafe {
             self.ring.push(sqe);
         };
@@ -5288,26 +5355,36 @@ impl HttpServer {
                 // increase — cf. the waiting-stream walk of ngx_http_v2):
                 // re-check the credit and resume the relay; a stale wake
                 // (credit gone again) re-parks under the fresh cookie
-                let credit = {
-                    let sh = t.shared.lock().unwrap_or_else(|e| e.into_inner());
-                    sh.win_conn.min(sh.win_stream).max(0)
-                };
-                if credit <= 0 {
-                    self.h2_park_window_wait(t);
-                    return;
+                self.h2_resume_or_park(t);
+            }
+            H2Op::WriteWait => {
+                // POLLOUT wait over (client socket writable): resume the
+                // interrupted client write — raw resubmission of the
+                // remaining bytes (the TLS encryption pass of
+                // register_h2_client_write applies to the first pass
+                // only, where out_pending is still plaintext).
+                if res <= 0 {
+                    return; // conn gone — drop the task (abort-path cleanup)
                 }
-                // resume: re-emit the held bytes with the new credit —
-                // the ClientWrite completion re-parks while bytes remain
-                // held, finalizes on END_STREAM, or continues the
-                // upstream read when the body is not complete yet
-                let parked = self.h2_append_data_frames(&mut t, &[]);
-                if parked && t.out_pending.is_empty() {
-                    self.h2_park_window_wait(t);
-                    return;
-                }
-                self.h2_begin_client_write(t);
+                t.op = H2Op::ClientWrite;
+                let nc = self.slab.insert(Task::H2Stream(Box::new(t)));
+                self.push_h2_client_write_sqe(nc);
             }
             H2Op::ClientWrite => {
+                if res == -libc::EAGAIN {
+                    // client socket buffer full → POLLOUT wait, then
+                    // resume the remaining frames (cf. ngx_retry_write —
+                    // the relay write is never dropped on a transient
+                    // EAGAIN)
+                    let fd = {
+                        let sh = t.shared.lock().unwrap_or_else(|e| e.into_inner());
+                        sh.client_fd
+                    };
+                    t.op = H2Op::WriteWait;
+                    let nc = self.slab.insert(Task::H2Stream(Box::new(t)));
+                    self.register_pollout(nc, fd);
+                    return;
+                }
                 if res < 0 {
                     // client write failure (connection closed etc.): give up (abort path)
                     return;
@@ -5341,9 +5418,16 @@ impl HttpServer {
                 }
                 // park check: undelivered relay bytes → the send window
                 // ran out mid-relay; wait for the reopen wake (END_STREAM
-                // has not ridden — the finish decision must not fire yet)
+                // has not ridden — the finish decision must not fire yet).
+                // The credit re-check inside matters: a WINDOW_UPDATE may
+                // have been processed while this flush was in flight (the
+                // feed syncs the mirror on every feed) — an unconditional
+                // park would then set win_blocked after the wake check
+                // had already passed, and no further wake would come
+                // (the client consumed everything and has nothing left
+                // to trigger an update).
                 if !t.relay_hold.is_empty() {
-                    self.h2_park_window_wait(t);
+                    self.h2_resume_or_park(t);
                     return;
                 }
                 // finalization decision
@@ -5506,6 +5590,14 @@ impl HttpServer {
         } else {
             cookie
         };
+        self.push_h2_client_write_sqe(cookie);
+    }
+
+    /// Raw client-write SQE resubmission (the remaining `out_pending`
+    /// bytes): shared by register_h2_client_write (after its TLS pass)
+    /// and the WriteWait resume — the encryption applies to the first
+    /// pass only, where `out_pending` is still plaintext.
+    fn push_h2_client_write_sqe(&mut self, cookie: Cookie) {
         let task = match self.slab.get(cookie) {
             Some(t) => t,
             None => return,
@@ -5527,6 +5619,31 @@ impl HttpServer {
         unsafe {
             self.ring.push(sqe);
         };
+    }
+
+    /// Window credit re-check → resume or park (shared by the
+    /// window-wake resume and the post-flush park decision — cf. the
+    /// waiting-stream walk of ngx_http_v2 re-evaluating the window at
+    /// every step). Resume: re-emit the held bytes with the fresh
+    /// credit; park: only when the credit is truly gone (a stale wake
+    /// re-parks under the fresh cookie; an update processed while a
+    /// write was in flight must not be missed by an unconditional
+    /// park — the wake check of that feed had already passed).
+    fn h2_resume_or_park(&mut self, mut t: H2ProxyStream) {
+        let credit = {
+            let sh = t.shared.lock().unwrap_or_else(|e| e.into_inner());
+            sh.win_conn.min(sh.win_stream).max(0)
+        };
+        if credit > 0 {
+            let parked = self.h2_append_data_frames(&mut t, &[]);
+            if parked && t.out_pending.is_empty() {
+                self.h2_park_window_wait(t);
+                return;
+            }
+            self.h2_begin_client_write(t);
+            return;
+        }
+        self.h2_park_window_wait(t);
     }
 
     /// Client-write registration (digests lead_frames first: the
@@ -6315,6 +6432,17 @@ impl HttpServer {
             } else {
                 self.register_proxy_write(nc);
             }
+        } else if res == -libc::EAGAIN {
+            // upstream socket buffer full → POLLOUT wait on the upstream
+            // fd, then retry the remaining request bytes (cf.
+            // ngx_retry_write — a transient EAGAIN is not a protocol
+            // failure; req_off survives in the session)
+            let fd = sess.fd;
+            conn.proxy = Some(sess);
+            conn.write_wait_from = Some(ConnState::ProxySending);
+            conn.state = ConnState::WriteWait;
+            let nc = self.slab.insert(Task::Conn(conn));
+            self.register_pollout(nc, fd);
         } else if res == -libc::ETIME {
             // write timeout (cf. proxy_send_timeout → FT_TIMEOUT retryable;
             // budget exhausted → 504)
@@ -6745,6 +6873,18 @@ impl HttpServer {
             Ok(Task::Conn(c)) => c,
             Ok(_) | Err(_) => return,
         };
+        if res == -libc::EAGAIN {
+            // client socket buffer full → POLLOUT wait, then retry the
+            // relay write (cf. ngx_retry_write / EPOLLOUT — the write_buf
+            // and write_off survive in the conn; the operation is never
+            // dropped on a transient EAGAIN)
+            let fd = conn.fd;
+            conn.write_wait_from = Some(ConnState::ProxyStreaming);
+            conn.state = ConnState::WriteWait;
+            let nc = self.slab.insert(Task::Conn(conn));
+            self.register_pollout(nc, fd);
+            return;
+        }
         if res < 0 {
             ngx_core::ngx_warn!("proxy stream client write error: {}", res);
             return; // conn/sess drop: close fd
@@ -11028,6 +11168,263 @@ mod tests {
             data_total, 65535,
             "gated relay should stop at the credit boundary (ungated: 200000)"
         );
+    }
+
+    /// Read until the peer closes (EOF), the wire goes quiet (`idle`
+    /// without data), or the budget expires — the shared drain of the
+    /// socket-pressure tests (a write that hits EAGAIN must wait for
+    /// POLLOUT and complete once the peer drains, cf. ngx_retry_write;
+    /// a dropped write closes short or stalls until the budget).
+    fn drain_to(mut s: &TcpStream, idle: Duration, budget: Duration) -> Vec<u8> {
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 16384];
+        let deadline = Instant::now() + budget;
+        let mut last_data = Instant::now();
+        while Instant::now() < deadline {
+            match s.read(&mut tmp) {
+                Ok(0) => break, // peer closed (Connection: close)
+                Ok(n) => {
+                    buf.extend_from_slice(&tmp[..n]);
+                    last_data = Instant::now();
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    if last_data.elapsed() >= idle {
+                        break;
+                    }
+                }
+                Err(_) => break, // reset/error — the assert below reports
+            }
+        }
+        buf
+    }
+
+    /// h2 relay under socket-buffer pressure (the CI flake's shape): the
+    /// client grants the connection-level window up front and the
+    /// stream-level window after dispatch, then holds the read side —
+    /// the relay pushes the remaining body into the socket until the
+    /// buffer fills; the write must wait for POLLOUT and complete once
+    /// the client drains (an EAGAIN give-up leaves the body short).
+    #[test]
+    fn h2_proxy_relay_completes_under_socket_pressure() {
+        const BODY: usize = 600_000;
+        let big: Vec<u8> = (0..BODY).map(|i| (i % 251) as u8).collect();
+        let big2 = big.clone();
+        let (ba, _rx) = spawn_backend(move |_| {
+            let mut v =
+                format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", big2.len()).into_bytes();
+            v.extend_from_slice(&big2);
+            v
+        });
+        let cfg = proxy_config(
+            None,
+            vec![("/".to_string(), Some(pp("127.0.0.1", ba.port(), None)))],
+        );
+        let (jh, handle, addr) = spawn_config(cfg);
+
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_nodelay(true).unwrap();
+        s.set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        use crate::h2::frame::{flags, write_frame, FrameType};
+        // burst 1: preface + SETTINGS + HEADERS(GET /big) + the
+        // connection-level grant (stream-level entries do not exist yet —
+        // a stream WU here would be discarded per RFC §6.9)
+        let mut req = PREFACE.to_vec();
+        write_frame(FrameType::Settings, 0, 0, &[], &mut req);
+        let mut block = Vec::new();
+        for (n, v) in [
+            (":method", &b"GET"[..]),
+            (":path", &b"/big"[..]),
+            (":scheme", &b"http"[..]),
+            (":authority", &b"t"[..]),
+        ] {
+            block.push(0x00);
+            block.push(n.len() as u8);
+            block.extend_from_slice(n.as_bytes());
+            block.push(v.len() as u8);
+            block.extend_from_slice(v);
+        }
+        write_frame(
+            FrameType::Headers,
+            flags::END_HEADERS | flags::END_STREAM,
+            1,
+            &block,
+            &mut req,
+        );
+        write_frame(
+            FrameType::WindowUpdate,
+            0,
+            0,
+            &(600_000u32).to_be_bytes(),
+            &mut req,
+        );
+        s.write_all(&req).unwrap();
+        // let the first feed dispatch the stream (the stream-window
+        // entry exists from then on), then grant the stream-level window
+        // repeatedly — excess grants are harmless, a dropped one is not
+        std::thread::sleep(Duration::from_millis(300));
+        let mut wu = Vec::new();
+        for _ in 0..3 {
+            wu.clear();
+            write_frame(
+                FrameType::WindowUpdate,
+                0,
+                1,
+                &(600_000u32).to_be_bytes(),
+                &mut wu,
+            );
+            s.write_all(&wu).unwrap();
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        // hold: the relay pushes the remaining body into the socket
+        // buffer untouched — the write side must absorb the pressure
+        // without dropping the stream
+        std::thread::sleep(Duration::from_millis(500));
+        // drain everything; collect the DATA payloads + watch END_STREAM
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 16384];
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut end_stream = false;
+        let mut data_total = 0usize;
+        let mut payload: Vec<u8> = Vec::new();
+        while Instant::now() < deadline && !end_stream {
+            match s.read(&mut tmp) {
+                Ok(0) => break,
+                Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                Err(_) => break,
+            }
+            // parse the complete frames seen so far
+            let mut off = 0;
+            while off + 9 <= buf.len() {
+                let len = ((buf[off] as usize) << 16)
+                    | ((buf[off + 1] as usize) << 8)
+                    | buf[off + 2] as usize;
+                let ftype = buf[off + 3];
+                let fflags = buf[off + 4];
+                if off + 9 + len > buf.len() {
+                    break;
+                }
+                if ftype == 0x0 {
+                    data_total += len;
+                    payload.extend_from_slice(&buf[off + 9..off + 9 + len]);
+                    if (fflags & 0x1) != 0 {
+                        end_stream = true;
+                    }
+                }
+                off += 9 + len;
+            }
+            buf.drain(..off);
+        }
+        handle.stop();
+        jh.join().unwrap();
+        assert!(
+            end_stream,
+            "h2 压力测试：END_STREAM 应到达（写被丢弃则停滞）"
+        );
+        assert_eq!(
+            data_total, BODY,
+            "h2 压力测试：DATA 总量应为完整 body（写被丢弃则短收）"
+        );
+        assert_eq!(payload, big, "h2 压力测试：body 内容不一致");
+    }
+
+    /// h1 proxy streaming under socket-buffer pressure — the same
+    /// mechanism as the h2 test on the ProxyStreaming write path: the
+    /// client holds its read side while the relay pushes the body into
+    /// the socket, then drains (Connection: close ends the exchange at
+    /// EOF). A write that gives up on EAGAIN leaves the body short.
+    #[test]
+    fn h1_proxy_stream_completes_under_socket_pressure() {
+        const BODY: usize = 600_000;
+        let big: Vec<u8> = (0..BODY).map(|i| (i % 251) as u8).collect();
+        let big2 = big.clone();
+        let (ba, _rx) = spawn_backend(move |_| {
+            let mut v =
+                format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", big2.len()).into_bytes();
+            v.extend_from_slice(&big2);
+            v
+        });
+        let cfg = proxy_config(
+            None,
+            vec![("/".to_string(), Some(pp("127.0.0.1", ba.port(), None)))],
+        );
+        let (jh, handle, addr) = spawn_config(cfg);
+
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_nodelay(true).unwrap();
+        s.set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        s.write_all(b"GET /big HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        // hold the read side: the relay pushes the body into the socket
+        // buffer untouched — the write side must absorb the pressure
+        std::thread::sleep(Duration::from_millis(500));
+        let buf = drain_to(&s, Duration::from_millis(1500), Duration::from_secs(20));
+        handle.stop();
+        jh.join().unwrap();
+        let sep = buf
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("h1 压力测试：响应头应完整到达");
+        let head = String::from_utf8_lossy(&buf[..sep]).into_owned();
+        let body = &buf[sep + 4..];
+        assert!(head.contains("200"), "h1 压力测试：状态应为 200: {}", head);
+        assert_eq!(
+            body.len(),
+            BODY,
+            "h1 压力测试：body 应完整（写被丢弃则短收）"
+        );
+        assert_eq!(body, &big[..], "h1 压力测试：body 内容不一致");
+    }
+
+    /// h1 static file under socket-buffer pressure — the same mechanism
+    /// on the Writing-state response path (the streaming file source
+    /// commits each chunk through commit_write → register_write).
+    #[test]
+    fn h1_static_completes_under_socket_pressure() {
+        const BODY: usize = 600_000;
+        let dir = test_root("pressure-static");
+        let big: Vec<u8> = (0..BODY).map(|i| (i % 251) as u8).collect();
+        std::fs::write(dir.join("big.bin"), &big).unwrap();
+        let cfg = test_config(&dir);
+        let (jh, handle, addr) = spawn_config(cfg);
+
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_nodelay(true).unwrap();
+        s.set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        s.write_all(b"GET /big.bin HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        // hold the read side: the file source pushes chunks into the
+        // socket buffer untouched
+        std::thread::sleep(Duration::from_millis(500));
+        let buf = drain_to(&s, Duration::from_millis(1500), Duration::from_secs(20));
+        handle.stop();
+        jh.join().unwrap();
+        let sep = buf
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("h1 静态压力测试：响应头应完整到达");
+        let head = String::from_utf8_lossy(&buf[..sep]).into_owned();
+        let body = &buf[sep + 4..];
+        assert!(
+            head.contains("200"),
+            "h1 静态压力测试：状态应为 200: {}",
+            head
+        );
+        assert!(
+            head.contains(&BODY.to_string()),
+            "h1 静态压力测试：Content-Length 应为 {}",
+            BODY
+        );
+        assert_eq!(
+            body.len(),
+            BODY,
+            "h1 静态压力测试：body 应完整（写被丢弃则短收）"
+        );
+        assert_eq!(body, &big[..], "h1 静态压力测试：body 内容不一致");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // ---- request body (discard) end-to-end ----
