@@ -36,19 +36,17 @@
   插件化、流式架构、h2c proxy_pass、USR2 升级链、死连接重试、
   multipart range、h2 双层流控/PRIORITY 等），详见
   `docs/ROADMAP.md`
-- 测试基线：Linux 内 746 测试全过；覆盖率（行）91.99% /（区域）
+- 测试基线：Linux 内 765 测试全过（会话 41）；覆盖率（行）91.99% /（区域）
   91.77%（会话 28 llvm-cov 复测，分支基）
 - 进度日志：`docs/PROGRESS.md`（每次开发结束必须更新）
-- 下一步：见 `docs/PROGRESS.md` 顶部"下一步"一节（台账尾部已处理
-  ——会话 37：gzip 观察关闭 + open-first 落地；会话 38：CI h2 窗口
-  测试 flake 根因修复（早期流级 WU 被懒创建表项丢弃）；会话 39：
-  example 数据量测试扩展（套件 88 → 101）+ 三缺陷修复（h2 流级窗口
-  补给 / chunked 限制解码量口径 / gzip 代理响应）；会话 40：FastCGI
-  模块（形态B）落地（fastcgi_pass / fastcgi_param /
-  fastcgi_split_path_info + FastcgiSession 管线，workspace 746）+
-  演示站点部署于开发 VM（不入库）；余 B/D 残差刻画（需
-  perf 剖析驱动）、FastCGI v1 余留（台账开放条目）与外部依赖项：
-  服务器重部署 + 演示站点服务器部署、CI remote 化、wrk 基准）
+- 下一步：见 `docs/PROGRESS.md` 顶部"下一步"一节（会话 41 已处理
+  ——reload 监听集修复 + fork 测试挂起根因（PR #29/#30）、虚拟主机
+  监听器作用域（#31）、FastCGI 模块补全：`fastcgi_index`（#32）/
+  分阶段超时（#33）/ 变量参数（#34）/ unix socket 目标（#35），
+  workspace 746 → 765）；余 FastCGI v1 余留（流式中继 / 上游
+  keepalive 池 / h2 客户端，台账开放条目）、B/D 残差刻画（需 perf
+  剖析驱动）与外部依赖项：服务器重部署 + 演示站点服务器部署、
+  CI remote 化、wrk 基准）
 
 ## 开发约定（必须遵守）
 
@@ -82,7 +80,11 @@
      本地 squash）为信息准确的少量 commit，保证合并后提交信息
      准确精简；完整叙事写进 PR 描述（结尾 🤖 trailer）。另：
      `gh pr create` 输出可能夹杂无关文本（"gh event listen"等），
-     PR 实际已创建——以 `gh pr list --head <分支>` 核实为准
+     PR 实际已创建——以 `gh pr list --head <分支>` 核实为准。
+     另：squash 合并会向 main 提交**主题**自动追加 PR 引用 `(#N)`——
+     分支提交主题**须省略 `(#N)`**，由合并追加（会话 41 实例：PR #33
+     分支提交 amend 含号 → 合并后主题双重 `(#33) (#33)`；#34/#35 省略
+     后合并均为单引用）
 2. **测试驱动**（用户定，2026-12-30 补充）：所有功能特性都必须
    测试驱动——测试定义行为契约、驱动实现与回归；每个功能特性必须
    有完备测试。
@@ -154,6 +156,13 @@
     模型）。nginx 的 C 式做法与 Rust 惯用法冲突时以 Rust 最优
     方案优先——行为与 nginx 语义等价由测试（第 2 条）与源码
     对照（第 6 条）保障。
+
+12. **后台任务超时纪律**（用户定，2026-12-31）：后台任务
+    （`run_in_background` / 超时转后台的命令）必须**设置超时时间
+    或定时检测**，不能一直被动等待——长任务以定时检查确认仍在
+    推进而非挂起；发现挂起立即诊断进程树（ps/ppid/wchan）并处置。
+    宿主机（macOS）无 `timeout` 命令，自限轮询循环（计数 × sleep）
+    或 VM 内 `timeout` 均可。
 
 ## 构建与测试（Linux 直接运行）
 
