@@ -16540,6 +16540,7 @@ mod tests {
                     pass: Some(target),
                     params,
                     split,
+                    index: None,
                 },
                 server_name: vec![],
                 default_server: false,

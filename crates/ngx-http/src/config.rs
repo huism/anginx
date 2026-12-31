@@ -311,11 +311,12 @@ pub struct ProxyPassConfig {
     pub uri: Option<String>,
 }
 
-/// FastCGI location configuration (subset of ngx_http_fastcgi_module —
-/// v1 scope: an IP-literal `fastcgi_pass` target + literal
-/// `fastcgi_param` values; unix-socket targets, variable-valued
-/// params, split_path_info and the upstream keepalive pool are
-/// deferred).
+/// FastCGI configuration (subset of ngx_http_fastcgi_module — shared by
+/// the server and location levels; v1 scope: an IP-literal
+/// `fastcgi_pass` target, literal `fastcgi_param` values,
+/// `fastcgi_split_path_info` and `fastcgi_index`; unix-socket targets,
+/// variable-valued params, the timeout directives, the upstream
+/// keepalive pool and the streaming relay are deferred).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FastcgiConf {
     /// `fastcgi_pass host:port` — the responder target (IP literal,
@@ -328,6 +329,10 @@ pub struct FastcgiConf {
     /// name + path info (cf. ngx_http_fastcgi_module's split regex;
     /// `None` = the whole URI is the script, no path info).
     pub split: Option<CompiledRegex>,
+    /// `fastcgi_index name` — appended to the script when its URI ends
+    /// with '/' (cf. the vendor's `$fastcgi_script_name` trailing-slash
+    /// append; `None` = unset, no append).
+    pub index: Option<String>,
 }
 
 /// A single server in an upstream group (subset of
@@ -974,6 +979,16 @@ impl ServerConfig {
     ) -> Option<&'a CompiledRegex> {
         loc.and_then(|l| l.fastcgi.split.as_ref())
             .or(self.fastcgi.split.as_ref())
+    }
+
+    /// FastCGI index inheritance (location overrides server — cf. the
+    /// vendor's `ngx_conf_merge_str_value(conf->index, prev->index, "")`).
+    pub fn effective_fastcgi_index<'a>(
+        &'a self,
+        loc: Option<&'a LocationConfig>,
+    ) -> Option<&'a str> {
+        loc.and_then(|l| l.fastcgi.index.as_deref())
+            .or(self.fastcgi.index.as_deref())
     }
 
     /// `client_max_body_size` inheritance.
@@ -2025,6 +2040,13 @@ pub(crate) fn parse_fastcgi_param(d: &Directive) -> Result<(String, String), Con
 pub(crate) fn parse_fastcgi_split_path_info(d: &Directive) -> Result<CompiledRegex, ConfigError> {
     let s = first_arg(d, "fastcgi_split_path_info")?;
     CompiledRegex::new(&s, false)
+}
+
+/// `fastcgi_index name` parse (cf. ngx_http_fastcgi_module's raw string
+/// slot — `ngx_conf_set_str_slot`, no validation; the value appends to a
+/// script whose URI ends with '/').
+pub(crate) fn parse_fastcgi_index(d: &Directive) -> Result<String, ConfigError> {
+    first_arg(d, "fastcgi_index")
 }
 
 /// Upstream block parsing (subset of `ngx_http_upstream.c`'s server
@@ -4846,6 +4868,42 @@ mod tests {
         // invalid regex → config-time error (cf. PCRE compile EMERG)
         let d = dir("fastcgi_split_path_info", &["([unclosed"]);
         assert!(parse_fastcgi_split_path_info(&d).is_err());
+    }
+
+    /// `fastcgi_index` parse + location-over-server inheritance (cf. the
+    /// vendor's raw string slot merged through the loc_conf chain — the
+    /// value appends to a script whose URI ends with '/', see
+    /// $fastcgi_script_name).
+    #[test]
+    fn fastcgi_index_parse_and_inheritance() {
+        let block = http_block(
+            r#"
+            server {
+                listen 80;
+                fastcgi_index default-index.php;
+
+                location /php {
+                    fastcgi_index index.php;
+                }
+            }
+        "#,
+        );
+        let cfg = parse_http(&block).unwrap();
+        let s = &cfg.servers[0];
+        assert_eq!(s.fastcgi.index.as_deref(), Some("default-index.php"));
+        let loc = |p: &str| s.locations.iter().find(|l| l.prefix == p).unwrap();
+        assert_eq!(
+            s.effective_fastcgi_index(Some(loc("/php"))),
+            Some("index.php")
+        );
+        assert_eq!(
+            s.effective_fastcgi_index(None),
+            Some("default-index.php"),
+            "无 location → server 值"
+        );
+        // unset → None（无追加）
+        let cfg2 = parse_http(&http_block("server { listen 80; }")).unwrap();
+        assert_eq!(cfg2.servers[0].effective_fastcgi_index(None), None);
     }
 
     #[test]
