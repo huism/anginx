@@ -1214,17 +1214,20 @@ mod tests {
     /// concurrent fork tests steal each other's reap status;
     /// serialization keeps status ownership per test).
     ///
-    /// The forked children below call `libc::_exit`, never
-    /// `std::process::exit`: this test binary is multi-threaded, so
-    /// fork can snapshot locks held by sibling threads (stdio,
-    /// atexit registries); libc exit's cleanup path takes those
-    /// locks and can block forever, leaving the child alive —
-    /// unreapable, and holding every fd inherited at fork (which
-    /// also keeps those ports busy for other tests). `_exit`
-    /// terminates immediately with the same waitpid-observable
-    /// status. Production children are immune: the upgrade-chain
-    /// child execs right away, and worker forks happen from the
-    /// single-threaded master context.
+    /// The forked children below run a bare `libc::_exit` **before any
+    /// other statement** — never `std::process::exit`, never an assert
+    /// or a panic path: this test binary is multi-threaded, so fork
+    /// snapshots locks held by sibling threads (stdio, malloc, atexit
+    /// registries), and any libc cleanup or panic printing the child
+    /// does on the way out can block on those locks forever. A stuck
+    /// child stays unreapable and keeps every fd inherited at fork
+    /// open (holding those ports busy for other tests) — observed live
+    /// as a 36-minute hang (a child stuck mid-panic pinned the
+    /// blocking waitpid) and as CI flakes. `_exit` is a single
+    /// syscall: no locks, no cleanup, same waitpid-observable status.
+    /// Production children are immune: the upgrade-chain child execs
+    /// right away, and worker forks happen from the single-threaded
+    /// master context.
     static FORK_TEST_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// Fault injection: fork a real child → clean exit (exit 0) →
@@ -1235,12 +1238,13 @@ mod tests {
         let _guard = FORK_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let mut state = test_state(PathBuf::from("/nonexistent.conf"), false);
         let pid = unsafe { libc::fork() };
-        assert!(pid > 0);
         if pid == 0 {
+            // bare exit before any other statement — see FORK_TEST_MUTEX note
             unsafe {
                 libc::_exit(0);
-            } // skip exit cleanup — see FORK_TEST_MUTEX note
+            }
         }
+        assert!(pid > 0);
         state.workers.push(pid);
         // child exit is delayed — poll reaping under a 3s window (CI
         // runners saturate under full-suite parallel load: a forked
@@ -1265,12 +1269,13 @@ mod tests {
         let _guard = FORK_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         let mut state = test_state(PathBuf::from("/nonexistent.conf"), false);
         let pid = unsafe { libc::fork() };
-        assert!(pid > 0);
         if pid == 0 {
+            // bare exit before any other statement — see FORK_TEST_MUTEX note
             unsafe {
                 libc::_exit(3);
-            } // skip exit cleanup — see FORK_TEST_MUTEX note
+            }
         }
+        assert!(pid > 0);
         state.workers.push(pid);
         for _ in 0..300 {
             reap_children(&mut state);
@@ -1336,12 +1341,13 @@ mod tests {
         state.oldbin_path = Some(oldbin.clone());
 
         let pid = unsafe { libc::fork() };
-        assert!(pid > 0);
         if pid == 0 {
+            // bare exit before any other statement — see FORK_TEST_MUTEX note
             unsafe {
                 libc::_exit(0);
-            } // skip exit cleanup — see FORK_TEST_MUTEX note
+            }
         }
+        assert!(pid > 0);
         state.new_binary = pid;
         for _ in 0..300 {
             reap_children(&mut state);
@@ -1365,12 +1371,13 @@ mod tests {
         let mut state = test_state(PathBuf::from("/nonexistent.conf"), false);
         // fork + immediate reap → the pid is dead (tiny reuse window; SIGCONT is harmless)
         let pid = unsafe { libc::fork() };
-        assert!(pid > 0);
         if pid == 0 {
+            // bare exit before any other statement — see FORK_TEST_MUTEX note
             unsafe {
                 libc::_exit(0);
-            } // skip exit cleanup — see FORK_TEST_MUTEX note
+            }
         }
+        assert!(pid > 0);
         unsafe {
             libc::waitpid(pid, std::ptr::null_mut(), 0);
         }
