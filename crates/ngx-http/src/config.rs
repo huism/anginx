@@ -313,18 +313,19 @@ pub struct ProxyPassConfig {
 
 /// FastCGI configuration (subset of ngx_http_fastcgi_module — shared by
 /// the server and location levels; v1 scope: an IP-literal
-/// `fastcgi_pass` target, literal `fastcgi_param` values,
+/// `fastcgi_pass` target, `fastcgi_param` values (literal + variables),
 /// `fastcgi_split_path_info`, `fastcgi_index` and the
-/// `fastcgi_*_timeout` directives; unix-socket targets, variable-valued
-/// params, the upstream keepalive pool and the streaming relay are
-/// deferred).
+/// `fastcgi_*_timeout` directives; unix-socket targets, the upstream
+/// keepalive pool and the streaming relay are deferred).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FastcgiConf {
     /// `fastcgi_pass host:port` — the responder target (IP literal,
     /// config-time validated; `None` = unset).
     pub pass: Option<String>,
     /// `fastcgi_param name value` entries in declaration order
-    /// (appended after the standard parameter set at request time).
+    /// (appended after the standard parameter set at request time;
+    /// values may contain variables — expanded at request time, cf.
+    /// the vendor's ngx_http_script_compile value evaluation).
     pub params: Vec<(String, String)>,
     /// `fastcgi_split_path_info regex` — the URI split into script
     /// name + path info (cf. ngx_http_fastcgi_module's split regex;
@@ -4980,6 +4981,42 @@ mod tests {
         assert_eq!(t.send, Duration::from_secs(5), "location 覆盖");
         let t2 = s.effective_fastcgi_timeouts(None);
         assert_eq!(t2.send, Duration::from_secs(60), "未配置 → 60s 缺省");
+    }
+
+    /// fastcgi_param values support variables (cf. the vendor compiling
+    /// each value through ngx_http_script_compile): a known variable
+    /// parses (the value is stored raw — expanded at request time); an
+    /// unknown one is a config-time error.
+    #[test]
+    fn fastcgi_param_variable_validation() {
+        let block = http_block(
+            r#"
+            server {
+                listen 80;
+                fastcgi_pass 127.0.0.1:9000;
+                fastcgi_param X-Forwarded-For $remote_addr;
+            }
+        "#,
+        );
+        let cfg = parse_http(&block).unwrap();
+        assert_eq!(
+            cfg.servers[0].fastcgi.params[0].1, "$remote_addr",
+            "值原样存储（请求期展开）"
+        );
+        let block = http_block(
+            r#"
+            server {
+                listen 80;
+                fastcgi_pass 127.0.0.1:9000;
+                fastcgi_param X-Bogus $no_such_var;
+            }
+        "#,
+        );
+        let e = parse_http(&block).unwrap_err();
+        assert!(
+            matches!(e, ConfigError::LocationInvalid(_)) && e.to_string().contains("no_such_var"),
+            "{e:?}"
+        );
     }
 
     #[test]

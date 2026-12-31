@@ -155,7 +155,7 @@ server 级（对照 nginx 合并语义；gzip/client_max_body_size/error_page
 | `proxy_next_upstream_tries` | `number`，缺省 **0**（无限 → peer 预算） | 单请求最大重试次数 |
 | `proxy_next_upstream_timeout` | `time`，缺省 **0**（无限） | 重试总时长预算（自首次可重试失败起算） |
 | `fastcgi_pass` | `addr:port`（IP 字面量；无 URI 部分） | FastCGI 中继目标（对照 ngx_http_fastcgi_module）：TCP 连接 + FastCGI 请求/响应管线——响应全量缓冲、END_REQUEST 时组装；仅 HTTP/1.1 客户端（h2 → 501，§8）；连接/发送/读取分阶段超时（`fastcgi_connect_timeout`/`_send_timeout`/`_read_timeout`，缺省 60s） |
-| `fastcgi_param` | `name value` | 发给响应端的 CGI 参数（对照同名指令；v1 范围：仅字面量值——变量展开延后）；server 级条目在前、location 级条目追加在后 |
+| `fastcgi_param` | `name value` | 发给响应端的 CGI 参数（对照同名指令；**值支持变量**——已知子集，对照 proxy_pass 变量集；未知变量配置期报错，对照 ngx_http_script 编译期查找）；server 级条目在前、location 级条目追加在后 |
 | `fastcgi_split_path_info` | `regex` | 将 URI 拆分为脚本名 + PATH_INFO（对照 ngx_http_fastcgi_split：捕获 1 = 脚本、捕获 2 = path info；不匹配的 URI 整体作为脚本、无 path info；配置期编译） |
 | `fastcgi_index` | `name` | 当脚本 URI 以 `/` 结尾时将 index 追加至脚本（对照 ngx_http_fastcgi_module `$fastcgi_script_name` 变量的尾斜杠追加——标准 conf 经该变量映射 SCRIPT_FILENAME/SCRIPT_NAME，故追加覆盖两参数；split_path_info 捕获同样适用；location 覆盖 server） |
 | `fastcgi_connect_timeout` / `fastcgi_read_timeout` / `fastcgi_send_timeout` | `time`，缺省 **60s** | FastCGI 分阶段超时（对照 vendor 分阶段超时 conf——连接/发送/读取，各项独立继承 location → server）；超时 → 504 |

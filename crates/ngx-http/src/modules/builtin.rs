@@ -1275,7 +1275,7 @@ fn proxy_content_handler(ctx: &PhaseCtx<'_>) -> PhaseOutcome {
 /// CONTENT-phase handler producing a `FastcgiPlan`; the io_uring
 /// responder pipeline is executed by `http_server` (decision/execution
 /// separation, cf. the proxy module). v1 scope: HTTP/1.1 clients,
-/// IP-literal targets, fully buffered responses, literal param values.
+/// IP-literal targets, fully buffered responses.
 pub struct FastcgiModule;
 
 const FASTCGI_COMMANDS: &[CommandDef] = &[
@@ -1342,6 +1342,15 @@ impl HttpModule for FastcgiModule {
             }
             "fastcgi_param" => {
                 let pv = parse_fastcgi_param(d)?;
+                // variable validation (cf. the ngx_http_script compile-time
+                // unknown variable → EMERG; fastcgi_param values support
+                // variables — the vendor compiles each value through
+                // ngx_http_script_compile)
+                if let Some(name) = crate::variables::first_unknown_variable(&pv.1) {
+                    return Err(ConfigError::LocationInvalid(format!(
+                        "fastcgi_param: unknown variable \"${name}\""
+                    )));
+                }
                 if let Some(s) = scope.server.as_mut() {
                     s.fastcgi.params.push(pv);
                 } else if let Some(l) = scope.location.as_mut() {
@@ -1516,8 +1525,42 @@ fn fastcgi_params_of(ctx: &PhaseCtx<'_>) -> Vec<(String, String)> {
         }
         p.push((key, String::from_utf8_lossy(&h.value).into_owned()));
     }
-    // user fastcgi_param entries (appended after the standard set)
-    p.extend(ctx.server.effective_fastcgi_params(ctx.loc));
+    // user fastcgi_param entries (appended after the standard set;
+    // values support variables — cf. the vendor compiling each value
+    // through ngx_http_script_compile; the expansion context mirrors
+    // the proxy_pass URI evaluation, and a literal value skips it)
+    let user_params = ctx.server.effective_fastcgi_params(ctx.loc);
+    if user_params.iter().any(|(_, v)| v.contains('$')) {
+        let hdr = |name: &str| ctx.req.header(name);
+        let host_hdr = ctx.req.header("host").map(|v| String::from_utf8_lossy(v));
+        let server_name = ctx
+            .server
+            .server_name
+            .iter()
+            .find(|n| !n.starts_with('*') && !n.starts_with('~'))
+            .map(String::as_str);
+        let vctx = crate::variables::VarCtx {
+            uri: ctx.normalized,
+            raw_uri: &ctx.req.line.uri,
+            args: ctx.req.line.args.as_deref(),
+            method: ctx.req.line.method.as_str(),
+            host_header: host_hdr.as_deref(),
+            server_name,
+            remote_addr: ctx.remote_addr,
+            scheme: if ctx.server.ssl { "https" } else { "http" },
+            header: &hdr,
+        };
+        for (name, value) in user_params {
+            if value.contains('$') {
+                let expanded = crate::variables::expand(value.as_bytes(), &vctx);
+                p.push((name, String::from_utf8_lossy(&expanded).into_owned()));
+            } else {
+                p.push((name, value));
+            }
+        }
+    } else {
+        p.extend(user_params);
+    }
     p
 }
 
@@ -2286,5 +2329,60 @@ mod tests {
         assert_eq!(t2.connect, std::time::Duration::from_secs(30));
         assert_eq!(t2.read, std::time::Duration::from_secs(90));
         assert_eq!(t2.send, d60);
+    }
+
+    /// fastcgi_param values expand variables at request time (cf. the
+    /// vendor compiling each value through ngx_http_script_compile):
+    /// `$remote_addr` / `$uri` / `$request_method` / `$scheme` resolve,
+    /// a mixed literal+variable template expands, and a literal value
+    /// passes through unchanged (the standard set is unaffected).
+    #[test]
+    fn fastcgi_params_variable_expansion() {
+        let http = base_http();
+        let root = PathBuf::from("/srv/www");
+        let r = req(Method::Get, HttpVersion::HTTP_1_1, "/x.php", &[]);
+        let normalized: Vec<u8> = b"/x.php".to_vec();
+        let params_for = |server: &ServerConfig, remote: &str| -> Vec<(String, String)> {
+            let ctx = PhaseCtx {
+                req: &r,
+                normalized: &normalized,
+                http: &http,
+                server,
+                loc: None,
+                keep_alive: false,
+                remote_addr: remote,
+                root: &root,
+                index: &server.index,
+                etag: false,
+                autoindex: false,
+            };
+            fastcgi_params_of(&ctx)
+        };
+        let get = |params: &[(String, String)], name: &str| -> String {
+            params
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default()
+        };
+        let mut s = base_server();
+        s.fastcgi.pass = Some("127.0.0.1:9000".into());
+        s.fastcgi.params = vec![
+            ("X-Remote".into(), "$remote_addr".into()),
+            ("X-Uri".into(), "$uri".into()),
+            ("X-Method".into(), "$request_method".into()),
+            ("X-Scheme".into(), "$scheme".into()),
+            ("X-Mixed".into(), "prefix/$uri/suffix".into()),
+            ("X-Literal".into(), "plain-value".into()),
+        ];
+        let params = params_for(&s, "203.0.113.9");
+        assert_eq!(get(&params, "X-Remote"), "203.0.113.9", "$remote_addr");
+        assert_eq!(get(&params, "X-Uri"), "/x.php", "$uri");
+        assert_eq!(get(&params, "X-Method"), "GET", "$request_method");
+        assert_eq!(get(&params, "X-Scheme"), "http", "$scheme（ssl=false）");
+        assert_eq!(get(&params, "X-Mixed"), "prefix//x.php/suffix", "混合模板");
+        assert_eq!(get(&params, "X-Literal"), "plain-value", "字面量不变");
+        // the standard set is unaffected by the expansion path
+        assert_eq!(get(&params, "SCRIPT_FILENAME"), "/srv/www/x.php");
     }
 }
