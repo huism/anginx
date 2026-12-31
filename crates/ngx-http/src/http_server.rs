@@ -3502,6 +3502,9 @@ impl HttpServer {
                 }
                 H2Event::StreamReset(id) => {
                     // abort the corresponding stream (active → abort signal; queued → remove)
+                    if std::env::var_os("ANGINX_H2_TRACE").is_some() {
+                        eprintln!("[h2trace] StreamReset 事件 sid={}", id);
+                    }
                     if let Some(sh) = &conn.h2_shared {
                         let mut sh = sh.lock().unwrap_or_else(|e| e.into_inner());
                         sh.queue.retain(|q| q.stream_id != id);
@@ -5143,6 +5146,9 @@ impl HttpServer {
             .abort
             .load(Ordering::Relaxed)
         {
+            if std::env::var_os("ANGINX_H2_TRACE").is_some() {
+                eprintln!("[h2trace] abort 丢弃 CQE op={:?} sid={}", t.op, t.stream_id);
+            }
             return; // drop: upstream fd closed
         }
         match t.op {
