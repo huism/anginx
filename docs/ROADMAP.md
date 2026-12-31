@@ -247,12 +247,17 @@ Remaining backlog:
   heartbeat deadlines (= ISSUES open entry #1), P2 reuseport
   per-worker accept spreading (optional — revisits the documented
   shared-fd deviation), P3 defensive items
-- **External dependencies**: CI remote-ization — **unblocked** (git
-  remote configured via SSH; `.github/workflows/ci.yml` present;
-  PRs #1–#4 merged); remaining step: confirm GitHub Actions is
-  enabled and ci.yml runs on PR/push. Switching benchmarks to
-  wrk/wrk2 (external repo builds restricted by the security
-  policy, ab retained)
+- **External dependencies** — **all closed (session 45)**: CI
+  remote-ization confirmed (GitHub Actions enabled; ci.yml runs on
+  every PR and every main push — run history verified incl. the
+  session-44 merge); demo suite redeployed on the latest main binary
+  in both environments (VM + demo server; example suites 101/101 +
+  deploy smoke); benchmarks: wrk unblocked via the distro official package
+  (the historical blocker was building the external git repo —
+  distro packages need no such build); `scripts/bench-m9.sh` gained
+  `GEN=wrk` (keep-alive-native B/D cross-validation, duration-based)
+  + `ONLY=` scenario filter; ab retained as the default
+  full-coverage generator (wrk2 has no distro package — wrk only)
 - ~~h2 PRIORITY scheduling~~ (**scoped completed — long-term backlog
   batch**: serial queue dependency satisfaction + weight preference +
   `priority_limit` DoS throttle; residual = concurrent-frame weight

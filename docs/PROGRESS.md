@@ -16,7 +16,15 @@
   (no functional gap under the buffered architecture; throughput
   superseded by session 22 — see the report's session-22 section
   and the "Last updated" bullet below)
-- **Last updated**: 2026-12-31 (session 44: **FastCGI h2 client
+- **Last updated**: 2026-12-31 (session 45: **external-dependency
+  closure — CI remote-ization verified (Actions enabled; ci.yml runs
+  on every PR and main push); demo suite redeployed on the latest
+  main binary in both environments (example suites 101/101 + deploy
+  smoke); wrk benchmark unblocked via the distro official package —
+  harness `GEN=wrk` (keep-alive-native B/D cross-validation) + `ONLY=`
+  filter landed; same-day 3-round medians: B 74-79% / D 89-92% of
+  nginx, the two generators agreeing within ~4.5pp — details in the
+  session-45 record below**. Session 44: **FastCGI h2 client
   support — the last FastCGI v1 residual: the h2 stream task carries
   the fastcgi backend (a backend enum over the shared h2 wire
   plumbing), the streaming relay parity + the buffered fallback with
@@ -355,11 +363,16 @@
 > P2 reuseport per-worker accept spreading (optional — revisits the
 > documented shared-fd deviation) and P3 defensive items stay
 > queued per the 2026-12-29 deferral decision.
-> Remaining external-dependency items: CI remote
-> verification (remote configured via SSH — confirm Actions
-> enabled + ci.yml runs on PR/push) and wrk/wrk2 benchmarking
-> (external repo builds restricted); open code/doc issues are
-> tracked in ISSUES.md (open as of session 44: the B/D hot-path
+> Remaining external-dependency items: **all closed (session
+> 45)** — CI remote verified (Actions enabled; ci.yml runs on
+> every PR and every main push, run history confirmed incl. the
+> session-44 merge); demo suite redeployed on the latest main binary
+> in both environments (VM + demo server; example suites 101/101 +
+> deploy smoke); wrk unblocked via the distro official package — harness
+> `GEN=wrk` (keep-alive-native B/D cross-validation) + `ONLY=`
+> scenario filter landed, same-day ab cross-check recorded in the
+> benchmark report's session-45 section; open code/doc issues are
+> tracked in ISSUES.md (open as of session 45: the B/D hot-path
 > residual (~1.0µs ut-side user-space constants
 > + ~0.7µs st-side ring structure, perf-profile-driven); session 44
 > closed the FastCGI h2-client residual (branch `feat/h2-fastcgi`;
@@ -586,6 +599,44 @@ Below are historical "next steps" records (all completed/closed):
     still dropped
 - Test growth: Linux 326 → 336 (http 230 → 240); host-side pure
   logic 179
+
+## Session 45 record (2026-12-31: external-dependency closure — CI remote verification + demo-suite redeploy on both environments + wrk benchmark unblocked; branch `feat/bench-wrk`)
+
+- **CI remote-ization — verified closed**: GitHub Actions enabled;
+  ci.yml runs on every PR and every main push (run history confirmed —
+  the session-44 merge run and the PR #40 run green; fmt/test/clippy/
+  release jobs + deb artifact).
+- **Demo-suite redeploy — both environments on the latest main
+  binary** (`23640a3`, session-44 code): every running deployment had
+  held a stale (deleted) inode. Server: repo tree rsync'd (documented
+  exclusion list) → `example/deploy.sh` full release rebuild + suite
+  restart → example suite 101/101. VM: debug+release rebuild →
+  deploy.sh suite redeploy → 101/101. All anginx processes verified on
+  fresh inodes (no `(deleted)`).
+- **wrk benchmark — unblocked + integrated**: the historical blocker
+  was building the external git repo; the distro official package
+  (Ubuntu noble/universe wrk 4.1.0) needs no such build — installed on
+  the VM via apt. `scripts/bench-m9.sh` gained `GEN=wrk` (wrk has no
+  per-request-connection mode, so the semantically faithful subset is
+  the keep-alive pair B/D; duration-based `-t 4 -c 50 -d 10s/5s` runs;
+  wrk-shaped sanity retry + metric parsing) + `ONLY=` scenario filter;
+  ab retained as the default full-coverage generator (wrk2 has no
+  distro package). Harness defects found by live runs and fixed: the
+  empty-`ONLY` membership guard (an empty filter skipped every
+  scenario) and the wrk sanity filter (the completion line is
+  indented; bounded transient burst timeouts tolerated below 1%).
+- **Measurement (3-round medians, VM aarch64 4-CPU, zero failures)**:
+  B — wrk 78.7% / ab 74.2% of nginx; D — wrk 89.3% / ab 91.7%; the two
+  generators agree within ~4.5pp (the cross-validation goal). A
+  single-round ab D reading (48%) was a short-run artifact — the
+  medians land in the historical band. wrk's latency columns are
+  generator-inflated under the unpinned oversubscription (Little's law
+  bounds the tested-side B true average far below the 14ms wrk Avg;
+  ab's single-threaded 0.216ms agrees) — the RPS medians are the
+  comparison metric. Tables + analysis: the benchmark report's
+  session-45 section.
+- Workspace unchanged (798 tests — no Rust code changes; the session
+  is harness + operations + docs; `sh -n` clean).
 
 ## Session 44 record (2026-12-31: FastCGI h2 client support — the last FastCGI v1 residual; the h2 stream task carries the fastcgi backend; branch `feat/h2-fastcgi`)
 
