@@ -307,7 +307,8 @@
 
 ### 状态与下一步
 
-- 台账尾部两项均处理：gzip 观察关闭（不可复现）、B/D 条目推进（open-first 落地；余差再刻画）。按用户指示下一步：演示服务器从 main 重部署 + 88 检查套件 + QUIT 排干验证。
+- 台账尾部两项均处理：gzip 观察关闭（不可复现）、B/D 条目推进（open-first 落地；余差再刻画）。
+- 演示服务器重部署（指示的末步）同会话完成：服务器自 main（55b87d0）同步（运行目录/证书/vendor objs 按 rsync 纪律排除）、服务器本机重建（x86_64 原生 cargo）并启动，功能套件 **88/88 全过**，QUIT 排干验证通过——持有 1 条空闲 h2-over-TLS 连接（曾致排干悬挂的浏览器 keepalive 形态）+ 2 条空闲 h1 keep-alive 连接的情况下，master 于 QUIT 后 0.2s 退出、无残留进程。验证后演示站已重启（http/tls/h2 均 200）。
 
 ## 会话 36 记录（2026-12-30：无分配 serialize 重写重试——server-bound 协议下落地；分支 `perf/serialize-rewrite-retry`）
 

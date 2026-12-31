@@ -537,7 +537,8 @@ Below are historical "next steps" records (all completed/closed):
 
 ### Status & next
 
-- Both ledger-tail items processed: the gzip observation closed (not reproducible), the B/D entry advanced (open-first landed; residual re-characterized). Next per the user directive: demo-server redeploy from main + the 88-check suite + QUIT-drain verification.
+- Both ledger-tail items processed: the gzip observation closed (not reproducible), the B/D entry advanced (open-first landed; residual re-characterized).
+- The demo-server redeploy (the directive's final step) completed in the same session: the server synced from main (55b87d0 — runtime dirs/certs/vendor objs excluded per the rsync discipline), rebuilt + started on-server (x86_64 native cargo), the feature suite **88/88 passed**, and the QUIT-drain verification passed — the master exited 0.2 s after QUIT while holding one idle h2-over-TLS connection (the browser-keepalive shape that used to hang the drain) plus two idle h1 keep-alive connections, with no leftover processes. The demo was restarted afterwards (http/tls/h2 all 200).
 
 ## Session 36 record (2026-12-30: allocation-free serialize rewrite retry — landed under the server-bound protocol; branch `perf/serialize-rewrite-retry`)
 
