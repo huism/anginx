@@ -119,6 +119,11 @@ pub struct FastcgiPlan {
     /// Resolved phase timeouts (the `fastcgi_*_timeout` directives —
     /// unset phases keep the 60s default; cf. the proxy plan).
     pub timeouts: ProxyTimeouts,
+    /// Keep the responder connection alive after the response (the
+    /// `fastcgi_keep_conn` directive — cf. the vendor's keep_conn
+    /// conf flag); together with the connection pool this enables
+    /// reuse across requests.
+    pub keep_conn: bool,
 }
 
 /// Phase handler output (the NGX_DECLINED/NGX_OK/NGX_ERROR/NGX_DONE

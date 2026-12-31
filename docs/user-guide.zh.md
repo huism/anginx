@@ -159,6 +159,7 @@ server 级（对照 nginx 合并语义；gzip/client_max_body_size/error_page
 | `fastcgi_split_path_info` | `regex` | 将 URI 拆分为脚本名 + PATH_INFO（对照 ngx_http_fastcgi_split：捕获 1 = 脚本、捕获 2 = path info；不匹配的 URI 整体作为脚本、无 path info；配置期编译） |
 | `fastcgi_index` | `name` | 当脚本 URI 以 `/` 结尾时将 index 追加至脚本（对照 ngx_http_fastcgi_module `$fastcgi_script_name` 变量的尾斜杠追加——标准 conf 经该变量映射 SCRIPT_FILENAME/SCRIPT_NAME，故追加覆盖两参数；split_path_info 捕获同样适用；location 覆盖 server） |
 | `fastcgi_connect_timeout` / `fastcgi_read_timeout` / `fastcgi_send_timeout` | `time`，缺省 **60s** | FastCGI 分阶段超时（对照 vendor 分阶段超时 conf——连接/发送/读取，各项独立继承 location → server）；超时 → 504 |
+| `fastcgi_keep_conn` | `on\|off`，缺省 **off** | 响应后保持响应端连接存活（对照 vendor keep_conn conf 标志 → BEGIN_REQUEST 的 FCGI_KEEP_CONN 标志）并启用响应端连接池：干净完成（END_REQUEST）的连接被缓存、供下一请求复用而非关闭。**相对 nginx 的增强**：nginx 将跨请求缓存保留给声明 `keepalive N` 的上游组；单目标 `fastcgi_pass` 在其处每请求新开连接——anginx 将池化扩展到单目标 pass（镜像其代理池），故此指令实现真实复用。响应端空闲期间关闭的池连接经复用前存活探测捕获 |
 
 ### location 上下文
 
@@ -288,7 +289,7 @@ TLS-h2 与流任务共享 rustls 会话——对照 ssl 会话随连接模型）
 | 模块自定义 conf | `module_kv` 扩展槽 | nginx `void*` conf 槽的过渡替代（`docs/modules.md` D2） |
 | sub_filter | 已实现（scoped） | 对照 ngx_http_sub_filter_module：types/once/声明序逐对替换、HEAD 不替换（header_only）、Content-Type 媒体段匹配。偏差：流式文件响应物化全量再替换（同步读——nginx 为输出过滤链全缓冲）；替换串不递归重扫（与 nginx 一致）；变量替换（`sub_filter $var`）不支持 |
 | concat | 已实现（scoped） | 对照 ngx_http_concat_module：concat_files 列表合并交付（root 相对拼接）、unique 去重、delimiter 间隔、缺失文件 404。偏差：物化合并（同步读拼接单 body——nginx 为子请求链流式合并）；指令仅 location 级（nginx 的 unique/delimiter 允许 http/server）；Content-Type 取首文件、Last-Modified 取最新 mtime、无 ETag；子请求语义（gzip 各文件独立压缩等）不参与 |
-| FastCGI 中继 | 已实现（scoped） | 对照 ngx_http_fastcgi_module：BEGIN_REQUEST/PARAMS/STDIN 请求组装（32KiB STDIN 分块、8 字节记录帧、NV 长度编码 + padding）、响应记录扫描器（STDOUT/STDERR/END_REQUEST）、状态推断（状态行 → `Status:` 头 → Location→302 → 200——`Status`/`X-Accel-*` 对客户端隐藏，对照 ngx_http_fastcgi_hide_headers）、STDERR → 错误日志（"FastCGI sent in stderr"）、split_path_info（对照 ngx_http_fastcgi_split）、fastcgi_index（脚本尾 '/' 追加——对照 vendor `$fastcgi_script_name` 变量的尾斜杠分支）。偏差（v1 范围）：仅 HTTP/1.1 客户端（h2 + fastcgi → 501）；响应全量缓冲（无流式中继——缓冲 body 进过滤器链，gzip 可用）；无 keepalive 池/重试。会话 41 已落地：`fastcgi_index`、`fastcgi_*_timeout` 指令、变量 `fastcgi_param` 值与 unix socket 目标（`fastcgi_pass unix:/path`） |
+| FastCGI 中继 | 已实现（scoped） | 对照 ngx_http_fastcgi_module：BEGIN_REQUEST/PARAMS/STDIN 请求组装（32KiB STDIN 分块、8 字节记录帧、NV 长度编码 + padding）、响应记录扫描器（STDOUT/STDERR/END_REQUEST）、状态推断（状态行 → `Status:` 头 → Location→302 → 200——`Status`/`X-Accel-*` 对客户端隐藏，对照 ngx_http_fastcgi_hide_headers）、STDERR → 错误日志（"FastCGI sent in stderr"）、split_path_info（对照 ngx_http_fastcgi_split）、fastcgi_index（脚本尾 '/' 追加——对照 vendor `$fastcgi_script_name` 变量的尾斜杠分支）。偏差（v1 范围）：仅 HTTP/1.1 客户端（h2 + fastcgi → 501）；响应全量缓冲（无流式中继——缓冲 body 进过滤器链，gzip 可用）。会话 41–42 已落地：`fastcgi_index`、`fastcgi_*_timeout` 指令、变量 `fastcgi_param` 值、unix socket 目标（`fastcgi_pass unix:/path`）与 `fastcgi_keep_conn` + 响应端连接池（单目标复用——相对 nginx 的增强，nginx 将缓存保留给上游组；空闲期间关闭的池连接经存活探测捕获） |
 
 ## 9. 测试与基准
 

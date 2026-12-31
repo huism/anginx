@@ -96,6 +96,12 @@ const SYNC_FILE_MAX: u64 = 64 * 1024;
 /// writes and all TLS ciphertext go through the async Write SQE path.
 const SYNC_WRITE_MAX: usize = 64 * 1024;
 
+/// FastCGI connection-pool capacity per target (idle connections kept
+/// for reuse under `fastcgi_keep_conn`; a single-target `fastcgi_pass`
+/// has no `keepalive` directive to size it, so a fixed modest bound —
+/// cf. the upstream keepalive queue's per-group capacity).
+const FASTCGI_POOL_CAP: usize = 8;
+
 /// Synchronous write fast-path nesting bound: pipelined requests
 /// re-feed synchronously through finish_response (feed → dispatch →
 /// finalize → commit_write → sync write → finish → re-feed), so an
@@ -914,10 +920,10 @@ enum FastcgiPhase {
 }
 
 /// FastCGI responder session (cf. the ngx_http_fastcgi_module's
-/// upstream state — v1: one request per connection, fully buffered
-/// response, no keepalive pool). The protocol layer lives in
-/// `crate::fastcgi`; this struct carries the connection lifecycle and
-/// the incremental response scanner.
+/// upstream state — fully buffered response; with `fastcgi_keep_conn`
+/// the connection is pooled and reused across requests). The protocol
+/// layer lives in `crate::fastcgi`; this struct carries the connection
+/// lifecycle and the incremental response scanner.
 struct FastcgiSession {
     /// Address referenced by the Connect SQE (stable address inside
     /// the slab Arc heap object — cf. the ProxySession note).
@@ -937,6 +943,13 @@ struct FastcgiSession {
     /// accumulation + END_REQUEST detection).
     scanner: RecordScanner,
     timeouts: ProxyTimeouts,
+    /// Connection-pool key (Some = `fastcgi_keep_conn` enabled: the
+    /// target identifier the fd is returned to on a clean END_REQUEST
+    /// — cf. the proxy's pool_key membership). A pooled connection is
+    /// probed alive before reuse (a stale one the responder closed is
+    /// dropped in favour of a fresh socket), so no stale-reconnect
+    /// state is carried here.
+    pool_key: Option<String>,
 }
 
 impl FastcgiSession {
@@ -1716,6 +1729,13 @@ pub struct HttpServer {
     /// reconnects silently — mirrors the cached retry path of
     /// ngx_http_upstream_test_next/next)
     upstream_pool: HashMap<(String, u16), Vec<RawFd>>,
+    /// FastCGI responder idle-connection pool (key: the target
+    /// identifier "tcp:host:port" / "unix:/path"; mirrors the upstream
+    /// keepalive queue but keyed by string because a single-target
+    /// `fastcgi_pass` has no host/port pair to key on. Engaged only
+    /// with `fastcgi_keep_conn`; a reused stale connection fails → the
+    /// silent reconnect path retries once — cf. the proxy pool).
+    fastcgi_pool: HashMap<String, Vec<RawFd>>,
     /// In-flight upstream read retention: armed Read SQE cookie → an
     /// Arc clone of its target buffer. The entry is removed when the
     /// read's CQE is observed (real completion) or when a stale CQE on
@@ -1746,6 +1766,14 @@ impl Drop for HttpServer {
     fn drop(&mut self) {
         // idle upstream connections closed with the server (cf. the connection cleanup path)
         for fds in self.upstream_pool.values() {
+            for &fd in fds {
+                unsafe {
+                    libc::close(fd);
+                }
+            }
+        }
+        // idle FastCGI responder connections closed with the server too
+        for fds in self.fastcgi_pool.values() {
             for &fd in fds {
                 unsafe {
                     libc::close(fd);
@@ -2039,6 +2067,7 @@ impl HttpServer {
             rr_state,
             peer_health,
             upstream_pool: HashMap::new(),
+            fastcgi_pool: HashMap::new(),
             armed_reads: HashMap::new(),
             idle_sweep_phase: 0,
             tls_listeners,
@@ -3973,6 +4002,69 @@ impl HttpServer {
     fn pool_has_room(&self, cap: usize, host: &str, port: u16) -> bool {
         self.upstream_pool
             .get(&(host.to_string(), port))
+            .map(|v| v.len() < cap)
+            .unwrap_or(true)
+    }
+
+    /// Pop an idle FastCGI responder connection from the pool (mirrors
+    /// the keepalive module's pool fetch — keyed by target identifier).
+    fn pop_fastcgi_conn(&mut self, key: &str) -> Option<RawFd> {
+        self.fastcgi_pool.get_mut(key).and_then(|v| v.pop())
+    }
+
+    /// Pop a live idle FastCGI responder connection: pooled connections
+    /// are probed before reuse, so a stale one the responder closed
+    /// while idle is dropped in favour of the next pooled connection
+    /// (or `None` → the caller opens a fresh socket). This keeps a
+    /// reused connection from being dead on arrival — cf. the keepalive
+    /// module's cached-peer fetch (nginx retries a stale cached peer on
+    /// failure instead; probing up front avoids reusing a dead socket
+    /// at all, which also sidesteps any request-resend ambiguity).
+    fn pop_live_fastcgi_conn(&mut self, key: &str) -> Option<RawFd> {
+        loop {
+            let fd = self.pop_fastcgi_conn(key)?;
+            if Self::fastcgi_conn_alive(fd) {
+                return Some(fd);
+            }
+            unsafe {
+                libc::close(fd);
+            }
+        }
+    }
+
+    /// Liveness probe for a pooled connection (a `MSG_PEEK`
+    /// non-blocking read): an idle pooled connection carries no pending
+    /// data, so EAGAIN/EWOULDBLOCK/EINTR mean alive; EOF (0) or a hard
+    /// error (ECONNRESET etc.) mean the responder closed it.
+    fn fastcgi_conn_alive(fd: RawFd) -> bool {
+        let mut buf = [0u8; 1];
+        let n = unsafe {
+            libc::recv(
+                fd,
+                buf.as_mut_ptr() as *mut libc::c_void,
+                1,
+                libc::MSG_PEEK | libc::MSG_DONTWAIT,
+            )
+        };
+        if n > 0 {
+            // unexpected pending data, but the connection works
+            return true;
+        }
+        if n == 0 {
+            // EOF — the responder closed the connection
+            return false;
+        }
+        matches!(
+            std::io::Error::last_os_error().raw_os_error(),
+            // EWOULDBLOCK == EAGAIN on Linux, so EAGAIN covers both
+            Some(libc::EAGAIN) | Some(libc::EINTR)
+        )
+    }
+
+    /// FastCGI pool capacity check (mirrors the keepalive queue limit).
+    fn fastcgi_pool_has_room(&self, cap: usize, key: &str) -> bool {
+        self.fastcgi_pool
+            .get(key)
             .map(|v| v.len() < cap)
             .unwrap_or(true)
     }
@@ -7525,8 +7617,21 @@ impl HttpServer {
                 return;
             }
         };
+        // keep_conn (fastcgi_keep_conn) — sets the FCGI_KEEP_CONN flag
+        // and enables pooling/reuse of the responder connection
+        let keep_conn = plan.keep_conn;
+        // connection-pool key (Some only with keep_conn): the target
+        // identifier the fd is returned to on a clean END_REQUEST
+        let pool_key = if keep_conn {
+            Some(match &target {
+                FastcgiTarget::Tcp(addr) => format!("tcp:{addr}"),
+                FastcgiTarget::Unix(path) => format!("unix:{}", path.display()),
+            })
+        } else {
+            None
+        };
         let body = std::mem::take(&mut conn.body_buf);
-        let req_buf = match build_request(&plan.params, &body) {
+        let req_buf = match build_request(&plan.params, &body, keep_conn) {
             Ok(b) => b,
             Err(BuildError::ParamsTooLarge) => {
                 // cf. the vendor's "fastcgi request record is too big" ALERT
@@ -7546,6 +7651,40 @@ impl HttpServer {
             }
             FastcgiTarget::Unix(path) => (libc::AF_UNIX, to_sockaddr_unix(path)),
         };
+        let (sa_domain, sa, sa_len) = match sa_res {
+            Ok(v) => v,
+            Err(e) => {
+                ngx_core::ngx_warn!("fastcgi sockaddr failed: {}", e);
+                self.fastcgi_failed(conn, 502);
+                return;
+            }
+        };
+        debug_assert_eq!(sa_domain, domain);
+        // reuse: with keep_conn, pop an idle pooled connection (already
+        // connected) and send the request opening directly — skipping
+        // the connect phase (cf. the keepalive module's cached-peer
+        // fetch). Pooled connections are probed alive before reuse; a
+        // stale one the responder closed while idle is dropped in
+        // favour of the next pooled connection or a fresh socket.
+        let reuse_fd = pool_key
+            .as_deref()
+            .and_then(|k| self.pop_live_fastcgi_conn(k));
+        if let Some(fd) = reuse_fd {
+            conn.fastcgi = Some(Box::new(FastcgiSession {
+                sockaddr: sa,
+                sa_len,
+                fd,
+                phase: FastcgiPhase::Sending,
+                read_buf: Arc::from(vec![0u8; READ_BUF_CAP].into_boxed_slice()),
+                req_buf,
+                req_off: 0,
+                scanner: RecordScanner::new(),
+                timeouts,
+                pool_key,
+            }));
+            self.fastcgi_send_request(conn);
+            return;
+        }
         // make_upstream_socket: socket/fcntl failure unified as -1 (fd
         // already closed internally) — blocking fds never enter the
         // io_uring path (cf. proxy_connect)
@@ -7555,18 +7694,6 @@ impl HttpServer {
             self.fastcgi_failed(conn, 502);
             return;
         }
-        let (sa_domain, sa, sa_len) = match sa_res {
-            Ok(v) => v,
-            Err(e) => {
-                ngx_core::ngx_warn!("fastcgi sockaddr failed: {}", e);
-                unsafe {
-                    libc::close(fd);
-                }
-                self.fastcgi_failed(conn, 502);
-                return;
-            }
-        };
-        debug_assert_eq!(sa_domain, domain);
         conn.fastcgi = Some(Box::new(FastcgiSession {
             sockaddr: sa,
             sa_len,
@@ -7577,6 +7704,7 @@ impl HttpServer {
             req_off: 0,
             scanner: RecordScanner::new(),
             timeouts,
+            pool_key,
         }));
         conn.state = ConnState::FastcgiConnecting;
         let nc = self.slab.insert(Task::Conn(conn));
@@ -7841,7 +7969,18 @@ impl HttpServer {
             if sess.scanner.finished() {
                 let stdout = std::mem::take(&mut sess.scanner.stdout);
                 let stderr = std::mem::take(&mut sess.scanner.stderr);
-                drop(sess); // close the responder fd (v1: no keepalive pool)
+                // clean completion (END_REQUEST seen, the connection is
+                // still open) → return the fd to the pool for reuse
+                // (cf. the keepalive module: only a cleanly completed
+                // exchange is cached). Without keep_conn the session's
+                // pool_key is None and Drop closes the fd as before.
+                if let Some(key) = sess.pool_key.take() {
+                    if sess.fd >= 0 && self.fastcgi_pool_has_room(FASTCGI_POOL_CAP, &key) {
+                        self.fastcgi_pool.entry(key).or_default().push(sess.fd);
+                        sess.fd = -1; // a pooled fd must not be closed by Drop
+                    }
+                }
+                drop(sess);
                 self.finish_fastcgi(conn, stdout, stderr);
                 return;
             }
@@ -9287,8 +9426,9 @@ mod tests {
     use ngx_event::timer::{one_shot, timespec};
     use std::fs;
     use std::io::{BufRead, BufReader, Read, Write};
-    use std::net::TcpStream;
+    use std::net::{TcpListener, TcpStream};
     use std::path::{Path, PathBuf};
+    use std::sync::atomic::AtomicUsize;
 
     // make_upstream_socket: the successful fd must be non-blocking; socket failure
     // returns -1 (the fcntl-failure path cannot be injected — the defensive branch is guaranteed by code review)
@@ -16505,6 +16645,101 @@ mod tests {
         (addr, capture, h)
     }
 
+    /// Read one FastCGI request opening from a stream (records until
+    /// the empty STDIN terminator). Returns `Ok(false)` on EOF (the
+    /// peer closed the connection).
+    fn read_fastcgi_request(stream: &mut TcpStream) -> std::io::Result<bool> {
+        let mut buf: Vec<u8> = Vec::new();
+        let mut tmp = [0u8; 65536];
+        loop {
+            let n = stream.read(&mut tmp)?;
+            if n == 0 {
+                return Ok(false); // EOF — the peer closed
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            // consume complete records; the empty STDIN terminates the request
+            loop {
+                if buf.len() < 8 {
+                    break;
+                }
+                let rtype = buf[1];
+                let len = ((buf[4] as usize) << 8) | buf[5] as usize;
+                let pad = buf[6] as usize;
+                if buf.len() < 8 + len + pad {
+                    break;
+                }
+                buf.drain(..8 + len + pad);
+                if rtype == crate::fastcgi::FCGI_STDIN && len == 0 {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+
+    /// Spawn a keep-alive-aware fake responder (cf. php-fpm under
+    /// FCGI_KEEP_CONN): accepts connections in a loop — counting each —
+    /// and, per connection, serves successive FastCGI requests until
+    /// the peer closes. The counters let a test assert whether anginx
+    /// reused one pooled connection or opened a fresh one per request.
+    /// `stop` (set by the test) ends the accept loop.
+    fn spawn_keepalive_fpm(
+        response: Vec<u8>,
+    ) -> (
+        SocketAddr,
+        Arc<AtomicUsize>,
+        Arc<AtomicUsize>,
+        Arc<AtomicBool>,
+        std::thread::JoinHandle<()>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        // non-blocking accept: the loop polls the stop flag between
+        // accepts (TcpListener has no accept timeout in std)
+        listener.set_nonblocking(true).unwrap();
+        let conns = Arc::new(AtomicUsize::new(0));
+        let reqs = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (c2, r2, s2) = (conns.clone(), reqs.clone(), stop.clone());
+        let h = std::thread::spawn(move || {
+            while !s2.load(Ordering::Relaxed) {
+                let mut stream = match listener.accept() {
+                    Ok((s, _)) => s,
+                    Err(e) => {
+                        if e.kind() == std::io::ErrorKind::WouldBlock {
+                            std::thread::sleep(std::time::Duration::from_millis(20));
+                            continue;
+                        }
+                        break; // listener closed / real error
+                    }
+                };
+                c2.fetch_add(1, Ordering::Relaxed);
+                // accept may inherit the listener's non-blocking flag —
+                // force a blocking stream with a read timeout so the serve
+                // loop waits for the next request (and notices EOF when
+                // anginx closes the connection)
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                // serve successive requests on this connection until the
+                // peer closes (EOF) — keeping it open between requests is
+                // exactly what FCGI_KEEP_CONN asks of the responder
+                loop {
+                    match read_fastcgi_request(&mut stream) {
+                        Ok(true) => {
+                            r2.fetch_add(1, Ordering::Relaxed);
+                            if stream.write_all(&response).is_err() {
+                                break;
+                            }
+                            let _ = stream.flush();
+                        }
+                        Ok(false) => break, // EOF
+                        Err(_) => break,
+                    }
+                }
+            }
+        });
+        (addr, conns, reqs, stop, h)
+    }
+
     /// Fastcgi test server config (server-level pass + params; the
     /// handler claims every request — registry order: fastcgi before
     /// static). `gzip_on` enables the http-level gzip for the filter-
@@ -16515,7 +16750,7 @@ mod tests {
         params: Vec<(String, String)>,
         gzip_on: bool,
     ) -> Arc<HttpConfig> {
-        fcgi_config_inner(target, root, params, gzip_on, None)
+        fcgi_config_inner(target, root, params, gzip_on, None, None)
     }
 
     /// `fcgi_config` with a server-level split regex (for
@@ -16527,7 +16762,18 @@ mod tests {
         split_pat: &str,
     ) -> Arc<HttpConfig> {
         let rx = crate::config::CompiledRegex::new(split_pat, false).unwrap();
-        fcgi_config_inner(target, root, params, false, Some(rx))
+        fcgi_config_inner(target, root, params, false, Some(rx), None)
+    }
+
+    /// `fcgi_config` with `fastcgi_keep_conn` set (for the connection
+    /// reuse tests).
+    fn fcgi_config_keep_conn(
+        target: String,
+        root: PathBuf,
+        params: Vec<(String, String)>,
+        keep_conn: bool,
+    ) -> Arc<HttpConfig> {
+        fcgi_config_inner(target, root, params, false, None, Some(keep_conn))
     }
 
     fn fcgi_config_inner(
@@ -16536,6 +16782,7 @@ mod tests {
         params: Vec<(String, String)>,
         gzip_on: bool,
         split: Option<crate::config::CompiledRegex>,
+        keep_conn: Option<bool>,
     ) -> Arc<HttpConfig> {
         Arc::new(HttpConfig {
             sub_filter: Default::default(),
@@ -16552,6 +16799,7 @@ mod tests {
                     split,
                     index: None,
                     timeouts: crate::config::FastcgiTimeoutOverride::default(),
+                    keep_conn,
                 },
                 server_name: vec![],
                 default_server: false,
@@ -16808,6 +17056,134 @@ mod tests {
         assert_eq!(mr.status, 200);
         assert_eq!(mr.body.len(), total);
         assert_eq!(mr.body, body);
+        handle.stop();
+        jh.join().unwrap();
+        fh.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// The MSG_PEEK liveness probe behind pooled-connection reuse: an
+    /// idle connection (peer open, no pending data) reads as alive; a
+    /// connection whose peer closed reads as stale (EOF).
+    #[test]
+    fn fastcgi_conn_alive_probe() {
+        let mut sv = [0 as libc::c_int; 2];
+        assert_eq!(
+            unsafe {
+                libc::socketpair(
+                    libc::AF_UNIX,
+                    libc::SOCK_STREAM | libc::SOCK_CLOEXEC,
+                    0,
+                    sv.as_mut_ptr(),
+                )
+            },
+            0
+        );
+        let (a, b) = (sv[0], sv[1]);
+        assert!(
+            HttpServer::fastcgi_conn_alive(a),
+            "空闲连接（对端打开、无待决数据）应判存活"
+        );
+        // closing the peer → the probe reads EOF → stale
+        unsafe {
+            libc::close(b);
+        }
+        assert!(
+            !HttpServer::fastcgi_conn_alive(a),
+            "对端关闭后应判死亡（陈旧连接）"
+        );
+        unsafe {
+            libc::close(a);
+        }
+    }
+
+    /// `fastcgi_keep_conn on` → the responder connection is pooled after
+    /// a clean END_REQUEST and reused by the next request: the fake
+    /// responder must see ONE connection serving TWO requests.
+    #[test]
+    fn fastcgi_keep_conn_reuses_connection() {
+        let root = test_root("fcgi-keepalive");
+        let body = b"ok";
+        let resp = canned(
+            "HTTP/1.1 200 OK",
+            &[
+                "Content-Type: text/plain",
+                &format!("Content-Length: {}", body.len()),
+            ],
+            body,
+        );
+        let (faddr, conns, reqs, stop, fh) = spawn_keepalive_fpm(resp);
+        let config = fcgi_config_keep_conn(faddr.to_string(), root.to_path_buf(), vec![], true);
+        let (jh, handle, addr) = spawn_config(config);
+        // request 1 on its own client connection; reading the response to
+        // completion guarantees the exchange finished (and the connection
+        // was pooled) before request 2 arrives — no reuse race
+        {
+            let mut s = connect(addr);
+            s.write_all(b"GET /index.php HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+                .unwrap();
+            let mut r = BufReader::new(s);
+            let mr = read_message(&mut r);
+            assert_eq!(mr.status, 200);
+            assert_eq!(mr.body, body);
+        }
+        // request 2 on a fresh client connection → anginx must reuse the
+        // pooled responder connection rather than open a new one
+        {
+            let mut s = connect(addr);
+            s.write_all(b"GET /index.php HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+                .unwrap();
+            let mut r = BufReader::new(s);
+            let mr = read_message(&mut r);
+            assert_eq!(mr.status, 200);
+            assert_eq!(mr.body, body);
+        }
+        assert_eq!(
+            conns.load(Ordering::Relaxed),
+            1,
+            "keep_conn 应复用同一 responder 连接"
+        );
+        assert_eq!(reqs.load(Ordering::Relaxed), 2, "两个请求都应被服务");
+        stop.store(true, Ordering::Relaxed);
+        handle.stop();
+        jh.join().unwrap();
+        fh.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Negative control: `fastcgi_keep_conn off` → each request opens a
+    /// fresh responder connection (the responder sees TWO connections).
+    #[test]
+    fn fastcgi_no_keep_conn_opens_fresh_connection() {
+        let root = test_root("fcgi-nokeepalive");
+        let body = b"ok";
+        let resp = canned(
+            "HTTP/1.1 200 OK",
+            &[
+                "Content-Type: text/plain",
+                &format!("Content-Length: {}", body.len()),
+            ],
+            body,
+        );
+        let (faddr, conns, reqs, stop, fh) = spawn_keepalive_fpm(resp);
+        let config = fcgi_config_keep_conn(faddr.to_string(), root.to_path_buf(), vec![], false);
+        let (jh, handle, addr) = spawn_config(config);
+        for _ in 0..2 {
+            let mut s = connect(addr);
+            s.write_all(b"GET /index.php HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+                .unwrap();
+            let mut r = BufReader::new(s);
+            let mr = read_message(&mut r);
+            assert_eq!(mr.status, 200);
+            assert_eq!(mr.body, body);
+        }
+        assert_eq!(
+            conns.load(Ordering::Relaxed),
+            2,
+            "无 keep_conn → 每请求一条新连接"
+        );
+        assert_eq!(reqs.load(Ordering::Relaxed), 2);
+        stop.store(true, Ordering::Relaxed);
         handle.stop();
         jh.join().unwrap();
         fh.join().unwrap();
