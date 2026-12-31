@@ -311,16 +311,47 @@ pub struct ProxyPassConfig {
     pub uri: Option<String>,
 }
 
+/// FastCGI responder target (cf. the vendor's `ngx_sockaddr_t`: an
+/// IP-literal TCP endpoint or a unix-socket path — `fastcgi_pass`
+/// accepts `host:port` or `unix:/path`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FastcgiTarget {
+    /// TCP endpoint (IP literal).
+    Tcp(std::net::SocketAddr),
+    /// Unix-socket path.
+    Unix(std::path::PathBuf),
+}
+
+impl FastcgiTarget {
+    /// Parse a `fastcgi_pass` spec: `unix:/path` → [`FastcgiTarget::Unix`]
+    /// (non-empty path); otherwise an IP-literal `host:port` →
+    /// [`FastcgiTarget::Tcp`]. `None` = not a valid target spec — the
+    /// config-time validator and the request-time pipeline share this
+    /// single source of truth.
+    pub fn parse(spec: &str) -> Option<Self> {
+        if let Some(rest) = spec.strip_prefix("unix:") {
+            if rest.is_empty() {
+                return None;
+            }
+            return Some(FastcgiTarget::Unix(std::path::PathBuf::from(rest)));
+        }
+        spec.parse::<std::net::SocketAddr>()
+            .ok()
+            .map(FastcgiTarget::Tcp)
+    }
+}
+
 /// FastCGI configuration (subset of ngx_http_fastcgi_module — shared by
-/// the server and location levels; v1 scope: an IP-literal
-/// `fastcgi_pass` target, `fastcgi_param` values (literal + variables),
-/// `fastcgi_split_path_info`, `fastcgi_index` and the
-/// `fastcgi_*_timeout` directives; unix-socket targets, the upstream
-/// keepalive pool and the streaming relay are deferred).
+/// the server and location levels; v1 scope: an IP-literal or
+/// unix-socket `fastcgi_pass` target, `fastcgi_param` values (literal +
+/// variables), `fastcgi_split_path_info`, `fastcgi_index` and the
+/// `fastcgi_*_timeout` directives; the upstream keepalive pool and the
+/// streaming relay are deferred).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FastcgiConf {
-    /// `fastcgi_pass host:port` — the responder target (IP literal,
-    /// config-time validated; `None` = unset).
+    /// `fastcgi_pass` — the responder target: an IP-literal `host:port`
+    /// or a `unix:/path` socket (config-time validated via
+    /// [`FastcgiTarget::parse`]; `None` = unset).
     pub pass: Option<String>,
     /// `fastcgi_param name value` entries in declaration order
     /// (appended after the standard parameter set at request time;
@@ -2019,31 +2050,14 @@ pub(crate) fn parse_proxy_pass(d: &Directive) -> Result<ProxyPassConfig, ConfigE
 /// the config-check message).
 pub(crate) fn parse_fastcgi_pass(d: &Directive) -> Result<String, ConfigError> {
     let s = first_arg(d, "fastcgi_pass")?;
-    // fastcgi_pass carries no URI part (cf. the vendor's target being
-    // a pure addr) — a '/' tail is rejected up front
-    if s.contains('/') {
+    // the target spec must parse as a unix-socket path (`unix:/path`) or
+    // an IP-literal `host:port` (cf. the vendor's ngx_sockaddr_t target —
+    // no URI part); the raw spec is stored and interpreted by the
+    // request-time pipeline ([`FastcgiTarget::parse`])
+    if FastcgiTarget::parse(&s).is_none() {
         return Err(ConfigError::LocationInvalid(format!(
-            "fastcgi_pass takes no URI part, got '{}'",
+            "fastcgi_pass takes a unix socket path ('unix:/path') or an IP-literal host:port, got '{}'",
             s
-        )));
-    }
-    let (hostport, _) = match s.rsplit_once(':') {
-        Some(v) => v,
-        None => {
-            return Err(ConfigError::LocationInvalid(format!(
-                "fastcgi_pass requires host:port, got '{}'",
-                s
-            )))
-        }
-    };
-    let (host, _port) = split_hostport(hostport, &s)?;
-    // IP-literal validation (bracketed IPv6 tolerated — the v1 target
-    // set is IP literals only)
-    let bare = host.trim_start_matches('[').trim_end_matches(']');
-    if bare.parse::<std::net::IpAddr>().is_err() {
-        return Err(ConfigError::LocationInvalid(format!(
-            "fastcgi_pass host must be an IP literal, got '{}'",
-            host
         )));
     }
     Ok(s.clone())
@@ -4864,6 +4878,19 @@ mod tests {
         ));
         // hostname (non-IP) rejected in v1
         let d = dir("fastcgi_pass", &["backend:9000"]);
+        assert!(matches!(
+            parse_fastcgi_pass(&d),
+            Err(ConfigError::LocationInvalid(_))
+        ));
+        // unix-socket target accepted (cf. the vendor's unix family)
+        let d = dir("fastcgi_pass", &["unix:/run/php-fpm.sock"]);
+        assert_eq!(
+            parse_fastcgi_pass(&d).unwrap(),
+            "unix:/run/php-fpm.sock",
+            "unix 路径原样存储（请求期解析）"
+        );
+        // unix: with an empty path rejected
+        let d = dir("fastcgi_pass", &["unix:"]);
         assert!(matches!(
             parse_fastcgi_pass(&d),
             Err(ConfigError::LocationInvalid(_))

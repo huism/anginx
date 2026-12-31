@@ -238,6 +238,45 @@ pub fn to_sockaddr(addr: SocketAddr) -> io::Result<(libc::c_int, sockaddr_storag
     }
 }
 
+/// Build an AF_UNIX `sockaddr_un` inside a `sockaddr_storage` for a
+/// unix-socket endpoint (cf. the vendor's `ngx_sockaddr_t` unix family —
+/// `fastcgi_pass unix:/path`). Returns `(AF_UNIX, storage, len)`.
+///
+/// ```
+/// use ngx_event::listener::to_sockaddr_unix;
+/// let (domain, _sa, _len) =
+///     to_sockaddr_unix(std::path::Path::new("/tmp/x.sock")).unwrap();
+/// assert_eq!(domain, libc::AF_UNIX);
+/// ```
+pub fn to_sockaddr_unix(
+    path: &std::path::Path,
+) -> io::Result<(libc::c_int, sockaddr_storage, socklen_t)> {
+    use std::os::unix::ffi::OsStrExt;
+    let mut storage: sockaddr_storage = unsafe { mem::zeroed() };
+    let sa = unsafe { &mut *((&mut storage) as *mut sockaddr_storage as *mut libc::sockaddr_un) };
+    sa.sun_family = libc::AF_UNIX as _;
+    let bytes = path.as_os_str().as_bytes();
+    if bytes.len() >= sa.sun_path.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "unix socket path too long",
+        ));
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            bytes.as_ptr(),
+            // c_char signedness varies by target (i8 on x86_64, u8 on
+            // aarch64) — cast through .cast() so the copy is type-stable
+            // across architectures without an `as` cast clippy flags
+            sa.sun_path.as_mut_ptr().cast::<u8>(),
+            bytes.len(),
+        );
+        sa.sun_path[bytes.len()] = 0;
+    }
+    let len = mem::size_of::<libc::sockaddr_un>() as socklen_t;
+    Ok((libc::AF_UNIX, storage, len))
+}
+
 /// Convert a `sockaddr_storage` back to a [`SocketAddr`] (for
 /// `local_addr`/`getpeername`). Public for reuse by ngx-http's
 /// http_server.
@@ -289,6 +328,27 @@ mod tests {
         assert!(l.fd() >= 0);
         assert_ne!(l.addr.port(), 0, "内核应分配实际端口");
         assert_eq!(l.addr.ip().to_string(), "127.0.0.1");
+    }
+
+    /// to_sockaddr_unix builds an AF_UNIX sockaddr_un (cf. the vendor's
+    /// unix-family ngx_sockaddr_t): family, length, the NUL-terminated
+    /// path, and an over-long path rejected.
+    #[test]
+    fn to_sockaddr_unix_builds_sockaddr_un() {
+        let (domain, sa, len) = to_sockaddr_unix(std::path::Path::new("/tmp/fcgi-x.sock")).unwrap();
+        assert_eq!(domain, libc::AF_UNIX);
+        assert_eq!(
+            len,
+            std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t
+        );
+        let sun = unsafe { &*(&sa as *const sockaddr_storage as *const libc::sockaddr_un) };
+        assert_eq!(sun.sun_family as i32, libc::AF_UNIX);
+        // the path is stored NUL-terminated in sun_path
+        let stored =
+            unsafe { std::ffi::CStr::from_ptr(sun.sun_path.as_ptr() as *const libc::c_char) };
+        assert_eq!(stored.to_bytes(), b"/tmp/fcgi-x.sock");
+        // over-long path rejected (sun_path capacity)
+        assert!(to_sockaddr_unix(std::path::Path::new(&"a".repeat(200))).is_err());
     }
 
     #[test]

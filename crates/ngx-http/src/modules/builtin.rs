@@ -1275,7 +1275,7 @@ fn proxy_content_handler(ctx: &PhaseCtx<'_>) -> PhaseOutcome {
 /// CONTENT-phase handler producing a `FastcgiPlan`; the io_uring
 /// responder pipeline is executed by `http_server` (decision/execution
 /// separation, cf. the proxy module). v1 scope: HTTP/1.1 clients,
-/// IP-literal targets, fully buffered responses.
+/// IP-literal or unix-socket targets, fully buffered responses.
 pub struct FastcgiModule;
 
 const FASTCGI_COMMANDS: &[CommandDef] = &[
