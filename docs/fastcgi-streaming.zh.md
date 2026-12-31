@@ -127,9 +127,11 @@ body）；`ngx_http_fastcgi_process_header` 解析头部、框架由头部而定
    fd、非框架长度完成时——镜像缓冲路径的干净 END_REQUEST 回池
    （`http_server.rs:7977-7982`）+ 会话 42 keepalive 工作。干净结束的
    流式响应将其连接归还 `fastcgi_pool`。
-6. **h2 不在范围。** h2 + fastcgi 为 501（`http_server.rs:3885-3888`）；
-   仅需 HTTP/1.x 中继而（h2 `StreamFraming` setup 于 `:5156` +
-   `h2_append_data_frames` 不适用）。
+6. **h2——已被取代（会话 44）。** 本设计撰写时 h2 + fastcgi 为 501
+   （仅 HTTP/1.x 中继在范围）。余留项已于会话 44 了结（分支
+   `feat/h2-fastcgi`）：h2 流任务携带 fastcgi 后端，中继在 h2 线级
+   机制内镜像本文档的 HTTP/1 路径——设计 + 实现记录见
+   [`h2-fastcgi.zh.md`](h2-fastcgi.zh.md)。
 
 ## 5. 实现计划（接线清单）
 

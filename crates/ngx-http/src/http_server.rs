@@ -260,15 +260,17 @@ enum Task {
     Heartbeat,
     Signal(SignalTask),
     Conn(HttpConn),
-    /// h2 proxy stream task (mirrors ngx_http_v2's stream → upstream
-    /// binding — an independent slab task carrying a per-connection
-    /// upstream state machine, borrowing the client fd for writes)
-    H2Stream(Box<H2ProxyStream>),
+    /// h2 upstream stream task (mirrors ngx_http_v2's stream →
+    /// upstream binding — an independent slab task carrying a
+    /// per-connection upstream state machine (proxy or fastcgi
+    /// backend), borrowing the client fd for writes)
+    H2Stream(Box<H2UpstreamStream>),
 }
 
-/// h2 connection-level proxy shared state (coordination between the
+/// h2 connection-level upstream shared state (coordination between the
 /// conn task and stream tasks: single active stream + queue + deferred
-/// frame buffer under the single-writer discipline).
+/// frame buffer under the single-writer discipline — the proxy and
+/// fastcgi backends share it).
 struct H2Shared {
     /// Active-stream occupancy (true = the stream task holds the
     /// client fd write right)
@@ -300,8 +302,9 @@ struct H2Shared {
     /// Abort signal (RST_STREAM / connection close — checked at every
     /// operation entry point of stream tasks)
     abort: Arc<AtomicBool>,
-    /// Queued proxy requests (fully resolved elements — the next
-    /// stream task continues directly from them)
+    /// Queued upstream requests (fully resolved elements — proxy or
+    /// fastcgi backend; the next stream task continues directly from
+    /// them)
     queue: VecDeque<H2Queued>,
     /// Output frames deferred by the conn task during the busy period
     /// (stream tasks flush them on its behalf — single writer)
@@ -431,19 +434,40 @@ enum H2ReqOutcome {
         req: ParsedRequest,
         body: Vec<u8>,
     },
+    /// FastCGI plan (a stream task takes over; body is the h2-buffered
+    /// request body feeding the STDIN stream)
+    Fastcgi {
+        plan: FastcgiPlan,
+        req: ParsedRequest,
+        body: Vec<u8>,
+    },
 }
 
-/// Elements of a queued h2 proxy request.
+/// Upstream backend of a queued h2 request (the plan-side
+/// discriminator — the priority queue schedules proxy and fastcgi
+/// streams through the one tree, cf. ngx_http_v2's single stream
+/// queue).
+enum H2Backend {
+    /// proxy_pass upstream
+    Proxy {
+        pass: ProxyPassConfig,
+        upstream_uri: Vec<u8>,
+        timeouts: ProxyTimeouts,
+        /// Retry policy (cf. ngx_http_upstream_next classes — gates
+        /// connect-level address failover on the DNS path)
+        retry: config::NextUpstreamPolicy,
+    },
+    /// fastcgi_pass responder (target: config-validated IP literal or
+    /// unix socket — no DNS, no retry; cf. the fastcgi module's plan)
+    Fastcgi(FastcgiPlan),
+}
+
+/// Elements of a queued h2 upstream request.
 struct H2Queued {
     stream_id: u32,
     req: ParsedRequest,
-    pass: ProxyPassConfig,
-    upstream_uri: Vec<u8>,
-    timeouts: ProxyTimeouts,
-    /// Retry policy (cf. ngx_http_upstream_next classes — gates
-    /// connect-level address failover on the DNS path)
-    retry: config::NextUpstreamPolicy,
     body: Vec<u8>,
+    backend: H2Backend,
     /// Stream priority (mirrors ngx_http_v2_node_t weight/dependency —
     /// queue scheduling input; default = root / weight 1)
     priority: StreamPriority,
@@ -463,30 +487,153 @@ enum H2Op {
     /// resumes the interrupted client write (cf. ngx_retry_write —
     /// the relay write is never dropped on a transient EAGAIN)
     WriteWait,
+    /// Upstream socket buffer full (request-opening write EAGAIN): a
+    /// POLLOUT wait resumes the interrupted write (the same
+    /// ngx_retry_write discipline over the upstream fd — the HTTP/1
+    /// write paths' parity)
+    UpstreamWriteWait,
 }
 
-/// h2 proxy stream task (mirrors ngx_http_v2's stream →
+/// Upstream backend of an h2 stream task. The h2 wire plumbing
+/// (window gating, lead/pending frame digestion, the single-writer
+/// client write, park/wake, the failure path, the queue continuation)
+/// is backend-agnostic; the upstream state machines diverge (the
+/// design record: docs/h2-fastcgi.md D1).
+enum H2Up {
+    /// proxy_pass upstream session
+    Proxy(Box<ProxySession>),
+    /// fastcgi_pass responder session
+    Fastcgi(Box<FastcgiSession>),
+}
+
+impl H2Up {
+    /// The responder fd (both sessions carry it; -1 = closed/pooled).
+    fn fd(&self) -> RawFd {
+        match self {
+            H2Up::Proxy(s) => s.fd,
+            H2Up::Fastcgi(s) => s.fd,
+        }
+    }
+
+    /// Shutdown-first close (the armed read may still complete late
+    /// into the session-owned buffer — cf. both sessions' `close_fd`).
+    fn close_fd(&mut self) {
+        match self {
+            H2Up::Proxy(s) => s.close_fd(),
+            H2Up::Fastcgi(s) => s.close_fd(),
+        }
+    }
+
+    /// Phase timeouts (the merged `*_timeout` triple).
+    fn timeouts(&self) -> &ProxyTimeouts {
+        match self {
+            H2Up::Proxy(s) => &s.timeouts,
+            H2Up::Fastcgi(s) => &s.timeouts,
+        }
+    }
+
+    /// Connect-SQE parts: the fd + the stable sockaddr address/length
+    /// (the sockaddr lives inside the task Box heap — stable until the
+    /// task teardown; cf. the register-site SAFETY notes).
+    fn connect_parts(&self) -> (RawFd, *const sockaddr, socklen_t) {
+        match self {
+            H2Up::Proxy(s) => (
+                s.fd,
+                &s.sockaddr as *const sockaddr_storage as *const sockaddr,
+                s.sa_len,
+            ),
+            H2Up::Fastcgi(s) => (
+                s.fd,
+                &s.sockaddr as *const sockaddr_storage as *const sockaddr,
+                s.sa_len,
+            ),
+        }
+    }
+
+    /// Request-opening write parts: the fd + the unwritten `req_buf`
+    /// slice (the heap address is stable — cf. the register-site
+    /// SAFETY notes).
+    fn write_parts(&self) -> (RawFd, *const u8, usize) {
+        match self {
+            H2Up::Proxy(s) => {
+                let buf = &s.req_buf[s.req_off..];
+                (s.fd, buf.as_ptr(), buf.len())
+            }
+            H2Up::Fastcgi(s) => {
+                let buf = &s.req_buf[s.req_off..];
+                (s.fd, buf.as_ptr(), buf.len())
+            }
+        }
+    }
+
+    /// Advance the request-opening write offset; true when the opening
+    /// is fully written.
+    fn bump_req(&mut self, n: usize) -> bool {
+        match self {
+            H2Up::Proxy(s) => {
+                s.req_off += n;
+                s.req_off >= s.req_buf.len()
+            }
+            H2Up::Fastcgi(s) => {
+                s.req_off += n;
+                s.req_off >= s.req_buf.len()
+            }
+        }
+    }
+
+    /// Connect completion → the request-opening send phase.
+    fn set_sending(&mut self) {
+        match self {
+            H2Up::Proxy(s) => s.phase = ProxyPhase::Sending,
+            H2Up::Fastcgi(s) => s.phase = FastcgiPhase::Sending,
+        }
+    }
+
+    /// Re-target the socket after a connect failure (the failover
+    /// path — proxy only in practice: the fastcgi targets are
+    /// config-validated literals/unix sockets without a candidate
+    /// list).
+    fn set_connecting(&mut self, sa: sockaddr_storage, sa_len: socklen_t, fd: RawFd) {
+        match self {
+            H2Up::Proxy(s) => {
+                s.sockaddr = sa;
+                s.sa_len = sa_len;
+                s.fd = fd;
+                s.phase = ProxyPhase::Connecting;
+            }
+            H2Up::Fastcgi(s) => {
+                s.sockaddr = sa;
+                s.sa_len = sa_len;
+                s.fd = fd;
+                s.phase = FastcgiPhase::Connecting;
+            }
+        }
+    }
+}
+
+/// h2 upstream stream task (mirrors ngx_http_v2's stream →
 /// ngx_http_upstream binding; a scoped implementation of the deviation
-/// fix).
+/// fix). Carries either backend (proxy / fastcgi — docs/h2-fastcgi.md
+/// D1); the h2 wire plumbing is backend-agnostic.
 ///
 /// Deviation notes (docs/user-guide.md §8):
 /// - Single active stream + queue (nginx runs concurrent upstreams
 ///   across streams)
-/// - DATA ignores the send window (16384-byte frame chunking is always
-///   legal; over-window risk deferred to later work)
-struct H2ProxyStream {
+struct H2UpstreamStream {
     shared: Arc<Mutex<H2Shared>>,
     stream_id: u32,
     req: ParsedRequest,
     /// Upstream state machine (**Box**: heap-stable addresses for the
     /// in-flight SQE references — sockaddr / req_buf / read_buf)
-    upstream: Box<ProxySession>,
+    backend: H2Up,
     /// Remaining resolved addresses for connect-level failover (cf.
     /// round_robin's naddrs peer budget — multi-address = multi-peer;
-    /// a connect failure retries the next address before 502)
+    /// a connect failure retries the next address before 502; empty
+    /// for the fastcgi backend — no DNS path)
     dns_candidates: Vec<SocketAddr>,
     /// Retry policy (cf. ngx_http_upstream_next — the `error` class
-    /// gate for connect-level address failover; `off` disables it)
+    /// gate for connect-level address failover; `off` disables it;
+    /// unused for the fastcgi backend — v1 has no retry)
     retry: config::NextUpstreamPolicy,
     op: H2Op,
     /// HEADERS frame already sent (error-path criterion: not sent →
@@ -519,6 +666,24 @@ struct H2ProxyStream {
     config: Arc<HttpConfig>,
 }
 
+impl H2UpstreamStream {
+    /// Relay progress (backend-agnostic view of the streaming state):
+    /// `(finishing, framing total, sent)` — `None` when no streaming
+    /// state exists (the no-body / not-yet-started responses).
+    fn relay_view(&self) -> Option<(bool, Option<usize>, usize)> {
+        match &self.backend {
+            H2Up::Proxy(s) => s
+                .stream
+                .as_ref()
+                .map(|st| (st.finishing, st.framing.length(), st.sent)),
+            H2Up::Fastcgi(s) => s
+                .stream
+                .as_ref()
+                .map(|st| (st.finishing, st.framing.length(), st.sent)),
+        }
+    }
+}
+
 /// Address buffer referenced by the accept SQE (stable heap address of
 /// the Box, alive until the server is dropped).
 struct AcceptCtx {
@@ -541,8 +706,8 @@ unsafe impl Send for HttpConn {}
 unsafe impl Sync for HttpConn {}
 // h2 stream task: single-threaded event-loop model (UnsafeCell constrained by slab cookie generation
 // discipline — cf. the HttpConn same-shape declaration)
-unsafe impl Send for H2ProxyStream {}
-unsafe impl Sync for H2ProxyStream {}
+unsafe impl Send for H2UpstreamStream {}
+unsafe impl Sync for H2UpstreamStream {}
 unsafe impl Send for SignalTask {}
 unsafe impl Sync for SignalTask {}
 
@@ -1004,6 +1169,26 @@ impl FastcgiSession {
             }
             self.fd = -1;
         }
+    }
+
+    /// A failed-task placeholder (cf. ProxySession::dummy — fd = -1 →
+    /// Drop does not close it; the preset error-frame task never reads
+    /// or writes the session, so the read buffer stays empty).
+    fn dummy() -> Box<FastcgiSession> {
+        Box::new(FastcgiSession {
+            sockaddr: unsafe { mem::zeroed() },
+            sa_len: 0,
+            fd: -1,
+            phase: FastcgiPhase::Sending,
+            read_buf: Arc::from(&[][..]),
+            req_buf: Vec::new(),
+            req_off: 0,
+            scanner: RecordScanner::new(),
+            timeouts: ProxyTimeouts::default(),
+            pool_key: None,
+            head: HeadParser::new(),
+            stream: None,
+        })
     }
 }
 
@@ -3705,16 +3890,41 @@ impl HttpServer {
                                 .as_ref()
                                 .and_then(|h| h.stream_priority(stream_id))
                                 .unwrap_or_default();
-                            if let Some(d) = self.dispatch_h2_proxy(
+                            if let Some(d) = self.dispatch_h2(
                                 &mut conn,
                                 H2Queued {
                                     stream_id,
                                     req,
-                                    pass,
-                                    upstream_uri,
-                                    timeouts,
-                                    retry,
                                     body,
+                                    backend: H2Backend::Proxy {
+                                        pass,
+                                        upstream_uri,
+                                        timeouts,
+                                        retry,
+                                    },
+                                    priority,
+                                },
+                            ) {
+                                deferred.push(d);
+                            }
+                        }
+                        H2ReqOutcome::Fastcgi { plan, req, body } => {
+                            // the fastcgi stream task takes over (the h2
+                            // wire plumbing is backend-agnostic — cf.
+                            // docs/h2-fastcgi.md D1); the same deferred
+                            // spawn + priority snapshot
+                            let priority = conn
+                                .h2
+                                .as_ref()
+                                .and_then(|h| h.stream_priority(stream_id))
+                                .unwrap_or_default();
+                            if let Some(d) = self.dispatch_h2(
+                                &mut conn,
+                                H2Queued {
+                                    stream_id,
+                                    req,
+                                    body,
+                                    backend: H2Backend::Fastcgi(plan),
                                     priority,
                                 },
                             ) {
@@ -3925,10 +4135,17 @@ impl HttpServer {
                     body: body.to_vec(),
                 };
             }
-            // fastcgi under an h2 client: v1 drives HTTP/1.1 connection
-            // pipelines only (the h2 stream-task relay extension is
-            // deferred) — 501 with the documented deviation
-            PhaseOutcome::Fastcgi(_) => error_page(version, 501, keep_alive),
+            PhaseOutcome::Fastcgi(plan) => {
+                // the fastcgi stream task takes over (the plan is
+                // protocol-agnostic — built from the phase context over
+                // the synthesized h2 request; the buffered h2 request
+                // body feeds the STDIN stream)
+                return H2ReqOutcome::Fastcgi {
+                    plan,
+                    req,
+                    body: body.to_vec(),
+                };
+            }
             PhaseOutcome::Response(r) => r,
             // no content module hit (registry add/remove consequence) → 404
             PhaseOutcome::Next => error_page(version, 404, keep_alive),
@@ -4607,18 +4824,20 @@ impl HttpServer {
         }
     }
 
-    // ---- h2 proxy stream task (independent slab stream task; scoped design deviation notes in
-    // docs/user-guide.md §8) ----
+    // ---- h2 upstream stream task (independent slab stream task; scoped
+    // design deviation notes in docs/user-guide.md §8 + the backend
+    // design record in docs/h2-fastcgi.md) ----
 
-    /// Proxy-decision dispatch (called by feed_h2): busy → queue;
-    /// otherwise create the stream task. Proxy-decision registration
-    /// (mirrors ngx_http_v2's create_stream → upstream binding):
-    /// busy/active/queue marks are set immediately; the stream-task
-    /// spawn is deferred until after feed_h2's frame handling — the
-    /// first feed's SETTINGS must enter lead_frames first (otherwise
-    /// stream frames would race ahead on the wire). When Some is
-    /// returned, the caller owns spawn_h2_stream.
-    fn dispatch_h2_proxy(
+    /// Upstream-decision dispatch (called by feed_h2): busy → queue;
+    /// otherwise create the stream task. Registration
+    /// (mirrors ngx_http_v2's create_stream → upstream binding — the
+    /// proxy and fastcgi backends share the one busy/active/queue
+    /// discipline): busy/active/queue marks are set immediately; the
+    /// stream-task spawn is deferred until after feed_h2's frame
+    /// handling — the first feed's SETTINGS must enter lead_frames
+    /// first (otherwise stream frames would race ahead on the wire).
+    /// When Some is returned, the caller owns spawn_h2_stream.
+    fn dispatch_h2(
         &self,
         conn: &mut HttpConn,
         q: H2Queued,
@@ -4673,18 +4892,30 @@ impl HttpServer {
 
     /// Stream-task creation (mirrors ngx_http_v2's create_stream →
     /// upstream init): resolve/socket (failure → a preset error-frame
-    /// task) → Connect SQE.
+    /// task) → Connect SQE. The backend dispatches the upstream
+    /// assembly (proxy: DNS + peer selection; fastcgi: the
+    /// config-validated target — cf. docs/h2-fastcgi.md D1).
     fn spawn_h2_stream(&mut self, shared: Arc<Mutex<H2Shared>>, q: H2Queued) {
         let H2Queued {
             stream_id,
             req,
+            body,
+            backend,
+            priority: _, // scheduling already consumed in take_next_queued
+        } = q;
+        if let H2Backend::Fastcgi(plan) = backend {
+            self.spawn_h2_fastcgi_stream(shared, stream_id, req, plan, body);
+            return;
+        }
+        let H2Backend::Proxy {
             pass,
             upstream_uri,
             timeouts,
             retry,
-            body,
-            priority: _, // scheduling already consumed in take_next_queued
-        } = q;
+        } = backend
+        else {
+            unreachable!("backend 已分支")
+        };
         // target resolution (cf. the upstream init peer selection)
         let (target_host, target_port): (String, u16) = match self.config.find_upstream(&pass.host)
         {
@@ -4741,7 +4972,7 @@ impl HttpServer {
                     shared,
                     stream_id,
                     req,
-                    ProxySession::dummy(),
+                    H2Up::Proxy(ProxySession::dummy()),
                     true,
                     502,
                     H2Op::ClientWrite,
@@ -4841,7 +5072,7 @@ impl HttpServer {
             pool_key.is_some(),
         );
         // socket/addr failure → preset 502-frame task (DNS already resolved by the caller)
-        let (op, out_pending, upstream, dead, dead_status) =
+        let (op, out_pending, backend, dead, dead_status) =
             match to_sockaddr(target).map(|(d, sa, l)| (target, d, sa, l)) {
                 Ok((_t, domain, sa, sa_len)) => {
                     // reuse pool connection: skip socket/connect (cf. the upstream init
@@ -4852,7 +5083,7 @@ impl HttpServer {
                             shared,
                             stream_id,
                             req,
-                            Box::new(ProxySession {
+                            H2Up::Proxy(Box::new(ProxySession {
                                 sockaddr: sa,
                                 sa_len,
                                 fd,
@@ -4886,7 +5117,7 @@ impl HttpServer {
                                     remote_ip: None,
                                 },
                                 reused: true,
-                            }),
+                            })),
                             false,
                             0,
                             H2Op::UpstreamWrite,
@@ -4903,7 +5134,7 @@ impl HttpServer {
                         (
                             H2Op::ClientWrite,
                             Self::h2_error_frames(stream_id, 502),
-                            ProxySession::dummy(),
+                            H2Up::Proxy(ProxySession::dummy()),
                             true,
                             502u16,
                         )
@@ -4911,7 +5142,7 @@ impl HttpServer {
                         (
                             H2Op::Connect,
                             Vec::new(),
-                            Box::new(ProxySession {
+                            H2Up::Proxy(Box::new(ProxySession {
                                 sockaddr: sa,
                                 sa_len,
                                 fd,
@@ -4945,7 +5176,7 @@ impl HttpServer {
                                     remote_ip: None,
                                 },
                                 reused: false,
-                            }),
+                            })),
                             false,
                             0,
                         )
@@ -4954,7 +5185,7 @@ impl HttpServer {
                 Err(_) => (
                     H2Op::ClientWrite,
                     Self::h2_error_frames(stream_id, 502),
-                    ProxySession::dummy(),
+                    H2Up::Proxy(ProxySession::dummy()),
                     true,
                     502,
                 ),
@@ -4963,13 +5194,184 @@ impl HttpServer {
             shared,
             stream_id,
             req,
-            upstream,
+            backend,
             dead,
             dead_status,
             op,
             out_pending,
             candidates,
             retry,
+        );
+    }
+
+    /// FastCGI stream-task assembly (mirrors the HTTP/1 `start_fastcgi`'s
+    /// opening assembly inside the h2 stream-task skeleton — cf.
+    /// docs/h2-fastcgi.md D1/D6): the target is config-validated (IP
+    /// literal or unix socket — no DNS path, no retry); the h2-buffered
+    /// request body feeds the STDIN stream; with `fastcgi_keep_conn` an
+    /// idle pooled connection is reused past the connect phase (the
+    /// MSG_PEEK liveness probe drops a stale one). Failures preset the
+    /// error-frame task (target parse / sockaddr / socket → 502; an
+    /// oversized parameter list → 500, cf. the vendor's request-record
+    /// ALERT).
+    fn spawn_h2_fastcgi_stream(
+        &mut self,
+        shared: Arc<Mutex<H2Shared>>,
+        stream_id: u32,
+        req: ParsedRequest,
+        plan: FastcgiPlan,
+        body: Vec<u8>,
+    ) {
+        // phase timeouts ride in the plan (the fastcgi_*_timeout
+        // directives — unset phases keep the 60s default)
+        let timeouts = plan.timeouts;
+        // keep_conn (fastcgi_keep_conn) — sets the FCGI_KEEP_CONN flag
+        // and enables pooling/reuse of the responder connection
+        let keep_conn = plan.keep_conn;
+        // the responder target: an IP-literal TCP endpoint or a
+        // unix-socket path (cf. the HTTP/1 pipeline — config-time
+        // validation should have caught a bad spec, the 502 fallback
+        // is defensive)
+        let target = match FastcgiTarget::parse(&plan.target) {
+            Some(t) => t,
+            None => {
+                ngx_core::ngx_warn!("fastcgi target parse failed: {}", plan.target);
+                self.spawn_h2_preset_fail(shared, stream_id, req, 502);
+                return;
+            }
+        };
+        // connection-pool key (Some only with keep_conn): the target
+        // identifier the fd is returned to on a clean END_REQUEST
+        let pool_key = if keep_conn {
+            Some(match &target {
+                FastcgiTarget::Tcp(addr) => format!("tcp:{addr}"),
+                FastcgiTarget::Unix(path) => format!("unix:{}", path.display()),
+            })
+        } else {
+            None
+        };
+        let req_buf = match build_request(&plan.params, &body, keep_conn) {
+            Ok(b) => b,
+            Err(BuildError::ParamsTooLarge) => {
+                // cf. the vendor's "fastcgi request record is too big" ALERT
+                ngx_core::ngx_warn!("fastcgi request record too big");
+                self.spawn_h2_preset_fail(shared, stream_id, req, 500);
+                return;
+            }
+        };
+        // socket family + address from the target (unix → AF_UNIX)
+        let (domain, sa_res) = match &target {
+            FastcgiTarget::Tcp(addr) => {
+                let domain = match addr {
+                    SocketAddr::V4(_) => libc::AF_INET,
+                    SocketAddr::V6(_) => libc::AF_INET6,
+                };
+                (domain, to_sockaddr(*addr))
+            }
+            FastcgiTarget::Unix(path) => (libc::AF_UNIX, to_sockaddr_unix(path)),
+        };
+        let (sa_domain, sa, sa_len) = match sa_res {
+            Ok(v) => v,
+            Err(e) => {
+                ngx_core::ngx_warn!("fastcgi sockaddr failed: {}", e);
+                self.spawn_h2_preset_fail(shared, stream_id, req, 502);
+                return;
+            }
+        };
+        debug_assert_eq!(sa_domain, domain);
+        // reuse: with keep_conn, pop an idle pooled connection (already
+        // connected) and send the request opening directly — skipping
+        // the connect phase (cf. the HTTP/1 reuse path)
+        let reuse_fd = pool_key
+            .as_deref()
+            .and_then(|k| self.pop_live_fastcgi_conn(k));
+        if let Some(fd) = reuse_fd {
+            let backend = H2Up::Fastcgi(Box::new(FastcgiSession {
+                sockaddr: sa,
+                sa_len,
+                fd,
+                phase: FastcgiPhase::Sending,
+                read_buf: Arc::from(vec![0u8; READ_BUF_CAP].into_boxed_slice()),
+                req_buf,
+                req_off: 0,
+                scanner: RecordScanner::new(),
+                timeouts,
+                pool_key,
+                head: HeadParser::new(),
+                stream: None,
+            }));
+            self.spawn_h2_stream_ready(
+                shared,
+                stream_id,
+                req,
+                backend,
+                false,
+                0,
+                H2Op::UpstreamWrite,
+                Vec::new(),
+                Vec::new(),
+                config::NextUpstreamPolicy::default(),
+            );
+            return;
+        }
+        // make_upstream_socket: socket/fcntl failure unified as -1 (fd
+        // already closed internally) — blocking fds never enter the
+        // io_uring path (cf. proxy_connect)
+        let fd = make_upstream_socket(domain);
+        if fd < 0 {
+            ngx_core::ngx_warn!("fastcgi socket failed");
+            self.spawn_h2_preset_fail(shared, stream_id, req, 502);
+            return;
+        }
+        let backend = H2Up::Fastcgi(Box::new(FastcgiSession {
+            sockaddr: sa,
+            sa_len,
+            fd,
+            phase: FastcgiPhase::Connecting,
+            read_buf: Arc::from(vec![0u8; READ_BUF_CAP].into_boxed_slice()),
+            req_buf,
+            req_off: 0,
+            scanner: RecordScanner::new(),
+            timeouts,
+            pool_key,
+            head: HeadParser::new(),
+            stream: None,
+        }));
+        self.spawn_h2_stream_ready(
+            shared,
+            stream_id,
+            req,
+            backend,
+            false,
+            0,
+            H2Op::Connect,
+            Vec::new(),
+            Vec::new(),
+            config::NextUpstreamPolicy::default(),
+        );
+    }
+
+    /// Preset failure task (assembly failed before any upstream byte —
+    /// the error frames go out directly, then finalize; cf. the
+    /// resolve/socket failure presets of the proxy spawn path).
+    fn spawn_h2_preset_fail(
+        &mut self,
+        shared: Arc<Mutex<H2Shared>>,
+        stream_id: u32,
+        req: ParsedRequest,
+        status: u16,
+    ) {
+        self.spawn_h2_stream_ready(
+            shared,
+            stream_id,
+            req,
+            H2Up::Fastcgi(FastcgiSession::dummy()),
+            true,
+            status,
+            H2Op::ClientWrite,
+            Self::h2_error_frames(stream_id, status),
+            Vec::new(),
+            config::NextUpstreamPolicy::default(),
         );
     }
 
@@ -4982,7 +5384,7 @@ impl HttpServer {
         shared: Arc<Mutex<H2Shared>>,
         stream_id: u32,
         req: ParsedRequest,
-        upstream: Box<ProxySession>,
+        backend: H2Up,
         dead: bool,
         dead_status: u16,
         op: H2Op,
@@ -4990,11 +5392,11 @@ impl HttpServer {
         dns_candidates: Vec<SocketAddr>,
         retry: config::NextUpstreamPolicy,
     ) {
-        let mut task = H2ProxyStream {
+        let mut task = H2UpstreamStream {
             shared,
             stream_id,
             req,
-            upstream,
+            backend,
             dns_candidates,
             retry,
             op,
@@ -5086,7 +5488,7 @@ impl HttpServer {
     /// Stream-task failure path: HEADERS not sent → error frames;
     /// already sent → RST_STREAM (mirrors ngx_http_v2's stream
     /// error handling).
-    fn h2_fail(&mut self, t: &mut H2ProxyStream, status: u16) {
+    fn h2_fail(&mut self, t: &mut H2UpstreamStream, status: u16) {
         self.h2_fail_wa(t, status, &[]);
     }
 
@@ -5094,7 +5496,7 @@ impl HttpServer {
     /// upstream challenge values appended on a 401 intercept (cf.
     /// ngx_http_upstream_intercept_errors copying u->headers_in.www_authenticate
     /// into r->headers_out).
-    fn h2_fail_wa(&mut self, t: &mut H2ProxyStream, status: u16, www_authenticate: &[String]) {
+    fn h2_fail_wa(&mut self, t: &mut H2UpstreamStream, status: u16, www_authenticate: &[String]) {
         use crate::h2::frame::{write_frame, FrameType};
         if t.hdr_sent {
             let mut p = Vec::with_capacity(4);
@@ -5150,7 +5552,7 @@ impl HttpServer {
     /// The proxy_intercept_errors decision for an h2 stream — the
     /// server/loc resolve the same way as h2_fail's error-page chain
     /// (the shared server_idx/listener_idx + the request's host/uri).
-    fn h2_intercept_hit(&self, t: &H2ProxyStream, status: u16) -> bool {
+    fn h2_intercept_hit(&self, t: &H2UpstreamStream, status: u16) -> bool {
         let host = t
             .req
             .header("host")
@@ -5173,12 +5575,25 @@ impl HttpServer {
     }
 
     /// HEADERS frame construction + framing-mode init (once, after
-    /// hdr_done).
-    fn h2_init_framing(&mut self, t: &mut H2ProxyStream) {
+    /// hdr_done — the proxy backend; the fastcgi streaming start builds
+    /// its HEADERS from the [`HeadParser`] product — cf.
+    /// `h2_fastcgi_stream_start`).
+    fn h2_init_framing(&mut self, t: &mut H2UpstreamStream) {
         use crate::h2::frame::{flags, write_frame, FrameType};
-        let sl = t.upstream.status.as_ref().expect("状态行已解析");
-        t.final_status = sl.status;
-        t.final_headers = proxy::filter_response_headers(&t.upstream.headers);
+        let (status, version, headers, body_expect) = match &t.backend {
+            H2Up::Proxy(s) => {
+                let sl = s.status.as_ref().expect("状态行已解析");
+                (
+                    sl.status,
+                    sl.version,
+                    proxy::filter_response_headers(&s.headers),
+                    s.body_expect,
+                )
+            }
+            H2Up::Fastcgi(_) => return, // proxy-only transition
+        };
+        t.final_status = status;
+        t.final_headers = headers;
         // h2 wire rules: connection-specific headers removed (cf. the response_frames filtering)
         let hdrs: Vec<(String, &[u8])> = t
             .final_headers
@@ -5196,8 +5611,8 @@ impl HttpServer {
             .map(|(n, v)| (n.to_lowercase(), v.as_bytes()))
             .collect();
         let hdr_refs: Vec<(&[u8], &[u8])> = hdrs.iter().map(|(n, v)| (n.as_bytes(), *v)).collect();
-        let block = crate::h2::hpack::encode(sl.status, &hdr_refs);
-        let framing = match t.upstream.body_expect {
+        let block = crate::h2::hpack::encode(status, &hdr_refs);
+        let framing = match body_expect {
             Some(BodyFraming::Length(n)) if n > 0 => Some(StreamFraming::Length { total: n }),
             Some(BodyFraming::Chunked) => Some(StreamFraming::Chunked(ChunkDecoder::new())),
             Some(BodyFraming::UntilClose) => Some(StreamFraming::UntilClose),
@@ -5217,15 +5632,17 @@ impl HttpServer {
         );
         t.hdr_sent = true;
         if let Some(f) = framing {
-            t.upstream.stream = Some(ProxyStreamState {
-                framing: f,
-                sent: 0,
-                finishing: false,
-                version: sl.version,
-                status: sl.status,
-                headers: t.final_headers.clone(),
-                keep_alive: false,
-            });
+            if let H2Up::Proxy(s) = &mut t.backend {
+                s.stream = Some(ProxyStreamState {
+                    framing: f,
+                    sent: 0,
+                    finishing: false,
+                    version,
+                    status,
+                    headers: t.final_headers.clone(),
+                    keep_alive: false,
+                });
+            }
         }
     }
 
@@ -5239,7 +5656,7 @@ impl HttpServer {
     /// separately arriving termination is carried by a zero-length
     /// DATA (no credit — always allowed). Returns true when bytes
     /// remain held (the caller parks the stream).
-    fn h2_append_data_frames(&mut self, t: &mut H2ProxyStream, out: &[u8]) -> bool {
+    fn h2_append_data_frames(&mut self, t: &mut H2UpstreamStream, out: &[u8]) -> bool {
         use crate::h2::frame::{flags, write_frame, FrameType};
         const MAXF: usize = 16384;
         // merge the bytes held over from a previous park
@@ -5250,16 +5667,8 @@ impl HttpServer {
             v.extend_from_slice(out);
             v
         };
-        let (finishing, length_done) = match t.upstream.stream.as_ref() {
-            Some(st) => (
-                st.finishing,
-                st.framing
-                    .length()
-                    .map(|tot| st.sent >= tot)
-                    .unwrap_or(false),
-            ),
-            None => (false, false),
-        };
+        let (finishing, total, sent) = t.relay_view().unwrap_or((false, None, 0));
+        let length_done = total.map(|tot| sent >= tot).unwrap_or(false);
         let done = finishing || length_done;
         // one lock per emission call: the budget is consumed chunk by
         // chunk, the mirror/spent counters update once
@@ -5321,13 +5730,13 @@ impl HttpServer {
     /// Stream finalization: LOG phase (synthesized resp —
     /// sent_bytes semantics) → release busy → the queue continues
     /// with the next stream.
-    fn h2_stream_complete(&mut self, t: H2ProxyStream) {
+    fn h2_stream_complete(&mut self, t: H2UpstreamStream) {
         let status = if t.dead {
             t.dead_status
         } else {
             t.final_status
         };
-        let sent = t.upstream.stream.as_ref().map(|s| s.sent).unwrap_or(0);
+        let sent = t.relay_view().map(|(_, _, sent)| sent).unwrap_or(0);
         let (shared, remote, next) = {
             let mut sh = t.shared.lock().unwrap_or_else(|e| e.into_inner());
             sh.busy = false;
@@ -5393,25 +5802,40 @@ impl HttpServer {
         // buffer alive until the CQE lands. cf. the nginx keepalive
         // module: only a cleanly completed upstream exchange is cached.
         if t.dead {
-            t.upstream.close_fd();
+            t.backend.close_fd();
         }
-        if let Some((host, port, cap)) = t.upstream.pool_key.clone() {
-            let framing_ok = t.upstream.body_expect != Some(BodyFraming::UntilClose);
-            let upstream_close = t
-                .upstream
-                .headers
-                .iter()
-                .any(|h| h.name == b"connection" && ci_contains(&h.value, b"close"));
-            if t.upstream.fd >= 0
-                && framing_ok
-                && !upstream_close
-                && self.pool_has_room(cap, &host, port)
-            {
-                self.upstream_pool
-                    .entry((host, port))
-                    .or_default()
-                    .push(t.upstream.fd);
-                t.upstream.fd = -1;
+        match &mut t.backend {
+            H2Up::Proxy(sess) => {
+                if let Some((host, port, cap)) = sess.pool_key.clone() {
+                    let framing_ok = sess.body_expect != Some(BodyFraming::UntilClose);
+                    let upstream_close = sess
+                        .headers
+                        .iter()
+                        .any(|h| h.name == b"connection" && ci_contains(&h.value, b"close"));
+                    if sess.fd >= 0
+                        && framing_ok
+                        && !upstream_close
+                        && self.pool_has_room(cap, &host, port)
+                    {
+                        self.upstream_pool
+                            .entry((host, port))
+                            .or_default()
+                            .push(sess.fd);
+                        sess.fd = -1;
+                    }
+                }
+            }
+            H2Up::Fastcgi(sess) => {
+                // the fastcgi pool (cf. the HTTP/1 finalize's clean-END_REQUEST
+                // gate — only a cleanly completed exchange is cached; the
+                // dead-stream close above already reset the fd)
+                if let Some(key) = sess.pool_key.take() {
+                    let clean = sess.stream.as_ref().map(|s| s.end_seen).unwrap_or(false);
+                    if clean && sess.fd >= 0 && self.fastcgi_pool_has_room(FASTCGI_POOL_CAP, &key) {
+                        self.fastcgi_pool.entry(key).or_default().push(sess.fd);
+                        sess.fd = -1; // a pooled fd must not be closed by Drop
+                    }
+                }
             }
         }
         drop(t);
@@ -5450,7 +5874,7 @@ impl HttpServer {
         match t.op {
             H2Op::Connect => {
                 if res == 0 {
-                    t.upstream.phase = ProxyPhase::Sending;
+                    t.backend.set_sending();
                     t.op = H2Op::UpstreamWrite;
                     let nc = self.slab.insert(Task::H2Stream(Box::new(t)));
                     self.register_h2_upstream_write(nc);
@@ -5463,21 +5887,20 @@ impl HttpServer {
                     // 502 only when candidates are exhausted). The policy gate mirrors the
                     // ngx_http_upstream_next next_upstream class check: when the `error`
                     // class is off, no address switching. Deviation note: the tries/timeout
-                    // budgets are not enforced on the DNS address-list path (deferred)
+                    // budgets are not enforced on the DNS address-list path (deferred).
+                    // Proxy-only in practice: the fastcgi targets are config-validated
+                    // literals/unix sockets — the candidate list is always empty for them.
                     let next = t.dns_candidates.remove(0);
                     // close_fd: close and reset to -1 — when socket() fails later, Drop
                     // will not double-close the released number (review P2)
-                    t.upstream.close_fd();
+                    t.backend.close_fd();
                     let mut reconnected = false;
                     if let Ok((domain, sa, sa_len)) = to_sockaddr(next) {
                         // make_upstream_socket: fcntl failure abandons immediately (closes fd,
                         // returns -1) — blocking fds never enter the io_uring path
                         let fd = make_upstream_socket(domain);
                         if fd >= 0 {
-                            t.upstream.sockaddr = sa;
-                            t.upstream.sa_len = sa_len;
-                            t.upstream.fd = fd;
-                            t.upstream.phase = ProxyPhase::Connecting;
+                            t.backend.set_connecting(sa, sa_len, fd);
                             t.op = H2Op::Connect;
                             reconnected = true;
                         }
@@ -5498,8 +5921,8 @@ impl HttpServer {
             }
             H2Op::UpstreamWrite => {
                 if res >= 0 {
-                    t.upstream.req_off += res as usize;
-                    if t.upstream.req_off >= t.upstream.req_buf.len() {
+                    let done = t.backend.bump_req(res as usize);
+                    if done {
                         t.op = H2Op::UpstreamRead;
                         let nc = self.slab.insert(Task::H2Stream(Box::new(t)));
                         self.register_h2_upstream_read(nc);
@@ -5507,6 +5930,16 @@ impl HttpServer {
                         let nc = self.slab.insert(Task::H2Stream(Box::new(t)));
                         self.register_h2_upstream_write(nc);
                     }
+                } else if res == -libc::EAGAIN {
+                    // upstream socket buffer full → POLLOUT wait on the
+                    // upstream fd, then resume the request-opening write
+                    // (cf. ngx_retry_write — the same discipline over the
+                    // upstream fd as the HTTP/1 write paths; the write is
+                    // never dropped on a transient EAGAIN)
+                    let fd = t.backend.fd();
+                    t.op = H2Op::UpstreamWriteWait;
+                    let nc = self.slab.insert(Task::H2Stream(Box::new(t)));
+                    self.register_pollout(nc, fd);
                 } else {
                     let st = if res == -libc::ETIME { 504 } else { 502 };
                     self.h2_fail(&mut t, st);
@@ -5514,180 +5947,20 @@ impl HttpServer {
                 }
             }
             H2Op::UpstreamRead => {
-                if res > 0 {
-                    let n = res as usize;
-                    // SAFETY: Read completed — the kernel no longer writes read_buf
-                    let data: &[u8] = unsafe { std::slice::from_raw_parts(t.read_buf.as_ptr(), n) };
-                    t.upstream.resp_buf.extend_from_slice(data);
-                    // incremental parsing (status line + header block — reusing the HTTP/1 path)
-                    match Self::proxy_parse(&mut t.upstream, false) {
-                        // response fully arrived (single-read fast path — small response): HEADERS +
-                        // DATA(END_STREAM) delivered at once (cf. the proxy_parse Complete
-                        // semantics: status already taken)
-                        ProxyParseOutcome::Complete(pc) if !t.hdr_sent => {
-                            // proxy_intercept_errors (cf. ngx_http_upstream_intercept_errors):
-                            // the response is discarded and the stream takes
-                            // the special-response path for the upstream
-                            // status; a 401 intercept carries the upstream
-                            // WWW-Authenticate values
-                            if self.h2_intercept_hit(&t, pc.status) {
-                                let wa: Vec<String> = pc
-                                    .headers
-                                    .iter()
-                                    .filter(|(n, _)| n.eq_ignore_ascii_case("www-authenticate"))
-                                    .map(|(_, v)| v.clone())
-                                    .collect();
-                                self.h2_fail_wa(&mut t, pc.status, &wa);
-                                self.h2_begin_client_write(t);
-                                return;
-                            }
-                            use crate::h2::frame::{flags, write_frame, FrameType};
-                            t.final_status = pc.status;
-                            t.final_headers = pc.headers.clone();
-                            let hdrs: Vec<(String, &[u8])> = t
-                                .final_headers
-                                .iter()
-                                .filter(|(n, _)| {
-                                    !matches!(
-                                        n.to_lowercase().as_str(),
-                                        "connection"
-                                            | "keep-alive"
-                                            | "transfer-encoding"
-                                            | "upgrade"
-                                            | "proxy-connection"
-                                    )
-                                })
-                                .map(|(n, v)| (n.to_lowercase(), v.as_bytes()))
-                                .collect();
-                            let hdr_refs: Vec<(&[u8], &[u8])> =
-                                hdrs.iter().map(|(n, v)| (n.as_bytes(), *v)).collect();
-                            let block = crate::h2::hpack::encode(pc.status, &hdr_refs);
-                            let end_stream = pc.body.is_empty();
-                            write_frame(
-                                FrameType::Headers,
-                                if end_stream {
-                                    flags::END_HEADERS | flags::END_STREAM
-                                } else {
-                                    flags::END_HEADERS
-                                },
-                                t.stream_id,
-                                &block,
-                                &mut t.out_pending,
-                            );
-                            t.hdr_sent = true;
-                            let mut off = 0;
-                            while off < pc.body.len() {
-                                let n = 16384.min(pc.body.len() - off);
-                                let last = off + n >= pc.body.len();
-                                write_frame(
-                                    FrameType::Data,
-                                    if last { flags::END_STREAM } else { 0 },
-                                    t.stream_id,
-                                    &pc.body[off..off + n],
-                                    &mut t.out_pending,
-                                );
-                                off += n;
-                            }
-                            t.end_stream_sent = true;
-                            self.h2_begin_client_write(t);
-                            return;
-                        }
-                        ProxyParseOutcome::BadGateway => {
-                            self.h2_fail(&mut t, 502);
-                            self.h2_begin_client_write(t);
-                            return;
-                        }
-                        _ => {}
-                    }
-                    if t.upstream.hdr_done && t.upstream.stream.is_none() {
-                        // proxy_intercept_errors before the HEADERS go out
-                        // (cf. ngx_http_upstream_intercept_errors — the
-                        // intercept runs before the body is relayed)
-                        if let Some(status) = t.upstream.status.as_ref().map(|s| s.status) {
-                            if self.h2_intercept_hit(&t, status) {
-                                let wa: Vec<String> = t
-                                    .upstream
-                                    .headers
-                                    .iter()
-                                    .filter(|h| h.name.eq_ignore_ascii_case(b"www-authenticate"))
-                                    .map(|h| String::from_utf8_lossy(&h.value).into_owned())
-                                    .collect();
-                                self.h2_fail_wa(&mut t, status, &wa);
-                                self.h2_begin_client_write(t);
-                                return;
-                            }
-                        }
-                        self.h2_init_framing(&mut t);
-                        if t.upstream.stream.is_none() {
-                            // no body: HEADERS(END_STREAM) written → finalize
-                            self.h2_begin_client_write(t);
-                            return;
-                        }
-                        // streaming start (cf. the HTTP/1 path): first
-                        // transfer batch, then the body region starts at
-                        // offset 0 — the advance drains the buffer, so a
-                        // stale `hdr_end` must not leak into later feeds
-                        let mut out: Vec<u8> = Vec::new();
-                        if Self::stream_advance(&mut t.upstream, &mut out).is_err() {
-                            self.h2_fail(&mut t, 502);
-                            self.h2_begin_client_write(t);
-                            return;
-                        }
-                        t.upstream.resp_buf.clear();
-                        t.upstream.hdr_end = 0;
-                        let parked = self.h2_append_data_frames(&mut t, &out);
-                        if parked && t.out_pending.is_empty() {
-                            // no credit at all: park directly — the wake
-                            // resumes the emission
-                            self.h2_park_window_wait(t);
-                            return;
-                        }
-                        self.h2_begin_client_write(t);
-                        return;
-                    }
-                    if t.upstream.stream.is_some() {
-                        let mut out: Vec<u8> = Vec::new();
-                        if Self::stream_advance(&mut t.upstream, &mut out).is_err() {
-                            // malformed upstream chunked: headers already sent → RST
-                            self.h2_fail(&mut t, 502);
-                            self.h2_begin_client_write(t);
-                            return;
-                        }
-                        let parked = self.h2_append_data_frames(&mut t, &out);
-                        if parked && t.out_pending.is_empty() {
-                            self.h2_park_window_wait(t);
-                            return;
-                        }
-                        self.h2_begin_client_write(t);
-                        return;
-                    }
-                    // headers incomplete → keep reading
-                    let nc = self.slab.insert(Task::H2Stream(Box::new(t)));
-                    self.register_h2_upstream_read(nc);
-                } else if res == 0 {
-                    // EOF: UntilClose → wrap up (zero-length DATA END_STREAM);
-                    // otherwise → upstream premature close
-                    let uc = t
-                        .upstream
-                        .stream
-                        .as_ref()
-                        .map(|s| matches!(s.framing, StreamFraming::UntilClose))
-                        .unwrap_or(false);
-                    if uc {
-                        if let Some(st) = t.upstream.stream.as_mut() {
-                            st.finishing = true;
-                        }
-                        self.h2_append_data_frames(&mut t, b"");
-                        self.h2_begin_client_write(t);
-                    } else {
-                        ngx_core::ngx_warn!("h2 proxy upstream premature close");
-                        self.h2_fail(&mut t, 502);
-                        self.h2_begin_client_write(t);
-                    }
-                } else {
+                if res < 0 {
+                    // timeout / IO error (backend-agnostic: 504 / 502 —
+                    // headers already sent → RST, else the error frames)
                     let st = if res == -libc::ETIME { 504 } else { 502 };
                     self.h2_fail(&mut t, st);
                     self.h2_begin_client_write(t);
+                    return;
+                }
+                // the backend split (the upstream machinery diverges —
+                // cf. docs/h2-fastcgi.md D1)
+                if matches!(t.backend, H2Up::Fastcgi(_)) {
+                    self.on_h2_read_fastcgi(t, res);
+                } else {
+                    self.on_h2_read_proxy(t, res);
                 }
             }
             H2Op::WindowWait => {
@@ -5709,6 +5982,18 @@ impl HttpServer {
                 t.op = H2Op::ClientWrite;
                 let nc = self.slab.insert(Task::H2Stream(Box::new(t)));
                 self.push_h2_client_write_sqe(nc);
+            }
+            H2Op::UpstreamWriteWait => {
+                // upstream write backpressure over (POLLOUT on the
+                // upstream fd): resume the interrupted request-opening
+                // write — the remainder resubmits (req_off survives in
+                // the session; the send deadline re-arms at registration)
+                if res <= 0 {
+                    return; // upstream gone — drop the task (session Drop closes the fd)
+                }
+                t.op = H2Op::UpstreamWrite;
+                let nc = self.slab.insert(Task::H2Stream(Box::new(t)));
+                self.register_h2_upstream_write(nc);
             }
             H2Op::ClientWrite => {
                 if res == -libc::EAGAIN {
@@ -5771,15 +6056,10 @@ impl HttpServer {
                     return;
                 }
                 // finalization decision
-                let finish = match t.upstream.stream.as_ref() {
+                let finish = match t.relay_view() {
                     None => true, // no-body response: finalize after HEADERS(END_STREAM)
-                    Some(st) => {
-                        st.finishing
-                            || st
-                                .framing
-                                .length()
-                                .map(|tot| st.sent >= tot)
-                                .unwrap_or(false)
+                    Some((finishing, total, sent)) => {
+                        finishing || total.map(|tot| sent >= tot).unwrap_or(false)
                     }
                 };
                 if finish {
@@ -5793,6 +6073,781 @@ impl HttpServer {
         }
     }
 
+    // ---- h2 read-CQE handlers (backend split — the upstream machinery
+    // diverges; the h2 wire transitions are shared) ----
+
+    /// Proxy read CQE: incremental parsing (`proxy_parse`) → the
+    /// single-read Complete fast path / the intercept gates →
+    /// `h2_init_framing` → the streaming relay (`stream_advance` + the
+    /// gated DATA emission). Mirrors the HTTP/1 proxy read semantics.
+    fn on_h2_read_proxy(&mut self, mut t: H2UpstreamStream, res: i32) {
+        if res > 0 {
+            let n = res as usize;
+            // SAFETY: Read completed — the kernel no longer writes read_buf
+            let data: &[u8] = unsafe { std::slice::from_raw_parts(t.read_buf.as_ptr(), n) };
+            match &mut t.backend {
+                H2Up::Proxy(sess) => sess.resp_buf.extend_from_slice(data),
+                H2Up::Fastcgi(_) => return, // unreachable — dispatch split by backend
+            }
+            // incremental parsing (status line + header block — reusing the HTTP/1 path)
+            let outcome = match &mut t.backend {
+                H2Up::Proxy(sess) => Self::proxy_parse(sess, false),
+                H2Up::Fastcgi(_) => unreachable!("dispatch split by backend"),
+            };
+            // response fully arrived (single-read fast path — small response): HEADERS +
+            // DATA(END_STREAM) delivered at once (cf. the proxy_parse Complete
+            // semantics: status already taken)
+            if let ProxyParseOutcome::Complete(pc) = &outcome {
+                if !t.hdr_sent {
+                    // proxy_intercept_errors (cf. ngx_http_upstream_intercept_errors):
+                    // the response is discarded and the stream takes
+                    // the special-response path for the upstream
+                    // status; a 401 intercept carries the upstream
+                    // WWW-Authenticate values
+                    if self.h2_intercept_hit(&t, pc.status) {
+                        let wa: Vec<String> = pc
+                            .headers
+                            .iter()
+                            .filter(|(n, _)| n.eq_ignore_ascii_case("www-authenticate"))
+                            .map(|(_, v)| v.clone())
+                            .collect();
+                        self.h2_fail_wa(&mut t, pc.status, &wa);
+                        self.h2_begin_client_write(t);
+                        return;
+                    }
+                    use crate::h2::frame::{flags, write_frame, FrameType};
+                    t.final_status = pc.status;
+                    t.final_headers = pc.headers.clone();
+                    let hdrs: Vec<(String, &[u8])> = t
+                        .final_headers
+                        .iter()
+                        .filter(|(n, _)| {
+                            !matches!(
+                                n.to_lowercase().as_str(),
+                                "connection"
+                                    | "keep-alive"
+                                    | "transfer-encoding"
+                                    | "upgrade"
+                                    | "proxy-connection"
+                            )
+                        })
+                        .map(|(n, v)| (n.to_lowercase(), v.as_bytes()))
+                        .collect();
+                    let hdr_refs: Vec<(&[u8], &[u8])> =
+                        hdrs.iter().map(|(n, v)| (n.as_bytes(), *v)).collect();
+                    let block = crate::h2::hpack::encode(pc.status, &hdr_refs);
+                    let end_stream = pc.body.is_empty();
+                    write_frame(
+                        FrameType::Headers,
+                        if end_stream {
+                            flags::END_HEADERS | flags::END_STREAM
+                        } else {
+                            flags::END_HEADERS
+                        },
+                        t.stream_id,
+                        &block,
+                        &mut t.out_pending,
+                    );
+                    t.hdr_sent = true;
+                    let mut off = 0;
+                    while off < pc.body.len() {
+                        let cn = 16384.min(pc.body.len() - off);
+                        let last = off + cn >= pc.body.len();
+                        write_frame(
+                            FrameType::Data,
+                            if last { flags::END_STREAM } else { 0 },
+                            t.stream_id,
+                            &pc.body[off..off + cn],
+                            &mut t.out_pending,
+                        );
+                        off += cn;
+                    }
+                    t.end_stream_sent = true;
+                    self.h2_begin_client_write(t);
+                    return;
+                }
+            }
+            if matches!(outcome, ProxyParseOutcome::BadGateway) {
+                self.h2_fail(&mut t, 502);
+                self.h2_begin_client_write(t);
+                return;
+            }
+            if matches!(&t.backend, H2Up::Proxy(s) if s.hdr_done && s.stream.is_none()) {
+                // proxy_intercept_errors before the HEADERS go out
+                // (cf. ngx_http_upstream_intercept_errors — the
+                // intercept runs before the body is relayed)
+                let status = match &t.backend {
+                    H2Up::Proxy(s) => s.status.as_ref().map(|st| st.status),
+                    H2Up::Fastcgi(_) => None,
+                };
+                if let Some(status) = status {
+                    if self.h2_intercept_hit(&t, status) {
+                        let wa: Vec<String> = match &t.backend {
+                            H2Up::Proxy(s) => s
+                                .headers
+                                .iter()
+                                .filter(|h| h.name.eq_ignore_ascii_case(b"www-authenticate"))
+                                .map(|h| String::from_utf8_lossy(&h.value).into_owned())
+                                .collect(),
+                            H2Up::Fastcgi(_) => Vec::new(),
+                        };
+                        self.h2_fail_wa(&mut t, status, &wa);
+                        self.h2_begin_client_write(t);
+                        return;
+                    }
+                }
+                self.h2_init_framing(&mut t);
+                if matches!(&t.backend, H2Up::Proxy(s) if s.stream.is_none()) {
+                    // no body: HEADERS(END_STREAM) written → finalize
+                    self.h2_begin_client_write(t);
+                    return;
+                }
+                // streaming start (cf. the HTTP/1 path): first
+                // transfer batch, then the body region starts at
+                // offset 0 — the advance drains the buffer, so a
+                // stale `hdr_end` must not leak into later feeds
+                let mut out: Vec<u8> = Vec::new();
+                let adv = match &mut t.backend {
+                    H2Up::Proxy(sess) => Self::stream_advance(sess, &mut out),
+                    H2Up::Fastcgi(_) => unreachable!("dispatch split by backend"),
+                };
+                if adv.is_err() {
+                    self.h2_fail(&mut t, 502);
+                    self.h2_begin_client_write(t);
+                    return;
+                }
+                match &mut t.backend {
+                    H2Up::Proxy(sess) => {
+                        sess.resp_buf.clear();
+                        sess.hdr_end = 0;
+                    }
+                    H2Up::Fastcgi(_) => {}
+                }
+                let parked = self.h2_append_data_frames(&mut t, &out);
+                if parked && t.out_pending.is_empty() {
+                    // no credit at all: park directly — the wake
+                    // resumes the emission
+                    self.h2_park_window_wait(t);
+                    return;
+                }
+                self.h2_begin_client_write(t);
+                return;
+            }
+            if matches!(&t.backend, H2Up::Proxy(s) if s.stream.is_some()) {
+                let mut out: Vec<u8> = Vec::new();
+                let adv = match &mut t.backend {
+                    H2Up::Proxy(sess) => Self::stream_advance(sess, &mut out),
+                    H2Up::Fastcgi(_) => unreachable!("dispatch split by backend"),
+                };
+                if adv.is_err() {
+                    // malformed upstream chunked: headers already sent → RST
+                    self.h2_fail(&mut t, 502);
+                    self.h2_begin_client_write(t);
+                    return;
+                }
+                let parked = self.h2_append_data_frames(&mut t, &out);
+                if parked && t.out_pending.is_empty() {
+                    self.h2_park_window_wait(t);
+                    return;
+                }
+                self.h2_begin_client_write(t);
+                return;
+            }
+            // headers incomplete → keep reading
+            let nc = self.slab.insert(Task::H2Stream(Box::new(t)));
+            self.register_h2_upstream_read(nc);
+        } else if res == 0 {
+            // EOF: UntilClose → wrap up (zero-length DATA END_STREAM);
+            // otherwise → upstream premature close
+            let uc = matches!(&t.backend, H2Up::Proxy(s) if s
+                .stream
+                .as_ref()
+                .map(|st| matches!(st.framing, StreamFraming::UntilClose))
+                .unwrap_or(false));
+            if uc {
+                match &mut t.backend {
+                    H2Up::Proxy(s) => {
+                        if let Some(st) = s.stream.as_mut() {
+                            st.finishing = true;
+                        }
+                    }
+                    H2Up::Fastcgi(_) => {}
+                }
+                self.h2_append_data_frames(&mut t, b"");
+                self.h2_begin_client_write(t);
+            } else {
+                ngx_core::ngx_warn!("h2 proxy upstream premature close");
+                self.h2_fail(&mut t, 502);
+                self.h2_begin_client_write(t);
+            }
+        }
+    }
+
+    /// FastCGI read CQE (mirrors the HTTP/1 `on_fastcgi_read`
+    /// semantics inside the h2 wire machinery — cf.
+    /// docs/h2-fastcgi.md D3): the scanner feeds the relay; the
+    /// streaming period advances + emits through the gated funnel, the
+    /// buffered period accumulates to the completion (assemble + the
+    /// filter chain + the gated emission). The END_REQUEST record is
+    /// the terminal signal (the framing-completion safety valve lives
+    /// in `fastcgi_stream_advance`).
+    fn on_h2_read_fastcgi(&mut self, mut t: H2UpstreamStream, res: i32) {
+        if res > 0 {
+            let n = res as usize;
+            // SAFETY: Read completed — the kernel no longer writes read_buf
+            let data: &[u8] = unsafe { std::slice::from_raw_parts(t.read_buf.as_ptr(), n) };
+            // ---- streaming relay period ----
+            if matches!(&t.backend, H2Up::Fastcgi(s) if s.stream.is_some()) {
+                let feed_ok = match &mut t.backend {
+                    H2Up::Fastcgi(s) => s.scanner.feed(data),
+                    H2Up::Proxy(_) => false,
+                };
+                if !feed_ok {
+                    // protocol violation mid-stream (headers already sent
+                    // → the status cannot be rewritten → RST; cf. the
+                    // HTTP/1 stream interruption's close)
+                    ngx_core::ngx_warn!("fastcgi protocol error during stream");
+                    self.h2_fail(&mut t, 502);
+                    self.h2_begin_client_write(t);
+                    return;
+                }
+                // END_REQUEST → the terminal signal (latched once)
+                if matches!(&t.backend, H2Up::Fastcgi(s) if s.scanner.end_request.is_some()) {
+                    match &mut t.backend {
+                        H2Up::Fastcgi(s) => {
+                            if let Some(st) = s.stream.as_mut() {
+                                st.end_seen = true;
+                            }
+                        }
+                        H2Up::Proxy(_) => {}
+                    }
+                }
+                let mut out: Vec<u8> = Vec::new();
+                let adv = match &mut t.backend {
+                    H2Up::Fastcgi(s) => Self::fastcgi_stream_advance(s, &mut out),
+                    H2Up::Proxy(_) => unreachable!("dispatch split by backend"),
+                };
+                match adv {
+                    Err(()) => {
+                        // malformed upstream chunked (headers already sent → RST)
+                        ngx_core::ngx_warn!("fastcgi stream chunked malformed");
+                        self.h2_fail(&mut t, 502);
+                        self.h2_begin_client_write(t);
+                        return;
+                    }
+                    Ok(terminal) => {
+                        match &mut t.backend {
+                            H2Up::Fastcgi(s) => {
+                                if let Some(st) = s.stream.as_mut() {
+                                    st.finishing = terminal;
+                                }
+                            }
+                            H2Up::Proxy(_) => {}
+                        }
+                        let parked = self.h2_append_data_frames(&mut t, &out);
+                        if parked && t.out_pending.is_empty() {
+                            // no credit at all: park directly — the wake
+                            // resumes the emission
+                            self.h2_park_window_wait(t);
+                            return;
+                        }
+                        self.h2_begin_client_write(t);
+                        return;
+                    }
+                }
+            }
+            // ---- buffered accumulation period ----
+            let feed_ok = match &mut t.backend {
+                H2Up::Fastcgi(s) => s.scanner.feed(data),
+                H2Up::Proxy(_) => false,
+            };
+            if !feed_ok {
+                // protocol violation (cf. the vendor's unexpected-record /
+                // invalid-header → NGX_HTTP_UPSTREAM_INVALID_HEADER;
+                // nothing sent yet → the error-frame path)
+                ngx_core::ngx_warn!("fastcgi protocol error");
+                self.h2_fail(&mut t, 502);
+                self.h2_begin_client_write(t);
+                return;
+            }
+            if matches!(&t.backend, H2Up::Fastcgi(s) if s.scanner.finished()) {
+                // clean completion (END_REQUEST seen): pool the fd first
+                // (the clean-END_REQUEST gate — cf. the HTTP/1
+                // finish ordering), then assemble + emit
+                let (stdout, stderr) = match &mut t.backend {
+                    H2Up::Fastcgi(s) => {
+                        if let Some(key) = s.pool_key.take() {
+                            let clean = s.scanner.end_request.is_some();
+                            if clean
+                                && s.fd >= 0
+                                && self.fastcgi_pool_has_room(FASTCGI_POOL_CAP, &key)
+                            {
+                                self.fastcgi_pool.entry(key).or_default().push(s.fd);
+                                s.fd = -1; // a pooled fd must not be closed by Drop
+                            }
+                        }
+                        (
+                            std::mem::take(&mut s.scanner.stdout),
+                            std::mem::take(&mut s.scanner.stderr),
+                        )
+                    }
+                    H2Up::Proxy(_) => unreachable!("dispatch split by backend"),
+                };
+                self.h2_fastcgi_complete(t, stdout, stderr);
+                return;
+            }
+            // incremental head parse (the streaming eligibility gate): a
+            // head completing mid-accumulation starts the relay when
+            // eligible (the finished() check precedes it — the
+            // whole-response-in-one-read buffers, cf. the HTTP/1 order)
+            let method = t.req.line.method;
+            let outcome = match &mut t.backend {
+                H2Up::Fastcgi(s) => s.head.feed(&s.scanner.stdout, method),
+                H2Up::Proxy(_) => unreachable!("dispatch split by backend"),
+            };
+            match outcome {
+                HeadOutcome::BadGateway => {
+                    // malformed head (cf. the vendor's invalid-header →
+                    // NGX_HTTP_UPSTREAM_INVALID_HEADER; nothing sent yet
+                    // → the error-frame path)
+                    ngx_core::ngx_warn!("fastcgi invalid response head");
+                    self.h2_fail(&mut t, 502);
+                    self.h2_begin_client_write(t);
+                    return;
+                }
+                HeadOutcome::Ready => {
+                    if self.h2_fastcgi_stream_eligible(&t) {
+                        self.h2_fastcgi_stream_start(t);
+                        return;
+                    }
+                    // not eligible (gzip / no-body framing / 0.9) → buffered
+                    // accumulation (the whole response rides to END_REQUEST)
+                }
+                HeadOutcome::NeedMore => {}
+            }
+            // keep reading
+            let nc = self.slab.insert(Task::H2Stream(Box::new(t)));
+            self.register_h2_upstream_read(nc);
+            return;
+        }
+        if res == 0 {
+            // EOF — the streaming period: END_REQUEST seen → drain the
+            // remaining body + finalize; otherwise a premature close
+            // (headers already sent → RST; cf. "upstream prematurely
+            // closed FastCGI stdout")
+            if matches!(&t.backend, H2Up::Fastcgi(s) if s.stream.is_some()) {
+                let end_seen = matches!(&t.backend, H2Up::Fastcgi(s) if s
+                    .stream
+                    .as_ref()
+                    .map(|st| st.end_seen)
+                    .unwrap_or(false));
+                if !end_seen {
+                    ngx_core::ngx_warn!(
+                        "fastcgi upstream closed without END_REQUEST during stream"
+                    );
+                    self.h2_fail(&mut t, 502);
+                    self.h2_begin_client_write(t);
+                    return;
+                }
+                let mut out: Vec<u8> = Vec::new();
+                let adv = match &mut t.backend {
+                    H2Up::Fastcgi(s) => Self::fastcgi_stream_advance(s, &mut out),
+                    H2Up::Proxy(_) => unreachable!("dispatch split by backend"),
+                };
+                match adv {
+                    Err(()) => {
+                        ngx_core::ngx_warn!("fastcgi stream chunked malformed");
+                        self.h2_fail(&mut t, 502);
+                        self.h2_begin_client_write(t);
+                        return;
+                    }
+                    Ok(_) => {
+                        // at EOF with END_REQUEST seen the terminal
+                        // decision is always true (the framing is
+                        // satisfied or the body exhausted)
+                        match &mut t.backend {
+                            H2Up::Fastcgi(s) => {
+                                if let Some(st) = s.stream.as_mut() {
+                                    st.finishing = true;
+                                }
+                            }
+                            H2Up::Proxy(_) => {}
+                        }
+                        let parked = self.h2_append_data_frames(&mut t, &out);
+                        if parked && t.out_pending.is_empty() {
+                            self.h2_park_window_wait(t);
+                            return;
+                        }
+                        self.h2_begin_client_write(t);
+                        return;
+                    }
+                }
+            }
+            // buffered period EOF: END_REQUEST seen → assemble whatever
+            // the stream carried; otherwise a premature close (502)
+            let finished = matches!(&t.backend, H2Up::Fastcgi(s) if s.scanner.finished());
+            if finished {
+                let (stdout, stderr) = match &mut t.backend {
+                    H2Up::Fastcgi(s) => (
+                        std::mem::take(&mut s.scanner.stdout),
+                        std::mem::take(&mut s.scanner.stderr),
+                    ),
+                    H2Up::Proxy(_) => unreachable!("dispatch split by backend"),
+                };
+                self.h2_fastcgi_complete(t, stdout, stderr);
+            } else {
+                ngx_core::ngx_warn!("fastcgi upstream closed without END_REQUEST");
+                self.h2_fail(&mut t, 502);
+                self.h2_begin_client_write(t);
+            }
+        }
+    }
+
+    // ---- h2 fastcgi relay (the streaming/buffered transitions —
+    // cf. docs/h2-fastcgi.md D3/D4) ----
+
+    /// Streaming eligibility (mirrors [`HttpServer::fastcgi_stream_eligible`]
+    /// over the stream-task context): the head parsed, the body framing
+    /// carries bytes, and the responder version is not 0.9 (the h2
+    /// request is never 0.9); gzip does not apply (the relay bypasses
+    /// the filter chain that compresses — cf.
+    /// [`HttpServer::h2_fastcgi_gzip_applies`]).
+    fn h2_fastcgi_stream_eligible(&self, t: &H2UpstreamStream) -> bool {
+        let (framing_ok, not_09) = match &t.backend {
+            H2Up::Fastcgi(s) => (
+                match s.head.body_expect {
+                    Some(BodyFraming::Length(n)) => n > 0,
+                    Some(BodyFraming::Chunked) | Some(BodyFraming::UntilClose) => true,
+                    _ => false,
+                },
+                !s.head.version.is_09(),
+            ),
+            H2Up::Proxy(_) => (false, false),
+        };
+        framing_ok && not_09 && !self.h2_fastcgi_gzip_applies(t)
+    }
+
+    /// gzip applicability gate for the h2 streaming fast path (mirrors
+    /// [`HttpServer::fastcgi_gzip_applies`]: the gzip filter
+    /// header-filter guards — status set 200/403/404, GET method, no app
+    /// Content-Encoding, content-type within gzip_types, client offers
+    /// gzip). The method + accept-encoding come from the task's
+    /// request; the server/loc resolve through the shared
+    /// server_idx/listener_idx + the request's host/uri — the same
+    /// resolution as [`HttpServer::h2_intercept_hit`]. Unknown lengths
+    /// (chunked / UntilClose) assume eligible; the buffered path
+    /// re-checks gzip_min_length against the actual body.
+    fn h2_fastcgi_gzip_applies(&self, t: &H2UpstreamStream) -> bool {
+        let status_ok = match &t.backend {
+            H2Up::Fastcgi(s) => s
+                .head
+                .status
+                .map(|st| matches!(st, 200 | 403 | 404))
+                .unwrap_or(false),
+            H2Up::Proxy(_) => false,
+        };
+        if !status_ok {
+            return false;
+        }
+        if t.req.line.method != Method::Get {
+            return false;
+        }
+        if matches!(&t.backend, H2Up::Fastcgi(s) if s
+            .head
+            .headers
+            .iter()
+            .any(|h| h.name.eq_ignore_ascii_case(b"content-encoding")))
+        {
+            return false;
+        }
+        let host = t
+            .req
+            .header("host")
+            .map(|v| String::from_utf8_lossy(v).into_owned());
+        let (server_idx, listener_idx) = {
+            let sh = t.shared.lock().unwrap_or_else(|e| e.into_inner());
+            (sh.server_idx, sh.listener_idx)
+        };
+        let server = self.config.find_server_in_group(
+            self.listener_group(listener_idx),
+            host.as_deref(),
+            server_idx,
+        );
+        let loc = normalize(&t.req.line.uri, t.req.line.uri_flags)
+            .ok()
+            .map(|n| String::from_utf8_lossy(&n).into_owned())
+            .as_deref()
+            .and_then(|p| self.config.find_location(server, p));
+        let gz = self.config.effective_gzip(server, loc);
+        let ct = match &t.backend {
+            H2Up::Fastcgi(s) => s
+                .head
+                .headers
+                .iter()
+                .find(|h| h.name.eq_ignore_ascii_case(b"content-type"))
+                .and_then(|h| std::str::from_utf8(&h.value).ok()),
+            H2Up::Proxy(_) => None,
+        };
+        let ae = t.req.header("accept-encoding");
+        let body_len = match &t.backend {
+            H2Up::Fastcgi(s) => match s.head.body_expect {
+                Some(BodyFraming::Length(n)) => n,
+                _ => usize::MAX,
+            },
+            H2Up::Proxy(_) => usize::MAX,
+        };
+        crate::gzip::should_compress(&gz, ct, body_len, ae)
+    }
+
+    /// Streaming relay start (mirrors the HTTP/1 `fastcgi_stream_start`
+    /// inside the h2 wire machinery): the first transfer batch is
+    /// advanced **before** the HEADERS are queued — a malformed chunked
+    /// stream at the first batch fails with nothing sent (the error-frame
+    /// path, cf. the HTTP/1 path's 502). The HEADERS carry the h2 wire
+    /// rules (docs/h2-fastcgi.md D4): the shared response filter + the
+    /// connection-specific five removed, names lowercased; the streaming
+    /// state latches the first batch's terminal decision (the
+    /// framing-completion safety valve — a lagging END_REQUEST cannot be
+    /// waited for without risking a client hang).
+    fn h2_fastcgi_stream_start(&mut self, mut t: H2UpstreamStream) {
+        use crate::h2::frame::{flags, write_frame, FrameType};
+        // the head product (status / version / framing / filtered headers)
+        let (status, version, framing, headers) = match &t.backend {
+            H2Up::Fastcgi(s) => {
+                let status = s.head.status.expect("头部解析完成");
+                let framing = match s.head.body_expect {
+                    Some(BodyFraming::Length(n)) => StreamFraming::Length { total: n },
+                    Some(BodyFraming::Chunked) => StreamFraming::Chunked(ChunkDecoder::new()),
+                    Some(BodyFraming::UntilClose) => StreamFraming::UntilClose,
+                    _ => unreachable!("eligibility 已检"),
+                };
+                (
+                    status,
+                    s.head.version,
+                    framing,
+                    proxy::filter_response_headers(&s.head.headers),
+                )
+            }
+            H2Up::Proxy(_) => unreachable!("dispatch split by backend"),
+        };
+        t.final_status = status;
+        t.final_headers = headers.clone();
+        // the streaming state is set FIRST (the advance reads it — the
+        // HTTP/1 `fastcgi_stream_start` ordering), then the first
+        // transfer batch: the HEADERS are queued after the batch, so a
+        // malformed chunked stream at the first batch fails with nothing
+        // sent yet (the error-frame path, cf. the HTTP/1 path's 502)
+        match &mut t.backend {
+            H2Up::Fastcgi(s) => {
+                s.stream = Some(FastcgiStreamState {
+                    framing,
+                    sent: 0,
+                    finishing: false,
+                    end_seen: false,
+                    version,
+                    status,
+                    headers,
+                    keep_alive: false,
+                });
+            }
+            H2Up::Proxy(_) => {}
+        }
+        let mut out: Vec<u8> = Vec::new();
+        let adv = match &mut t.backend {
+            H2Up::Fastcgi(s) => Self::fastcgi_stream_advance(s, &mut out),
+            H2Up::Proxy(_) => unreachable!("dispatch split by backend"),
+        };
+        let terminal = match adv {
+            Ok(term) => term,
+            Err(()) => {
+                ngx_core::ngx_warn!("fastcgi stream chunked malformed");
+                self.h2_fail(&mut t, 502);
+                self.h2_begin_client_write(t);
+                return;
+            }
+        };
+        // h2 wire rules (docs/h2-fastcgi.md D4): the connection-specific
+        // five removed, names lowercased; the framing header rides as the
+        // app/filter left it (TE hidden; CL equal to the Length total by
+        // construction)
+        let hdrs: Vec<(String, &[u8])> = t
+            .final_headers
+            .iter()
+            .filter(|(n, _)| {
+                !matches!(
+                    n.to_lowercase().as_str(),
+                    "connection"
+                        | "keep-alive"
+                        | "transfer-encoding"
+                        | "upgrade"
+                        | "proxy-connection"
+                )
+            })
+            .map(|(n, v)| (n.to_lowercase(), v.as_bytes()))
+            .collect();
+        let hdr_refs: Vec<(&[u8], &[u8])> = hdrs.iter().map(|(n, v)| (n.as_bytes(), *v)).collect();
+        let block = crate::h2::hpack::encode(status, &hdr_refs);
+        write_frame(
+            FrameType::Headers,
+            flags::END_HEADERS,
+            t.stream_id,
+            &block,
+            &mut t.out_pending,
+        );
+        t.hdr_sent = true;
+        // the terminal latch (the framing-completion safety valve — a
+        // lagging END_REQUEST cannot be waited for without risking a
+        // client hang); the body region starts at offset 0 during
+        // streaming (the advance drained the buffer — a stale `hdr_end`
+        // must not leak into later feeds)
+        match &mut t.backend {
+            H2Up::Fastcgi(s) => {
+                if let Some(st) = s.stream.as_mut() {
+                    st.finishing = terminal;
+                }
+                s.scanner.stdout.clear();
+                s.head.hdr_end = 0;
+            }
+            H2Up::Proxy(_) => {}
+        }
+        // gated emission — the HEADERS are already queued, so the write
+        // path proceeds; the ClientWrite arm's park check handles the
+        // held bytes when the window ran out mid-batch
+        self.h2_append_data_frames(&mut t, &out);
+        self.h2_begin_client_write(t);
+    }
+
+    /// Buffered completion (the ineligible / whole-arrival path — mirrors
+    /// the HTTP/1 `finish_fastcgi` inside the h2 wire machinery): assemble
+    /// the response from the STDOUT stream, run the response-filter chain
+    /// (gzip applies — the filtered set may adjust Content-Encoding /
+    /// Content-Length), then emit through the same gated funnel: HEADERS
+    /// (+ END_STREAM for an empty body) + the body as window-gated DATA
+    /// via a synthetic Length streaming state (END_STREAM rides the last
+    /// chunk; the park/resume mechanism carries an over-window body).
+    fn h2_fastcgi_complete(&mut self, mut t: H2UpstreamStream, stdout: Vec<u8>, stderr: Vec<u8>) {
+        use crate::h2::frame::{flags, write_frame, FrameType};
+        // responder stderr logging (cf. the HTTP/1 finalize's scrub)
+        if !stderr.is_empty() {
+            let text = String::from_utf8_lossy(&stderr);
+            let trimmed = text.trim_end_matches(['\r', '\n', '.', ' ']);
+            ngx_core::ngx_warn!("FastCGI sent in stderr: \"{}\"", trimmed);
+        }
+        let r = match assemble_response(&stdout) {
+            Ok(r) => r,
+            Err(e) => {
+                // cf. the vendor's premature-closure / invalid-header errors
+                // (nothing sent yet → the error-frame path)
+                ngx_core::ngx_warn!("fastcgi response assembly failed: {:?}", e);
+                self.h2_fail(&mut t, 502);
+                self.h2_begin_client_write(t);
+                return;
+            }
+        };
+        // response filter chain (cf. ngx_http_output_filter — the
+        // responder body rides the same chain as internal responses:
+        // gzip applies to e.g. text/html PHP output); the server/loc
+        // resolve through the shared indices + the request's host/uri
+        // (cf. h2_intercept_hit)
+        let mut resp = HttpResponse::new(r.version, r.status);
+        resp.headers = r.headers;
+        resp.body = r.body;
+        let version = r.version;
+        let host = t
+            .req
+            .header("host")
+            .map(|v| String::from_utf8_lossy(v).into_owned());
+        let (server_idx, listener_idx) = {
+            let sh = t.shared.lock().unwrap_or_else(|e| e.into_inner());
+            (sh.server_idx, sh.listener_idx)
+        };
+        let server = self.config.find_server_in_group(
+            self.listener_group(listener_idx),
+            host.as_deref(),
+            server_idx,
+        );
+        let loc = normalize(&t.req.line.uri, t.req.line.uri_flags)
+            .ok()
+            .map(|n| String::from_utf8_lossy(&n).into_owned())
+            .as_deref()
+            .and_then(|p| self.config.find_location(server, p));
+        let fctx = FilterCtx {
+            req: &t.req,
+            http: &self.config,
+            server,
+            loc,
+        };
+        self.registry.run_filters(&fctx, &mut resp);
+        t.final_status = resp.status;
+        t.final_headers = resp.headers.clone();
+        // h2 wire rules (docs/h2-fastcgi.md D4): the connection-specific
+        // five removed, names lowercased (the filter chain may have
+        // adjusted the framing headers — gzip clears CL on compression)
+        let hdrs: Vec<(String, &[u8])> = resp
+            .headers
+            .iter()
+            .filter(|(n, _)| {
+                !matches!(
+                    n.to_lowercase().as_str(),
+                    "connection"
+                        | "keep-alive"
+                        | "transfer-encoding"
+                        | "upgrade"
+                        | "proxy-connection"
+                )
+            })
+            .map(|(n, v)| (n.to_lowercase(), v.as_bytes()))
+            .collect();
+        let hdr_refs: Vec<(&[u8], &[u8])> = hdrs.iter().map(|(n, v)| (n.as_bytes(), *v)).collect();
+        let block = crate::h2::hpack::encode(resp.status, &hdr_refs);
+        let body = std::mem::take(&mut resp.body);
+        if body.is_empty() {
+            // no body: HEADERS(END_STREAM) → finalize after the write
+            write_frame(
+                FrameType::Headers,
+                flags::END_HEADERS | flags::END_STREAM,
+                t.stream_id,
+                &block,
+                &mut t.out_pending,
+            );
+            t.hdr_sent = true;
+            t.end_stream_sent = true;
+            self.h2_begin_client_write(t);
+            return;
+        }
+        write_frame(
+            FrameType::Headers,
+            flags::END_HEADERS,
+            t.stream_id,
+            &block,
+            &mut t.out_pending,
+        );
+        t.hdr_sent = true;
+        // synthetic streaming state: the assembled body is complete —
+        // the Length framing over its exact length, `sent` latched,
+        // `finishing` set (the gated emission rides END_STREAM on the
+        // last chunk; the finalization decision fires after the write).
+        // The header list stays empty (the h2 LOG reads `final_headers`;
+        // the streaming state's list serves the HTTP/1 log shape only).
+        match &mut t.backend {
+            H2Up::Fastcgi(s) => {
+                s.stream = Some(FastcgiStreamState {
+                    framing: StreamFraming::Length { total: body.len() },
+                    sent: body.len(),
+                    finishing: true,
+                    end_seen: true,
+                    version,
+                    status: resp.status,
+                    headers: Vec::new(),
+                    keep_alive: false,
+                });
+            }
+            H2Up::Proxy(_) => {}
+        }
+        self.h2_append_data_frames(&mut t, &body);
+        self.h2_begin_client_write(t);
+    }
+
     // ---- h2 stream-task SQE registration (cf. the same-shape register_proxy_*;
     // sockaddr/read_buf are all stable Box-heap addresses) ----
 
@@ -5802,19 +6857,18 @@ impl HttpServer {
             None => return,
         };
         let (fd, ptr, len, timeout) = match &*task {
-            Task::H2Stream(b) => (
-                b.upstream.fd,
-                &b.upstream.sockaddr as *const sockaddr_storage as *const sockaddr,
-                b.upstream.sa_len,
-                b.upstream.timeouts.connect,
-            ),
+            Task::H2Stream(b) => {
+                let (fd, ptr, len) = b.backend.connect_parts();
+                (fd, ptr, len, b.backend.timeouts().connect)
+            }
             _ => return,
         };
         drop(task);
         let sqe = opcode::Connect::new(Fd(fd), ptr, len)
             .build()
             .user_data(cookie);
-        // SAFETY: sockaddr lives on the Box<ProxySession> heap (stable address).
+        // SAFETY: sockaddr lives on the session Box inside the task heap
+        // (stable address).
         unsafe {
             self.ring.push(sqe);
         };
@@ -5828,13 +6882,8 @@ impl HttpServer {
         };
         let (fd, ptr, len, timeout) = match &*task {
             Task::H2Stream(b) => {
-                let buf = &b.upstream.req_buf[b.upstream.req_off..];
-                (
-                    b.upstream.fd,
-                    buf.as_ptr(),
-                    buf.len(),
-                    b.upstream.timeouts.send,
-                )
+                let (fd, ptr, len) = b.backend.write_parts();
+                (fd, ptr, len, b.backend.timeouts().send)
             }
             _ => return,
         };
@@ -5842,7 +6891,10 @@ impl HttpServer {
         let sqe = opcode::Write::new(Fd(fd), ptr, len as u32)
             .build()
             .user_data(cookie);
-        // SAFETY: req_buf lives on the Box<ProxySession> heap (stable address).
+        // SAFETY: req_buf lives on the session Box inside the task heap
+        // (stable address); no modification while the write is in flight
+        // (the state-machine guarantee: req_off advances only after the
+        // CQE).
         unsafe {
             self.ring.push(sqe);
         };
@@ -5856,10 +6908,10 @@ impl HttpServer {
         };
         let (fd, buf, keep, timeout) = match &*task {
             Task::H2Stream(b) => (
-                b.upstream.fd,
+                b.backend.fd(),
                 b.read_buf.as_ptr() as *mut u8,
                 b.read_buf.clone(),
-                b.upstream.timeouts.read,
+                b.backend.timeouts().read,
             ),
             _ => return,
         };
@@ -5969,7 +7021,7 @@ impl HttpServer {
     /// re-parks under the fresh cookie; an update processed while a
     /// write was in flight must not be missed by an unconditional
     /// park — the wake check of that feed had already passed).
-    fn h2_resume_or_park(&mut self, mut t: H2ProxyStream) {
+    fn h2_resume_or_park(&mut self, mut t: H2UpstreamStream) {
         let credit = {
             let sh = t.shared.lock().unwrap_or_else(|e| e.into_inner());
             sh.win_conn.min(sh.win_stream).max(0)
@@ -5994,7 +7046,7 @@ impl HttpServer {
     /// waiting-stream walk of ngx_http_v2's WINDOW_UPDATE resume). The
     /// undelivered bytes stay in `relay_hold`; END_STREAM has not
     /// ridden, so the finalization decision must not fire while parked.
-    fn h2_park_window_wait(&mut self, t: H2ProxyStream) {
+    fn h2_park_window_wait(&mut self, t: H2UpstreamStream) {
         let shared = t.shared.clone();
         let mut t = t;
         t.op = H2Op::WindowWait;
@@ -6004,7 +7056,7 @@ impl HttpServer {
         sh.wake_cookie = Some(nc);
     }
 
-    fn h2_begin_client_write(&mut self, mut t: H2ProxyStream) {
+    fn h2_begin_client_write(&mut self, mut t: H2UpstreamStream) {
         let lead = {
             let mut sh = t.shared.lock().unwrap_or_else(|e| e.into_inner());
             if sh.lead_frames.is_empty() {
@@ -6298,7 +7350,7 @@ impl HttpServer {
                                     shared,
                                     stream_id,
                                     req,
-                                    ProxySession::dummy(),
+                                    H2Up::Proxy(ProxySession::dummy()),
                                     true,
                                     502,
                                     H2Op::ClientWrite,
@@ -6315,7 +7367,7 @@ impl HttpServer {
                             shared,
                             stream_id,
                             req,
-                            ProxySession::dummy(),
+                            H2Up::Proxy(ProxySession::dummy()),
                             true,
                             502,
                             H2Op::ClientWrite,
@@ -7637,12 +8689,13 @@ impl HttpServer {
 
     // ---- FastCGI responder pipeline (cf. ngx_http_fastcgi_module's
     // upstream execution — decision/execution separation: the module
-    // produces the FastcgiPlan, this pipeline drives it; v1 scope:
-    // HTTP/1.1 clients, IP-literal or unix-socket targets, the response
-    // relays incrementally (streaming, mirroring the proxy relay) with
-    // the buffered path as the fallback (gzip-eligible / no-body /
-    // 0.9 / whole-response-in-one-read), connection pooling under
-    // `fastcgi_keep_conn`, no retry) ----
+    // produces the FastcgiPlan, this pipeline drives it; scope:
+    // HTTP/1.1 + h2 clients (the h2 stream task carries the same
+    // relay — cf. docs/h2-fastcgi.md), IP-literal or unix-socket
+    // targets, the response relays incrementally (streaming, mirroring
+    // the proxy relay) with the buffered path as the fallback
+    // (gzip-eligible / no-body / 0.9 / whole-response-in-one-read),
+    // connection pooling under `fastcgi_keep_conn`, no retry) ----
 
     /// FastCGI request start (cf. ngx_http_fastcgi_handler → the
     /// upstream init: socket → connect → send the request opening).
@@ -10303,7 +11356,7 @@ mod tests {
         // defaults already match the timeout scenario (headers never
         // received → no Connection: close visible; body_expect None →
         // framing considered complete).
-        let mk_stream = |dead: bool, fd: RawFd| H2ProxyStream {
+        let mk_stream = |dead: bool, fd: RawFd| H2UpstreamStream {
             shared: Arc::new(Mutex::new(H2Shared::new())),
             stream_id: 1,
             req: ParsedRequest {
@@ -10316,12 +11369,12 @@ mod tests {
                 },
                 headers: vec![],
             },
-            upstream: {
+            backend: H2Up::Proxy({
                 let mut sess = ProxySession::dummy();
                 sess.fd = fd;
                 sess.pool_key = Some(("127.0.0.1".to_string(), 18082u16, 8usize));
                 sess
-            },
+            }),
             dns_candidates: Vec::new(),
             retry: Default::default(),
             op: H2Op::ClientWrite,
@@ -18350,6 +19403,774 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    // ---- h2 client × FastCGI (the stream-task fastcgi backend —
+    // docs/h2-fastcgi.md): the h2 wire rules + the relay parity ----
+
+    /// h2c basic GET: 200 + exact body, the app headers forwarded, and
+    /// the params carry the h2 request elements (SERVER_PROTOCOL =
+    /// HTTP/2.0 — the phase engine is protocol-agnostic, cf. the
+    /// design record §2.4).
+    #[test]
+    fn h2c_fastcgi_basic() {
+        let root = test_root("h2-fcgi-basic");
+        let body = b"<html>hello from php</html>";
+        let resp = canned(
+            "HTTP/1.1 200 OK",
+            &[
+                "Content-Type: text/html",
+                &format!("Content-Length: {}", body.len()),
+            ],
+            body,
+        );
+        let (faddr, capture, fh) = spawn_fake_fpm(resp, false);
+        let config = fcgi_config(
+            faddr.to_string(),
+            root.to_path_buf(),
+            vec![("FFASTCGI".to_string(), "demo".to_string())],
+            false,
+        );
+        let (jh, handle, addr) = spawn_config(config);
+        let url = format!("http://{}/index.php?a=1", addr);
+        let out = curl_h2(&["--http2-prior-knowledge", "-i"], &url);
+        assert!(out.contains("HTTP/2 200"), "h2 状态异常: {:?}", out);
+        assert!(
+            out.to_lowercase().contains("content-type: text/html"),
+            "头部转发异常: {:?}",
+            out
+        );
+        assert!(
+            out.contains(std::str::from_utf8(body).unwrap()),
+            "响应体异常: {:?}",
+            out
+        );
+        handle.stop();
+        jh.join().unwrap();
+        fh.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
+        let cap = capture.lock().unwrap().clone().expect("responder 捕获");
+        let p = |name: &str| {
+            cap.params
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, v)| v.clone())
+        };
+        assert_eq!(p("REQUEST_METHOD").as_deref(), Some("GET"));
+        assert_eq!(
+            p("SERVER_PROTOCOL").as_deref(),
+            Some("HTTP/2.0"),
+            "h2 请求应以 HTTP/2.0 协议参数下行"
+        );
+        assert_eq!(p("QUERY_STRING").as_deref(), Some("a=1"));
+        assert_eq!(p("FFASTCGI").as_deref(), Some("demo"));
+        assert!(cap.body.is_empty());
+    }
+
+    /// The php-fpm `Status:`-header shape (no status line) under h2:
+    /// the deferred inference drives the HEADERS `:status`, and the
+    /// `Status:` entry never rides to the client (the
+    /// fastcgi_hide_headers parity).
+    #[test]
+    fn h2c_fastcgi_status_header_shape() {
+        let root = test_root("h2-fcgi-status");
+        let body = b"not found";
+        // the php-fpm shape: the Status: header, no status line
+        let mut stream = b"Status: 404 Not Found\r\nContent-Type: text/plain\r\n".to_vec();
+        stream.extend_from_slice(format!("Content-Length: {}\r\n\r\n", body.len()).as_bytes());
+        stream.extend_from_slice(body);
+        let resp = fpm_response(&[&stream]);
+        let (faddr, _capture, fh) = spawn_fake_fpm(resp, false);
+        let config = fcgi_config(faddr.to_string(), root.to_path_buf(), vec![], false);
+        let (jh, handle, addr) = spawn_config(config);
+        let url = format!("http://{}/index.php", addr);
+        let out = curl_h2(&["--http2-prior-knowledge", "-i"], &url);
+        assert!(
+            out.contains("HTTP/2 404"),
+            "Status: 推断应驱动 :status: {:?}",
+            out
+        );
+        assert!(out.contains("not found"), "响应体异常: {:?}", out);
+        assert!(
+            !out.to_lowercase().contains("status:"),
+            "Status: 头部不应透传: {:?}",
+            out
+        );
+        handle.stop();
+        jh.join().unwrap();
+        fh.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A large chunked responder response under h2: the streaming relay
+    /// decodes + re-frames as window-gated DATA frames — curl receives
+    /// the exact body (no chunked TE on the h2 wire; the framing is
+    /// carried by END_STREAM).
+    #[test]
+    fn h2c_fastcgi_streamed_large() {
+        let root = test_root("h2-fcgi-stream");
+        let total = 100 * 1024usize;
+        let body: Vec<u8> = (0..total).map(|i| (i % 251) as u8).collect();
+        // chunk-encode the body (4096-byte chunks + the terminating chunk)
+        let mut encoded: Vec<u8> = Vec::new();
+        for c in body.chunks(4096) {
+            encoded.extend_from_slice(format!("{:x}\r\n", c.len()).as_bytes());
+            encoded.extend_from_slice(c);
+            encoded.extend_from_slice(b"\r\n");
+        }
+        encoded.extend_from_slice(b"0\r\n\r\n");
+        let head = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+        // the chunk framing spans STDOUT records (the decoder's internal
+        // cache bridges the record boundaries)
+        let mut records: Vec<Vec<u8>> = Vec::new();
+        let mut first = head.to_vec();
+        first.extend_from_slice(&encoded[..4096]);
+        records.push(first);
+        for c in encoded[4096..].chunks(32768) {
+            records.push(c.to_vec());
+        }
+        let refs: Vec<&[u8]> = records.iter().map(|r| r.as_slice()).collect();
+        let resp = fpm_response(&refs);
+        let (faddr, _capture, fh) = spawn_fake_fpm(resp, false);
+        let config = fcgi_config(faddr.to_string(), root.to_path_buf(), vec![], false);
+        let (jh, handle, addr) = spawn_config(config);
+        let url = format!("http://{}/chunked.php", addr);
+        // raw bytes (the body pattern is not valid UTF-8 throughout)
+        let out = std::process::Command::new("curl")
+            .args(["-sS", "--max-time", "20", "--http2-prior-knowledge"])
+            .arg(&url)
+            .output()
+            .expect("curl 不可用");
+        assert!(
+            out.status.success(),
+            "curl 失败: stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            out.stdout, body,
+            "h2 流式中继应精确送达解码体（DATA 帧重框架）"
+        );
+        handle.stop();
+        jh.join().unwrap();
+        fh.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// h2 POST: the buffered request body feeds the STDIN stream (the
+    /// event carries it — cf. the design record D6) and the params
+    /// carry CONTENT_LENGTH / CONTENT_TYPE.
+    #[test]
+    fn h2c_fastcgi_post_body() {
+        let root = test_root("h2-fcgi-post");
+        let resp = canned(
+            "HTTP/1.1 200 OK",
+            &["Content-Type: text/plain", "Content-Length: 2"],
+            b"ok",
+        );
+        let (faddr, capture, fh) = spawn_fake_fpm(resp, false);
+        let config = fcgi_config(faddr.to_string(), root.to_path_buf(), vec![], false);
+        let (jh, handle, addr) = spawn_config(config);
+        let url = format!("http://{}/index.php", addr);
+        let out = std::process::Command::new("curl")
+            .args([
+                "-s",
+                "--max-time",
+                "10",
+                "--http2-prior-knowledge",
+                "-H",
+                "Content-Type: application/x-www-form-urlencoded",
+                "--data",
+                "hello-fcgi",
+            ])
+            .arg(&url)
+            .output()
+            .expect("curl 不可用");
+        assert_eq!(out.stdout, b"ok");
+        handle.stop();
+        jh.join().unwrap();
+        fh.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
+        let cap = capture.lock().unwrap().clone().expect("responder 捕获");
+        assert_eq!(cap.body, b"hello-fcgi");
+        let p = |name: &str| {
+            cap.params
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, v)| v.clone())
+        };
+        assert_eq!(p("REQUEST_METHOD").as_deref(), Some("POST"));
+        assert_eq!(p("CONTENT_LENGTH").as_deref(), Some("10"));
+        assert_eq!(
+            p("CONTENT_TYPE").as_deref(),
+            Some("application/x-www-form-urlencoded")
+        );
+    }
+
+    /// `fastcgi_keep_conn` under h2: two sequential requests (separate
+    /// client conns) reuse one pooled responder connection (the
+    /// clean-END_REQUEST pooling at the h2 completion).
+    #[test]
+    fn h2c_fastcgi_keep_conn_pool() {
+        let root = test_root("h2-fcgi-keepalive");
+        let resp = canned(
+            "HTTP/1.1 200 OK",
+            &["Content-Type: text/plain", "Content-Length: 2"],
+            b"ok",
+        );
+        let (faddr, conns, reqs, stop, fh) = spawn_keepalive_fpm(resp);
+        let config = fcgi_config_keep_conn(faddr.to_string(), root.to_path_buf(), vec![], true);
+        let (jh, handle, addr) = spawn_config(config);
+        let url = format!("http://{}/index.php", addr);
+        for _ in 0..2 {
+            let out = curl_h2(&["--http2-prior-knowledge"], &url);
+            assert_eq!(out, "ok");
+        }
+        assert_eq!(
+            conns.load(Ordering::Relaxed),
+            1,
+            "keep_conn 应在 h2 流任务间复用 responder 连接"
+        );
+        assert_eq!(reqs.load(Ordering::Relaxed), 2, "两个请求都应被服务");
+        stop.store(true, Ordering::Relaxed);
+        handle.stop();
+        jh.join().unwrap();
+        fh.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A gzip-eligible response under h2 takes the buffered path (the
+    /// relay bypasses the compression filter chain): the body is
+    /// genuinely compressed (content-encoding: gzip rides; curl
+    /// --compressed decompresses it back to the original).
+    #[test]
+    fn h2c_fastcgi_gzip_buffered() {
+        let root = test_root("h2-fcgi-gzip");
+        let total = 100 * 1024usize;
+        let body: Vec<u8> = std::iter::repeat_n(b'a', total).collect();
+        let mut head = b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n".to_vec();
+        head.extend_from_slice(format!("Content-Length: {}\r\n\r\n", total).as_bytes());
+        // the record cap is 65535 bytes — split the stream into records
+        let mut records: Vec<Vec<u8>> = Vec::new();
+        let mut first = head.clone();
+        first.extend_from_slice(&body[..4096]);
+        records.push(first);
+        for c in body[4096..].chunks(32768) {
+            records.push(c.to_vec());
+        }
+        let refs: Vec<&[u8]> = records.iter().map(|r| r.as_slice()).collect();
+        let resp = fpm_response(&refs);
+        let (faddr, _capture, fh) = spawn_fake_fpm(resp, false);
+        let config = fcgi_config(faddr.to_string(), root.to_path_buf(), vec![], true);
+        let (jh, handle, addr) = spawn_config(config);
+        let url = format!("http://{}/index.php", addr);
+        let out = std::process::Command::new("curl")
+            .args([
+                "-s",
+                "--max-time",
+                "20",
+                "--http2-prior-knowledge",
+                "--compressed",
+                "-i",
+            ])
+            .arg(&url)
+            .output()
+            .expect("curl 不可用");
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        let sep = text.find("\r\n\r\n").expect("头部块");
+        let headers_txt = text[..sep].to_lowercase();
+        let body_txt = &text[sep + 4..];
+        assert!(
+            headers_txt.contains("content-encoding: gzip"),
+            "gzip 适用响应应走缓冲路径（过滤器链压缩）: {:?}",
+            headers_txt
+        );
+        assert_eq!(body_txt.len(), total, "--compressed 解压后应还原原始体");
+        assert!(body_txt.bytes().all(|b| b == b'a'), "解压体内容异常");
+        handle.stop();
+        jh.join().unwrap();
+        fh.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Responder failure under h2 (accept-then-close): the buffered
+    /// period hits EOF without END_REQUEST → the 502 error frames
+    /// (nothing sent yet → HEADERS + DATA, cf. the special-response
+    /// path).
+    #[test]
+    fn h2c_fastcgi_upstream_failure_502() {
+        let root = test_root("h2-fcgi-fail");
+        let (faddr, _capture, fh) = spawn_fake_fpm(Vec::new(), true);
+        let config = fcgi_config(faddr.to_string(), root.to_path_buf(), vec![], false);
+        let (jh, handle, addr) = spawn_config(config);
+        let url = format!("http://{}/index.php", addr);
+        let out = curl_h2(&["--http2-prior-knowledge", "-i"], &url);
+        assert!(
+            out.contains("HTTP/2 502"),
+            "responder 静默关闭应 502（错误帧路径）: {:?}",
+            out
+        );
+        handle.stop();
+        jh.join().unwrap();
+        fh.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Mid-stream premature close under h2 (headers already sent):
+    /// END_REQUEST never arrives → RST_STREAM (the per-stream failure
+    /// analog of the HTTP/1 path's connection close — cf. h2_fail).
+    #[test]
+    fn h2c_fastcgi_premature_close_rst() {
+        let root = test_root("h2-fcgi-premature");
+        // head + a partial body (CL declared larger), no END_REQUEST —
+        // spawn_fake_fpm writes the stream then drops (EOF)
+        let mut payload =
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 100000\r\n\r\n"
+                .to_vec();
+        payload.extend_from_slice(&[b'x'; 100]);
+        let resp = fpm_stdout_record(&payload);
+        let (faddr, _capture, fh) = spawn_fake_fpm(resp, false);
+        let config = fcgi_config(faddr.to_string(), root.to_path_buf(), vec![], false);
+        let (jh, handle, addr) = spawn_config(config);
+        // raw h2 client: preface + SETTINGS + HEADERS(END_STREAM GET);
+        // consume nothing — read the frames until the wire goes quiet
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_nodelay(true).unwrap();
+        s.set_read_timeout(Some(Duration::from_millis(400)))
+            .unwrap();
+        use crate::h2::frame::{flags, write_frame, FrameType};
+        let mut req = PREFACE.to_vec();
+        write_frame(FrameType::Settings, 0, 0, &[], &mut req);
+        let mut block = Vec::new();
+        for (n, v) in [
+            (":method", &b"GET"[..]),
+            (":path", &b"/x.php"[..]),
+            (":scheme", &b"http"[..]),
+            (":authority", &b"t"[..]),
+        ] {
+            block.push(0x00);
+            block.push(n.len() as u8);
+            block.extend_from_slice(n.as_bytes());
+            block.push(v.len() as u8);
+            block.extend_from_slice(v);
+        }
+        write_frame(
+            FrameType::Headers,
+            flags::END_HEADERS | flags::END_STREAM,
+            1,
+            &block,
+            &mut req,
+        );
+        s.write_all(&req).unwrap();
+        let buf = drain_to(&s, Duration::from_millis(400), Duration::from_secs(5));
+        // parse frames: HEADERS + DATA(100) + RST_STREAM expected
+        let mut data_total = 0usize;
+        let mut rst = false;
+        let mut headers_count = 0;
+        let mut off = 0;
+        while off + 9 <= buf.len() {
+            let len = ((buf[off] as usize) << 16)
+                | ((buf[off + 1] as usize) << 8)
+                | buf[off + 2] as usize;
+            let ftype = buf[off + 3];
+            if off + 9 + len > buf.len() {
+                break;
+            }
+            match ftype {
+                0x1 => headers_count += 1,
+                0x0 => data_total += len,
+                0x3 => rst = true,
+                _ => {}
+            }
+            off += 9 + len;
+        }
+        handle.stop();
+        jh.join().unwrap();
+        fh.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
+        assert_eq!(
+            headers_count, 1,
+            "头部应先发出（流式转场先于 premature close）"
+        );
+        assert_eq!(data_total, 100, "只应收到关闭前已发出的 100 字节");
+        assert!(rst, "流中过早关闭应 RST_STREAM（头部已发 → 不能改写状态）");
+    }
+
+    /// h2 fastcgi relay window boundary (raw-frame client — the
+    /// discriminating control, cf. the proxy's boundary test): the
+    /// client advertises the default 65535 window, consumes nothing and
+    /// never sends a WINDOW_UPDATE — the gated relay emits exactly the
+    /// credit and then waits in silence.
+    #[test]
+    fn h2c_fastcgi_window_boundary_holds_at_credit() {
+        let big: Vec<u8> = (0..200_000).map(|i| (i % 251) as u8).collect();
+        let root = test_root("h2-fcgi-window");
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n",
+            big.len()
+        )
+        .into_bytes();
+        let mut records: Vec<Vec<u8>> = Vec::new();
+        let mut first = head.clone();
+        first.extend_from_slice(&big[..4096]);
+        records.push(first);
+        for c in big[4096..].chunks(32768) {
+            records.push(c.to_vec());
+        }
+        let refs: Vec<&[u8]> = records.iter().map(|r| r.as_slice()).collect();
+        let resp = fpm_response(&refs);
+        let (faddr, _capture, fh) = spawn_fake_fpm(resp, false);
+        let config = fcgi_config(faddr.to_string(), root.to_path_buf(), vec![], false);
+        let (jh, handle, addr) = spawn_config(config);
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_nodelay(true).unwrap();
+        s.set_read_timeout(Some(Duration::from_millis(400)))
+            .unwrap();
+        // preface + SETTINGS + HEADERS(END_STREAM) — GET /x.php; no
+        // WINDOW_UPDATE is ever sent (the literal new-name form keeps
+        // the test independent of the encoder API)
+        use crate::h2::frame::{flags, write_frame, FrameType};
+        let mut req = PREFACE.to_vec();
+        write_frame(FrameType::Settings, 0, 0, &[], &mut req);
+        let mut block = Vec::new();
+        for (n, v) in [
+            (":method", &b"GET"[..]),
+            (":path", &b"/x.php"[..]),
+            (":scheme", &b"http"[..]),
+            (":authority", &b"t"[..]),
+        ] {
+            block.push(0x00);
+            block.push(n.len() as u8);
+            block.extend_from_slice(n.as_bytes());
+            block.push(v.len() as u8);
+            block.extend_from_slice(v);
+        }
+        write_frame(
+            FrameType::Headers,
+            flags::END_HEADERS | flags::END_STREAM,
+            1,
+            &block,
+            &mut req,
+        );
+        s.write_all(&req).unwrap();
+        let buf = drain_to(&s, Duration::from_millis(400), Duration::from_secs(5));
+        // sum the DATA frame payloads
+        let mut data_total = 0usize;
+        let mut off = 0;
+        while off + 9 <= buf.len() {
+            let len = ((buf[off] as usize) << 16)
+                | ((buf[off + 1] as usize) << 8)
+                | buf[off + 2] as usize;
+            let ftype = buf[off + 3];
+            if off + 9 + len > buf.len() {
+                break;
+            }
+            if ftype == 0x0 {
+                data_total += len;
+            }
+            off += 9 + len;
+        }
+        handle.stop();
+        jh.join().unwrap();
+        fh.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
+        // credit = the default 65535 window (both levels); an ungated
+        // relay would have pushed the full 200000 into the buffer
+        assert_eq!(
+            data_total, 65535,
+            "门控中继应止于额度边界（未门控: 200000）"
+        );
+    }
+
+    /// Two concurrent streams on one h2 conn (the single-active-stream
+    /// queue): both fastcgi streams complete in serialization order —
+    /// the queue element carries the fastcgi backend (cf. D1).
+    #[test]
+    fn h2c_fastcgi_queued_streams() {
+        let root = test_root("h2-fcgi-queue");
+        let resp = canned(
+            "HTTP/1.1 200 OK",
+            &["Content-Type: text/plain", "Content-Length: 2"],
+            b"ok",
+        );
+        let (faddr, _conns, reqs, stop, fh) = spawn_keepalive_fpm(resp);
+        let config = fcgi_config(faddr.to_string(), root.to_path_buf(), vec![], false);
+        let (jh, handle, addr) = spawn_config(config);
+        // raw h2 client: two streams in one batch (sid 1 + sid 3)
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_nodelay(true).unwrap();
+        s.set_read_timeout(Some(Duration::from_millis(400)))
+            .unwrap();
+        use crate::h2::frame::{flags, write_frame, FrameType};
+        let mut req = PREFACE.to_vec();
+        write_frame(FrameType::Settings, 0, 0, &[], &mut req);
+        for sid in [1u32, 3] {
+            let mut block = Vec::new();
+            for (n, v) in [
+                (":method", &b"GET"[..]),
+                (":path", &b"/x.php"[..]),
+                (":scheme", &b"http"[..]),
+                (":authority", &b"t"[..]),
+            ] {
+                block.push(0x00);
+                block.push(n.len() as u8);
+                block.extend_from_slice(n.as_bytes());
+                block.push(v.len() as u8);
+                block.extend_from_slice(v);
+            }
+            write_frame(
+                FrameType::Headers,
+                flags::END_HEADERS | flags::END_STREAM,
+                sid,
+                &block,
+                &mut req,
+            );
+        }
+        s.write_all(&req).unwrap();
+        let buf = drain_to(&s, Duration::from_millis(400), Duration::from_secs(5));
+        // parse: two HEADERS + the DATA payloads (both "ok") + END_STREAM
+        let mut data_total = Vec::new();
+        let mut headers_count = 0;
+        let mut off = 0;
+        while off + 9 <= buf.len() {
+            let len = ((buf[off] as usize) << 16)
+                | ((buf[off + 1] as usize) << 8)
+                | buf[off + 2] as usize;
+            let ftype = buf[off + 3];
+            if off + 9 + len > buf.len() {
+                break;
+            }
+            match ftype {
+                0x1 => headers_count += 1,
+                0x0 => data_total.extend_from_slice(&buf[off + 9..off + 9 + len]),
+                _ => {}
+            }
+            off += 9 + len;
+        }
+        stop.store(true, Ordering::Relaxed);
+        handle.stop();
+        jh.join().unwrap();
+        fh.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
+        assert_eq!(headers_count, 2, "两个流都应收到 HEADERS");
+        assert_eq!(
+            data_total,
+            b"okok"[..],
+            "两个流式响应体都应精确送达（队列串行化）"
+        );
+        assert_eq!(reqs.load(Ordering::Relaxed), 2, "两个请求都应被服务");
+    }
+
+    /// A mixed connection: a proxy stream and a fastcgi stream queue
+    /// through the one H2Shared queue (the backend discriminator rides
+    /// the queue element — cf. D1); both complete in arrival order.
+    #[test]
+    fn h2c_mixed_proxy_fastcgi_queue() {
+        let root = test_root("h2-fcgi-mixed");
+        let (paddr, _prx) =
+            spawn_backend(|_| b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nHELLO".to_vec());
+        let fresp = canned(
+            "HTTP/1.1 200 OK",
+            &["Content-Type: text/plain", "Content-Length: 2"],
+            b"ok",
+        );
+        let (faddr, _fcap, fhp) = spawn_fake_fpm(fresp, false);
+        // config: /p → proxy_pass; /f → fastcgi_pass (location level —
+        // one content directive per location, no handler ambiguity)
+        let loc = |prefix: &str,
+                   pp: Option<crate::config::ProxyPassConfig>,
+                   fc: crate::config::FastcgiConf|
+         -> LocationConfig {
+            LocationConfig {
+                concat: Default::default(),
+                sub_filter: Default::default(),
+                kind: LocationKind::Prefix,
+                fastcgi: fc,
+                regex: None,
+                if_modified_since: None,
+                prefix: prefix.to_string(),
+                root: None,
+                index: None,
+                etag: None,
+                autoindex: None,
+                error_pages: None,
+                client_max_body_size: None,
+                alias: None,
+                try_files: None,
+                gzip: crate::config::GzipOverride::default(),
+                proxy_pass: pp,
+                proxy_timeout: Default::default(),
+                keepalive_timeout: None,
+                client_header_timeout: None,
+                sendfile: None,
+                proxy_intercept_errors: None,
+                resolver: None,
+                resolver_timeout: None,
+                max_ranges: None,
+                next_upstream: None,
+                next_upstream_tries: None,
+                next_upstream_timeout: None,
+            }
+        };
+        let config = Arc::new(HttpConfig {
+            sub_filter: Default::default(),
+            sendfile: None,
+            proxy_intercept_errors: None,
+            if_modified_since: Default::default(),
+            servers: vec![ServerConfig {
+                sub_filter: Default::default(),
+                if_modified_since: None,
+                listen: "127.0.0.1:0".parse().unwrap(),
+                fastcgi: Default::default(),
+                server_name: vec![],
+                default_server: false,
+                root: root.to_path_buf(),
+                index: vec!["index.html".into()],
+                locations: vec![
+                    loc(
+                        "/p",
+                        Some(pp("127.0.0.1", paddr.port(), None)),
+                        Default::default(),
+                    ),
+                    loc(
+                        "/f",
+                        None,
+                        crate::config::FastcgiConf {
+                            pass: Some(faddr.to_string()),
+                            params: vec![],
+                            split: None,
+                            index: None,
+                            timeouts: Default::default(),
+                            keep_conn: None,
+                        },
+                    ),
+                ],
+                etag: false,
+                autoindex: false,
+                error_pages: None,
+                client_max_body_size: None,
+                gzip: crate::config::GzipOverride::default(),
+                proxy_pass: None,
+                proxy_timeout: Default::default(),
+                ssl: false,
+                reuseport: false,
+                ssl_certificate: None,
+                ssl_certificate_key: None,
+                keepalive_timeout: None,
+                client_header_timeout: None,
+                sendfile: None,
+                proxy_intercept_errors: None,
+                resolver: None,
+                resolver_timeout: None,
+                max_ranges: None,
+                next_upstream: None,
+                next_upstream_tries: None,
+                next_upstream_timeout: None,
+            }],
+            access_log: None,
+            log_formats: Vec::new(),
+            error_pages: vec![],
+            client_max_body_size: crate::config::DEFAULT_CLIENT_MAX_BODY_SIZE,
+            gzip: crate::gzip::GzipConfig::default(),
+            upstreams: vec![],
+            module_kv: Vec::new(),
+            keepalive_timeout: None,
+            client_header_timeout: None,
+            resolver: None,
+            resolver_timeout: None,
+            max_ranges: crate::config::DEFAULT_MAX_RANGES,
+            next_upstream: crate::config::DEFAULT_NEXT_UPSTREAM,
+            next_upstream_tries: 0,
+            next_upstream_timeout: std::time::Duration::ZERO,
+        });
+        let (jh, handle, addr) = spawn_config(config);
+        // raw h2 client: sid 1 → /p (proxy), sid 3 → /f (fastcgi)
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_nodelay(true).unwrap();
+        s.set_read_timeout(Some(Duration::from_millis(400)))
+            .unwrap();
+        use crate::h2::frame::{flags, write_frame, FrameType};
+        let mut req = PREFACE.to_vec();
+        write_frame(FrameType::Settings, 0, 0, &[], &mut req);
+        for (sid, path) in [(1u32, "/p"), (3, "/f")] {
+            let mut block = Vec::new();
+            for (n, v) in [
+                (":method", &b"GET"[..]),
+                (":path", path.as_bytes()),
+                (":scheme", &b"http"[..]),
+                (":authority", &b"t"[..]),
+            ] {
+                block.push(0x00);
+                block.push(n.len() as u8);
+                block.extend_from_slice(n.as_bytes());
+                block.push(v.len() as u8);
+                block.extend_from_slice(v);
+            }
+            write_frame(
+                FrameType::Headers,
+                flags::END_HEADERS | flags::END_STREAM,
+                sid,
+                &block,
+                &mut req,
+            );
+        }
+        s.write_all(&req).unwrap();
+        let buf = drain_to(&s, Duration::from_millis(400), Duration::from_secs(5));
+        let mut data_total = Vec::new();
+        let mut headers_count = 0;
+        let mut off = 0;
+        while off + 9 <= buf.len() {
+            let len = ((buf[off] as usize) << 16)
+                | ((buf[off + 1] as usize) << 8)
+                | buf[off + 2] as usize;
+            let ftype = buf[off + 3];
+            if off + 9 + len > buf.len() {
+                break;
+            }
+            match ftype {
+                0x1 => headers_count += 1,
+                0x0 => data_total.extend_from_slice(&buf[off + 9..off + 9 + len]),
+                _ => {}
+            }
+            off += 9 + len;
+        }
+        handle.stop();
+        jh.join().unwrap();
+        fhp.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
+        assert_eq!(headers_count, 2, "两个流都应收到 HEADERS");
+        assert_eq!(
+            data_total,
+            b"HELLOok"[..],
+            "代理与 fastcgi 流应经同一队列串行完成（到达序）"
+        );
+    }
+
+    /// A no-body responder response (204) under h2: the buffered path
+    /// (the framing is ineligible) → HEADERS(END_STREAM), no DATA.
+    #[test]
+    fn h2c_fastcgi_no_body_204() {
+        let root = test_root("h2-fcgi-204");
+        let resp = fpm_response(&[b"HTTP/1.1 204 No Content\r\n\r\n"]);
+        let (faddr, _capture, fh) = spawn_fake_fpm(resp, false);
+        let config = fcgi_config(faddr.to_string(), root.to_path_buf(), vec![], false);
+        let (jh, handle, addr) = spawn_config(config);
+        let url = format!("http://{}/index.php", addr);
+        let out = curl_h2(&["--http2-prior-knowledge", "-i"], &url);
+        assert!(
+            out.starts_with("HTTP/2 204"),
+            "204 应经 HEADERS(END_STREAM) 送达: {:?}",
+            out
+        );
+        let sep = out.find("\r\n\r\n").map(|i| i + 4).unwrap_or(out.len());
+        assert!(
+            out[sep..].trim().is_empty(),
+            "204 不应携带响应体: {:?}",
+            out
+        );
+        handle.stop();
+        jh.join().unwrap();
+        fh.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn proxy_read_timeout_504() {
         // slow backend response (1.5s) + read timeout 200ms → 504 (cf.
@@ -19507,14 +21328,16 @@ mod tests {
                     },
                     headers: vec![],
                 },
-                pass: ProxyPassConfig {
-                    host: "127.0.0.1".into(),
-                    port: 80,
-                    uri: None,
+                backend: H2Backend::Proxy {
+                    pass: ProxyPassConfig {
+                        host: "127.0.0.1".into(),
+                        port: 80,
+                        uri: None,
+                    },
+                    upstream_uri: Vec::new(),
+                    timeouts: Default::default(),
+                    retry: Default::default(),
                 },
-                upstream_uri: Vec::new(),
-                timeouts: Default::default(),
-                retry: Default::default(),
                 body: Vec::new(),
                 priority: StreamPriority {
                     dependency: dep,

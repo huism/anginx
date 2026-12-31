@@ -16,7 +16,14 @@
   (no functional gap under the buffered architecture; throughput
   superseded by session 22 — see the report's session-22 section
   and the "Last updated" bullet below)
-- **Last updated**: 2026-12-31 (session 43: **FastCGI streaming
+- **Last updated**: 2026-12-31 (session 44: **FastCGI h2 client
+  support — the last FastCGI v1 residual: the h2 stream task carries
+  the fastcgi backend (a backend enum over the shared h2 wire
+  plumbing), the streaming relay parity + the buffered fallback with
+  the h2 wire rules, keep_conn pooling at the h2 completion, the
+  upstream-write EAGAIN retry; test-driven + dual-environment real
+  php-fpm e2e; workspace 786 → 798, clippy/fmt clean — details in
+  the session-44 record below**. Session 43: **FastCGI streaming
   relay (residual C1) — the incremental response relay mirroring the
   proxy relay: the incremental head parse (the optional status line /
   the php-fpm `Status:`-header shape), END_REQUEST-keyed termination,
@@ -352,10 +359,12 @@
 > verification (remote configured via SSH — confirm Actions
 > enabled + ci.yml runs on PR/push) and wrk/wrk2 benchmarking
 > (external repo builds restricted); open code/doc issues are
-> tracked in ISSUES.md (open as of session 43: the FastCGI v1 scope
-> residual — h2 clients (h2 + fastcgi → 501) — plus the B/D hot-path
+> tracked in ISSUES.md (open as of session 44: the B/D hot-path
 > residual (~1.0µs ut-side user-space constants
-> + ~0.7µs st-side ring structure, perf-profile-driven); session 43
+> + ~0.7µs st-side ring structure, perf-profile-driven); session 44
+> closed the FastCGI h2-client residual (branch `feat/h2-fastcgi`;
+> design + implementation record in [`h2-fastcgi.md`](h2-fastcgi.md))
+> — the FastCGI v1 scope residuals are fully closed; session 43
 > closed the streaming-relay residual (C1 — branch
 > `feat/fastcgi-streaming`; design + implementation record in
 > [`fastcgi-streaming.md`](fastcgi-streaming.md)); session 42
@@ -577,6 +586,78 @@ Below are historical "next steps" records (all completed/closed):
     still dropped
 - Test growth: Linux 326 → 336 (http 230 → 240); host-side pure
   logic 179
+
+## Session 44 record (2026-12-31: FastCGI h2 client support — the last FastCGI v1 residual; the h2 stream task carries the fastcgi backend; branch `feat/h2-fastcgi`)
+
+The FastCGI v1 residual ledger's h2-client item — implemented from
+the session-44 design record ([`h2-fastcgi.md`](h2-fastcgi.md)),
+re-verified against the vendor source before editing (nginx carries
+no protocol-specific FastCGI code — the module is a protocol-agnostic
+CONTENT handler on the shared upstream machinery; the h2 side is
+entirely ngx_http_v2 + its filter module). One PR, test-driven with
+dual-environment (dev VM aarch64 + demo server x86_64) real php-fpm
+e2e; workspace 786 → 798, clippy/fmt clean.
+
+- **Backend enum over the stream task** — `H2Up { Proxy(Box<ProxySession>),
+  Fastcgi(Box<FastcgiSession>) }` inside the renamed `H2UpstreamStream`:
+  the h2 wire plumbing (window gating, lead/pending frames, the
+  single-writer client write incl. TLS, park/wake, the failure path,
+  the queue continuation) is backend-agnostic and shared; `H2Queued.backend:
+  H2Backend` discriminates the queue element (proxy and fastcgi streams
+  schedule through the one priority tree, as in nginx); `H2ReqOutcome::Fastcgi`
+  + `dispatch_h2` generalize the dispatch path; `spawn_h2_fastcgi_stream`
+  mirrors `start_fastcgi`'s assembly (config-validated targets — no DNS /
+  no retry; keep_conn pool reuse with the liveness probe; an oversized
+  parameter list → the 500 preset).
+- **Relay parity** — `on_h2_read_fastcgi` mirrors the HTTP/1
+  `on_fastcgi_read` inside the h2 wire machinery: the scanner feed +
+  the END_REQUEST latch; the streaming relay (`HeadParser`-driven start
+  incl. the php-fpm `Status:`-shape inference; `fastcgi_stream_advance`
+  reused as-is — the END_REQUEST-keyed termination + the
+  framing-completion safety valve); the buffered accumulation
+  (whole-arrival / gzip-eligible / no-body / 0.9) assembling + running
+  the filter chain + emitting through the same gated funnel via a
+  synthetic Length state. The eligibility gates adapt to the stream-task
+  context (the gzip gate resolves server/loc through the shared
+  indices + the request host/uri — the `h2_intercept_hit` resolution).
+- **h2 wire rules** — the HEADERS carry the filtered response headers
+  + the connection-specific five removed, names lowercased;
+  `Content-Length` rides only for a Length framing (TE never — the
+  nginx chunked filter never runs under h2 either); the DATA is
+  window-gated through the shared funnel (park/wake on exhausted
+  credit; END_STREAM rides the last chunk); a premature close with
+  the headers sent → RST_STREAM; a pre-HEADERS failure → the error
+  frame page.
+- **Pooling + EAGAIN parity** — `fastcgi_keep_conn` pooling engages at
+  the h2 completion (the clean-END_REQUEST gate; a failed stream never
+  pools); the upstream request-write EAGAIN now retries via POLLOUT
+  (`H2Op::UpstreamWriteWait`) — fixing the latent 502 of the h2 proxy
+  upstream write (the HTTP/1 paths already retried; the ledger row
+  records the riding fix).
+- **Build findings** — two first-cut defects, located with temporary
+  traces (removed before merge per the CI-flake discipline): the
+  missing scanner feed in the buffered accumulation period (every
+  request failed 502 at EOF — the stream never saw END_REQUEST) and
+  the streaming-start ordering (the stream state must be set before
+  the first advance — the advance reads it).
+
+Tests: 12 new integrations (basic + params incl. SERVER_PROTOCOL=
+HTTP/2.0, the `Status:`-shape 404 inference, the streamed large body
+exact, POST STDIN, keep_conn pooling, gzip buffered, upstream failure
+502, premature close RST, the window boundary at the credit, queued
+streams serialization, the mixed proxy+fastcgi queue, no-body 204).
+Dual-environment live e2e against real php-fpm (dev VM aarch64 + demo
+server x86_64, scratch instances — the running demo deployments
+untouched): h2c exact streaming bodies, the 404 inference, the gzip
+fallback (compressed + decompressed exact), pooling observable (one
+responder connection reused across two requests), incremental delivery
+(the 1s inter-chunk gap), multiplexed requests (connection reuse
+across two URLs), POST/STDIN + SERVER_PROTOCOL=HTTP/2.0.
+
+The FastCGI v1 scope residuals are now fully closed. Remaining open
+(ISSUES ledger): the B/D hot-path residual (perf-profile-driven);
+external dependencies (demo server redeploy on the latest main, CI
+remote verification, wrk benchmarks) unchanged.
 
 ## Session 43 record (2026-12-31: FastCGI streaming relay (residual C1) — incremental response relay mirroring the proxy relay; branch `feat/fastcgi-streaming`)
 
