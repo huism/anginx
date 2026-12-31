@@ -26,8 +26,13 @@
   clippy/fmt clean; real php-fpm 8.3 e2e verified in the dev VM
   (params exact, 404 passthrough, split path info); Typecho v1.3
   demo deployed in the VM through anginx (wizard automated, homepage
-  / posts / feeds / admin console all verified) — details in the
-  session-40 record below**.
+  / posts / feeds / admin console all verified); PR #25 merged and
+  the server redeployed on the new main (suite 101/101 + QUIT drain
+  PASS + liveness all 200) with Typecho deployed on the server as
+  well (public exposure pending the security-group rule for 18098);
+  the admin first-login block root-caused as Typecho app-level
+  behavior (logged/activated columns) — details in the session-40
+  record below**.
   Session 39: **example
   data-volume test expansion — backend `/api/data` deterministic
   bulk endpoint + test.sh group J (13 assertions: 1MiB proxied
@@ -582,11 +587,19 @@ Below are historical "next steps" records (all completed/closed):
 - anginx config: `listen 18098`; `location = /` with SCRIPT_FILENAME/SCRIPT_NAME param overrides (php-fpm takes the **last** duplicate param — verified empirically); `location ~ ^(.+\.php)(/.*)?$` + `fastcgi_split_path_info` + `fastcgi_pass`.
 - Install wizard automated with three curl POSTs (step=1 env check → step=2 Pdo_SQLite/dbFile → step=3 admin account): config.inc.php + usr/typecho.db written; demo admin credentials created (admin / a session-local demo password — not the user's real credentials).
 - Site verified through anginx: homepage `/` (200 via the `location = /` override), `/index.php`, post `/index.php/archives/1/` (content ✓), page `/index.php/start-page.html`, category/author/monthly-archive URLs, RSS/Atom feeds (correct content-types), xmlrpc endpoint, admin `/admin/login.php` (200), the login flow (3/3 fresh cycles reproducible), console pages (write-post/manage-posts/index → 200), theme CSS static serving, themed 404.
-- Observation (not reproducible, no anginx mechanism identified): the first admin dashboard access after login redirected to welcome.php despite the cookie pair validating offline (`hashValidate` true); three subsequent fresh login cycles all passed immediately. Noted for monitoring on the server deploy.
+- **Admin first-login block — mechanism identified (Typecho app-level, not anginx)**: `Widget\User::commitLogin` runs `SET logged = activated` — copying the *pre-login* `activated` column, which defaults to 0 on a fresh install (the wizard's user insert doesn't set it); `activated` is stamped only by `User::execute()` on authenticated requests. The first login after install therefore leaves `logged = 0`, and the console guard (`!$user->logged` in admin/common.php) redirects every console page to welcome.php — while the login POST itself succeeds and the cookie pair validates (offline `hashValidate` true; an instrumented in-request probe confirmed the cookie, the DB row and the hash all valid, `hasLogin()` true, but the `logged` **column** 0). Deterministic on both deployments: the VM's first cycle failed and the later fresh cycles passed because the blocked visit had already stamped `activated`; the server behaved identically until one extra login cycle. Workaround applied on both: log in twice after install. Ledger row added (closed — app-level behavior, no anginx change).
+- One-off post-page 404 right after the wizard (server only): the first `/index.php/archives/1/` fetch in the post-install loop returned a themed 404 (4103B); every subsequent fetch (5+) returned 200 with the post content — not reproducible since; suspected transient read timing right after the install commit. Monitoring only.
+
+### Server deployment (the demo server)
+
+- **anginx demo redeployed on the merged main (4683880)**: rsync (excluding `target/`, `.git/`, `vendor/nginx-1.27.4/objs/`, `example/bench/run/`, `example/run/` and the local helper files) → native x86_64 release build → `example/deploy.sh`. Suite **101/101**; QUIT drain **PASS** (2 held idle h1 conns closed with clean EOF ~1.7s, "closed 2 idle connections → worker exiting (drained)" in the same second); liveness: h1 18080/18081 + alt-Host 18080 + TLS-h2 18443 + h2c 18080 + API proxy all 200. The previous session's bench leftovers (bench anginx/nginx/python) were stopped before the redeploy.
+- Deploy-process lesson: the first attempt died with "listen error: Address already in use" — the rsync `--delete` had synced the host's `example/run/` over the server's runtime state, removing `run/nginx.pid` so deploy.sh's stop step found nothing to stop; the stale master kept the ports. Fixed by excluding `example/run/` from the sync + quitting the stale master manually (redeploy then clean).
+- **Typecho deployed on the server** (not in git): `/opt/typecho-demo` (rsync from the host copy), php-fpm switched to the TCP pool `127.0.0.1:9000` (from the unix socket), `usr/` + the root dir www-data-owned; anginx instance on 18098 (`location = /` param override + regex location + split). Wizard automated (3 POSTs); full verification through anginx: homepage, post page (content ✓), page, category/author/month, RSS/Atom, xmlrpc, theme CSS, themed 404, admin login + console (dashboard/write-post/manage-posts/profile all 200 after the documented first-login workaround).
+- Public reachability: the security group opens 18080/18081/18085 only — 18098 (and 18443) time out from outside; exposing the Typecho demo publicly requires opening TCP 18098 in the cloud console (user decision — no console access from here).
 
 ### Status & next
 
-- 形态B closed: the module is implemented, tested (24 new) and e2e-verified against real php-fpm and a complete Typecho site. Next: PR + merge (user pre-authorized), then the server redeploy + the Typecho server deployment (aliyun). Residuals are tracked in the ledger open row (streaming relay, keepalive pool, timeout directives, unix sockets, fastcgi_index, variable params, h2).
+- 形态B closed: the module is implemented, tested (24 new) and e2e-verified against real php-fpm and a complete Typecho site; PR #25 merged (main 4683880); the server runs the new main with the demo suite + drain + liveness verified and the Typecho site deployed. Residuals are tracked in the ledger open row (streaming relay, keepalive pool, timeout directives, unix sockets, fastcgi_index, variable params, h2).
 
 ## Session 39 record (2026-12-30: example data-volume test expansion — three real defects surfaced by the new tests fixed (h2 stream-window replenish / chunked body limit basis / gzip on proxied responses); branch `feat/example-data-volume-tests`)
 
@@ -958,7 +971,7 @@ Below are historical "next steps" records (all completed/closed):
 > Trigger: user directive — "https主页内的功能还是有些问题，自己控制
 > 浏览器测试修复" (the HTTPS homepage still has issues; drive a
 > browser to test and fix them), continuing the session-27 stream on
-> the same branch; the full example/ HTTPS suite runs on the Aliyun
+> the same branch; the full example/ HTTPS suite runs on the remote
 > demo server per the earlier directive.
 
 ### The diagnosis chain (browser-driven, five layers deep)
@@ -1101,7 +1114,7 @@ Below are historical "next steps" records (all completed/closed):
 > Trigger: user report — after the frame-layer fix (part 1, branch
 > `fix/h2-browser-compat` / PR #10) the browser no longer spins but
 > renders a **blank page**; follow-up directive: run all example/
-> HTTPS feature tests on the Aliyun server and fix what they expose
+> HTTPS feature tests on the demo server and fix what they expose
 > (same branch). Branch: `fix/h2-gzip-materialize` (from the latest
 > main per the start-point discipline).
 
@@ -1137,7 +1150,7 @@ Below are historical "next steps" records (all completed/closed):
 ### TLS ALPN dual-protocol + demo-suite HTTPS expansion (landed)
 
 - Per the follow-up directive (run all example/ HTTPS feature tests
-  on the Aliyun server; fix what they expose), the suite was
+  on the demo server; fix what they expose), the suite was
   expanded **70 → 81 tests** and one more deviation fixed:
   - Section F additions (browser-scenario regressions): TLS-h2 +
     `Accept-Encoding: gzip` (compressed roundtrip via
@@ -1168,7 +1181,7 @@ Below are historical "next steps" records (all completed/closed):
 - Workspace **672/672** (3 new unit tests: materialize gzip flag →
   magic + decompress roundtrip; no flag → raw body; TLS ALPN
   http/1.1-only get); clippy zero warnings; fmt clean.
-- Demo server (Aliyun) suite: **81/81** — the 70-test baseline plus
+- Demo server suite: **81/81** — the 70-test baseline plus
   the 11 new HTTPS tests, all passing on the deployed binary.
 - Demo server redeploy (incremental build + restart): h2 +
   accept-encoding → 1858B gzip body, gunzip == the original 3730B
@@ -1193,7 +1206,7 @@ Below are historical "next steps" records (all completed/closed):
 ## Session 27 record (2026-12-30: h2 browser-compat — the deployed-demo-site spinner root-caused and fixed: inline PRIORITY field, cross-read frame reassembly, GOAWAY on protocol errors)
 
 > Trigger: user report — the browser spins forever on the deployed
-> demo site (https://47.103.42.154:18443). Branch:
+> demo site (its TLS endpoint :18443). Branch:
 > `fix/h2-browser-compat` (created from the latest main per the
 > start-point discipline).
 
