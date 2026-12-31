@@ -136,15 +136,12 @@ pub fn build_config(cfg: &LoadedConfig, prefix: Option<&str>) -> Result<Built, S
 pub struct MasterParams {
     /// First-generation configuration.
     pub config: Arc<HttpConfig>,
-    /// Per-address SO_REUSEPORT flag (parallel to the bound listeners —
-    /// kept for reload rebind comparison, cf. ngx_init_cycle's listen
-    /// re-evaluation).
-    pub listen_reuseport: Vec<bool>,
     /// Pre-bound listen sockets — initialized by `init_listeners`
     /// before daemonize (cf. ngx_open_listening_sockets completing
     /// before ngx_daemon; bind errors surface in the foreground).
-    /// MasterState derives the reload-rebind address list from them;
-    /// the reuseport flags above remain for the rebind comparison.
+    /// The reload path reconciles the new generation's address list
+    /// against these listeners directly (cf. ngx_init_cycle's per-socket
+    /// listening reuse).
     pub listeners: Vec<Listener>,
     /// Pid file path.
     pub pid_path: PathBuf,
@@ -174,10 +171,6 @@ struct MasterState {
     /// cycle->conf_param).
     conf_param: Option<String>,
     pid_path: PathBuf,
-    listen_addrs: Vec<SocketAddr>,
-    /// Per-address SO_REUSEPORT flag (parallel to listen_addrs —
-    /// reload rebind uses it)
-    listen_reuseport: Vec<bool>,
     /// Listeners held by the master (closed after quit — mirrors
     /// ngx_close_listening_sockets; workers' inherited fds are
     /// unaffected).
@@ -274,6 +267,66 @@ pub fn init_listeners(
     Ok(listeners)
 }
 
+/// Reconcile the current listeners against a new generation's listen
+/// address list (mirrors the ngx_init_cycle "handle the listening
+/// sockets" block): a new address matching an old listener (strict
+/// family/port/address equality — cf. ngx_cmp_sockaddr with cmp_port)
+/// inherits its fd (the old entry is detached, cf. `remain`); unmatched
+/// addresses bind fresh; old entries nobody reuses keep ownership until
+/// the vec is dropped (their fds close — cf. "close the unnecessary
+/// listening sockets").
+///
+/// Two-phase: every fresh bind completes before any fd hand-over, so a
+/// bind failure leaves the old listeners untouched (the caller keeps the
+/// old generation). Deviation note: the reuseport flag of a reused entry
+/// keeps the original socket setting (the flag was applied at its bind;
+/// nginx likewise does not re-evaluate it on reuse).
+fn reconcile_listeners(
+    old: &mut [Listener],
+    addrs: &[SocketAddr],
+    reuseport: &[bool],
+) -> io::Result<Vec<Listener>> {
+    // phase 1 — match scan (cf. the remain-flag walk: first unconsumed match)
+    let mut remain = vec![false; old.len()];
+    let mut match_of: Vec<Option<usize>> = Vec::with_capacity(addrs.len());
+    for a in addrs {
+        let hit = old
+            .iter()
+            .enumerate()
+            .position(|(j, l)| !remain[j] && l.addr == *a);
+        if let Some(j) = hit {
+            remain[j] = true;
+        }
+        match_of.push(hit);
+    }
+    // phase 2 — fresh binds (before any hand-over: failure keeps old intact)
+    let mut out: Vec<Option<Listener>> = Vec::with_capacity(addrs.len());
+    for (i, a) in addrs.iter().enumerate() {
+        if match_of[i].is_some() {
+            out.push(None);
+            continue;
+        }
+        let rp = reuseport.get(i).copied().unwrap_or(false);
+        out.push(Some(if rp {
+            Listener::bind_reuseport(*a)?
+        } else {
+            Listener::bind(*a)?
+        }));
+    }
+    // phase 3 — hand over the inherited fds (cf. nls[n].fd = ls[i].fd)
+    for (i, a) in addrs.iter().enumerate() {
+        if let Some(j) = match_of[i] {
+            let fd = old[j].fd();
+            old[j].detach();
+            out[i] = Some(Listener::from_raw_fd(fd, *a));
+        }
+    }
+    Ok(out
+        .into_iter()
+        .map(|l| l.expect("phase 2/3 filled every slot"))
+        .collect())
+}
+
 pub fn run(params: MasterParams) -> Result<i32, String> {
     // 1. listen sockets: pre-bound by init_listeners before daemonize
     //    (cf. ngx_open_listening_sockets completing before ngx_daemon/
@@ -304,14 +357,11 @@ pub fn run(params: MasterParams) -> Result<i32, String> {
     }
     ngx_core::ngx_notice!("started {} worker process(es)", n);
 
-    let listen_addrs = listeners.iter().map(|l| l.addr).collect();
     let mut state = MasterState {
         conf_path: params.conf_path,
         prefix: params.prefix,
         conf_param: params.conf_param,
         pid_path: params.pid_path,
-        listen_addrs,
-        listen_reuseport: params.listen_reuseport,
         listeners,
         config: params.config,
         worker_connections: params.worker_connections,
@@ -681,29 +731,34 @@ fn reload(state: &mut MasterState) {
         state.pid_path = new_pid_path;
     }
 
-    // listen address set: unchanged → reuse the fds (cf. the ngx_init_cycle listening
-    // reuse); changed → the master rebinds everything (old workers' inherited fds
-    // unaffected; deviation: per-socket incremental comparison deferred — any set change rebinds all)
-    if built.listen_addrs != state.listen_addrs || built.listen_reuseport != state.listen_reuseport
-    {
-        let mut new_listeners = Vec::with_capacity(built.listen_addrs.len());
-        for (i, a) in built.listen_addrs.iter().enumerate() {
-            let r = if built.listen_reuseport.get(i).copied().unwrap_or(false) {
-                Listener::bind_reuseport(*a)
-            } else {
-                Listener::bind(*a)
-            };
-            match r {
-                Ok(l) => new_listeners.push(l),
-                Err(e) => {
-                    ngx_core::ngx_error!("reconfiguring failed: listen error: {}", e);
-                    return;
-                }
-            }
+    // listen address set: per-socket incremental reuse (mirrors the
+    // ngx_init_cycle listening handling — matching entries hand over their
+    // fds, new addresses bind fresh, dropped ones close with the old vec).
+    // The former "any set change rebinds everything" hit EADDRINUSE: the
+    // old generation still holds the unchanged addresses until it drains.
+    let mut old_listeners = mem::take(&mut state.listeners);
+    match reconcile_listeners(
+        &mut old_listeners,
+        &built.listen_addrs,
+        &built.listen_reuseport,
+    ) {
+        Ok(new_listeners) => {
+            state.listeners = new_listeners;
+            // Release the old vec before the fork below: detached (inherited)
+            // fds are not closed; unreused entries' fds close here (cf.
+            // ngx_init_cycle's "close the unnecessary listening sockets").
+            // The drop must precede fork_worker — an unreused fd still open
+            // at fork time would leak into the new generation's fd table and
+            // keep the dropped address bound until that generation exits.
+            drop(old_listeners);
         }
-        state.listeners = new_listeners;
-        state.listen_addrs = built.listen_addrs;
-        state.listen_reuseport = built.listen_reuseport;
+        Err(e) => {
+            // bind failure → keep the old generation entirely (cf. the
+            // ngx_init_cycle failure path — the old cycle stays live)
+            state.listeners = old_listeners;
+            ngx_core::ngx_error!("reconfiguring failed: listen error: {}", e);
+            return;
+        }
     }
 
     // fork the new generation (cf. ngx_start_worker_processes(JUST_RESPAWN))
@@ -822,8 +877,6 @@ mod tests {
             prefix: None,
             conf_param: None,
             pid_path: PathBuf::from("/tmp/anginx-unit-test.pid"),
-            listen_addrs: built.listen_addrs,
-            listen_reuseport: vec![false; built.listen_reuseport.len()],
             listeners: Vec::new(),
             config: built.config,
             worker_connections: config::DEFAULT_WORKER_CONNECTIONS,
@@ -883,7 +936,6 @@ mod tests {
         let listeners = init_listeners(&built.listen_addrs, &built.listen_reuseport).unwrap();
         let r = run(MasterParams {
             config: built.config,
-            listen_reuseport: built.listen_reuseport,
             listeners,
             pid_path: pid_path.clone(),
             worker_processes: 0,
@@ -911,7 +963,6 @@ mod tests {
         let listeners = init_listeners(&built.listen_addrs, &built.listen_reuseport).unwrap();
         let r = run(MasterParams {
             config: built.config,
-            listen_reuseport: built.listen_reuseport,
             listeners,
             pid_path: PathBuf::from("/proc/anginx-unit-test/x.pid"),
             worker_processes: 1,
@@ -995,6 +1046,127 @@ mod tests {
         std::fs::remove_file(&state.conf_path).ok();
     }
 
+    /// reconcile_listeners (mirrors the ngx_init_cycle per-socket
+    /// listening reuse): a matching address inherits the old fd (the old
+    /// entry detaches — dropping it must not close the socket), an added
+    /// address binds fresh, a dropped entry keeps ownership until the old
+    /// vec is released, and a bind failure leaves the old listeners
+    /// untouched (the caller keeps the old generation).
+    #[test]
+    fn reconcile_listeners_mechanics() {
+        use std::net::TcpStream;
+
+        // Serialize against the fork tests below: their children inherit
+        // the listener fds of whatever test is running (socket(2) leaves
+        // CLOEXEC unset), and a child's delayed exit keeps a just-freed
+        // port transiently busy — the mutex removes that inheritance at
+        // the source; rebind_soon absorbs any remaining transient holder
+        // (e.g. a sibling test's ephemeral bind landing on the port).
+        let _fork_guard = FORK_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+
+        // Poll-rebind: Ok(()) once the address can be bound again (the
+        // trial listener is dropped immediately), or the last error after
+        // a 2s deadline. A transient holder resolves within the window; a
+        // permanent one — a real ownership bug where drop fails to close
+        // the fd — still fails the assert.
+        fn rebind_soon(addr: std::net::SocketAddr) -> Result<(), io::Error> {
+            let mut last_err = None;
+            for _ in 0..400 {
+                match Listener::bind(addr) {
+                    Ok(l) => {
+                        drop(l);
+                        return Ok(());
+                    }
+                    Err(e) => {
+                        last_err = Some(e);
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                }
+            }
+            // the loop only falls through after recording an error
+            Err(last_err.expect("rebind polling should record the last error"))
+        }
+
+        // (1) unchanged set → every fd inherited; the old vec detaches
+        //     without closing (the new vec owns the sockets now)
+        let a = Listener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let b = Listener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let (addr_a, fd_a, addr_b, fd_b) = (a.addr, a.fd(), b.addr, b.fd());
+        let mut old = vec![a, b];
+        let out = reconcile_listeners(&mut old, &[addr_a, addr_b], &[false, false]).unwrap();
+        assert_eq!(out.len(), 2);
+        assert_eq!(
+            (out[0].fd(), out[1].fd()),
+            (fd_a, fd_b),
+            "匹配地址应继承旧 fd"
+        );
+        assert_eq!(out[0].addr, addr_a);
+        assert_eq!(out[1].addr, addr_b);
+        drop(old); // detached entries must not close the inherited sockets
+        assert!(
+            TcpStream::connect(addr_a).is_ok() && TcpStream::connect(addr_b).is_ok(),
+            "继承的 socket 应仍在监听"
+        );
+        let held = Listener::bind(addr_a);
+        assert!(
+            held.is_err(),
+            "地址仍被新一代持有，重绑应失败: {:?}",
+            held.err()
+        );
+        drop(out);
+        let err_a = rebind_soon(addr_a);
+        assert!(
+            err_a.is_ok(),
+            "释放后地址应可重绑（无双重 close 泄漏）: addr={:?} err={:?}",
+            addr_a,
+            err_a
+        );
+
+        // (2) added address binds fresh; the dropped entry keeps ownership
+        //     until the old vec is released
+        let c = Listener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let d = Listener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let (addr_c, addr_d, fd_d) = (c.addr, d.addr, d.fd());
+        let mut old2 = vec![c, d];
+        let out2 = reconcile_listeners(&mut old2, &[addr_d], &[false]).unwrap();
+        assert_eq!(out2.len(), 1);
+        assert_eq!(out2[0].fd(), fd_d, "保留地址应继承 fd");
+        assert!(
+            Listener::bind(addr_c).is_err(),
+            "old 未释放前被移除地址不应已关闭"
+        );
+        drop(old2);
+        let err_c = rebind_soon(addr_c);
+        assert!(
+            err_c.is_ok(),
+            "old 释放后被移除地址应关闭可重绑: addr={:?} err={:?}",
+            addr_c,
+            err_c
+        );
+        drop(out2);
+
+        // (3) bind failure → the old listeners stay untouched
+        let blocker = Listener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let l = Listener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr_l = l.addr;
+        let mut old3 = vec![l];
+        let err = match reconcile_listeners(&mut old3, &[blocker.addr], &[false]) {
+            Ok(_) => panic!("被占用地址应报错"),
+            Err(e) => e,
+        };
+        assert_eq!(
+            err.raw_os_error(),
+            Some(libc::EADDRINUSE),
+            "被占用地址应报 EADDRINUSE"
+        );
+        assert!(
+            TcpStream::connect(addr_l).is_ok() && old3[0].fd() >= 0,
+            "失败路径不得动用旧监听器"
+        );
+        drop(old3);
+        drop(blocker);
+    }
+
     /// oldbin path shape (mirrors ngx_exec_new_binary's .oldbin
     /// rename).
     #[test]
@@ -1041,6 +1213,18 @@ mod tests {
     /// Fork-test mutex (waitpid(-1) reaps **any** exited child —
     /// concurrent fork tests steal each other's reap status;
     /// serialization keeps status ownership per test).
+    ///
+    /// The forked children below call `libc::_exit`, never
+    /// `std::process::exit`: this test binary is multi-threaded, so
+    /// fork can snapshot locks held by sibling threads (stdio,
+    /// atexit registries); libc exit's cleanup path takes those
+    /// locks and can block forever, leaving the child alive —
+    /// unreapable, and holding every fd inherited at fork (which
+    /// also keeps those ports busy for other tests). `_exit`
+    /// terminates immediately with the same waitpid-observable
+    /// status. Production children are immune: the upgrade-chain
+    /// child execs right away, and worker forks happen from the
+    /// single-threaded master context.
     static FORK_TEST_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// Fault injection: fork a real child → clean exit (exit 0) →
@@ -1053,11 +1237,15 @@ mod tests {
         let pid = unsafe { libc::fork() };
         assert!(pid > 0);
         if pid == 0 {
-            std::process::exit(0);
+            unsafe {
+                libc::_exit(0);
+            } // skip exit cleanup — see FORK_TEST_MUTEX note
         }
         state.workers.push(pid);
-        // child exit is delayed — poll reaping for up to 1s
-        for _ in 0..100 {
+        // child exit is delayed — poll reaping under a 3s window (CI
+        // runners saturate under full-suite parallel load: a forked
+        // child's exit+reap scheduling can exceed 1s there)
+        for _ in 0..300 {
             reap_children(&mut state);
             if state.workers.is_empty() {
                 break;
@@ -1079,10 +1267,12 @@ mod tests {
         let pid = unsafe { libc::fork() };
         assert!(pid > 0);
         if pid == 0 {
-            std::process::exit(3);
+            unsafe {
+                libc::_exit(3);
+            } // skip exit cleanup — see FORK_TEST_MUTEX note
         }
         state.workers.push(pid);
-        for _ in 0..100 {
+        for _ in 0..300 {
             reap_children(&mut state);
             if state.workers.is_empty() {
                 break;
@@ -1148,10 +1338,12 @@ mod tests {
         let pid = unsafe { libc::fork() };
         assert!(pid > 0);
         if pid == 0 {
-            std::process::exit(0);
+            unsafe {
+                libc::_exit(0);
+            } // skip exit cleanup — see FORK_TEST_MUTEX note
         }
         state.new_binary = pid;
-        for _ in 0..100 {
+        for _ in 0..300 {
             reap_children(&mut state);
             if state.new_binary == 0 {
                 break;
@@ -1175,7 +1367,9 @@ mod tests {
         let pid = unsafe { libc::fork() };
         assert!(pid > 0);
         if pid == 0 {
-            std::process::exit(0);
+            unsafe {
+                libc::_exit(0);
+            } // skip exit cleanup — see FORK_TEST_MUTEX note
         }
         unsafe {
             libc::waitpid(pid, std::ptr::null_mut(), 0);
