@@ -377,15 +377,6 @@ impl H2Conn {
             }
             buf = &buf[super::frame::FRAME_HEADER_LEN + wire_len..];
 
-            if std::env::var_os("ANGINX_H2_TRACE").is_some() {
-                eprintln!(
-                    "[h2trace] frame {:?} sid={} len={}",
-                    frame.kind,
-                    frame.stream_id,
-                    frame.payload.len()
-                );
-            }
-
             match frame.kind {
                 FrameType::Settings => self.on_settings(&frame, &mut events, out),
                 FrameType::Ping => {
@@ -414,10 +405,6 @@ impl H2Conn {
                     // nonzero = stream level (cf. the hirc/hws window updates; unknown streams
                     // ignored — RFC §6.9 discards updates arriving after stream close)
                     if let Some(inc) = parse_window_update(&frame.payload) {
-                        // TEMPORARY diagnostic trace (CI flake hunt — env-gated,
-                        // removed once the stall mechanism is confirmed)
-                        let known = frame.stream_id == 0
-                            || self.send_windows.contains_key(&frame.stream_id);
                         if frame.stream_id == 0 {
                             self.send_window = (self.send_window as i64 + inc as i64)
                                 .min(MAX_WINDOW as i64)
@@ -425,26 +412,10 @@ impl H2Conn {
                         } else if let Some(w) = self.send_windows.get_mut(&frame.stream_id) {
                             *w = (*w as i64 + inc as i64).min(MAX_WINDOW as i64) as i32;
                         }
-                        if std::env::var_os("ANGINX_H2_TRACE").is_some() {
-                            eprintln!(
-                                "[h2trace] WU sid={} inc={} 表项存在={} 连接窗口={} 流窗口={}",
-                                frame.stream_id,
-                                inc,
-                                known,
-                                self.send_window,
-                                self.send_windows
-                                    .get(&frame.stream_id)
-                                    .copied()
-                                    .unwrap_or(-1)
-                            );
-                        }
                         self.flush_pending(out);
                     }
                 }
                 FrameType::RstStream => {
-                    if std::env::var_os("ANGINX_H2_TRACE").is_some() {
-                        eprintln!("[h2trace] RST_STREAM 客户端 sid={}", frame.stream_id);
-                    }
                     self.streams.remove(&frame.stream_id);
                     // stream-level send window and pending DATA dropped on stream reset
                     self.send_windows.remove(&frame.stream_id);
@@ -771,9 +742,6 @@ impl H2Conn {
                     // continues, cf. RFC §6.9.1)
                     s.recv_window = s.recv_window.saturating_sub(frame.payload.len() as i32);
                     if s.recv_window < 0 {
-                        if std::env::var_os("ANGINX_H2_TRACE").is_some() {
-                            eprintln!("[h2trace] 接收窗溢出 → RST FLOW_CONTROL_ERROR sid={}", s.id);
-                        }
                         let sid = s.id;
                         self.streams.remove(&sid);
                         self.send_windows.remove(&sid);
@@ -1121,6 +1089,35 @@ mod tests {
             c.send_window_value(),
             (DEFAULT_WINDOW as i64 - 1005 - i32::MAX as i64) as i32
         );
+    }
+
+    /// A stream-level WINDOW_UPDATE arriving in the same batch as the
+    /// opening HEADERS must land in the stream entry: the entry exists
+    /// from the open onward (not from the server-side dispatch), so the
+    /// delta is applied instead of dropped as an unknown stream — a
+    /// client that replenishes its receive window at stream setup (before
+    /// any response data flows) relies on this. A truly unknown stream
+    /// is still discarded (RFC §6.9).
+    #[test]
+    fn early_stream_window_update_lands_at_open() {
+        let mut c = H2Conn::new();
+        c.preface_seen = true;
+        let mut out = Vec::new();
+        let mut data = client_preface_and_settings();
+        let _ = data.drain(..PREFACE.len());
+        data.extend_from_slice(&request_frames(1, b"GET", b"/big", None));
+        let mut wu = Vec::new();
+        wu.extend_from_slice(&100_000u32.to_be_bytes());
+        write_frame(FrameType::WindowUpdate, 0, 1, &wu, &mut data);
+        let _events = c.feed(&data, &mut out);
+        assert_eq!(c.stream_window_value(1), Some(DEFAULT_WINDOW + 100_000));
+        // unknown stream: the update is dropped, no entry created
+        let mut wu2 = Vec::new();
+        wu2.extend_from_slice(&500u32.to_be_bytes());
+        let mut data2 = Vec::new();
+        write_frame(FrameType::WindowUpdate, 0, 7, &wu2, &mut data2);
+        let _ = c.feed(&data2, &mut out);
+        assert_eq!(c.stream_window_value(7), None);
     }
 
     #[test]

@@ -36,12 +36,13 @@
   插件化、流式架构、h2c proxy_pass、USR2 升级链、死连接重试、
   multipart range、h2 双层流控/PRIORITY 等），详见
   `docs/ROADMAP.md`
-- 测试基线：Linux 内 715 测试全过；覆盖率（行）91.99% /（区域）
+- 测试基线：Linux 内 719 测试全过；覆盖率（行）91.99% /（区域）
   91.77%（会话 28 llvm-cov 复测，分支基）
 - 进度日志：`docs/PROGRESS.md`（每次开发结束必须更新）
 - 下一步：见 `docs/PROGRESS.md` 顶部"下一步"一节（台账尾部已处理
-  ——会话 37：gzip 观察关闭 + open-first 落地；余 B/D 残差刻画
-  （需 perf 剖析驱动）与外部依赖项：CI remote 化、wrk 基准）
+  ——会话 37：gzip 观察关闭 + open-first 落地；会话 38：CI h2 窗口
+  测试 flake 根因修复（早期流级 WU 被懒创建表项丢弃）；余 B/D 残差
+  刻画（需 perf 剖析驱动）与外部依赖项：CI remote 化、wrk 基准）
 
 ## 开发约定（必须遵守）
 
