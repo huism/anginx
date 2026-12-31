@@ -29,6 +29,7 @@
 13. [Process model and signal operations](#13-process-model-and-signal-operations)
 14. [keepalive and pipelining](#14-keepalive-and-pipelining)
 15. [Module assembly and removal](#15-module-assembly-and-removal)
+16. [FastCGI relay: fastcgi_pass](#16-fastcgi-relay-fastcgi_pass)
 
 ---
 
@@ -566,6 +567,64 @@ let reg = ModuleRegistry::new(
 Verify: `cargo test -p ngx-http --test modules_assembly`
 (6 tests: custom directive/filter activation, Access 503
 short-circuit, removal consequences, ordering semantics).
+
+---
+
+## 16. FastCGI relay: fastcgi_pass
+
+Serving PHP (or any FastCGI responder) through php-fpm — the shape
+verified end-to-end with a complete Typecho site behind anginx:
+
+```nginx
+server {
+    listen 8098;
+    root /srv/typecho;
+
+    # homepage: direct script dispatch (php-fpm takes the LAST
+    # duplicate fastcgi_param — verified empirically)
+    location = / {
+        fastcgi_pass 127.0.0.1:9000;
+        fastcgi_param SCRIPT_FILENAME /srv/typecho/index.php;
+        fastcgi_param SCRIPT_NAME /index.php;
+    }
+
+    # /index.php and /index.php/<path-info> (the non-rewrite URL
+    # shape) — the split regex maps the URI onto SCRIPT_NAME +
+    # PATH_INFO (mirrors ngx_http_fastcgi_split)
+    location ~ ^(.+\.php)(/.*)?$ {
+        fastcgi_pass 127.0.0.1:9000;
+        fastcgi_split_path_info ^(.+\.php)(/.+)$;
+    }
+}
+```
+
+php-fpm side — a TCP pool (the v1 target set is IP literals):
+
+```ini
+; /etc/php/8.3/fpm/pool.d/www.conf
+listen = 127.0.0.1:9000
+```
+
+Behavior notes:
+
+- Request assembly mirrors ngx_http_fastcgi_send_request:
+  BEGIN_REQUEST (role RESPONDER) + PARAMS + empty-PARAMS terminator +
+  STDIN body chunks (32KiB, padded) + empty-STDIN terminator.
+- The standard CGI params derive from the request (SCRIPT_FILENAME /
+  SCRIPT_NAME / PATH_INFO / PATH_TRANSLATED / DOCUMENT_URI /
+  DOCUMENT_ROOT / REQUEST_METHOD / REQUEST_URI / QUERY_STRING /
+  GATEWAY_INTERFACE / SERVER_SOFTWARE / SERVER_PROTOCOL / REMOTE_ADDR /
+  CONTENT_* / HTTP_*); `fastcgi_param` entries append (literal values
+  in v1 — no variable expansion).
+- The response is fully buffered and assembled at END_REQUEST; the
+  status is inferred (status line → `Status:` header → Location→302 →
+  200 — php-fpm sends the `Status:` header form, hidden from the
+  client); STDERR records go to the error log; the buffered body runs
+  the filter chain (gzip applies).
+- Failures: connect/send/read timeout → 504 (fixed 60s per phase);
+  protocol errors / premature close → 502. HTTP/1.1 clients only
+  (h2 + fastcgi → 501); the v1 scope deviations are listed in
+  [user-guide.md](user-guide.md) §8.
 
 ---
 

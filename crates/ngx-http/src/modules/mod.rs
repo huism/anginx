@@ -105,6 +105,19 @@ pub struct ProxyPlan {
     pub retry: crate::config::NextUpstreamPolicy,
 }
 
+/// Async FastCGI relay plan (produced by the fastcgi module; executed
+/// by the http_server pipeline — cf. the proxy module's
+/// decision/execution separation).
+#[derive(Debug, Clone)]
+pub struct FastcgiPlan {
+    /// Responder target ("host:port" — config-time validated IP
+    /// literal).
+    pub target: String,
+    /// Parameter list (standard CGI set + user `fastcgi_param`
+    /// entries, in order).
+    pub params: Vec<(String, String)>,
+}
+
 /// Phase handler output (the NGX_DECLINED/NGX_OK/NGX_ERROR/NGX_DONE
 /// subset of `ngx_http_phase_handler_t` return values).
 #[derive(Debug)]
@@ -116,6 +129,9 @@ pub enum PhaseOutcome {
     /// Async upstream relay (produced by the proxy module; executed
     /// by the http_server pipeline).
     Proxy(ProxyPlan),
+    /// Async FastCGI relay (produced by the fastcgi module; executed
+    /// by the http_server pipeline).
+    Fastcgi(FastcgiPlan),
 }
 
 /// Request phase handler context (an immutable view within one
@@ -277,6 +293,9 @@ pub struct ServerScope<'a> {
     pub client_max_body_size: &'a mut Option<u64>,
     pub gzip_over: &'a mut GzipOverride,
     pub proxy_pass: &'a mut Option<ProxyPassConfig>,
+    /// FastCGI accumulation (`fastcgi_pass` / `fastcgi_param`, server
+    /// level — cf. ngx_http_fastcgi_module NGX_HTTP_SRV_CONF)
+    pub fastcgi: &'a mut crate::config::FastcgiConf,
     pub proxy_timeout: &'a mut ProxyTimeoutOverride,
     pub locations: &'a mut Vec<LocationConfig>,
     /// `keepalive_timeout` (server-level override)
@@ -329,6 +348,9 @@ pub struct LocationScope<'a> {
     pub try_files: &'a mut Option<Vec<String>>,
     pub gzip_over: &'a mut GzipOverride,
     pub proxy_pass: &'a mut Option<ProxyPassConfig>,
+    /// FastCGI accumulation (`fastcgi_pass` / `fastcgi_param`, location
+    /// level — cf. ngx_http_fastcgi_module NGX_HTTP_LOC_CONF)
+    pub fastcgi: &'a mut crate::config::FastcgiConf,
     pub proxy_timeout: &'a mut ProxyTimeoutOverride,
     /// `keepalive_timeout` (location-level override)
     pub keepalive_timeout: &'a mut Option<std::time::Duration>,
@@ -703,11 +725,11 @@ mod tests {
         let pre = reg.request_handlers(Phase::PreAccess);
         assert_eq!(pre.len(), 1);
         assert_eq!(pre[0].name(), "try_files");
-        // CONTENT: proxy + concat + static (registry order — concat hits
-        // and delivers merged; static as fallback)
+        // CONTENT: proxy + fastcgi + concat + static (registry order —
+        // concat hits deliver merged; static as fallback)
         let content = reg.request_handlers(Phase::Content);
         let cnames: Vec<&str> = content.iter().map(|m| m.name()).collect();
-        assert_eq!(cnames, vec!["proxy", "concat", "static"]);
+        assert_eq!(cnames, vec!["proxy", "fastcgi", "concat", "static"]);
         // concat directive group: location only
         for cmd in [
             "concat",
@@ -738,8 +760,8 @@ mod tests {
 
     /// Add/remove semantics: a registry without the proxy module →
     /// proxy_pass becomes an unknown directive + the CONTENT phase is
-    /// left with concat + static + the method-acceptance aggregate
-    /// changes.
+    /// left with fastcgi + concat + static + the method-acceptance
+    /// aggregate changes.
     #[test]
     fn registry_without_proxy_module() {
         let modules: Vec<Arc<dyn HttpModule>> = default_modules()
@@ -755,8 +777,8 @@ mod tests {
         let cnames: Vec<&str> = content.iter().map(|m| m.name()).collect();
         assert_eq!(
             cnames,
-            vec!["concat", "static"],
-            "proxy 移除后 CONTENT 剩 concat + static"
+            vec!["fastcgi", "concat", "static"],
+            "proxy 移除后 CONTENT 剩 fastcgi + concat + static"
         );
         // method acceptance aggregation: no proxy → false (405 verdict back to GET/HEAD only)
         assert!(!reg.accepts_any_method_for(&test_server(None), None));
@@ -767,6 +789,7 @@ mod tests {
             sub_filter: Default::default(),
             if_modified_since: None,
             listen: std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
+            fastcgi: Default::default(),
             server_name: Vec::new(),
             default_server: false,
             root: PathBuf::from("html"),

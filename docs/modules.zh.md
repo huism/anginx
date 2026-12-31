@@ -14,7 +14,7 @@
 | `ngx_command_t commands[]`（name + type 上下文 + set 回调） | `CommandDef { name, contexts }` + `HttpModule::apply_command` | 同上 |
 | `ngx_modules[]`（构建期 auto/modules 生成的模块选择数组） | `ModuleRegistry`（`Vec<Arc<dyn HttpModule>>`，顺序保留）+ `default_modules()` | 同上 / `builtin.rs` |
 | `ngx_phase_t phases[]`（11 阶段引擎） | `Phase` 子集（PreAccess/Access/Content）+ 过滤器链 + LOG 链（见偏差 D4） | `modules/mod.rs` |
-| `ngx_http_phase_handler_t` 返回值 NGX_DECLINED/OK/ERROR | `PhaseOutcome::{Next, Response, Proxy}` | 同上 |
+| `ngx_http_phase_handler_t` 返回值 NGX_DECLINED/OK/ERROR | `PhaseOutcome::{Next, Response, Proxy, Fastcgi}` | 同上 |
 | 模块 `void*` conf 槽（`ngx_http_conf_get_module_*_conf`） | 类型化 conf 字段 + `HttpConfig.module_kv` 扩展槽（见偏差 D2） | `config.rs` / `modules/mod.rs` |
 | `NGX_HTTP_LOG_PHASE` 日志 handler | `LogHandler`（首个 Some 生效） | `modules/mod.rs` |
 | 输出过滤器链（`ngx_http_output_filter`） | `FilterHandler`（按注册表顺序就地修改响应） | 同上 |
@@ -22,11 +22,12 @@
 内置模块及组装顺序（对照 nginx 默认模块集的常用子集）：
 
 ```text
-core → ssl → access_log → gzip → try_files → proxy → static
+core → ssl → access_log → sub_filter → gzip → try_files → proxy → fastcgi → concat → static
 ```
 
-**顺序即语义**：同阶段内处理器按注册表顺序执行。CONTENT 阶段 proxy 在
-static 之前——有 `proxy_pass` 时代理接管，否则静态文件兜底（对照 nginx
+**顺序即语义**：同阶段内处理器按注册表顺序执行。CONTENT 阶段次序为
+proxy → fastcgi → concat → static——有 `proxy_pass` 时代理接管，有
+`fastcgi_pass` 时 FastCGI 中继认领请求，否则静态文件兜底（对照 nginx
 content phase handler 次序）。
 
 ## 2. 自定义模块编写指南
@@ -67,20 +68,20 @@ impl HttpModule for DemoModule {
 
 | 处理器 | 对照 | 语义 |
 |---|---|---|
-| `RequestHandler`（PreAccess/Access/Content） | `ngx_http_phase_handler_t` | 返回 `Next`（NGX_DECLINED）继续；`Response`（NGX_OK）终止并定稿；`Proxy` 交代理执行管线 |
+| `RequestHandler`（PreAccess/Access/Content） | `ngx_http_phase_handler_t` | 返回 `Next`（NGX_DECLINED）继续；`Response`（NGX_OK）终止并定稿；`Proxy`/`Fastcgi` 交代理 / FastCGI 执行管线 |
 | `FilterHandler` | `ngx_http_output_filter` 链 | 就地修改响应（gzip 即此模式） |
 | `LogHandler` | NGX_HTTP_LOG_PHASE | `Some(行)` 记录（首个生效——access_log 模式） |
 
 另有 `accepts_any_method_for(server, loc)`：声明本模块是否接受任意
-HTTP 方法（对照 handler 分派期方法判定——proxy 任意方法 / static 仅
-GET/HEAD，否则 core 层 405）。
+HTTP 方法（对照 handler 分派期方法判定——proxy/fastcgi 任意方法 /
+static 仅 GET/HEAD，否则 core 层 405）。
 
 ## 3. 组装与增删
 
 **组装入口**（对照 nginx 构建期 auto/modules 选择）：
 
 ```rust
-let mut mods = default_modules();          // 7 内置模块
+let mut mods = default_modules();          // 10 内置模块
 mods.push(Arc::new(MyModule));             // 追加自定义模块
 let reg = ModuleRegistry::new(mods);
 
@@ -120,7 +121,7 @@ let reg = ModuleRegistry::new(
 | D2 | conf 承载 | 每模块 `void*` conf 槽 + merge 回调（`ngx_conf_merge_*`） | 内置模块 conf 为 `HttpConfig`/`ServerConfig`/`LocationConfig` 类型化字段（继承合并已在 `effective_*` 实现）；自定义模块 conf 走 `HttpConfig.module_kv: Vec<(String,String)>` 扩展槽。结构化 slot 的评估结论见 §4.1——维持现状 |
 | D3 | upstream 独立模块 | `ngx_http_upstream_module`（`upstream {}` 块 + 负载均衡） | 并入 proxy 模块（`upstream` 指令由 ProxyModule 拥有；加权轮询已实现——会话 6 rr_pick；least_conn/hash 等留 backlog） |
 | D4 | 阶段子集 | 11 阶段（POST_READ/SERVER_REWRITE/FIND_CONFIG/REWRITE/PREACCESS/ACCESS/POST_ACCESS/CONTENT/FINAL/LOG） | 实现 PreAccess/Access/Content + 过滤器链 + LOG 链；其余阶段无对应功能需求，指令解析期已完成 location 匹配（FIND_CONFIG 语义前置） |
-| D5 | 决策/执行分层 | proxy 模块 handler 内直接驱动上游状态机 | 模块产出 `ProxyPlan`（决策），http_server io_uring 状态机执行（传输）——对照 `ngx_http_proxy_module` 与 `ngx_http_upstream` 的分层，适配 Rust 所有权 |
+| D5 | 决策/执行分层 | proxy 模块 handler 内直接驱动上游状态机 | 模块产出 `ProxyPlan` / `FastcgiPlan`（决策），http_server io_uring 状态机执行（传输）——对照 `ngx_http_proxy_module` 与 `ngx_http_upstream` 的分层，适配 Rust 所有权 |
 | D6 | keepalive_timeout | 控制连接 keepalive 时长 | 指令三级继承已实现；空闲超时关闭已执行（io_uring Timeout SQE，对照 ngx_add_timer/ngx_close_connection）。偏差：超时值按 accept 时默认 server 取值（per-request loc_conf 留后续）；h2 不适用 |
 
 ### 4.1 结构化模块 conf 评估（远期 backlog 项，结论：维持现状）

@@ -7,8 +7,8 @@ using **Rust + io_uring**.
 
 > **Current status**: all development milestones and the long-term
 > backlog are complete (module plug-in architecture / streaming pipeline /
-> h2c proxy_pass / USR2 upgrade chain, etc.); all 480 tests pass on
-> Linux. See [docs/PROGRESS.md](docs/PROGRESS.md) and
+> h2c proxy_pass / USR2 upgrade chain / FastCGI module, etc.); all 746
+> tests pass on Linux. See [docs/PROGRESS.md](docs/PROGRESS.md) and
 > [docs/user-guide.md](docs/user-guide.md) §8 for progress and
 > deviations.
 

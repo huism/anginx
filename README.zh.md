@@ -5,8 +5,8 @@
 使用 **Rust + io_uring** 复刻 nginx 全部功能的异步 Web 服务器。
 
 > **当前状态**：全部开发里程碑与长期 backlog 完成
-> （模块插件化 / 流式架构 / h2c proxy_pass / USR2 升级链等）；
-> Linux 内 480 测试全过。进度与偏差详见
+> （模块插件化 / 流式架构 / h2c proxy_pass / USR2 升级链 / FastCGI
+> 模块等）；Linux 内 746 测试全过。进度与偏差详见
 > [docs/PROGRESS.md](docs/PROGRESS.zh.md) 与
 > [docs/user-guide.md](docs/user-guide.zh.md) §8。
 

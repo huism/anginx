@@ -159,6 +159,9 @@ support three-level merging).
 | `proxy_next_upstream` | `error\|timeout\|invalid_header\|http_500\|http_502\|http_503\|http_504\|http_403\|http_404\|non_idempotent\|off ...`, default **error timeout** | failure classes that trigger a retry to the next peer (mirrors ngx_http_upstream_module; repeated directives OR-accumulate; `off` disables retries). Status classes retry only while the response hasn't reached the client; `non_idempotent` allows POST/LOCK/PATCH retries after full send |
 | `proxy_next_upstream_tries` | `number`, default **0** (unlimited → peer budget) | max retry attempts per request |
 | `proxy_next_upstream_timeout` | `time`, default **0** (unlimited) | total time budget for retries (from the first retryable failure) |
+| `fastcgi_pass` | `addr:port` (IP literal; no URI part) | FastCGI relay target (mirrors ngx_http_fastcgi_module): TCP connect + the FastCGI request/response pipeline — the response is fully buffered and assembled at END_REQUEST; HTTP/1.1 clients only (h2 → 501, §8); fixed 60s connect/send/read timeouts |
+| `fastcgi_param` | `name value` | CGI parameter sent to the responder (mirrors the directive; v1 scope: literal values — variable expansion deferred); server-level entries first, location entries appended |
+| `fastcgi_split_path_info` | `regex` | splits the URI into script name + PATH_INFO (mirrors ngx_http_fastcgi_split: capture 1 = script, capture 2 = path info; a non-matching URI keeps the whole URI as the script with no path info; compiled at config time) |
 
 ### location context
 
@@ -193,6 +196,7 @@ are equivalent; same for `~`/`~*`/`^~`). Directives inside the block:
 | `concat_unique` | `on\|off`, default **on** | on = duplicate files merged only once |
 | `concat_delimiter` | `string`, default **empty** | inter-file delimiter |
 | `proxy_pass` + `proxy_*_timeout` | same semantics as server level |
+| `fastcgi_pass` / `fastcgi_param` / `fastcgi_split_path_info` | same semantics as server level |
 
 ### error_page semantics (mirrors ngx_http_error_page)
 
@@ -306,11 +310,12 @@ connection model).
 | custom module conf | `module_kv` extension slot | transitional stand-in for nginx's `void*` conf slot (`docs/modules.md` D2) |
 | sub_filter | implemented (scoped) | mirrors ngx_http_sub_filter_module: types/once/pairwise replacement in declaration order, HEAD not replaced (header_only), Content-Type media-range matching. Deviations: streaming file responses materialize fully before replacement (synchronous read — nginx buffers the whole output-filter chain); replacement strings are not re-scanned recursively (same as nginx); variable replacement (`sub_filter $var`) unsupported |
 | concat | implemented (scoped) | mirrors ngx_http_concat_module: concat_files list merged delivery (root-relative concatenation), unique dedup, delimiter spacing, missing file 404. Deviations: materialized merge (synchronous reads concatenated into one body — nginx merges streaming via a subrequest chain); directives location-level only (nginx allows unique/delimiter at http/server); Content-Type from the first file, Last-Modified from the newest mtime, no ETag; subrequest semantics (per-file gzip etc.) not involved |
+| FastCGI relay | implemented (scoped) | mirrors ngx_http_fastcgi_module: BEGIN_REQUEST/PARAMS/STDIN request assembly (32KiB STDIN chunks, 8-byte record framing, NV length encoding + padding), the response record scanner (STDOUT/STDERR/END_REQUEST), status inference (status line → `Status:` header → Location→302 → 200 — `Status`/`X-Accel-*` hidden from the client, cf. ngx_http_fastcgi_hide_headers), STDERR → error log ("FastCGI sent in stderr"), split_path_info (cf. ngx_http_fastcgi_split). Deviations (v1 scope): HTTP/1.1 clients only (h2 + fastcgi → 501); TCP IP-literal targets only (no unix sockets); fully buffered responses (no streaming relay — the buffered body feeds the filter chain, so gzip applies); no keepalive pool / retry / `fastcgi_*_timeout` directives (fixed 60s per phase); `fastcgi_index` not implemented; `fastcgi_param` values literal-only (no variables) |
 
 ## 9. Testing and benchmarks
 
 ```bash
-cargo test --workspace         # full Linux test suite (current baseline 480)
+cargo test --workspace         # full Linux test suite (current baseline 746)
 scripts/ci.sh                  # local CI pipeline: fetch → fmt (parallel) →
                                # test → clippy -D warnings → release →
                                # packaging ∥ smoke (--skip-package to skip)

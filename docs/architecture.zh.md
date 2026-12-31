@@ -185,6 +185,7 @@ crate 适配 multishot 后切回。
 | 2026-12-27 | worker 仅"非停止期干净退出"respawn（对照 NGX_PROCESS_RESPAWN 无条件重生——偏差） | 防崩溃循环；非零退出/信号崩溃记 error 不重生 |
 | 2026-12-28 | h2 proxy：独立 slab 流任务（Task::H2Stream）承载按流上游状态机 | HttpConn 所有权墙（同一 fd 不能双 slab 条目变更）；H2Shared 单活跃流 + 排队串行；单写者纪律：lead_frames SETTINGS 先行通道（RFC 7540 §6.5）+ busy 期 pending_frames 代刷。偏差：仅 h2c、无池复用、同步 resolve |
 | 2026-12-28 | USR2：execv 经 std Command::exec + NGINX 环境继承 listen fd | 对照 ngx_exec_new_binary/ngx_add_inherited_sockets；不重绑（新旧代共享 open file description）；execv 手动构造 argv 曾致 EFAULT（OsStr::as_bytes 无 NUL 终止符） |
+| 2026-12-30 | FastCGI 中继：专用 `FastcgiSession` slab 状态机（Connecting → Sending → Reading）对照 `ProxySession` 模式；响应全量缓冲、END_REQUEST 时组装 | v1 范围决策——缓冲组装保持记录扫描器简单，且 gzip 过滤器链无需改动即可生效；状态推断对照 ngx_http_fastcgi_process_header（状态行 → `Status:` 头 → Location→302 → 200；`Status`/`X-Accel-*` 对客户端隐藏）。偏差（user-guide §8）：仅 HTTP/1.1 客户端、仅 TCP IP 字面量目标、无 keepalive 池/重试/超时指令、无流式中继、`fastcgi_index`/变量参数延后 |
 
 ## 未决问题（随开发记录决策）
 
