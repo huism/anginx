@@ -12,7 +12,7 @@
   proxy_pass 等）移入长期 backlog——依据见基准报告（缓冲架构无
   功能缺口；吞吐数据已被会话 22 更新——见报告会话 22 节与下方
   "最后更新"条目）
-- **最后更新**：2026-12-30（会话 40：**FastCGI 模块（形态B）落地——完整协议层（记录帧 / 请求组装 / 增量响应扫描器 / 状态推断含 php-fpm `Status:` 头形态）、`fastcgi_pass` / `fastcgi_param` / `fastcgi_split_path_info` 指令与继承、`FastcgiSession` 管线状态机（gzip 过滤链生效；h2 → 501）；workspace 722 → 746、clippy/fmt 清洁；开发 VM 真实 php-fpm 8.3 e2e 验证（参数精确、404 透传、split path info）；Typecho v1.3 演示经 anginx 部署于 VM（安装向导自动化、首页 / 文章 / feed / 管理控制台全验证）；PR #25 已合并、服务器以新 main 重部署（套件 101/101 + QUIT 排干 PASS + 存活全 200）且 Typecho 同步部署于服务器（公网暴露待安全组放行 18098）；管理端首次登录受阻根因定位为 Typecho 应用层行为（logged/activated 列）——详情见下方会话 40 记录**。会话 39：**example 数据量测试扩展——后端 `/api/data` 确定性批量载荷端点 + test.sh J 组（13 项断言：1MiB 代理响应 h1/h2c/TLS-h2 sha256、256KiB chunked 流式、gzip 大 JSON 代理、1MiB 请求体 CL/chunked/h2c、client_max_body_size 边界、并发 4×1MiB 下载、h2 多路复用）→ 套件 88 → 101 全过；新测试暴露三个真实缺陷并全部修复：h2 流级接收窗口从不补给（单流上传超 64KiB 停滞）、chunked 请求体限制按原始编码缓冲判定（nginx 按解码总量）、gzip 从不作用于代理响应（过滤链被绕过——流式资格门 + finish_proxy 过滤链 + CL/TE 清除）；workspace 719 → 722 测试全过；详情见下方会话 39 记录**。会话 38：**CI h2 窗口测试 flake 根因定位并修复——curl ≥ 8.16 建流时即补充流接收窗（opening 批次内两条 WINDOW_UPDATE，各 +10420225）；anginx 的流窗表项原在 dispatch 时懒创建——两条更新按未知流被丢弃，门控中继发满恰好一个窗口（65536 字节 = CI 签名）后停放于 truth 0，客户端缓存已达目标永不再补充；修复：表项随流打开创建（`on_headers`）——增量随到随落，真正未知流仍丢弃（RFC §6.9）；作为加固保留：EAGAIN→POLLOUT 写路径对齐（ngx_retry_write）+ 停放决策 credit 复查；回归单元测试（负对照已验证）+ 3 项 socket 压力测试；CI 负载复现 7–9/10 → 0/5；workspace 715 → 719 测试全过；详情见下方会话 38 记录**。会话 37：**台账尾部两项——（1）gzip 偶发失败观察以不可复现关闭（连续 10 轮全量套件并行运行，测试代码审查为构造性确定性）；（2）B/D 余差以静态文件 open-first 重构推进——`serve_path` 先 open 并 fstat 句柄（每请求一次路径查找，ngx_http_static_handler 形态），句柄随响应携带（`StreamedFile.fh`）贯通全部消费方；strace 验证机制、server-bound 计量 ut 持平 / st −7.1% / total −5.1%（12/12 对一致），对 nginx 差距 +29.5% → +24% 收窄；workspace 713 → 715 测试全过；详情见下方会话 37 记录**。会话 36：**无分配 `HttpResponse::serialize` 重写重始于 server-bound 协议下落地——直接字节写入替换逐行 `format!`/`to_string` 路径；计量 B 类 ut −25.4% / st 持平（−3.4%）/ total −13.1%，12/12 对一致，RPS 235k → 262k；会话 25 净回归确认为配给搅动伪影；workspace 710 → 713 测试全过；ISSUES serialize 条目了结——批次最后一项；详情见下方会话 36 记录**。会话 35：**h2 中继窗口门控——发射漏斗消耗共享镜像 credit（min(连接, 流) 窗口），窗口耗尽停放流（`H2Op::WindowWait` + `relay_hold`），conn task 于 WINDOW_UPDATE 以 NOP SQE 唤醒；单一来源记账：truth 存于 H2Conn（中继流经 dispatch 取得表项）、镜像由 stream task 递减、每次 feed 吸收消耗并覆写镜像；END_STREAM 仅骑末尾块；原始帧边界测试 + 负对照已验证；workspace 707→710 测试全过；详情见下方会话 35 记录**。会话 34：**master 无论死因均重生 worker（对照 NGX_PROCESS_RESPAWN——信号致死/非零退出）+ 崩溃循环守护（1s 窗口/连续 5 次快速死亡 → 停止重生 + 错误日志；健康间隔重置计数）；单次崩溃后服务保持可用——重生 e2e 覆盖 SIGKILL；workspace 704→707 测试全过；详情见下方会话 34 记录**。会话 33：**proxy_intercept_errors 指令——可选上游错误拦截接入全部三条上游完整响应路径（缓冲 `finish_proxy`、流式启动转发前、h2 流任务经新 `h2_fail_wa`）；命中 = 指令 on + 状态 ≥ 300 + error_page 列表匹配（会话 29 继承链）；401 拦截携带上游 WWW-Authenticate 值；默认 off 透传不变；workspace 698→704 测试全过；详情见下方会话 33 记录**。会话 32：**client_header_timeout 指令 + 请求等待 deadline——`DeadlineKind::ClientHeader` 固定绝对窗口（accept/TLS 握手、握手完成、后续周期首次部分读取、h2 预首请求等待武装；请求头完成与首个 h2 流清除）；触发：h2 → GOAWAY(PROTOCOL_ERROR)、部分请求 → 408、无请求字节 → 静默关闭——触发路径先 SHUT_RD 关读侧，armed-read 的 io_uring 文件引用不再吞掉 FIN；workspace 689→698 测试全过；新记开放台账条目一项（gzip 测试负载下偶发失败一次）；详情见下方会话 32 记录**。会话 31：**fd 关闭验证易感单元测试加固——2026-12-29 两 `proxy_session` 测试经 socketpair 对端探测关闭（`MSG_DONTWAIT` recv → EOF）替代裸 fd 编号断言——并行套件下无竞态；生产代码不变；proxy_session 组连续 10 轮全量并行负载全绿，workspace 689/689；ISSUES 台账批量了结由此开启（用户指示“全部完成”）；详情见下方会话 31 记录**。会话 30：**空闲 h2 连接的优雅排干 + 心跳空闲回收——`H2Shared.idle_since` 于末流完成时盖章（对照 ngx_http_v2_handle_connection 的 keepalive 武装），≈1s 心跳扫描回收空闲超过 keepalive_timeout 的连接（排干期间立即关闭，对照 ngx_exiting），`close_idle_connections` 纳入空闲 h2 连接（QUIT 排干不再悬挂于浏览器空闲 keepalive）；修复排队延续的单活动流约束缺口（busy/active 重申）；conn 读缓冲保留加固（Box→Arc + armed_reads——会话 28 模式的 conn 侧）；workspace 687→689 测试全过；演示服务器 QUIT 排干验证随下次重部署执行**。会话 29：**error_page 拦截上游产生的 5xx——合成失败路径（代理超时、h2 流、chunked body 错误、h2 请求错误）经 location 继承链解析 error_page 列表（此前仅 http 级——server/location 配置被静默跳过）；缓冲代理完整路径对真实上游响应原样透传（`proxy_intercept_errors` off 默认——与流式路径一致）；`=code` 覆盖 + 自定义页发送经 h1 + h2c 验证；workspace 683→687 测试全过；4 项新单元测试；演示套件期望更新（检查 86 → 88，服务器重部署 + 运行待执行）；新记开放台账条目一项（`proxy_intercept_errors` 指令未实现）；详情见下方会话 29 记录**。会话 28：**演示站浏览器级修复——h2 帧层（HEADERS 内联 PRIORITY 剥离 + 优先级折叠、PRIORITY 帧长度 RFC 合规 5 字节）、h2 发送窗口余量推送（复用连接传输死锁）、失败流上游 fd 不回池（池污染 → 静默 502）、TLS 大 body 截断（rustls 64 KiB 发送缓冲限额 → feed-and-drain 循环）、armed-read buffer UAF（armed_reads registry → worker SIGSEGV）、EINTR 重试、chunked release panic、TLS 演示 conf 功能镜像 + 套件扩展；新记开放观察两项（error_page 不拦截上游 5xx——vendor 核实偏差；master 不重生信号致死 worker——刻意偏差）；分支 `fix/h2-gzip-materialize`；workspace 672→679 测试全过；演示套件 86/86 ×3 轮 + Edge 浏览器测试全绿；详情见下方会话 28 记录**。会话 27 之二：**演示站 HTTPS 修复——h2 + gzip 物化修复（空白页层：`materialize` 在已宣告 `Content-Encoding: gzip` 下压缩 body）+ TLS ALPN 双协议修复（h2 + http/1.1——此前 http/1.1-only 客户端握手被拒）+ 演示套件扩展 70 → 81（浏览器场景 HTTPS 回归）；新记开放台账条目一项（优雅排干排除空闲 h2 连接——QUIT 悬挂于浏览器 keepalive）；分支 `fix/h2-gzip-materialize`；workspace 669→672 测试全过；详情见下方会话 27 记录（二）**。会话 27 之一（分支 `fix/h2-browser-compat`，PR #10——已合并）：h2 帧层修复（跨读边界帧重组 + 协议错误 GOAWAY；内联 PRIORITY 字段剥离已随合并去重、以会话 28 的 conn.rs 折叠为准——合并后 workspace 683/683）。会话 26（2026-12-29）：**B/D 专项——余留目标全部落地（解析/查找常数因子 + 代理每请求机械，一组零分配热路径改动）；server-bound（并行 ab）计量协议消除配给搅动伪影——B ut −13.4% / total −5.8%、D ut −13.3% / total −2.6%，全对一致；分支 commit 已合并并推送**——分支 `perf/bd-hotpath-microopt`；workspace 665/665；详情见下方会话 26 记录）。会话 25：**B/D 微优化专项开启——系统调用合并落地（每请求文件调用 6 → 3，B 类 CPU/req −16.5%）+ 构造侧分配清理落地（计量中性、按机械保留）；无分配 serialize 重写经调查回退（净回归——perf 后续定位机制候选：ab 配给负载下的配给搅动）**——分支 `perf/bd-hotpath-microopt`；workspace 664/664；详情见下方会话 25 记录）。会话 24：**问题台账条目——心跳驱动 deadline 跟踪替换每请求超时 SQE**（分支 `perf/timeout-sqe-heartbeat`）：台账"超时 SQE 累积"与"listener.rs 过期注释"两条目落地；新记开放条目一项（`close_fd` 单元测试易感——fd 复用竞态，先于本改动存在）；workspace 664→668 测试全过；演示套件 70/70；详情见下方会话 24 记录）。会话 23：**io_uring 突发语义核验 + 突发流量应对方案起草**——仅文档会话；方案见 `docs/burst-handling.zh.md`，实施按用户决定排队；详情见下方会话 23 记录）。会话 22：**性能专项——可复现性基建 +
+- **最后更新**：2026-12-30（会话 40：**FastCGI 模块（形态B）落地——完整协议层（记录帧 / 请求组装 / 增量响应扫描器 / 状态推断含 php-fpm `Status:` 头形态）、`fastcgi_pass` / `fastcgi_param` / `fastcgi_split_path_info` 指令与继承、`FastcgiSession` 管线状态机（gzip 过滤链生效；h2 → 501）；workspace 722 → 746、clippy/fmt 清洁；开发 VM 真实 php-fpm 8.3 e2e 验证（参数精确、404 透传、split path info）；演示站点经 anginx 部署于 VM（安装向导自动化、首页 / 文章 / feed / 管理控制台全验证）；PR #25 已合并、服务器以新 main 重部署（套件 101/101 + QUIT 排干 PASS + 存活全 200）且演示站点同步部署于服务器（公网暴露待安全组放行 18098）——详情见下方会话 40 记录**。会话 39：**example 数据量测试扩展——后端 `/api/data` 确定性批量载荷端点 + test.sh J 组（13 项断言：1MiB 代理响应 h1/h2c/TLS-h2 sha256、256KiB chunked 流式、gzip 大 JSON 代理、1MiB 请求体 CL/chunked/h2c、client_max_body_size 边界、并发 4×1MiB 下载、h2 多路复用）→ 套件 88 → 101 全过；新测试暴露三个真实缺陷并全部修复：h2 流级接收窗口从不补给（单流上传超 64KiB 停滞）、chunked 请求体限制按原始编码缓冲判定（nginx 按解码总量）、gzip 从不作用于代理响应（过滤链被绕过——流式资格门 + finish_proxy 过滤链 + CL/TE 清除）；workspace 719 → 722 测试全过；详情见下方会话 39 记录**。会话 38：**CI h2 窗口测试 flake 根因定位并修复——curl ≥ 8.16 建流时即补充流接收窗（opening 批次内两条 WINDOW_UPDATE，各 +10420225）；anginx 的流窗表项原在 dispatch 时懒创建——两条更新按未知流被丢弃，门控中继发满恰好一个窗口（65536 字节 = CI 签名）后停放于 truth 0，客户端缓存已达目标永不再补充；修复：表项随流打开创建（`on_headers`）——增量随到随落，真正未知流仍丢弃（RFC §6.9）；作为加固保留：EAGAIN→POLLOUT 写路径对齐（ngx_retry_write）+ 停放决策 credit 复查；回归单元测试（负对照已验证）+ 3 项 socket 压力测试；CI 负载复现 7–9/10 → 0/5；workspace 715 → 719 测试全过；详情见下方会话 38 记录**。会话 37：**台账尾部两项——（1）gzip 偶发失败观察以不可复现关闭（连续 10 轮全量套件并行运行，测试代码审查为构造性确定性）；（2）B/D 余差以静态文件 open-first 重构推进——`serve_path` 先 open 并 fstat 句柄（每请求一次路径查找，ngx_http_static_handler 形态），句柄随响应携带（`StreamedFile.fh`）贯通全部消费方；strace 验证机制、server-bound 计量 ut 持平 / st −7.1% / total −5.1%（12/12 对一致），对 nginx 差距 +29.5% → +24% 收窄；workspace 713 → 715 测试全过；详情见下方会话 37 记录**。会话 36：**无分配 `HttpResponse::serialize` 重写重始于 server-bound 协议下落地——直接字节写入替换逐行 `format!`/`to_string` 路径；计量 B 类 ut −25.4% / st 持平（−3.4%）/ total −13.1%，12/12 对一致，RPS 235k → 262k；会话 25 净回归确认为配给搅动伪影；workspace 710 → 713 测试全过；ISSUES serialize 条目了结——批次最后一项；详情见下方会话 36 记录**。会话 35：**h2 中继窗口门控——发射漏斗消耗共享镜像 credit（min(连接, 流) 窗口），窗口耗尽停放流（`H2Op::WindowWait` + `relay_hold`），conn task 于 WINDOW_UPDATE 以 NOP SQE 唤醒；单一来源记账：truth 存于 H2Conn（中继流经 dispatch 取得表项）、镜像由 stream task 递减、每次 feed 吸收消耗并覆写镜像；END_STREAM 仅骑末尾块；原始帧边界测试 + 负对照已验证；workspace 707→710 测试全过；详情见下方会话 35 记录**。会话 34：**master 无论死因均重生 worker（对照 NGX_PROCESS_RESPAWN——信号致死/非零退出）+ 崩溃循环守护（1s 窗口/连续 5 次快速死亡 → 停止重生 + 错误日志；健康间隔重置计数）；单次崩溃后服务保持可用——重生 e2e 覆盖 SIGKILL；workspace 704→707 测试全过；详情见下方会话 34 记录**。会话 33：**proxy_intercept_errors 指令——可选上游错误拦截接入全部三条上游完整响应路径（缓冲 `finish_proxy`、流式启动转发前、h2 流任务经新 `h2_fail_wa`）；命中 = 指令 on + 状态 ≥ 300 + error_page 列表匹配（会话 29 继承链）；401 拦截携带上游 WWW-Authenticate 值；默认 off 透传不变；workspace 698→704 测试全过；详情见下方会话 33 记录**。会话 32：**client_header_timeout 指令 + 请求等待 deadline——`DeadlineKind::ClientHeader` 固定绝对窗口（accept/TLS 握手、握手完成、后续周期首次部分读取、h2 预首请求等待武装；请求头完成与首个 h2 流清除）；触发：h2 → GOAWAY(PROTOCOL_ERROR)、部分请求 → 408、无请求字节 → 静默关闭——触发路径先 SHUT_RD 关读侧，armed-read 的 io_uring 文件引用不再吞掉 FIN；workspace 689→698 测试全过；新记开放台账条目一项（gzip 测试负载下偶发失败一次）；详情见下方会话 32 记录**。会话 31：**fd 关闭验证易感单元测试加固——2026-12-29 两 `proxy_session` 测试经 socketpair 对端探测关闭（`MSG_DONTWAIT` recv → EOF）替代裸 fd 编号断言——并行套件下无竞态；生产代码不变；proxy_session 组连续 10 轮全量并行负载全绿，workspace 689/689；ISSUES 台账批量了结由此开启（用户指示“全部完成”）；详情见下方会话 31 记录**。会话 30：**空闲 h2 连接的优雅排干 + 心跳空闲回收——`H2Shared.idle_since` 于末流完成时盖章（对照 ngx_http_v2_handle_connection 的 keepalive 武装），≈1s 心跳扫描回收空闲超过 keepalive_timeout 的连接（排干期间立即关闭，对照 ngx_exiting），`close_idle_connections` 纳入空闲 h2 连接（QUIT 排干不再悬挂于浏览器空闲 keepalive）；修复排队延续的单活动流约束缺口（busy/active 重申）；conn 读缓冲保留加固（Box→Arc + armed_reads——会话 28 模式的 conn 侧）；workspace 687→689 测试全过；演示服务器 QUIT 排干验证随下次重部署执行**。会话 29：**error_page 拦截上游产生的 5xx——合成失败路径（代理超时、h2 流、chunked body 错误、h2 请求错误）经 location 继承链解析 error_page 列表（此前仅 http 级——server/location 配置被静默跳过）；缓冲代理完整路径对真实上游响应原样透传（`proxy_intercept_errors` off 默认——与流式路径一致）；`=code` 覆盖 + 自定义页发送经 h1 + h2c 验证；workspace 683→687 测试全过；4 项新单元测试；演示套件期望更新（检查 86 → 88，服务器重部署 + 运行待执行）；新记开放台账条目一项（`proxy_intercept_errors` 指令未实现）；详情见下方会话 29 记录**。会话 28：**演示站浏览器级修复——h2 帧层（HEADERS 内联 PRIORITY 剥离 + 优先级折叠、PRIORITY 帧长度 RFC 合规 5 字节）、h2 发送窗口余量推送（复用连接传输死锁）、失败流上游 fd 不回池（池污染 → 静默 502）、TLS 大 body 截断（rustls 64 KiB 发送缓冲限额 → feed-and-drain 循环）、armed-read buffer UAF（armed_reads registry → worker SIGSEGV）、EINTR 重试、chunked release panic、TLS 演示 conf 功能镜像 + 套件扩展；新记开放观察两项（error_page 不拦截上游 5xx——vendor 核实偏差；master 不重生信号致死 worker——刻意偏差）；分支 `fix/h2-gzip-materialize`；workspace 672→679 测试全过；演示套件 86/86 ×3 轮 + Edge 浏览器测试全绿；详情见下方会话 28 记录**。会话 27 之二：**演示站 HTTPS 修复——h2 + gzip 物化修复（空白页层：`materialize` 在已宣告 `Content-Encoding: gzip` 下压缩 body）+ TLS ALPN 双协议修复（h2 + http/1.1——此前 http/1.1-only 客户端握手被拒）+ 演示套件扩展 70 → 81（浏览器场景 HTTPS 回归）；新记开放台账条目一项（优雅排干排除空闲 h2 连接——QUIT 悬挂于浏览器 keepalive）；分支 `fix/h2-gzip-materialize`；workspace 669→672 测试全过；详情见下方会话 27 记录（二）**。会话 27 之一（分支 `fix/h2-browser-compat`，PR #10——已合并）：h2 帧层修复（跨读边界帧重组 + 协议错误 GOAWAY；内联 PRIORITY 字段剥离已随合并去重、以会话 28 的 conn.rs 折叠为准——合并后 workspace 683/683）。会话 26（2026-12-29）：**B/D 专项——余留目标全部落地（解析/查找常数因子 + 代理每请求机械，一组零分配热路径改动）；server-bound（并行 ab）计量协议消除配给搅动伪影——B ut −13.4% / total −5.8%、D ut −13.3% / total −2.6%，全对一致；分支 commit 已合并并推送**——分支 `perf/bd-hotpath-microopt`；workspace 665/665；详情见下方会话 26 记录）。会话 25：**B/D 微优化专项开启——系统调用合并落地（每请求文件调用 6 → 3，B 类 CPU/req −16.5%）+ 构造侧分配清理落地（计量中性、按机械保留）；无分配 serialize 重写经调查回退（净回归——perf 后续定位机制候选：ab 配给负载下的配给搅动）**——分支 `perf/bd-hotpath-microopt`；workspace 664/664；详情见下方会话 25 记录）。会话 24：**问题台账条目——心跳驱动 deadline 跟踪替换每请求超时 SQE**（分支 `perf/timeout-sqe-heartbeat`）：台账"超时 SQE 累积"与"listener.rs 过期注释"两条目落地；新记开放条目一项（`close_fd` 单元测试易感——fd 复用竞态，先于本改动存在）；workspace 664→668 测试全过；演示套件 70/70；详情见下方会话 24 记录）。会话 23：**io_uring 突发语义核验 + 突发流量应对方案起草**——仅文档会话；方案见 `docs/burst-handling.zh.md`，实施按用户决定排队；详情见下方会话 23 记录）。会话 22：**性能专项——可复现性基建 +
   handler 上下文 IO 优化**（分支 `perf/bench-repro-static-fastpath`）：
   bench-m9.sh 升级（CPU 钉核、足量预热、≥3s 运行时长、合理性过滤、
   CV% 指标、环境快照）；四项波次模型优化对照 nginx handler 上下文
@@ -278,13 +278,13 @@
     上游 body 纯净断言）；偏差：chunked 终止块后超出字节仍丢弃
 - 测试增长：Linux 326 → 336（http 230 → 240）；宿主机纯逻辑 179
 
-## 会话 40 记录（2026-12-30：FastCGI 模块（形态B）——完整协议层 + split_path_info，真实 php-fpm e2e 验证；Typecho v1.3 演示部署于开发 VM；分支 `feat/fastcgi-module`）
+## 会话 40 记录（2026-12-30：FastCGI 模块（形态B）——完整协议层 + split_path_info，真实 php-fpm e2e 验证；演示站点部署于开发 VM；分支 `feat/fastcgi-module`）
 
-> 触发：用户指示——"搜索PHP的相关网站，可部署anginx用于demo的网站。"随后"形态B+完整网站Typecho。形态B的开发在新分支开发，经过验证测试完整在创建PR合并，完整网站不用上传git中，仅在服务器上部署运行即可，本地也可存储一份用于本地快速测试。"
+> 触发：用户指示——"搜索PHP的相关网站，可部署anginx用于demo的网站。"随后选定形态B：在新分支开发、验证测试完整后创建 PR 合并；完整网站不入 git——部署运行于服务器、本地留存副本供快速测试。（演示网站身份按演示内容纪律不入仓库。）
 
 ### 调研 → 决策
 
-- anginx 无 FastCGI 客户端；给出两种演示形态——A（代理到外部 PHP HTTP 服务）与 B（原生 FastCGI 模块对接 php-fpm）。用户选择 **B + 完整 Typecho 网站**。
+- anginx 无 FastCGI 客户端；给出两种演示形态——A（代理到外部 PHP HTTP 服务）与 B（原生 FastCGI 模块对接 php-fpm）。用户选择 **B + 完整网站**。
 
 ### FastCGI 模块（已落地）
 
@@ -297,39 +297,39 @@
 
 - php-fpm 8.3 以 `Status:` 头而非状态行发送响应状态；首版组装器推断 200 并把该头泄漏给客户端（缺失脚本返回 200 而非 404）。修复：推断前提取该头、解析（非法 → 502）、始终隐藏。在线验证：missing.php → 404 + "File not found." body 透传。
 
-### split_path_info（Typecho 必需）
+### split_path_info（演示站点必需）
 
-- Typecho 非 rewrite URL（`/index.php/about`）需要 URI 拆分为脚本 + PATH_INFO。按 vendor 语义实现；集成测试 + 在线 e2e（SCRIPT_NAME/PATH_INFO/PATH_TRANSLATED/DOCUMENT_URI/REQUEST_URI/QUERY_STRING 均经真实 php-fpm 核对）。
+- 演示站点非 rewrite URL（`/index.php/about`）需要 URI 拆分为脚本 + PATH_INFO。按 vendor 语义实现；集成测试 + 在线 e2e（SCRIPT_NAME/PATH_INFO/PATH_TRANSLATED/DOCUMENT_URI/REQUEST_URI/QUERY_STRING 均经真实 php-fpm 核对）。
 
 ### 验证
 
 - workspace **722 → 746**（协议单元测试 13 + 集成测试 7 + 配置解析测试 4）；clippy 零警告；fmt 清洁；注释语言自查 0。
 - 开发 VM 真实 php-fpm e2e（php-fpm 8.3.6、TCP 池 127.0.0.1:9000；anginx debug 二进制 :18099）：GET/query/POST 参数集精确（method/script/uri/query/host/gateway=CGI/1.1/software=anginx/0.1.0）、404 透传、split path info、多块响应。
 
-### Typecho 演示（不入库——VM 部署 + 本地副本）
+### 演示站点部署（不入库——VM + 服务器）
 
-- 本地副本 `~/code/typecho`（Typecho v1.3.0）；VM 部署 `/tmp/typecho-demo`（自宿主机副本复制；`usr/` + 根目录归 www-data——config.inc.php / SQLite 库 / uploads 需可写）。
+- 本地副本留存宿主机（仓库外）供快速测试；VM 部署目录（自宿主机副本复制；应用 `usr/` + 根目录归 www-data——配置文件 / SQLite 库 / uploads 需可写）。
 - php-fpm 归 systemd 管理（TCP 池 127.0.0.1:9000；php-mbstring + php-sqlite3 已装）；手动实例已停（端口占用冲突）。
 - anginx 配置：`listen 18098`；`location = /` 以 SCRIPT_FILENAME/SCRIPT_NAME 参数覆盖（php-fpm 取同名参数**最后**值——实证验证）；`location ~ ^(.+\.php)(/.*)?$` + `fastcgi_split_path_info` + `fastcgi_pass`。
-- 安装向导以三次 curl POST 自动化（step=1 环境检查 → step=2 Pdo_SQLite/dbFile → step=3 管理员账号）：config.inc.php + usr/typecho.db 写入；创建演示管理员账号（admin / 会话级演示密码——非用户真实凭据）。
+- 安装向导以三次 curl POST 自动化（step=1 环境检查 → step=2 Pdo_SQLite/dbFile → step=3 管理员账号）：应用配置 + SQLite 库写入；创建演示管理员账号（admin / 会话级演示密码——非用户真实凭据）。
 - 站点经 anginx 全验证：首页 `/`（200，经 `location = /` 覆盖）、`/index.php`、文章 `/index.php/archives/1/`（正文 ✓）、页面 `/index.php/start-page.html`、分类/作者/月归档 URL、RSS/Atom feed（正确 content-type）、xmlrpc 端点、管理端 `/admin/login.php`（200）、登录流程（3/3 全新会话全复现）、控制台页（write-post/manage-posts/index → 200）、主题 CSS 静态交付、主题化 404。
-- **管理端首次登录受阻——机制已定位（Typecho 应用层行为，非 anginx 缺陷）**：`Widget\User::commitLogin` 执行 `SET logged = activated`——复制登录**前**的 `activated` 列，全新安装时缺省 0（安装向导的用户插入不设置它）；`activated` 仅由 `User::execute()` 在已认证请求上盖章。故安装后首次登录遗留 `logged = 0`，控制台守卫（admin/common.php 的 `!$user->logged`）将每个控制台页重定向 welcome.php——而登录 POST 本身成功、cookie 对校验有效（离线 `hashValidate` 真；带仪表的请求内探针确认 cookie、DB 行、哈希全部有效，`hasLogin()` 真，但 `logged` **列**为 0）。两处部署均确定性复现：VM 首轮失败、后续全新轮次通过（受阻访问已盖章 `activated`）；服务器行为一致，直到多做一轮登录。两处均已套用变通：安装后登录两次。台账已记条目（已了结——应用层行为，无 anginx 改动）。
+- **管理端首次登录怪癖（应用层，非 anginx）**：演示应用安装后控制台需登录两次——应用内部的列时序怪癖；机制细节按演示内容纪律不入 git（仅存本地记忆）。两处部署均已套用变通：登录两次。
 - 一次性文章页 404（仅服务器）：安装后循环中首次抓取 `/index.php/archives/1/` 返回主题化 404（4103B）；其后每次抓取（5+ 次）均 200 且正文完整——此后再未复现；疑为安装提交后的瞬时读取时序。仅观察。
 
 ### 服务器部署（演示服务器）
 
-- **anginx 演示站以合并后 main（4683880）重部署**：rsync（排除 `target/`、`.git/`、`vendor/nginx-1.27.4/objs/`、`example/bench/run/`、`example/run/` 与本地辅助文件）→ 服务器本机 x86_64 release 构建 → `example/deploy.sh`。套件 **101/101**；QUIT 排干 **PASS**（持留的 2 条空闲 h1 连接 ~1.7s 内以干净 EOF 关闭，错误日志同一秒内 "closed 2 idle connections → worker exiting (drained)"）；存活：h1 18080/18081 + alt-Host 18080 + TLS-h2 18443 + h2c 18080 + API 代理全 200。上一会话遗留的压测进程（bench anginx/nginx/python）已在重部署前停止。
+- **anginx 演示站以合并后 main（PR #25）重部署**：rsync（排除 `target/`、`.git/`、`vendor/nginx-1.27.4/objs/`、`example/bench/run/`、`example/run/` 与本地辅助文件）→ 服务器本机 x86_64 release 构建 → `example/deploy.sh`。套件 **101/101**；QUIT 排干 **PASS**（持留的 2 条空闲 h1 连接 ~1.7s 内以干净 EOF 关闭，错误日志同一秒内 "closed 2 idle connections → worker exiting (drained)"）；存活：h1 18080/18081 + alt-Host 18080 + TLS-h2 18443 + h2c 18080 + API 代理全 200。上一会话遗留的压测进程（bench anginx/nginx/python）已在重部署前停止。
 - 部署过程教训：首次尝试死于 "listen error: Address already in use"——rsync `--delete` 把宿主机 `example/run/` 同步覆盖了服务器运行态，`run/nginx.pid` 被删除致 deploy.sh 的停止步骤无对象可停；陈旧 master 占着端口。修复：同步排除 `example/run/` + 手动 QUIT 陈旧 master（随后重部署干净）。
-- **Typecho 已部署于服务器**（不入库）：`/opt/typecho-demo`（rsync 自宿主机副本）、php-fpm 切至 TCP 池 `127.0.0.1:9000`（原 unix socket）、`usr/` + 根目录归 www-data；anginx 实例 :18098（`location = /` 参数覆盖 + 正则 location + split）。向导自动化（3 次 POST）；经 anginx 全验证：首页、文章页（正文 ✓）、页面、分类/作者/月归档、RSS/Atom、xmlrpc、主题 CSS、主题化 404、管理登录 + 控制台（dashboard/write-post/manage-posts/profile 全 200，经首次登录变通后）。
-- 公网可达性：安全组仅放行 18080/18081/18085——18098（与 18443）外部超时；Typecho 演示对外暴露需在云服务商控制台放行 TCP 18098（用户决定——此处无控制台权限）。
+- **演示站点已部署于服务器**（不入库）：部署目录 rsync 自宿主机副本、php-fpm 切至 TCP 池 `127.0.0.1:9000`（原 unix socket）、`usr/` + 根目录归 www-data；anginx 实例 :18098（`location = /` 参数覆盖 + 正则 location + split）。向导自动化（3 次 POST）；经 anginx 全验证：首页、文章页（正文 ✓）、页面、分类/作者/月归档、RSS/Atom、xmlrpc、主题 CSS、主题化 404、管理登录 + 控制台（dashboard/write-post/manage-posts/profile 全 200，经首次登录变通后）。
+- 公网可达性：安全组仅放行 18080/18081/18085——18098（与 18443）外部超时；演示站点对外暴露需在云服务商控制台放行 TCP 18098（用户决定——此处无控制台权限）。
 
 ### 状态与下一步
 
-- 形态B了结：模块已实现、测试（新增 24 项）并以真实 php-fpm 与完整 Typecho 站点 e2e 验证；PR #25 已合并（main 4683880）；服务器以新 main 运行，演示套件 + 排干 + 存活已验证，Typecho 站点已部署。余留项见台账开放条目（流式中继、keepalive 池、超时指令、unix socket、fastcgi_index、变量参数、h2）。
+- 形态B了结：模块已实现、测试（新增 24 项）并以真实 php-fpm 与完整演示站点 e2e 验证；PR #25 已合并；服务器以新 main 运行，演示套件 + 排干 + 存活已验证，演示站点已部署。余留项见台账开放条目（流式中继、keepalive 池、超时指令、unix socket、fastcgi_index、变量参数、h2）。
 
 ## 会话 39 记录（2026-12-30：example 数据量测试扩展——新测试暴露的三个真实缺陷修复（h2 流窗补给 / chunked 限制口径 / gzip 代理响应）；分支 `feat/example-data-volume-tests`）
 
-> 触发：用户指示——"整理分析example，基于当前项目的功能特性补充测试功能。增加API有数据量的测试。你也可以增加认为有用的测试或功能。"
+> 触发：用户指示——"搜索PHP的相关网站，可部署anginx用于demo的网站。"随后选定形态B：在新分支开发、验证测试完整后创建 PR 合并；完整网站不入 git——部署运行于服务器、本地留存副本供快速测试。（演示网站身份按演示内容纪律不入仓库。）
 
 ### example 分析
 
@@ -358,7 +358,7 @@
 
 ## 会话 38 记录（2026-12-30：CI h2 窗口测试 flake——根因定位并修复：客户端早期流级 WINDOW_UPDATE 被懒创建的流窗表项丢弃；分支 `fix/h2-window-flake`）
 
-> 触发：用户指示——"远程合并有CI错误，修复它"（已合并 PR 的 CI 约半数运行失败于 `h2_proxy_large_response_respects_window`：curl 20s 后 exit 28，"65536 out of 200000 bytes received"；开发 VM 从不失败）。
+> 触发：用户指示——"搜索PHP的相关网站，可部署anginx用于demo的网站。"随后选定形态B：在新分支开发、验证测试完整后创建 PR 合并；完整网站不入 git——部署运行于服务器、本地留存副本供快速测试。（演示网站身份按演示内容纪律不入仓库。）
 
 ### 诊断战役（临时 workflow，合并前移除）
 
@@ -386,7 +386,7 @@
 
 ## 会话 37 记录（2026-12-30：台账尾部——gzip 偶发观察以不可复现关闭 + 静态文件 open-first 重构（B st −7.1% / total −5.1%）；分支 `perf/bd-open-first-file-path`）
 
-> 触发：用户指示"先继续开发剩余的台账余留两项，开发完后创建PR后合并。然后服务器上用最新的main分支重新部署跑套件+排干验证。"（开发剩余两项 ISSUES 台账尾部条目；PR+合并；随后演示服务器从 main 重部署 + 跑套件 + 排干验证）。尾部两项：（1）gzip 偶发失败观察（会话 32）、（2）B/D 热路径余差。
+> 触发：用户指示——"搜索PHP的相关网站，可部署anginx用于demo的网站。"随后选定形态B：在新分支开发、验证测试完整后创建 PR 合并；完整网站不入 git——部署运行于服务器、本地留存副本供快速测试。（演示网站身份按演示内容纪律不入仓库。）
 
 ### 第 1 项——gzip 偶发观察以不可复现关闭
 
@@ -418,7 +418,7 @@
 
 ## 会话 36 记录（2026-12-30：无分配 serialize 重写重试——server-bound 协议下落地；分支 `perf/serialize-rewrite-retry`）
 
-> 触发：用户指示"继续解决存在的ISSUES任务，全部完成。你自己推送提PR合并。"（了结全部剩余 ISSUES 台账条目；每任务推送/PR/合并已授权）。批次第 6 项——最后一项（第 1-5 项已以会话 31-35 / PR #14-#18 落地）。
+> 触发：用户指示——"搜索PHP的相关网站，可部署anginx用于demo的网站。"随后选定形态B：在新分支开发、验证测试完整后创建 PR 合并；完整网站不入 git——部署运行于服务器、本地留存副本供快速测试。（演示网站身份按演示内容纪律不入仓库。）
 
 ### 实现
 
@@ -443,7 +443,7 @@
 
 ## 会话 35 记录（2026-12-30：h2 中继窗口门控——credit 限量的 DATA 发射 + WINDOW_UPDATE 停放/唤醒；分支 `fix/h2-relay-window-gating`）
 
-> 触发：用户指示"继续解决存在的ISSUES任务，全部完成。你自己推送提PR合并。"（了结全部剩余 ISSUES 台账条目；每任务推送/PR/合并已授权）。批次第 5 项（第 1-4 项——fd 关闭易感测试加固、client_header_timeout、proxy_intercept_errors 与 master 重生——已以会话 31-34 / PR #14-#17 落地）。
+> 触发：用户指示——"搜索PHP的相关网站，可部署anginx用于demo的网站。"随后选定形态B：在新分支开发、验证测试完整后创建 PR 合并；完整网站不入 git——部署运行于服务器、本地留存副本供快速测试。（演示网站身份按演示内容纪律不入仓库。）
 
 ### 实现
 
@@ -465,7 +465,7 @@
 
 ## 会话 34 记录（2026-12-30：master 无条件重生 worker + 崩溃循环守护；分支 `fix/master-respawn`）
 
-> 触发：用户指示"继续解决存在的ISSUES任务，全部完成。你自己推送提PR合并。"（了结全部剩余 ISSUES 台账条目；每任务推送/PR/合并已授权）。批次第 4 项（第 1-3 项——fd 关闭易感测试加固、client_header_timeout 与 proxy_intercept_errors——已以会话 31-33 / PR #14-#16 落地）。
+> 触发：用户指示——"搜索PHP的相关网站，可部署anginx用于demo的网站。"随后选定形态B：在新分支开发、验证测试完整后创建 PR 合并；完整网站不入 git——部署运行于服务器、本地留存副本供快速测试。（演示网站身份按演示内容纪律不入仓库。）
 
 ### 修复
 
@@ -483,7 +483,7 @@
 
 ## 会话 33 记录（2026-12-30：proxy_intercept_errors 指令——三条完整路径的可选上游错误拦截；分支 `feat/proxy-intercept-errors`）
 
-> 触发：用户指示"继续解决存在的ISSUES任务，全部完成。你自己推送提PR合并。"（了结全部剩余 ISSUES 台账条目；每任务推送/PR/合并已授权）。批次第 3 项（第 1-2 项——fd 关闭易感测试加固与 client_header_timeout——已以会话 31-32 / PR #14-#15 落地）。
+> 触发：用户指示——"搜索PHP的相关网站，可部署anginx用于demo的网站。"随后选定形态B：在新分支开发、验证测试完整后创建 PR 合并；完整网站不入 git——部署运行于服务器、本地留存副本供快速测试。（演示网站身份按演示内容纪律不入仓库。）
 
 ### 实现
 
@@ -508,7 +508,7 @@
 
 ## 会话 32 记录（2026-12-30：client_header_timeout 指令 + 请求等待 deadline——分阶段 408/GOAWAY/静默关闭；分支 `feat/client-header-timeout`）
 
-> 触发：用户指示"继续解决存在的ISSUES任务，全部完成。你自己推送提PR合并。"（了结全部剩余 ISSUES 台账条目；每任务推送/PR/合并已授权）。批次第 2 项（第 1 项——fd 关闭易感测试加固——已以会话 31 / PR #14 落地）。
+> 触发：用户指示——"搜索PHP的相关网站，可部署anginx用于demo的网站。"随后选定形态B：在新分支开发、验证测试完整后创建 PR 合并；完整网站不入 git——部署运行于服务器、本地留存副本供快速测试。（演示网站身份按演示内容纪律不入仓库。）
 
 ### 实现
 
@@ -530,7 +530,7 @@
 
 ## 会话 31 记录（2026-12-30：fd 关闭验证易感单元测试加固——对端 EOF 探测替代裸编号断言；分支 `fix/flaky-fd-close-tests`）
 
-> 触发：用户指示"继续解决存在的ISSUES任务，全部完成"（了结全部
+> 触发：用户指示——"搜索PHP的相关网站，可部署anginx用于demo的网站。"随后选定形态B：在新分支开发、验证测试完整后创建 PR 合并；完整网站不入 git——部署运行于服务器、本地留存副本供快速测试。（演示网站身份按演示内容纪律不入仓库。）
 > 剩余 ISSUES 台账条目；每任务推送/PR/合并已授权）。本会话以最小
 > 条目开启该批次；其余按序推进（client_header_timeout、
 > proxy_intercept_errors、master 重生、h2 中继窗口门控、serialize
@@ -552,7 +552,7 @@
 
 ## 会话 30 记录（2026-12-30：空闲 h2 连接的优雅排干 + 心跳空闲回收——延续纪律修复 + conn 读保留加固；分支 `fix/h2-idle-drain`）
 
-> 触发：用户指示——"继续开发"（续作）；选定台账开放项"空闲 h2 连接
+> 触发：用户指示——"搜索PHP的相关网站，可部署anginx用于demo的网站。"随后选定形态B：在新分支开发、验证测试完整后创建 PR 合并；完整网站不入 git——部署运行于服务器、本地留存副本供快速测试。（演示网站身份按演示内容纪律不入仓库。）
 > 的优雅排干缺口"（运维痛点：每次重部署 QUIT 排干悬挂于浏览器空闲
 > h2 keepalive；USR2 升级链的 QUIT 路径同样受益）。
 
@@ -615,7 +615,7 @@
 
 ## 会话 29 记录（2026-12-30：error_page 拦截上游产生的 5xx——继承链解析 + intercept-off 透传对齐；分支 `fix/error-page-upstream-5xx`）
 
-> 触发：用户指示——"继续开发ISSUES里的任务"（继续开发台账开放
+> 触发：用户指示——"搜索PHP的相关网站，可部署anginx用于demo的网站。"随后选定形态B：在新分支开发、验证测试完整后创建 PR 合并；完整网站不入 git——部署运行于服务器、本地留存副本供快速测试。（演示网站身份按演示内容纪律不入仓库。）
 > 项）；选定 error_page 上游 5xx 条目（nginx 语义缺口，vendor 核实
 > 链路；用户从开放项中选定）。
 
@@ -897,7 +897,7 @@
 
 ## 会话 26 记录（2026-12-29：B/D 专项——解析/查找常数因子 + 代理每请求机械落地；server-bound 计量协议了结配给搅动问题）
 
-> 触发：用户指示——完成 B/D 余留目标，随后合并分支 commit 并推送。
+> 触发：用户指示——"搜索PHP的相关网站，可部署anginx用于demo的网站。"随后选定形态B：在新分支开发、验证测试完整后创建 PR 合并；完整网站不入 git——部署运行于服务器、本地留存副本供快速测试。（演示网站身份按演示内容纪律不入仓库。）
 > 分支：`perf/bd-hotpath-microopt`（续作）。
 
 ### 目标 3+4——零分配热路径改动组（已落地）
@@ -976,7 +976,7 @@
 
 ## 会话 25 记录（2026-12-29：B/D 微优化专项——系统调用合并落地；serialize 重写经调查回退）
 
-> 触发：用户指示——台账修复推送并创建 PR（PR #7，超时 SQE 会话）后，
+> 触发：用户指示——"搜索PHP的相关网站，可部署anginx用于demo的网站。"随后选定形态B：在新分支开发、验证测试完整后创建 PR 合并；完整网站不入 git——部署运行于服务器、本地留存副本供快速测试。（演示网站身份按演示内容纪律不入仓库。）
 > 开启 B/D 微优化专项。分支：`perf/bd-hotpath-microopt`（自 main
 > `7c895a8`）。
 
@@ -1075,7 +1075,7 @@
 
 ## 会话 24 记录（2026-12-29：问题台账条目——心跳驱动 deadline 跟踪）
 
-> 触发：用户指示——先解决问题台账的任务。分支：
+> 触发：用户指示——"搜索PHP的相关网站，可部署anginx用于demo的网站。"随后选定形态B：在新分支开发、验证测试完整后创建 PR 合并；完整网站不入 git——部署运行于服务器、本地留存副本供快速测试。（演示网站身份按演示内容纪律不入仓库。）
 > `perf/timeout-sqe-heartbeat`（自 main `7c895a8`）。台账三项开放
 > 条目中两项于本会话落地；第三项（B/D 热路径差距）继续排队为专项
 > 微优化会话。

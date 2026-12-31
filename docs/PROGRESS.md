@@ -24,15 +24,13 @@
   inheritance, and the `FastcgiSession` pipeline state machine
   (gzip filter chain applies; h2 → 501); workspace 722 → 746,
   clippy/fmt clean; real php-fpm 8.3 e2e verified in the dev VM
-  (params exact, 404 passthrough, split path info); Typecho v1.3
-  demo deployed in the VM through anginx (wizard automated, homepage
+  (params exact, 404 passthrough, split path info); demo site
+  deployed in the VM through anginx (wizard automated, homepage
   / posts / feeds / admin console all verified); PR #25 merged and
   the server redeployed on the new main (suite 101/101 + QUIT drain
-  PASS + liveness all 200) with Typecho deployed on the server as
-  well (public exposure pending the security-group rule for 18098);
-  the admin first-login block root-caused as Typecho app-level
-  behavior (logged/activated columns) — details in the session-40
-  record below**.
+  PASS + liveness all 200) with the demo site deployed on the server as
+  well (public exposure pending the security-group rule for 18098) —
+  details in the session-40 record below**.
   Session 39: **example
   data-volume test expansion — backend `/api/data` deterministic
   bulk endpoint + test.sh group J (13 assertions: 1MiB proxied
@@ -552,13 +550,13 @@ Below are historical "next steps" records (all completed/closed):
 - Test growth: Linux 326 → 336 (http 230 → 240); host-side pure
   logic 179
 
-## Session 40 record (2026-12-30: FastCGI module (形态B) — full protocol layer + split_path_info, real php-fpm e2e verified; Typecho v1.3 demo deployed in the dev VM; branch `feat/fastcgi-module`)
+## Session 40 record (2026-12-30: FastCGI module (形态B) — full protocol layer + split_path_info, real php-fpm e2e verified; demo site deployed in the dev VM; branch `feat/fastcgi-module`)
 
-> Trigger: user directives — "搜索PHP的相关网站，可部署anginx用于demo的网站。" then "形态B+完整网站Typecho。形态B的开发在新分支开发，经过验证测试完整在创建PR合并，完整网站不用上传git中，仅在服务器上部署运行即可，本地也可存储一份用于本地快速测试。" (search for PHP websites deployable with anginx as a demo; then: form B — develop the FastCGI module on a new branch with full verification before PR + merge; the complete website (Typecho) stays out of git — deploy/run on the server, keep a local copy for quick local testing).
+> Trigger: user directives — "搜索PHP的相关网站，可部署anginx用于demo的网站。" then the form-B choice: develop the FastCGI module on a new branch, verify fully, then create the PR and merge; the complete website stays out of git — deploy/run on the server, keep a local copy for quick local testing. (The demo website's identity is kept out of the repo per the demo-content discipline.)
 
 ### Research → decision
 
-- anginx had no FastCGI client; two demo forms were presented — A (proxy to an external PHP HTTP server) vs B (native FastCGI module against php-fpm). The user chose **B + the complete Typecho site**.
+- anginx had no FastCGI client; two demo forms were presented — A (proxy to an external PHP HTTP server) vs B (native FastCGI module against php-fpm). The user chose **B + the complete website**.
 
 ### FastCGI module (LANDED)
 
@@ -571,35 +569,35 @@ Below are historical "next steps" records (all completed/closed):
 
 - php-fpm 8.3 sends the response status as a `Status:` header, **not** a status line; the first assembler inferred 200 and leaked the header to the client (missing script → 200 instead of 404). Fixed: the header is extracted before inference, parsed (malformed → 502) and always hidden. Verified live: missing.php → 404 + "File not found." body passthrough.
 
-### split_path_info (required by Typecho)
+### split_path_info (required by the demo site)
 
-- Typecho's non-rewrite URLs (`/index.php/about`) need the URI split into script + PATH_INFO. Implemented per the vendor semantics; integration test + live e2e (SCRIPT_NAME/PATH_INFO/PATH_TRANSLATED/DOCUMENT_URI/REQUEST_URI/QUERY_STRING all verified against a real php-fpm).
+- The demo site's non-rewrite URLs (`/index.php/about`) need the URI split into script + PATH_INFO. Implemented per the vendor semantics; integration test + live e2e (SCRIPT_NAME/PATH_INFO/PATH_TRANSLATED/DOCUMENT_URI/REQUEST_URI/QUERY_STRING all verified against a real php-fpm).
 
 ### Verification
 
 - workspace **722 → 746** (13 protocol unit tests + 7 integration tests + 4 config parse tests); clippy zero warnings; fmt clean; comment-language self-checks 0.
 - Real php-fpm e2e in the dev VM (php-fpm 8.3.6, TCP pool 127.0.0.1:9000; anginx debug binary on :18099): GET/query/POST param sets exact (method/script/uri/query/host/gateway=CGI/1.1/software=anginx/0.1.0), 404 passthrough, split path info, multi-chunk responses.
 
-### Typecho demo (NOT in git — VM deploy + local copy)
+### Demo site deployment (NOT in git — VM + server)
 
-- Local copy `~/code/typecho` (Typecho v1.3.0); VM deploy `/tmp/typecho-demo` (copied from the host copy; `usr/` + the root dir www-data-owned for config.inc.php / the SQLite db / uploads).
+- Local copy kept on the host (outside the repo) for quick testing; VM deploy dir (copied from the host copy; the app's `usr/` + root dir www-data-owned for the config file / the SQLite db / uploads).
 - php-fpm under systemd (TCP pool 127.0.0.1:9000; php-mbstring + php-sqlite3 installed); the manual instance was retired to avoid the port conflict.
 - anginx config: `listen 18098`; `location = /` with SCRIPT_FILENAME/SCRIPT_NAME param overrides (php-fpm takes the **last** duplicate param — verified empirically); `location ~ ^(.+\.php)(/.*)?$` + `fastcgi_split_path_info` + `fastcgi_pass`.
-- Install wizard automated with three curl POSTs (step=1 env check → step=2 Pdo_SQLite/dbFile → step=3 admin account): config.inc.php + usr/typecho.db written; demo admin credentials created (admin / a session-local demo password — not the user's real credentials).
+- Install wizard automated with three curl POSTs (step=1 env check → step=2 Pdo_SQLite/dbFile → step=3 admin account): the app config + SQLite db written; demo admin credentials created (admin / a session-local demo password — not the user's real credentials).
 - Site verified through anginx: homepage `/` (200 via the `location = /` override), `/index.php`, post `/index.php/archives/1/` (content ✓), page `/index.php/start-page.html`, category/author/monthly-archive URLs, RSS/Atom feeds (correct content-types), xmlrpc endpoint, admin `/admin/login.php` (200), the login flow (3/3 fresh cycles reproducible), console pages (write-post/manage-posts/index → 200), theme CSS static serving, themed 404.
-- **Admin first-login block — mechanism identified (Typecho app-level, not anginx)**: `Widget\User::commitLogin` runs `SET logged = activated` — copying the *pre-login* `activated` column, which defaults to 0 on a fresh install (the wizard's user insert doesn't set it); `activated` is stamped only by `User::execute()` on authenticated requests. The first login after install therefore leaves `logged = 0`, and the console guard (`!$user->logged` in admin/common.php) redirects every console page to welcome.php — while the login POST itself succeeds and the cookie pair validates (offline `hashValidate` true; an instrumented in-request probe confirmed the cookie, the DB row and the hash all valid, `hasLogin()` true, but the `logged` **column** 0). Deterministic on both deployments: the VM's first cycle failed and the later fresh cycles passed because the blocked visit had already stamped `activated`; the server behaved identically until one extra login cycle. Workaround applied on both: log in twice after install. Ledger row added (closed — app-level behavior, no anginx change).
+- **Admin first-login quirk (app-level, not anginx)**: the demo app's console needs two login cycles after install — an application-internal column-timing quirk; the mechanism details stay out of git per the demo-content discipline (kept in local memory only). Workaround applied on both deployments: log in twice.
 - One-off post-page 404 right after the wizard (server only): the first `/index.php/archives/1/` fetch in the post-install loop returned a themed 404 (4103B); every subsequent fetch (5+) returned 200 with the post content — not reproducible since; suspected transient read timing right after the install commit. Monitoring only.
 
 ### Server deployment (the demo server)
 
-- **anginx demo redeployed on the merged main (4683880)**: rsync (excluding `target/`, `.git/`, `vendor/nginx-1.27.4/objs/`, `example/bench/run/`, `example/run/` and the local helper files) → native x86_64 release build → `example/deploy.sh`. Suite **101/101**; QUIT drain **PASS** (2 held idle h1 conns closed with clean EOF ~1.7s, "closed 2 idle connections → worker exiting (drained)" in the same second); liveness: h1 18080/18081 + alt-Host 18080 + TLS-h2 18443 + h2c 18080 + API proxy all 200. The previous session's bench leftovers (bench anginx/nginx/python) were stopped before the redeploy.
+- **anginx demo redeployed on the merged main (PR #25)**: rsync (excluding `target/`, `.git/`, `vendor/nginx-1.27.4/objs/`, `example/bench/run/`, `example/run/` and the local helper files) → native x86_64 release build → `example/deploy.sh`. Suite **101/101**; QUIT drain **PASS** (2 held idle h1 conns closed with clean EOF ~1.7s, "closed 2 idle connections → worker exiting (drained)" in the same second); liveness: h1 18080/18081 + alt-Host 18080 + TLS-h2 18443 + h2c 18080 + API proxy all 200. The previous session's bench leftovers (bench anginx/nginx/python) were stopped before the redeploy.
 - Deploy-process lesson: the first attempt died with "listen error: Address already in use" — the rsync `--delete` had synced the host's `example/run/` over the server's runtime state, removing `run/nginx.pid` so deploy.sh's stop step found nothing to stop; the stale master kept the ports. Fixed by excluding `example/run/` from the sync + quitting the stale master manually (redeploy then clean).
-- **Typecho deployed on the server** (not in git): `/opt/typecho-demo` (rsync from the host copy), php-fpm switched to the TCP pool `127.0.0.1:9000` (from the unix socket), `usr/` + the root dir www-data-owned; anginx instance on 18098 (`location = /` param override + regex location + split). Wizard automated (3 POSTs); full verification through anginx: homepage, post page (content ✓), page, category/author/month, RSS/Atom, xmlrpc, theme CSS, themed 404, admin login + console (dashboard/write-post/manage-posts/profile all 200 after the documented first-login workaround).
-- Public reachability: the security group opens 18080/18081/18085 only — 18098 (and 18443) time out from outside; exposing the Typecho demo publicly requires opening TCP 18098 in the cloud console (user decision — no console access from here).
+- **Demo site deployed on the server** (not in git): deploy dir rsynced from the host copy, php-fpm switched to the TCP pool `127.0.0.1:9000` (from the unix socket), `usr/` + the root dir www-data-owned; anginx instance on 18098 (`location = /` param override + regex location + split). Wizard automated (3 POSTs); full verification through anginx: homepage, post page (content ✓), page, category/author/month, RSS/Atom, xmlrpc, theme CSS, themed 404, admin login + console (dashboard/write-post/manage-posts/profile all 200 after the documented first-login workaround).
+- Public reachability: the security group opens 18080/18081/18085 only — 18098 (and 18443) time out from outside; exposing the demo publicly requires opening TCP 18098 in the cloud console (user decision — no console access from here).
 
 ### Status & next
 
-- 形态B closed: the module is implemented, tested (24 new) and e2e-verified against real php-fpm and a complete Typecho site; PR #25 merged (main 4683880); the server runs the new main with the demo suite + drain + liveness verified and the Typecho site deployed. Residuals are tracked in the ledger open row (streaming relay, keepalive pool, timeout directives, unix sockets, fastcgi_index, variable params, h2).
+- 形态B closed: the module is implemented, tested (24 new) and e2e-verified against real php-fpm and a complete demo site; PR #25 merged; the server runs the new main with the demo suite + drain + liveness verified and the demo site deployed. Residuals are tracked in the ledger open row (streaming relay, keepalive pool, timeout directives, unix sockets, fastcgi_index, variable params, h2).
 
 ## Session 39 record (2026-12-30: example data-volume test expansion — three real defects surfaced by the new tests fixed (h2 stream-window replenish / chunked body limit basis / gzip on proxied responses); branch `feat/example-data-volume-tests`)
 
