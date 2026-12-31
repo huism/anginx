@@ -11036,16 +11036,39 @@ mod tests {
         let (jh, handle, addr) = spawn_config(cfg);
 
         let url = format!("http://{}/big", addr);
-        // -sS: silent but surface transfer errors — on a timeout curl's
-        // stderr reports the received byte count (diagnostics for the
-        // CI-only flake: elapsed + bytes-received land in the panic)
+        // Output goes to a temp file, not a captured stdout pipe: under
+        // CPU oversubscription the 64 KiB pipe can stay full while the
+        // client writer is backpressured, and curl >= 8.16 skips the
+        // stream WINDOW_UPDATE while its transfer stays writer-paused
+        // (the pause only re-evaluates on the next data chunk — which a
+        // correctly gated relay never sends before the replenishment).
+        // The gated server then waits for a WINDOW_UPDATE that never
+        // comes: exactly one window delivered, then silence until the
+        // max-time timeout (CI-only flake — older curl replenishes
+        // eagerly). File output never backpressures, so the client
+        // always replenishes; the gating semantics under test are
+        // unchanged. -sS: silent but surface transfer errors — on a
+        // timeout curl's stderr reports the received byte count
+        // (elapsed + bytes-received land in the panic).
+        let out_path = std::env::temp_dir().join(format!(
+            "anginx_h2_window_test_{}_{}.bin",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
         let t0 = std::time::Instant::now();
         let out = std::process::Command::new("curl")
             .args(["-sS", "--max-time", "20", "--http2-prior-knowledge"])
+            .arg("-o")
+            .arg(&out_path)
             .arg(&url)
             .output()
             .expect("curl 不可用");
         let elapsed = t0.elapsed();
+        let got = fs::read(&out_path).unwrap_or_default();
+        let _ = fs::remove_file(&out_path);
         assert!(
             out.status.success(),
             "curl 失败: {:?} 耗时 {:.1}s stderr: {}",
@@ -11053,12 +11076,8 @@ mod tests {
             elapsed.as_secs_f64(),
             String::from_utf8_lossy(&out.stderr)
         );
-        assert_eq!(
-            out.stdout.len(),
-            big.len(),
-            "h2 大响应应在窗口门控下完整到达"
-        );
-        assert_eq!(out.stdout, big, "h2 大响应内容不一致");
+        assert_eq!(got.len(), big.len(), "h2 大响应应在窗口门控下完整到达");
+        assert_eq!(got, big, "h2 大响应内容不一致");
 
         handle.stop();
         jh.join().unwrap();
