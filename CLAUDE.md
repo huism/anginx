@@ -36,10 +36,15 @@
   插件化、流式架构、h2c proxy_pass、USR2 升级链、死连接重试、
   multipart range、h2 双层流控/PRIORITY 等），详见
   `docs/ROADMAP.md`
-- 测试基线：Linux 内 786 测试全过（会话 43）；覆盖率（行）91.99% /（区域）
+- 测试基线：Linux 内 798 测试全过（会话 44）；覆盖率（行）91.99% /（区域）
   91.77%（会话 28 llvm-cov 复测，分支基）
 - 进度日志：`docs/PROGRESS.md`（每次开发结束必须更新）
-- 下一步：见 `docs/PROGRESS.md` 顶部"下一步"一节（会话 43 已处理
+- 下一步：见 `docs/PROGRESS.md` 顶部"下一步"一节（会话 44 已处理
+  ——FastCGI h2 客户端支持（v1 最后余留项）：h2 流任务携带 fastcgi
+  后端（共享 h2 线级管线的后端枚举）+ 流式中继对齐 + 缓冲回落
+  （h2 线级头部规则）+ h2 完成处 keep_conn 回池 + 上游写 EAGAIN
+  重试；设计 + 实现记录 `docs/h2-fastcgi.md` §7），workspace
+  786 → 798；会话 43 处理
   ——FastCGI 流式中继（余留 C1）：镜像代理中继的增量响应中继（增量
   头部解析 + END_REQUEST 键控终止 + gzip 门控缓冲回落 + 流收尾时
   keep_conn 回池；设计 + 实现记录 `docs/fastcgi-streaming.md` §8），
@@ -50,9 +55,9 @@
   虚拟主机监听器作用域（#31）、FastCGI 模块补全：`fastcgi_index`
   （#32）/ 分阶段超时（#33）/ 变量参数（#34）/ unix socket 目标
   （#35））。
-  余 FastCGI v1 余留（h2 客户端，台账开放条目）、B/D 残差刻画（需
-  perf 剖析驱动）与外部依赖项：服务器重部署 + 演示站点服务器部署、
-  CI remote 化、wrk 基准）
+  余 B/D 残差刻画（需 perf 剖析驱动；FastCGI v1 余留项已全部了结）
+  与外部依赖项：服务器重部署 + 演示站点服务器部署、CI remote 化、
+  wrk 基准）
 
 ## 开发约定（必须遵守）
 

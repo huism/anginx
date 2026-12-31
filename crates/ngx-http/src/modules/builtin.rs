@@ -1274,8 +1274,10 @@ fn proxy_content_handler(ctx: &PhaseCtx<'_>) -> PhaseOutcome {
 /// `fastcgi_split_path_info` / `fastcgi_index` directives plus a
 /// CONTENT-phase handler producing a `FastcgiPlan`; the io_uring
 /// responder pipeline is executed by `http_server` (decision/execution
-/// separation, cf. the proxy module). v1 scope: HTTP/1.1 clients,
-/// IP-literal or unix-socket targets, fully buffered responses.
+/// separation, cf. the proxy module). The plan is protocol-agnostic
+/// (HTTP/1.1 and h2 clients alike — cf. docs/h2-fastcgi.md); targets
+/// are IP-literal or unix-socket; the response relays incrementally
+/// with the buffered path as the fallback.
 pub struct FastcgiModule;
 
 const FASTCGI_COMMANDS: &[CommandDef] = &[

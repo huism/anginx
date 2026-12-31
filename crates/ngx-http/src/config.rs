@@ -342,11 +342,12 @@ impl FastcgiTarget {
 }
 
 /// FastCGI configuration (subset of ngx_http_fastcgi_module — shared by
-/// the server and location levels; v1 scope: an IP-literal or
-/// unix-socket `fastcgi_pass` target, `fastcgi_param` values (literal +
-/// variables), `fastcgi_split_path_info`, `fastcgi_index`, the
-/// `fastcgi_*_timeout` directives and `fastcgi_keep_conn`; the
-/// streaming relay is deferred).
+/// the server and location levels; scope: an IP-literal or unix-socket
+/// `fastcgi_pass` target, `fastcgi_param` values (literal + variables),
+/// `fastcgi_split_path_info`, `fastcgi_index`, the `fastcgi_*_timeout`
+/// directives and `fastcgi_keep_conn`; the response relays
+/// incrementally with the buffered path as the fallback — cf.
+/// docs/fastcgi-streaming.md and docs/h2-fastcgi.md).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FastcgiConf {
     /// `fastcgi_pass` — the responder target: an IP-literal `host:port`

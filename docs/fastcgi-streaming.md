@@ -150,9 +150,12 @@ New FastCGI-specific pieces:
    END_REQUEST pooling (`http_server.rs:7977-7982`) + the session-42
    keepalive work. A streamed response that ends cleanly returns its
    connection to `fastcgi_pool`.
-6. **h2 out of scope.** h2 + fastcgi is 501 (`http_server.rs:3885-3888`);
-   only the HTTP/1.x relay path is needed (the h2 `StreamFraming` setup
-   at `:5156` + `h2_append_data_frames` do not apply).
+6. **h2 — superseded (session 44).** h2 + fastcgi was 501 at the time
+   of this design (only the HTTP/1.x relay path was in scope). The
+   residual closed in session 44 (branch `feat/h2-fastcgi`): the h2
+   stream task carries the fastcgi backend and the relay mirrors this
+   document's HTTP/1 path inside the h2 wire machinery — design +
+   implementation record: [`h2-fastcgi.md`](h2-fastcgi.md).
 
 ## 5. Implementation plan (wiring checklist)
 
