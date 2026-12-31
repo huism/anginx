@@ -16,7 +16,20 @@
   (no functional gap under the buffered architecture; throughput
   superseded by session 22 — see the report's session-22 section
   and the "Last updated" bullet below)
-- **Last updated**: 2026-12-30 (session 37: **ledger tail —
+- **Last updated**: 2026-12-30 (session 38: **CI h2 window-test
+  flake root-caused and fixed — curl ≥ 8.16 replenishes its stream
+  window at setup (two WINDOW_UPDATEs in the opening batch, +10420225
+  each); anginx's lazily-created (dispatch-time) stream-window entry
+  dropped them as unknown-stream, leaving the gated relay parked at
+  truth 0 after exactly one window (65536 bytes = the CI signature)
+  with the client never replenishing again; fix: the entry is created
+  at stream open (`on_headers`) — deltas land on arrival, genuinely
+  unknown streams still dropped (RFC §6.9); kept as hardening: the
+  EAGAIN→POLLOUT write-path parity (ngx_retry_write) + the park-decision
+  credit re-check; regression unit test with verified negative control
+  + 3 socket-pressure tests; CI load repro 7–9/10 → 0/5; workspace
+  715 → 719 tests, all pass; details in the session-38 record
+  below**. Session 37: **ledger tail —
   (1) the gzip flake observation closed as not reproducible (10
   consecutive full-suite parallel rounds, test reviewed deterministic);
   (2) the B/D residual advanced with the static-file open-first
@@ -507,6 +520,34 @@ Below are historical "next steps" records (all completed/closed):
     still dropped
 - Test growth: Linux 326 → 336 (http 230 → 240); host-side pure
   logic 179
+
+## Session 38 record (2026-12-30: CI h2 window-test flake — root-caused and fixed: the client's early stream WINDOW_UPDATEs were dropped at the lazily-created stream-window entry; branch `fix/h2-window-flake`)
+
+> Trigger: user directive — "远程合并有CI错误，修复它" (the merged PRs' CI kept failing ~50 % of runs on `h2_proxy_large_response_respects_window`: curl exit 28 after 20 s with "65536 out of 200000 bytes received"; never on the dev VM).
+
+### Diagnosis campaign (temporary workflow, removed before merge)
+
+- **Load modes** (CI runner: kernel 7.0 x86_64, curl 8.18/nghttp2 1.68, 4 cores): Mode 1 single test without load — 0/15 fail; Mode 2 with 3 busy-spinners — 7–9/10 fail with the identical signature; Mode 3 full suite ×2 — 0/2. The dev VM (kernel 6.8 aarch64, curl 8.5) never fails, even under 1-core starvation.
+- **Mode 4 — OS-level stall snapshots** (ss queues, per-thread wchan, curl child state, twice per round): the server was parked **correctly** (exactly one window emitted; the upstream socket held 121856 unread bytes — the correct backpressure of a parked relay; the backend had finished and closed); curl sat idle in `poll()`; **no WINDOW_UPDATE was ever on the wire** (both h2 sockets' queues empty at t=5 s and t=12 s — a permanent deadlock, not a slow phase).
+- **First fix attempt (kept, not the mechanism)**: EAGAIN→POLLOUT retry parity over the four async write paths (ngx_retry_write semantics — the relay write was never dropped on a transient EAGAIN) + the park-decision credit re-check (`h2_resume_or_park`). Correct nginx alignment, 3 socket-pressure regression tests, but the CI failure rate was unchanged (7–9/10) — the mechanism was elsewhere.
+- **Second attempt (disproven, reverted)**: the test's curl output moved to a temp file (`-o`) to rule out stdout-pipe backpressure — Mode 2 still failed 7/10 with the identical signature.
+- **Root cause — server-side env-gated trace** (temporary instrumentation, removed before merge): curl ≥ 8.16 replenishes its stream receive window **at stream setup** — two stream-level WINDOW_UPDATEs (+10420225 each, up to the 10 MB target) ride in the same frame batch as the opening HEADERS — while anginx created the `send_windows` entry lazily at dispatch time (after the feed's frame processing). Both updates hit the unknown-stream path and were **dropped** (RFC §6.9). The client's desired-window cache sits at the target → it never sends another; the server's stream window stays at the SETTINGS-declared 65536 → after emitting exactly one window (65536 bytes — the reported count; the connection window was already replenished huge by curl's stream-0 update) the relay parks at truth 0 and waits forever. The trace also caught the tail: curl's nghttp2 RSTs the stream (its receive-window accounting sees the 65536-byte emission as an overrun of the 65535 default) → the entry vanishes → the sync's `initial_window` fallback fires a spurious wake whose NOP is dropped by the abort check — harmless (it reaps the dead parked task), kept as-is.
+- **Why the VM never fails**: curl 8.5 declares a 10 MB initial window in SETTINGS — the whole 200 KB response fits in one window; the relay never parks.
+
+### Fix (LANDED)
+
+- `on_headers` creates the stream-window entry at stream open (`or_insert(initial_window)`) — from that point the stream is known, so update deltas land on arrival; genuinely unknown streams are still dropped (RFC §6.9, nginx-consistent). The dispatch-time `ensure_stream_window` degrades to a no-op and is kept.
+- Verified: CI load repro (3 spinners) went from 7–9/10 failures to **0/5**, with the trace showing both WUs landing (`表项存在=true`, stream window 65536 → 10485761 → 20905986 — the full body flows in one window).
+
+### Verification
+
+- New regression test `early_stream_window_update_lands_at_open` (same-batch HEADERS+WU lands; unknown-stream WU still dropped) — **negative control verified** (fails with the fix disabled).
+- The 3 socket-pressure tests from the first attempt kept (h2 relay / h1 proxy stream / h1 static — 600 KB with the client holding its read side).
+- workspace **719/719** (715 → 719); clippy zero; fmt clean; comment-language self-checks 0. The diagnostic workflow and all trace instrumentation removed before merge.
+
+### Status & next
+
+- The CI flake is closed (ledger row added, fixed). The B/D residual remains the only open ledger item (perf-profile-driven, deferred).
 
 ## Session 37 record (2026-12-30: ledger tail — gzip flake observation closed (not reproducible) + static-file open-first restructure (B st −7.1% / total −5.1%); branch `perf/bd-open-first-file-path`)
 

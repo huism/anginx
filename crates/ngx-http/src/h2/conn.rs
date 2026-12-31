@@ -677,6 +677,17 @@ impl H2Conn {
         let id = s.id;
         let done = s.headers_done && s.end_stream_seen;
         self.streams.insert(id, s);
+        // Send-window entry at stream open: a stream-level WINDOW_UPDATE
+        // may arrive in the same batch as — or immediately after — the
+        // opening HEADERS, before any server-side dispatch registers the
+        // stream. From this point the stream is known, so the entry must
+        // exist for the update delta to land (RFC §6.9 discards updates
+        // only for unknown streams). Clients that replenish their receive
+        // window at stream setup — before any response data flows — rely
+        // on this: dropping those updates leaves the relay parked at the
+        // default window while the client believes its replenishment was
+        // delivered (it will not send another one).
+        self.send_windows.entry(id).or_insert(self.initial_window);
         // priority_limit replenish (cf. line 3099: stream creation += concurrent_streams)
         self.priority_budget += V2_CONCURRENT_STREAMS;
         if done {
@@ -1078,6 +1089,35 @@ mod tests {
             c.send_window_value(),
             (DEFAULT_WINDOW as i64 - 1005 - i32::MAX as i64) as i32
         );
+    }
+
+    /// A stream-level WINDOW_UPDATE arriving in the same batch as the
+    /// opening HEADERS must land in the stream entry: the entry exists
+    /// from the open onward (not from the server-side dispatch), so the
+    /// delta is applied instead of dropped as an unknown stream — a
+    /// client that replenishes its receive window at stream setup (before
+    /// any response data flows) relies on this. A truly unknown stream
+    /// is still discarded (RFC §6.9).
+    #[test]
+    fn early_stream_window_update_lands_at_open() {
+        let mut c = H2Conn::new();
+        c.preface_seen = true;
+        let mut out = Vec::new();
+        let mut data = client_preface_and_settings();
+        let _ = data.drain(..PREFACE.len());
+        data.extend_from_slice(&request_frames(1, b"GET", b"/big", None));
+        let mut wu = Vec::new();
+        wu.extend_from_slice(&100_000u32.to_be_bytes());
+        write_frame(FrameType::WindowUpdate, 0, 1, &wu, &mut data);
+        let _events = c.feed(&data, &mut out);
+        assert_eq!(c.stream_window_value(1), Some(DEFAULT_WINDOW + 100_000));
+        // unknown stream: the update is dropped, no entry created
+        let mut wu2 = Vec::new();
+        wu2.extend_from_slice(&500u32.to_be_bytes());
+        let mut data2 = Vec::new();
+        write_frame(FrameType::WindowUpdate, 0, 7, &wu2, &mut data2);
+        let _ = c.feed(&data2, &mut out);
+        assert_eq!(c.stream_window_value(7), None);
     }
 
     #[test]
