@@ -39,7 +39,14 @@
 - 测试基线：Linux 内 798 测试全过（会话 44）；覆盖率（行）91.99% /（区域）
   91.77%（会话 28 llvm-cov 复测，分支基）
 - 进度日志：`docs/PROGRESS.md`（每次开发结束必须更新）
-- 下一步：见 `docs/PROGRESS.md` 顶部"下一步"一节（会话 44 已处理
+- 下一步：见 `docs/PROGRESS.md` 顶部"下一步"一节（会话 45 已处理
+  ——外部依赖项全部了结：CI remote 化验证（Actions 启用、ci.yml
+  于每个 PR 与 main push 运行，run 历史核实）+ 演示套件两环境
+  （VM + 演示服务器）以最新 main 二进制重跑（example 套件 101/101 + 部署冒烟）
+  + wrk 基准解锁（发行版官方包——历史阻碍为外部仓库构建）：harness
+  `GEN=wrk`（keep-alive 原生 B/D 交叉验证，时长制）+ `ONLY=` 场景
+  过滤落地、ab 保留默认全覆盖生成器；基准报告会话 45 节），
+  workspace 798 不变（纯 shell harness + 文档）；会话 44 处理
   ——FastCGI h2 客户端支持（v1 最后余留项）：h2 流任务携带 fastcgi
   后端（共享 h2 线级管线的后端枚举）+ 流式中继对齐 + 缓冲回落
   （h2 线级头部规则）+ h2 完成处 keep_conn 回池 + 上游写 EAGAIN
@@ -55,9 +62,8 @@
   虚拟主机监听器作用域（#31）、FastCGI 模块补全：`fastcgi_index`
   （#32）/ 分阶段超时（#33）/ 变量参数（#34）/ unix socket 目标
   （#35））。
-  余 B/D 残差刻画（需 perf 剖析驱动；FastCGI v1 余留项已全部了结）
-  与外部依赖项：服务器重部署 + 演示站点服务器部署、CI remote 化、
-  wrk 基准）
+  余仅 B/D 残差刻画（需 perf 剖析驱动；FastCGI v1 余留项与外部
+  依赖项已全部了结）
 
 ## 开发约定（必须遵守）
 

@@ -68,8 +68,9 @@ python3 example/bench/serve.py 19090    # 自定义端口
   nginx-test `:18091`、anginx-test `:18092`（均 `worker_processes 4`、
   同静态 root）；静态 origin `:18093`（nginx）支撑代理场景。双侧
   被测同钉核方案；负载器独享一组核。
-- **负载器**：ab——同一二进制驱动双侧（公平对比；wrk/wrk2 仍被外部
-  仓库构建策略阻挡，对照 `scripts/bench-m9.sh`）。
+- **负载器**：ab——同一二进制驱动双侧（公平对比；CLI harness 另支持
+  `GEN=wrk` keep-alive 原生交叉验证——发行版官方 wrk 包；仪表盘仍用
+  ab，对照 `scripts/bench-m9.sh`）。
 - **结果**：运行中实时渐进中位数；最终中位数 + 比值 + 逐轮样本持久
   至 `run/results.json`（页面刷新/服务重启后恢复）。
 

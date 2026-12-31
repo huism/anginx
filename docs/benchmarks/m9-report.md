@@ -311,3 +311,88 @@ issues and queued for a dedicated optimization session (PROGRESS
 "下一步"). The reproducibility infrastructure (pinning + warmup +
 long runs + medians + CV + env snapshot) meets the stable
 cross-machine reproduction requirement.
+
+## Session 45 measurement (2026-12-31): wrk load-generator cross-validation (B/D)
+
+> Context: the external-dependency item "switch benchmarks to wrk"
+> unblocked via the distro official package — wrk 4.1.0 (Ubuntu
+> 24.04 noble/universe, `apt install wrk`); the historical blocker was
+> building the external git repo, which distro packages do not require.
+> wrk2 has no distro package — the cross-validation uses wrk only.
+
+### Harness changes (`scripts/bench-m9.sh`)
+
+- `GEN=ab|wrk` generator selection (default `ab` — full scenario
+  coverage); `WRK=` binary override mirrors `AB=`.
+- wrk is keep-alive-only (no per-request-connection mode), so wrk mode
+  runs the semantically faithful subset — scenarios B/D (the keep-alive
+  pair, and the focus of the open B/D residual) — with duration-based
+  runs (`-t 4 -c 50 -d 10s` B / `-d 5s` D, respecting the ≥3s floor)
+  instead of request counts; `-t 4` matches the 4-CPU generator
+  pinning set. The non-keep-alive rows (A/C/E/F/G) are skipped in wrk
+  mode.
+- `ONLY=` comma-list scenario filter (e.g. `ONLY=B,D`).
+- Sanity retry adapted to wrk's output shape (dead run / zero RPS /
+  hard socket errors or a timeout rate above 1% — bounded transient
+  burst timeouts, ~0.001% observed at c=50, tolerated); summary
+  metrics parsed from wrk's report (RPS; latency Avg normalized to ms;
+  transfer normalized to KB/s; fail = non-2xx/3xx count — ab's "Failed
+  requests" counts length/checksum errors, the closest analogue).
+
+### Environment
+
+Same VM class as the session-4 baseline (macOS host, colima aarch64
+Linux, 4 CPU / ~4 GB, kernel 6.8.0-117-generic; pinning skipped — <8
+CPUs), nginx 1.27.4 vendor reference, anginx release at `23640a3`
+(session-44 code). Difference vs the session-4 baseline run: the demo
+suite deployments co-reside on the VM now (idle workers + php-fpm +
+the bench control plane) — scheduler noise is higher than a clean
+baseline host.
+
+### Results (3-round medians, zero failures throughout)
+
+| Scenario | Generator | nginx RPS | ours RPS | Ratio | nginx lat (ms) | ours lat (ms) | CV% nginx/ours |
+|---|---|---:|---:|---:|---:|---:|---|
+| B static small files (keep-alive) | wrk 4.1.0 | 321,523 | 252,970 | **78.7%** | 0.37 | 14.06 | 3.7 / 5.4 |
+| B static small files (keep-alive) | ab 2.3 | 311,306 | 231,045 | **74.2%** | 0.161 | 0.216 | 3.1 / 1.7 |
+| D proxied small files (keep-alive) | wrk 4.1.0 | 78,758 | 70,341 | **89.3%** | 0.69 | 0.76 | 6.7 / 9.0 |
+| D proxied small files (keep-alive) | ab 2.3 | 78,472 | 71,992 | **91.7%** | 0.637 | 0.695 | 14.3 / 2.1 |
+
+Throughput (wrk mode): B 77,865 vs 56,330 KB/s; D 19,077 vs 17,039 KB/s.
+
+### Findings
+
+- **Generator consistency (the cross-validation goal)**: the two
+  generators agree within ~4.5pp — D 89.3% (wrk) / 91.7% (ab), B 78.7%
+  (wrk) / 74.2% (ab); the ratio conclusions are generator-robust on
+  this host.
+- **A single-round ab D reading (48%) was a measurement artifact**: a
+  1-round D run (`-n 100000`, ~1.2-2.5s per side) sits at the short-run
+  variance regime the harness documents; the 3-round medians put D at
+  89-92%, in line with the historical band (session-4 VM 95.5%,
+  session-22-era ~94%).
+- **wrk latency columns are generator-inflated under
+  oversubscription**: the tested-side B wrk Avg (14.06ms median) is not
+  a server-side per-request latency — Little's law (50 connections at
+  253k RPS ⇒ ~0.2ms cycle time) bounds the true average far below it;
+  wrk's 4 threads share the 4 unpinned CPUs with the subjects, so
+  thread preemption leaks into the measured latency (stdev ~90ms, max
+  ~700ms observed in round 1). The RPS medians (count-based, robust)
+  are the comparison metric; ab's single-threaded latency columns
+  (0.216ms tested-side B) agree with the server-side reality.
+- **B ratio context**: today's B ≈ 74-79% sits below the session-4 VM
+  baseline (86.1%) — with co-resident deployments and no pinning, host
+  noise is the first suspect; these figures characterize the current VM
+  state, not a controlled A/B. The B/D residual remains the open ISSUES
+  item (perf-profile-driven).
+- D at ~89-92% is consistent with the historical band — the proxy
+  residual is unchanged in character.
+
+### Conclusion
+
+wrk is unblocked (distro official package), integrated (`GEN=wrk` +
+`ONLY=`), and cross-validates the ab-based comparison: generator-robust
+ratios (B ~74-79%, D ~89-92% on today's VM state), zero failures, CV%
+1.7-14.3 across rounds. ab remains the default generator (full A-G
+coverage + single-threaded latency fidelity); wrk mode is the
+keep-alive-native cross-check.

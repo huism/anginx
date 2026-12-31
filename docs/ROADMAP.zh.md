@@ -189,10 +189,14 @@
   重启）、P1 心跳 deadline 消除超时 SQE（= ISSUES 开放条目 #1）、P2
   reuseport 每 worker accept 分发（可选——重评估已记录的共享 fd
   偏差）、P3 防御项
-- **外部依赖项**：CI remote 化——**已解锁**（git remote 经 SSH
-  配置；`.github/workflows/ci.yml` 在位；PR #1–#4 已合并）；
-  剩余步骤：确认 GitHub Actions 已启用且 ci.yml 在 PR/push 时运行。
-  基准换 wrk/wrk2（外部仓库构建受安全策略限制，维持 ab）
+- **外部依赖项**——**全部了结（会话 45）**：CI remote 化已确认
+  （GitHub Actions 已启用；ci.yml 在每个 PR 与每次 main push 运行
+  ——run 历史核实含会话 44 合并）；演示套件已在两环境（VM + 演示
+  服务器）以最新 main 二进制重跑（example 套件 101/101 + 部署冒烟）；基准：
+  wrk 经发行版官方包解锁（历史阻碍为"构建外部克隆仓库"——发行版
+  包无需该构建）；`scripts/bench-m9.sh` 新增 `GEN=wrk`（keep-alive
+  原生 B/D 交叉验证，时长制）+ `ONLY=` 场景过滤；ab 保留为默认
+  全覆盖生成器（wrk2 无发行版包——仅 wrk）
 - ~~h2 PRIORITY 调度~~（**scoped 已完成——远期 backlog 批次**：
   串行队列依赖满足 + 权重大优先 + `priority_limit` DoS 限速；
   余留 = 并发帧权重调度——nginx 按 rank/rel_weight 对输出帧队列

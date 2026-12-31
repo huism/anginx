@@ -80,8 +80,9 @@ Parameters persist across page reloads (localStorage).
   (nginx) backs the proxy scenario. Both subjects are started with
   the same pinning plan; the load generator gets its own set.
 - **Load generator**: ab — the same binary drives both sides (fair
-  comparison; wrk/wrk2 remain blocked by the external-repo build
-  policy, cf. `scripts/bench-m9.sh`).
+  comparison; the CLI harness additionally supports `GEN=wrk`
+  keep-alive-native cross-validation from the distro official wrk
+  package — the dashboard stays on ab, cf. `scripts/bench-m9.sh`).
 - **Results**: live partial medians while running; final medians +
   ratios + per-round samples persisted to `run/results.json`
   (restored on page reload / server restart).
