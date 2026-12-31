@@ -16,7 +16,17 @@
   (no functional gap under the buffered architecture; throughput
   superseded by session 22 — see the report's session-22 section
   and the "Last updated" bullet below)
-- **Last updated**: 2026-12-30 (session 36: **allocation-free
+- **Last updated**: 2026-12-30 (session 37: **ledger tail —
+  (1) the gzip flake observation closed as not reproducible (10
+  consecutive full-suite parallel rounds, test reviewed deterministic);
+  (2) the B/D residual advanced with the static-file open-first
+  restructure — `serve_path` opens first and fstats the handle (one
+  path walk, the ngx_http_static_handler shape), the handle rides the
+  response (`StreamedFile.fh`) through every consumer; strace-verified
+  mechanism, server-bound measurement ut flat / st −7.1% / total
+  −5.1% (12/12 pairs), the gap to nginx narrowed +29.5% → +24%;
+  workspace 713 → 715 tests, all pass; details in the session-37
+  record below**. Session 36: **allocation-free
   `HttpResponse::serialize` rewrite retry landed under the
   server-bound protocol — direct byte writes replace the per-line
   `format!`/`to_string` path; measured B-class ut −25.4% / st flat
@@ -260,9 +270,12 @@
 > — direct byte writes replace the per-line `format!` path;
 > server-bound measurement B ut −25.4% / st flat / total −13.1%,
 > 12/12 pairs consistent; the session-25 revert confirmed as the
-> pacing-churn artifact) — the B/D special is complete except the
-> ~1.3µs kernel-side residual (io_uring structure — architectural,
-> not a micro-optimization target);
+> pacing-churn artifact); session 37 advanced the residual with the
+> static-file open-first restructure (branch `perf/bd-open-first-file-path`
+> — one path walk + fstat per request, st −7.1% / total −5.1%,
+> 12/12 pairs) — the remaining gap is characterized (~1.0µs ut-side
+> user-space constants + ~0.7µs st-side ring structure;
+> perf-profile-driven work, deferred);
 > (2) **burst-handling plan**
 > (drafted session 23 — [`burst-handling.md`](burst-handling.md);
 > implementation queued per user decision): **P1 timeout-SQE redesign
@@ -277,10 +290,10 @@
 > verification (remote configured via SSH — confirm Actions
 > enabled + ci.yml runs on PR/push) and wrk/wrk2 benchmarking
 > (external repo builds restricted); open code/doc issues are
-> tracked in ISSUES.md (two open as of session 36: the one-off
-> gzip multi-chunk flake observation (session 32 — re-observe
-> before investing), the B/D hot-path gap (complete except the
-> ~1.3µs kernel-side architectural residual)).
+> tracked in ISSUES.md (one open as of session 37: the B/D hot-path
+> residual — re-characterized: ~1.0µs ut-side user-space constants +
+> ~0.7µs st-side ring structure, perf-profile-driven; the gzip flake
+> observation closed as not reproducible — 10 full-suite rounds).
 > HTTP/3 awaits re-evaluation; dynamic modules/kqueue declined;
 > PQ excluded.
 
@@ -494,6 +507,37 @@ Below are historical "next steps" records (all completed/closed):
     still dropped
 - Test growth: Linux 326 → 336 (http 230 → 240); host-side pure
   logic 179
+
+## Session 37 record (2026-12-30: ledger tail — gzip flake observation closed (not reproducible) + static-file open-first restructure (B st −7.1% / total −5.1%); branch `perf/bd-open-first-file-path`)
+
+> Trigger: user directive — "先继续开发剩余的台账余留两项，开发完后创建PR后合并。然后服务器上用最新的main分支重新部署跑套件+排干验证。" (develop the two remaining ISSUES ledger-tail items; PR+merge; then redeploy the demo server from main + run the suite + drain verification). Tail items: (1) the gzip flake observation (session 32), (2) the B/D hot-path residual.
+
+### Item 1 — gzip flake observation closed (not reproducible)
+
+- 10 consecutive full-suite parallel rounds (713/713 each — the pre-session-37 baseline): `gzip_multi_chunk_and_206_skip` green in every round.
+- The test code reviewed in the same pass — deterministic by construction (`Connection: close`, synchronous reads, no sleep/timing assumptions, an isolated temp root) — no mechanism to harden against. Ledger row moved open → closed (the session-32 one-off remains the only observation; capture the assertion detail if it ever recurs).
+
+### Item 2 — B/D residual: measurement first
+
+- **Reference comparison** (new `bench_ref.sh` — anginx vs the same-VM vendor nginx, 8 interleaved server-bound pairs, K=4): anginx 9.262 vs nginx 7.150 µs/req total (**+29.5%**; ut +0.94 / st +1.24) — the residual split user-side + kernel-side, consistent with the ledger's estimate.
+- **strace inventories** (40k requests per side, `strace -c -f`): anginx 5.3 syscalls/req (statx + openat + pread64 + close + write + amortized io_uring_enter 0.048) vs nginx 6.4 (recvfrom + writev + openat + fstat + pread64 + close + amortized epoll_pwait 0.047) — anginx makes **fewer** syscalls yet burns more st; the shape difference: statx(path) + openat(path) = **two full path walks** vs nginx's openat + fstat = one walk (the fstat needs no resolution).
+
+### Item 2 — open-first restructure (LANDED)
+
+- `serve_path` opens first (`O_RDONLY|O_NONBLOCK` — the non-blocking flag preserves the former stat-probe behavior for FIFOs, which never blocked; inert for regular files) and `libc::fstat` on the handle supplies type/size/mtime (std's `File::metadata` goes through statx(AT_EMPTY_PATH) — fstat is the nginx shape and the cheaper equivalent). New `FileAttrs` helpers (`fstat_attrs` / `path_attrs`); the failing open/fstat folds into the former path-stat probe, so the observable branch structure is preserved (an unreadable directory still takes the directory branch).
+- **The handle rides the response**: `StreamedFile.fh: Option<File>` (manual `Clone` drops the fd — consumers fall back to the path); every consumer reads through it — the sync fast path (`read_at_all`, sharing the short-read loop), `start_file_stream` (ownership transfer via `mem::forget`; FileSess keeps the libc::close discipline), `materialize` (h2 — changed from clone to take), sub_filter. Net effect: **one openat + one path walk per request** (was statx + openat = two walks).
+- **Mechanism verified** (targeted strace + inventory on the new binary): per request = openat(hello.txt, O_NONBLOCK) + fstat + pread64 + close + write; the statx probe eliminated; a single openat.
+- **Measured** (`bench3.sh b 12 400000 4` — 12 interleaved pairs): ut 3.300 → 3.300 (flat, +0.0%), st 6.000 → 5.575 (**−7.1%**), total 9.337 → 8.863 (**−5.1%**); **12/12 pairs consistent** (the new total lower in every pair); RPS 259k → 273k. The gap to nginx narrowed: total +29.5% → **+24%** (st +1.24 → +0.74µs; ut +1.03µs).
+- The residual is now characterized: ~1.0µs ut-side user-space constants + ~0.7µs st-side ring structure — perf-profile-driven work, deferred (ledger row stays open, updated).
+
+### Verification
+
+- 2 new unit tests (`serve_path_carries_open_handle` — handle carry + directory release + 404; `materialize_uses_carried_handle`); workspace **715/715** (713 → 715); clippy zero; fmt clean; comment-language self-checks 0.
+- Behavior preserved: the full static/gzip/Range/sub_filter test surface green (404/403/301/304/412/416/206 branches identical; the fallback keeps the stat-based branch structure on open failure).
+
+### Status & next
+
+- Both ledger-tail items processed: the gzip observation closed (not reproducible), the B/D entry advanced (open-first landed; residual re-characterized). Next per the user directive: demo-server redeploy from main + the 88-check suite + QUIT-drain verification.
 
 ## Session 36 record (2026-12-30: allocation-free serialize rewrite retry — landed under the server-bound protocol; branch `perf/serialize-rewrite-retry`)
 

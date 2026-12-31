@@ -826,7 +826,13 @@ fn sub_filter_filter(ctx: &FilterCtx<'_>, resp: &mut HttpResponse) {
     // streaming file response: materialize the full body (cf. the nginx full-buffering requirement — deviation:
     // synchronous read; after explicit CL removal, serialize auto-fills from the new body length — cf. the gzip chain)
     if let Some(f) = resp.file.take() {
-        match crate::static_mod::read_range(&f.path, f.offset, f.len) {
+        // read through the carried handle when present (open-first
+        // carrier — no second path open); None → the path-based read
+        let read = match f.fh.as_ref() {
+            Some(fh) => crate::static_mod::read_at_all(fh, f.offset, f.len),
+            None => crate::static_mod::read_range(&f.path, f.offset, f.len),
+        };
+        match read {
             Ok(data) => {
                 resp.body = data;
                 resp.headers
@@ -1666,6 +1672,7 @@ mod tests {
                     len: 200,
                     gzip_level: None,
                     sendfile: false,
+                    fh: None,
                 });
             }
             rp.body = original.clone();
@@ -1788,6 +1795,7 @@ mod tests {
             len: 10,
             gzip_level: None,
             sendfile: false,
+            fh: None,
         });
         sub_filter_filter(
             &FilterCtx {
