@@ -374,7 +374,9 @@
 > benchmark report's session-45 section; open code/doc issues are
 > tracked in ISSUES.md (open as of session 45: the B/D hot-path
 > residual (~1.0µs ut-side user-space constants
-> + ~0.7µs st-side ring structure, perf-profile-driven); session 44
+> + ~0.7µs st-side ring structure, perf-profile-driven); the
+> sub_filter streaming-relay bypass (session-45 addendum — open, fix
+> direction noted); session 44
 > closed the FastCGI h2-client residual (branch `feat/h2-fastcgi`;
 > design + implementation record in [`h2-fastcgi.md`](h2-fastcgi.md))
 > — the FastCGI v1 scope residuals are fully closed; session 43
@@ -637,6 +639,14 @@ Below are historical "next steps" records (all completed/closed):
   session-45 section.
 - Workspace unchanged (798 tests — no Rust code changes; the session
   is harness + operations + docs; `sh -n` clean).
+- Post-record addendum (same session): a response-delivery diagnosis
+  uncovered an anginx deviation — sub_filter replacement applies only
+  on the buffered-completion path; the streaming relays (fastcgi h1/h2,
+  proxy) bypass the response-filter chain, so the replacement is
+  silently skipped where nginx's stateful sub body filter would apply.
+  Recorded as a new open ISSUES entry with mechanism evidence and the
+  fix direction (extend the three streaming eligibility gates with the
+  sub_filter-active check, following the existing gzip-gate precedent).
 
 ## Session 44 record (2026-12-31: FastCGI h2 client support — the last FastCGI v1 residual; the h2 stream task carries the fastcgi backend; branch `feat/h2-fastcgi`)
 
