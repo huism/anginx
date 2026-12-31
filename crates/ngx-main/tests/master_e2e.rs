@@ -71,16 +71,37 @@ mod e2e {
             }
         }
 
-        /// Cleanup: ensure the master exits (fallback KILL on
-        /// failure paths), then remove the directory.
+        /// Cleanup: ensure the master exits (graceful QUIT first — the
+        /// master stops its workers, so none are orphaned holding the
+        /// listen fds; KILL fallback for a stuck master), then remove
+        /// the directory.
         fn cleanup(&mut self) {
             if self.child.try_wait().ok().flatten().is_none() {
-                let _ = Command::new("kill")
-                    .args(["-KILL", &self.child.id().to_string()])
-                    .output();
-                let _ = self.child.wait();
+                let id = self.child.id().to_string();
+                let _ = Command::new("kill").args(["-QUIT", &id]).output();
+                let mut exited = false;
+                for _ in 0..100 {
+                    if self.child.try_wait().ok().flatten().is_some() {
+                        exited = true;
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                if !exited {
+                    let _ = Command::new("kill").args(["-KILL", &id]).output();
+                    let _ = self.child.wait();
+                }
             }
             let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// Panic-path hygiene: every test path (including a panic before
+    /// the explicit cleanup call) reaps the instance — no orphaned
+    /// master holding the listen ports.
+    impl Drop for Env {
+        fn drop(&mut self) {
+            self.cleanup();
         }
     }
 
