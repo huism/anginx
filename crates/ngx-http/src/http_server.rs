@@ -10896,12 +10896,23 @@ mod tests {
         let (jh, handle, addr) = spawn_config(cfg);
 
         let url = format!("http://{}/big", addr);
+        // -sS: silent but surface transfer errors — on a timeout curl's
+        // stderr reports the received byte count (diagnostics for the
+        // CI-only flake: elapsed + bytes-received land in the panic)
+        let t0 = std::time::Instant::now();
         let out = std::process::Command::new("curl")
-            .args(["-s", "--max-time", "20", "--http2-prior-knowledge"])
+            .args(["-sS", "--max-time", "20", "--http2-prior-knowledge"])
             .arg(&url)
             .output()
             .expect("curl 不可用");
-        assert!(out.status.success(), "curl 失败: {:?}", out.status);
+        let elapsed = t0.elapsed();
+        assert!(
+            out.status.success(),
+            "curl 失败: {:?} 耗时 {:.1}s stderr: {}",
+            out.status,
+            elapsed.as_secs_f64(),
+            String::from_utf8_lossy(&out.stderr)
+        );
         assert_eq!(
             out.stdout.len(),
             big.len(),
