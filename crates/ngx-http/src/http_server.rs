@@ -58,9 +58,11 @@ use crate::config::{
     ErrorPageConfig, HttpConfig, LocationConfig, LocationKind, ProxyPassConfig, ProxyTimeouts,
     ServerConfig, UpstreamServer,
 };
+use crate::fastcgi::{assemble_response, build_request, BuildError, RecordScanner};
 use crate::h2::{H2Conn, H2Event, StreamPriority, PREFACE};
 use crate::modules::{
-    default_registry, FilterCtx, LogCtx, ModuleRegistry, Phase, PhaseCtx, PhaseOutcome, ProxyPlan,
+    default_registry, FastcgiPlan, FilterCtx, LogCtx, ModuleRegistry, Phase, PhaseCtx,
+    PhaseOutcome, ProxyPlan,
 };
 use crate::parse::status_line::{
     parse_status_line, ParsedStatusLine, StatusLineFeed, StatusLineParser,
@@ -141,6 +143,13 @@ enum DeadlineKind {
     ProxySend,
     /// upstream response-read phase (proxy_read_timeout)
     ProxyRead,
+    /// fastcgi responder connect phase (v1: fixed 60s — the
+    /// fastcgi_*_timeout directives are deferred)
+    FastcgiConnect,
+    /// fastcgi responder request-send phase
+    FastcgiSend,
+    /// fastcgi responder response-read phase
+    FastcgiRead,
     /// h2 stream upstream connect phase
     H2Connect,
     /// h2 stream upstream send phase
@@ -540,6 +549,13 @@ enum ConnState {
     ProxySending,
     /// proxy: upstream response being received
     ProxyReceiving,
+    /// fastcgi: responder Connect SQE in flight (cf. the proxy
+    /// connection-establishment phase)
+    FastcgiConnecting,
+    /// fastcgi: request opening being sent
+    FastcgiSending,
+    /// fastcgi: response being received
+    FastcgiReading,
     /// Streaming static-file read in progress (io_uring file-read SQE
     /// in flight — mirrors ngx_http's output filter chain read loop)
     FileReading,
@@ -883,6 +899,62 @@ impl Drop for ProxySession {
     }
 }
 
+/// Responder session phase (mirrors the connect → send → read
+/// lifecycle of the proxy session).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FastcgiPhase {
+    Connecting,
+    Sending,
+    Reading,
+}
+
+/// FastCGI responder session (cf. the ngx_http_fastcgi_module's
+/// upstream state — v1: one request per connection, fully buffered
+/// response, no keepalive pool). The protocol layer lives in
+/// `crate::fastcgi`; this struct carries the connection lifecycle and
+/// the incremental response scanner.
+struct FastcgiSession {
+    /// Address referenced by the Connect SQE (stable address inside
+    /// the slab Arc heap object — cf. the ProxySession note).
+    sockaddr: sockaddr_storage,
+    sa_len: socklen_t,
+    fd: RawFd,
+    phase: FastcgiPhase,
+    /// Upstream response read target — session-owned so the armed Read
+    /// SQE's buffer outlives any teardown race (cf. the ProxySession
+    /// read_buf note).
+    read_buf: Arc<[u8]>,
+    /// Assembled request opening (BEGIN_REQUEST + PARAMS + STDIN —
+    /// cf. `crate::fastcgi::build_request`).
+    req_buf: Vec<u8>,
+    req_off: usize,
+    /// Incremental record scanner over the response stream (STDOUT
+    /// accumulation + END_REQUEST detection).
+    scanner: RecordScanner,
+    timeouts: ProxyTimeouts,
+}
+
+impl FastcgiSession {
+    /// shutdown-first close (cf. ProxySession::close_fd — the armed
+    /// read may still complete late into the session-owned buffer;
+    /// the shutdown wakes it immediately)
+    fn close_fd(&mut self) {
+        if self.fd >= 0 {
+            unsafe {
+                libc::shutdown(self.fd, libc::SHUT_RDWR);
+                libc::close(self.fd);
+            }
+            self.fd = -1;
+        }
+    }
+}
+
+impl Drop for FastcgiSession {
+    fn drop(&mut self) {
+        self.close_fd();
+    }
+}
+
 /// Upstream response header-block end search (mirrors
 /// ngx_http_parse_header_line's line-scanning semantics): scan line by
 /// line from `from`; on a blank line, return the header-block end
@@ -1013,6 +1085,9 @@ struct HttpConn {
     /// (PREACCESS → CONTENT), consumed once the body is drained —
     /// either a proxy plan or a content response
     pending_plan: Option<ProxyPlan>,
+    /// fastcgi resolution product (consumed with the body drain — cf.
+    /// pending_plan)
+    pending_fastcgi: Option<FastcgiPlan>,
     pending_resp: Option<HttpResponse>,
     /// proxy: body store-and-forward flag (buffered forwarding; static
     /// still discards)
@@ -1039,6 +1114,9 @@ struct HttpConn {
     /// proxy session (Some = in the proxy phase; cf.
     /// ngx_http_request_t's upstream field)
     proxy: Option<Box<ProxySession>>,
+    /// fastcgi responder session (Some = in the fastcgi phase — cf.
+    /// the proxy session field)
+    fastcgi: Option<Box<FastcgiSession>>,
     /// TLS session (Some = a listen ssl connection; cf.
     /// ngx_http_ssl_module's ssl field. After the handshake completes,
     /// the plaintext pipeline reuses the Reading/Writing states)
@@ -1087,6 +1165,7 @@ impl HttpConn {
             pending_request: None,
             body_left: 0,
             pending_plan: None,
+            pending_fastcgi: None,
             pending_resp: None,
             proxy_body_store: false,
             body_buf: Vec::new(),
@@ -1094,6 +1173,7 @@ impl HttpConn {
             body_limit: 0,
             pipeline_buf: Vec::new(),
             proxy: None,
+            fastcgi: None,
             tls: None,
             sni_server: None,
             h2: None,
@@ -2353,6 +2433,15 @@ impl HttpServer {
                 DeadlineKind::ProxyRead => {
                     matches!(&*t, Task::Conn(c) if c.state == ConnState::ProxyReceiving)
                 }
+                DeadlineKind::FastcgiConnect => {
+                    matches!(&*t, Task::Conn(c) if c.state == ConnState::FastcgiConnecting)
+                }
+                DeadlineKind::FastcgiSend => {
+                    matches!(&*t, Task::Conn(c) if c.state == ConnState::FastcgiSending)
+                }
+                DeadlineKind::FastcgiRead => {
+                    matches!(&*t, Task::Conn(c) if c.state == ConnState::FastcgiReading)
+                }
                 DeadlineKind::H2Connect => {
                     matches!(&*t, Task::H2Stream(b) if b.op == H2Op::Connect)
                 }
@@ -2375,6 +2464,9 @@ impl HttpServer {
             DeadlineKind::ProxyConnect => self.on_proxy_connect(-libc::ETIME, cookie),
             DeadlineKind::ProxySend => self.on_proxy_write(-libc::ETIME, cookie),
             DeadlineKind::ProxyRead => self.on_proxy_read(-libc::ETIME, cookie),
+            DeadlineKind::FastcgiConnect => self.on_fastcgi_connect(-libc::ETIME, cookie),
+            DeadlineKind::FastcgiSend => self.on_fastcgi_write(-libc::ETIME, cookie),
+            DeadlineKind::FastcgiRead => self.on_fastcgi_read(-libc::ETIME, cookie),
             DeadlineKind::H2Connect | DeadlineKind::H2Send | DeadlineKind::H2Read => {
                 self.on_h2_stream(-libc::ETIME, cookie)
             }
@@ -2396,6 +2488,9 @@ impl HttpServer {
             ProxyConnect,
             ProxyWrite,
             ProxyRead,
+            FastcgiConnect,
+            FastcgiWrite,
+            FastcgiRead,
             FileRead,
             SpliceFile,
             SpliceSock,
@@ -2417,6 +2512,9 @@ impl HttpServer {
                     ConnState::ProxyConnecting => Action::ProxyConnect,
                     ConnState::ProxySending => Action::ProxyWrite,
                     ConnState::ProxyReceiving => Action::ProxyRead,
+                    ConnState::FastcgiConnecting => Action::FastcgiConnect,
+                    ConnState::FastcgiSending => Action::FastcgiWrite,
+                    ConnState::FastcgiReading => Action::FastcgiRead,
                     ConnState::FileReading => Action::FileRead,
                     ConnState::SpliceFile => Action::SpliceFile,
                     ConnState::SpliceSock => Action::SpliceSock,
@@ -2443,6 +2541,9 @@ impl HttpServer {
             Action::Tls => self.on_tls_handshake(res, ud),
             Action::ProxyConnect => self.on_proxy_connect(res, ud),
             Action::ProxyWrite => self.on_proxy_write(res, ud),
+            Action::FastcgiConnect => self.on_fastcgi_connect(res, ud),
+            Action::FastcgiWrite => self.on_fastcgi_write(res, ud),
+            Action::FastcgiRead => self.on_fastcgi_read(res, ud),
             Action::ProxyRead => self.on_proxy_read(res, ud),
             Action::FileRead => self.on_file_read(res, ud),
             Action::SpliceFile => self.on_splice_file(res, ud),
@@ -3235,6 +3336,7 @@ impl HttpServer {
                 // carrying the content-handler decision timing)
                 match outcome {
                     PhaseOutcome::Proxy(plan) => conn.pending_plan = Some(plan),
+                    PhaseOutcome::Fastcgi(plan) => conn.pending_fastcgi = Some(plan),
                     PhaseOutcome::Response(resp) => conn.pending_resp = Some(resp),
                     PhaseOutcome::Next => {
                         // no content module hit (e.g. the registry after static was removed) →
@@ -3242,7 +3344,9 @@ impl HttpServer {
                         conn.pending_resp = Some(error_page(req.line.version, 404, keep_alive));
                     }
                 }
-                let is_proxy = conn.pending_plan.is_some();
+                // upstream store-and-forward gate (proxy: buffered
+                // forwarding; fastcgi: the body feeds the STDIN stream)
+                let is_proxy = conn.pending_plan.is_some() || conn.pending_fastcgi.is_some();
 
                 // body phase entry (cf. the discard timing after CL validation passes):
                 // the remaining bytes of this chunk (after the consumed offset) are the body start
@@ -3688,6 +3792,10 @@ impl HttpServer {
                     body: body.to_vec(),
                 };
             }
+            // fastcgi under an h2 client: v1 drives HTTP/1.1 connection
+            // pipelines only (the h2 stream-task relay extension is
+            // deferred) — 501 with the documented deviation
+            PhaseOutcome::Fastcgi(_) => error_page(version, 501, keep_alive),
             PhaseOutcome::Response(r) => r,
             // no content module hit (registry add/remove consequence) → 404
             PhaseOutcome::Next => error_page(version, 404, keep_alive),
@@ -4162,7 +4270,10 @@ impl HttpServer {
         };
         let from = conn.write_wait_from.take().unwrap_or(ConnState::Writing);
         match from {
-            ConnState::Writing | ConnState::ProxyStreaming | ConnState::ProxySending => {}
+            ConnState::Writing
+            | ConnState::ProxyStreaming
+            | ConnState::ProxySending
+            | ConnState::FastcgiSending => {}
             // unexpected resume target — drop the task instead of
             // re-registering an unsound operation
             _ => return,
@@ -4171,6 +4282,8 @@ impl HttpServer {
         let nc = self.slab.insert(Task::Conn(conn));
         if from == ConnState::ProxySending {
             self.register_proxy_write(nc);
+        } else if from == ConnState::FastcgiSending {
+            self.register_fastcgi_write(nc);
         } else {
             self.register_write(nc);
         }
@@ -7303,6 +7416,453 @@ impl HttpServer {
         self.apply_response(conn, &resp, false, log_line);
     }
 
+    // ---- FastCGI responder pipeline (cf. ngx_http_fastcgi_module's
+    // upstream execution — decision/execution separation: the module
+    // produces the FastcgiPlan, this pipeline drives it; v1 scope:
+    // HTTP/1.1 clients, IP-literal targets, fully buffered responses,
+    // no keepalive pool / retry) ----
+
+    /// FastCGI request start (cf. ngx_http_fastcgi_handler → the
+    /// upstream init: socket → connect → send the request opening).
+    /// The plan carries the config-validated target + the assembled
+    /// parameter list; the stored request body feeds the STDIN stream.
+    fn start_fastcgi(&mut self, mut conn: HttpConn, plan: FastcgiPlan) {
+        // v1: fixed 60s phase timeouts (the fastcgi_*_timeout
+        // directives are deferred — cf. the DeadlineKind note)
+        let timeouts = ProxyTimeouts {
+            connect: config::DEFAULT_PROXY_TIMEOUT,
+            read: config::DEFAULT_PROXY_TIMEOUT,
+            send: config::DEFAULT_PROXY_TIMEOUT,
+        };
+        let target: std::net::SocketAddr = match plan.target.parse() {
+            Ok(a) => a,
+            Err(_) => {
+                // config-time validation should have caught this — defensive
+                ngx_core::ngx_warn!("fastcgi target parse failed: {}", plan.target);
+                self.fastcgi_failed(conn, 502);
+                return;
+            }
+        };
+        let body = std::mem::take(&mut conn.body_buf);
+        let req_buf = match build_request(&plan.params, &body) {
+            Ok(b) => b,
+            Err(BuildError::ParamsTooLarge) => {
+                // cf. the vendor's "fastcgi request record is too big" ALERT
+                ngx_core::ngx_warn!("fastcgi request record too big");
+                self.fastcgi_failed(conn, 500);
+                return;
+            }
+        };
+        let domain = match target {
+            SocketAddr::V4(_) => libc::AF_INET,
+            SocketAddr::V6(_) => libc::AF_INET6,
+        };
+        // make_upstream_socket: socket/fcntl failure unified as -1 (fd
+        // already closed internally) — blocking fds never enter the
+        // io_uring path (cf. proxy_connect)
+        let fd = make_upstream_socket(domain);
+        if fd < 0 {
+            ngx_core::ngx_warn!("fastcgi socket failed");
+            self.fastcgi_failed(conn, 502);
+            return;
+        }
+        let (sa_domain, sa, sa_len) = match to_sockaddr(target) {
+            Ok(v) => v,
+            Err(e) => {
+                ngx_core::ngx_warn!("fastcgi sockaddr failed: {}", e);
+                unsafe {
+                    libc::close(fd);
+                }
+                self.fastcgi_failed(conn, 502);
+                return;
+            }
+        };
+        debug_assert_eq!(sa_domain, domain);
+        conn.fastcgi = Some(Box::new(FastcgiSession {
+            sockaddr: sa,
+            sa_len,
+            fd,
+            phase: FastcgiPhase::Connecting,
+            read_buf: Arc::from(vec![0u8; READ_BUF_CAP].into_boxed_slice()),
+            req_buf,
+            req_off: 0,
+            scanner: RecordScanner::new(),
+            timeouts,
+        }));
+        conn.state = ConnState::FastcgiConnecting;
+        let nc = self.slab.insert(Task::Conn(conn));
+        self.register_fastcgi_connect(nc);
+    }
+
+    /// Responder connect SQE (mirrors register_proxy_connect — the
+    /// sockaddr lives inside the slab Arc heap object).
+    fn register_fastcgi_connect(&mut self, cookie: Cookie) {
+        let task = match self.slab.get(cookie) {
+            Some(t) => t,
+            None => return,
+        };
+        let (fd, ptr, len) = match &*task {
+            Task::Conn(c) => match c.fastcgi.as_ref() {
+                Some(s) if s.fd >= 0 => (
+                    s.fd,
+                    &s.sockaddr as *const sockaddr_storage as *const sockaddr,
+                    s.sa_len,
+                ),
+                _ => return,
+            },
+            _ => return,
+        };
+        let timeout = match &*task {
+            Task::Conn(c) => c.fastcgi.as_ref().map(|s| s.timeouts.connect),
+            _ => None,
+        };
+        drop(task);
+        let sqe = opcode::Connect::new(Fd(fd), ptr, len)
+            .build()
+            .user_data(cookie);
+        // SAFETY: the sockaddr lives inside the slab Arc heap object
+        // (stable address); while FastcgiConnecting is in flight no code
+        // moves the object — the Connect CQE is the only exit.
+        unsafe {
+            self.ring.push(sqe);
+        };
+        if let Some(d) = timeout {
+            self.arm_deadline(cookie, d, DeadlineKind::FastcgiConnect);
+        }
+    }
+
+    /// Connect CQE (cf. ngx_http_upstream's connect completion — v1: no
+    /// retry/health marking; timeout → 504, failure → 502).
+    fn on_fastcgi_connect(&mut self, res: i32, cookie: Cookie) {
+        let task = match self.remove_task(cookie) {
+            Some(t) => t,
+            None => return,
+        };
+        let mut conn = match Arc::try_unwrap(task) {
+            Ok(Task::Conn(c)) => c,
+            Ok(_) | Err(_) => return,
+        };
+        let mut sess = conn.fastcgi.take().expect("fastcgi 会话");
+        if res == 0 {
+            // connection established → send the request opening (cf.
+            // ngx_http_upstream_send_request)
+            sess.phase = FastcgiPhase::Sending;
+            sess.req_off = 0;
+            conn.fastcgi = Some(sess);
+            self.fastcgi_send_request(conn);
+        } else {
+            let st = if res == -libc::ETIME { 504 } else { 502 };
+            ngx_core::ngx_warn!("fastcgi connect failed: {}", res);
+            drop(sess); // close the responder fd
+            self.fastcgi_failed(conn, st);
+        }
+    }
+
+    /// Request-opening send with a synchronous fast path (cf. the proxy
+    /// send-request's inline write): small openings go straight to the
+    /// connected responder; partial acceptance (EAGAIN) or oversized
+    /// buffers fall back to the async Write SQE.
+    fn fastcgi_send_request(&mut self, mut conn: HttpConn) {
+        let sync = match &conn.fastcgi {
+            Some(s) if s.req_off == 0 && s.req_buf.len() <= SYNC_WRITE_MAX => {
+                let (off, done) = Self::try_write_sync(s.fd, &s.req_buf);
+                Some((off, done))
+            }
+            _ => None,
+        };
+        if let Some((off, done)) = sync {
+            if let Some(s) = conn.fastcgi.as_mut() {
+                s.req_off = off;
+                if done {
+                    s.phase = FastcgiPhase::Reading;
+                }
+            }
+            conn.state = if done {
+                ConnState::FastcgiReading
+            } else {
+                ConnState::FastcgiSending
+            };
+            let nc = self.slab.insert(Task::Conn(conn));
+            if done {
+                self.register_fastcgi_read(nc);
+            } else {
+                self.register_fastcgi_write(nc);
+            }
+            return;
+        }
+        conn.state = ConnState::FastcgiSending;
+        let nc = self.slab.insert(Task::Conn(conn));
+        self.register_fastcgi_write(nc);
+    }
+
+    /// Request-opening write SQE (re-submits the partial-write
+    /// remainder — cf. register_proxy_write).
+    fn register_fastcgi_write(&mut self, cookie: Cookie) {
+        let task = match self.slab.get(cookie) {
+            Some(t) => t,
+            None => return,
+        };
+        let (fd, ptr, len) = match &*task {
+            Task::Conn(c) => match c.fastcgi.as_ref() {
+                Some(s) => {
+                    let buf = &s.req_buf[s.req_off..];
+                    (s.fd, buf.as_ptr(), buf.len())
+                }
+                None => return,
+            },
+            _ => return,
+        };
+        let timeout = match &*task {
+            Task::Conn(c) => c.fastcgi.as_ref().map(|s| s.timeouts.send),
+            _ => None,
+        };
+        drop(task);
+        let sqe = opcode::Write::new(Fd(fd), ptr, len as u32)
+            .build()
+            .user_data(cookie);
+        // SAFETY: the req_buf heap address is stable; no modification
+        // while FastcgiSending is in flight (the state-machine guarantee:
+        // req_off advances only after the CQE).
+        unsafe {
+            self.ring.push(sqe);
+        };
+        if let Some(d) = timeout {
+            self.arm_deadline(cookie, d, DeadlineKind::FastcgiSend);
+        }
+    }
+
+    /// Upstream-write CQE (partial-write remainder resubmission +
+    /// EAGAIN → POLLOUT wait — cf. the proxy write handler's parity).
+    fn on_fastcgi_write(&mut self, res: i32, cookie: Cookie) {
+        let task = match self.remove_task(cookie) {
+            Some(t) => t,
+            None => return,
+        };
+        let mut conn = match Arc::try_unwrap(task) {
+            Ok(Task::Conn(c)) => c,
+            Ok(_) | Err(_) => return,
+        };
+        let mut sess = conn.fastcgi.take().expect("fastcgi 会话");
+        if res >= 0 {
+            sess.req_off += res as usize;
+            let done = sess.req_off >= sess.req_buf.len();
+            if done {
+                sess.phase = FastcgiPhase::Reading;
+            }
+            conn.fastcgi = Some(sess);
+            conn.state = if done {
+                ConnState::FastcgiReading
+            } else {
+                ConnState::FastcgiSending
+            };
+            let nc = self.slab.insert(Task::Conn(conn));
+            if done {
+                self.register_fastcgi_read(nc);
+            } else {
+                self.register_fastcgi_write(nc);
+            }
+        } else if res == -libc::EAGAIN {
+            // write backpressure → POLLOUT wait (cf. the proxy write
+            // path's EAGAIN→WriteWait parity — ngx_retry_write
+            // semantics: the operation is never dropped)
+            let fd = sess.fd;
+            conn.fastcgi = Some(sess);
+            conn.write_wait_from = Some(ConnState::FastcgiSending);
+            conn.state = ConnState::WriteWait;
+            let nc = self.slab.insert(Task::Conn(conn));
+            self.register_pollout(nc, fd);
+        } else if res == -libc::ETIME {
+            // send timeout (v1: no retry — 504)
+            ngx_core::ngx_warn!("fastcgi send timeout");
+            drop(sess);
+            self.fastcgi_failed(conn, 504);
+        } else {
+            ngx_core::ngx_warn!("fastcgi write error: {}", res);
+            drop(sess);
+            self.fastcgi_failed(conn, 502);
+        }
+    }
+
+    /// Responder response read SQE (mirrors register_proxy_read — the
+    /// session-owned buffer retained via armed_reads until the CQE is
+    /// observed).
+    fn register_fastcgi_read(&mut self, cookie: Cookie) {
+        let task = match self.slab.get(cookie) {
+            Some(t) => t,
+            None => return,
+        };
+        let (fd, buf, keep) = match &*task {
+            Task::Conn(c) => match c.fastcgi.as_ref() {
+                Some(s) => (s.fd, s.read_buf.as_ptr() as *mut u8, s.read_buf.clone()),
+                None => return,
+            },
+            _ => return,
+        };
+        let timeout = match &*task {
+            Task::Conn(c) => c.fastcgi.as_ref().map(|s| s.timeouts.read),
+            _ => None,
+        };
+        drop(task);
+        let sqe = opcode::Read::new(Fd(fd), buf, READ_BUF_CAP as u32)
+            .build()
+            .user_data(cookie);
+        // SAFETY: the target buffer is Arc-owned by the session and kept
+        // alive by the armed_reads entry until the read's CQE is
+        // observed — a late completion writes into still-live memory.
+        self.armed_reads.insert(cookie, keep);
+        unsafe {
+            self.ring.push(sqe);
+        };
+        if let Some(d) = timeout {
+            self.arm_deadline(cookie, d, DeadlineKind::FastcgiRead);
+        }
+    }
+
+    /// Responder-read CQE (cf. the vendor's record processing): feed the
+    /// incremental scanner; on completion (END_REQUEST seen) assemble
+    /// the response and finalize.
+    fn on_fastcgi_read(&mut self, res: i32, cookie: Cookie) {
+        let task = match self.remove_task(cookie) {
+            Some(t) => t,
+            None => return,
+        };
+        let mut conn = match Arc::try_unwrap(task) {
+            Ok(Task::Conn(c)) => c,
+            Ok(_) | Err(_) => return,
+        };
+        let mut sess = conn.fastcgi.take().expect("fastcgi 会话");
+        // a real CQE means the kernel finished writing the armed read
+        // buffer — release the retention entry; the synthetic ETIME
+        // keeps it (cf. on_proxy_read)
+        if res != -libc::ETIME {
+            self.armed_reads.remove(&cookie);
+        }
+        if res > 0 {
+            let n = res as usize;
+            // SAFETY: Read completed — the kernel no longer writes read_buf
+            let data: &[u8] = unsafe { std::slice::from_raw_parts(sess.read_buf.as_ptr(), n) };
+            if !sess.scanner.feed(data) {
+                // protocol violation (cf. the vendor's unexpected-record
+                // / invalid-header → NGX_HTTP_UPSTREAM_INVALID_HEADER)
+                ngx_core::ngx_warn!("fastcgi protocol error");
+                drop(sess);
+                self.fastcgi_failed(conn, 502);
+                return;
+            }
+            if sess.scanner.finished() {
+                let stdout = std::mem::take(&mut sess.scanner.stdout);
+                let stderr = std::mem::take(&mut sess.scanner.stderr);
+                drop(sess); // close the responder fd (v1: no keepalive pool)
+                self.finish_fastcgi(conn, stdout, stderr);
+                return;
+            }
+            conn.fastcgi = Some(sess);
+            let nc = self.slab.insert(Task::Conn(conn));
+            self.register_fastcgi_read(nc);
+            return;
+        }
+        if res == 0 {
+            // upstream closed: END_REQUEST seen → assemble whatever the
+            // stream carried; otherwise a premature close (cf. "upstream
+            // prematurely closed FastCGI stdout" → 502)
+            let finished = sess.scanner.finished();
+            let stdout = std::mem::take(&mut sess.scanner.stdout);
+            let stderr = std::mem::take(&mut sess.scanner.stderr);
+            drop(sess);
+            if finished {
+                self.finish_fastcgi(conn, stdout, stderr);
+            } else {
+                self.fastcgi_failed(conn, 502);
+            }
+            return;
+        }
+        // res < 0: timeout → 504, error → 502 (v1: no retry)
+        let st = if res == -libc::ETIME { 504 } else { 502 };
+        ngx_core::ngx_warn!("fastcgi read error: {}", res);
+        drop(sess);
+        self.fastcgi_failed(conn, st);
+    }
+
+    /// Response completion (cf. the vendor's header-done → body →
+    /// finalize): log the responder stderr, assemble the HTTP response
+    /// from the STDOUT stream, run the response-filter chain (gzip
+    /// etc. — cf. finish_proxy), and finalize (LOG phase + write-out).
+    fn finish_fastcgi(&mut self, conn: HttpConn, stdout: Vec<u8>, stderr: Vec<u8>) {
+        if !stderr.is_empty() {
+            // cf. the vendor's "FastCGI sent in stderr" error log (the
+            // trailing CR/LF/./space scrub mirrors the vendor's message
+            // trimming)
+            let text = String::from_utf8_lossy(&stderr);
+            let trimmed = text.trim_end_matches(['\r', '\n', '.', ' ']);
+            ngx_core::ngx_warn!("FastCGI sent in stderr: \"{}\"", trimmed);
+        }
+        match assemble_response(&stdout) {
+            Ok(r) => {
+                let req = conn.pending_request.as_ref();
+                let body_only = req.map(|r| r.line.version.is_09()).unwrap_or(false);
+                let mut resp = HttpResponse::new(r.version, r.status);
+                resp.headers = r.headers;
+                resp.body = r.body;
+                resp.keep_alive = req.map(decide_keep_alive).unwrap_or(false);
+                // response filter chain (cf. ngx_http_output_filter —
+                // the responder body rides the same chain as internal
+                // responses: gzip applies to e.g. text/html PHP output)
+                if let Some(rr) = req {
+                    let (server, loc) = self.request_ctx(&conn);
+                    let fctx = FilterCtx {
+                        req: rr,
+                        http: &self.config,
+                        server,
+                        loc,
+                    };
+                    self.registry.run_filters(&fctx, &mut resp);
+                }
+                // no error_page postprocessing (cf. finish_proxy: a real
+                // responder response passes through as-is for any status)
+                let log_line = match req {
+                    Some(r) => self.run_log_phase(&conn, r, &resp),
+                    None => None,
+                };
+                self.apply_response(conn, &resp, body_only, log_line);
+            }
+            Err(e) => {
+                // cf. the vendor's premature-closure / invalid-header errors
+                ngx_core::ngx_warn!("fastcgi response assembly failed: {:?}", e);
+                self.fastcgi_failed(conn, 502);
+            }
+        }
+    }
+
+    /// Responder failure response (mirrors the proxy failure synthesis:
+    /// connection/protocol errors → 502; phase timeouts → 504 — the
+    /// special-response path with the error_page inheritance chain,
+    /// cf. proxy_upstream_failed_with).
+    fn fastcgi_failed(&mut self, conn: HttpConn, status: u16) {
+        let req = conn.pending_request.as_ref();
+        let version = req.map(|r| r.line.version).unwrap_or(HttpVersion::HTTP_1_1);
+        let ka = req.map(decide_keep_alive).unwrap_or(false);
+        let mut resp = error_page(version, status, ka);
+        let host = req
+            .and_then(|r| r.header("host"))
+            .map(|v| String::from_utf8_lossy(v).into_owned());
+        let default_idx = self.default_idx_for(&conn);
+        let server = self.config.find_server_for(host.as_deref(), default_idx);
+        let orig = req.map(|r| String::from_utf8_lossy(&r.line.uri).into_owned());
+        let path = req
+            .and_then(|r| normalize(&r.line.uri, r.line.uri_flags).ok())
+            .map(|n| String::from_utf8_lossy(&n).into_owned());
+        let loc = path
+            .as_deref()
+            .and_then(|p| self.config.find_location(server, p));
+        let err_pages = self.config.effective_error_pages(server, loc);
+        resp = self.apply_error_page(err_pages, resp, version, server, orig.as_deref());
+        let log_line = match req {
+            Some(r) => self.run_log_phase(&conn, r, &resp),
+            None => None,
+        };
+        self.apply_response(conn, &resp, false, log_line);
+    }
+
     // ---- response pipeline ----
 
     /// Write the response into the connection (serialize + state
@@ -7492,22 +8052,27 @@ impl HttpServer {
     /// request-header completion (mirrors ngx_http_request_t
     /// carrying the content handler's decision result).
     fn body_complete(&mut self, mut conn: HttpConn) {
-        let (plan, resp) = (conn.pending_plan.take(), conn.pending_resp.take());
-        match (plan, resp) {
-            (Some(plan), _) => self.start_proxy(
+        let (plan, resp, fplan) = (
+            conn.pending_plan.take(),
+            conn.pending_resp.take(),
+            conn.pending_fastcgi.take(),
+        );
+        match (plan, resp, fplan) {
+            (Some(plan), _, _) => self.start_proxy(
                 conn,
                 plan.pass,
                 plan.upstream_uri,
                 plan.timeouts,
                 plan.retry,
             ),
-            (None, Some(resp)) => {
+            (None, _, Some(fplan)) => self.start_fastcgi(conn, fplan),
+            (None, Some(resp), _) => {
                 let req = conn.pending_request.take().expect("body 阶段有暂存请求");
                 self.finalize_response(conn, &req, resp);
             }
-            (None, None) => {
-                // defensive: no resolution product (phase resolution always produces Proxy or Response,
-                // theoretically unreachable) → 500
+            (None, None, None) => {
+                // defensive: no resolution product (phase resolution always produces Proxy,
+                // Fastcgi or Response, theoretically unreachable) → 500
                 let req = conn.pending_request.take().expect("body 阶段有暂存请求");
                 let resp = error_page(req.line.version, 500, false);
                 self.finalize_response(conn, &req, resp);
@@ -9060,6 +9625,7 @@ mod tests {
                 sub_filter: Default::default(),
                 if_modified_since: None,
                 listen: "127.0.0.1:0".parse().unwrap(),
+                fastcgi: Default::default(),
                 server_name: vec![],
                 default_server: false,
                 root: root.to_path_buf(),
@@ -9382,6 +9948,7 @@ mod tests {
                 proxy_intercept_errors: None,
                 if_modified_since: None,
                 listen: "127.0.0.1:0".parse().unwrap(),
+                fastcgi: Default::default(),
                 server_name: vec![],
                 default_server: false,
                 root: root.to_path_buf(),
@@ -9459,6 +10026,7 @@ mod tests {
                 proxy_intercept_errors: None,
                 if_modified_since: None,
                 listen: "127.0.0.1:0".parse().unwrap(),
+                fastcgi: Default::default(),
                 server_name: vec![],
                 default_server: false,
                 root: root.to_path_buf(),
@@ -9532,6 +10100,7 @@ mod tests {
                 sub_filter: Default::default(),
                 if_modified_since: None,
                 listen: "127.0.0.1:0".parse().unwrap(),
+                fastcgi: Default::default(),
                 server_name: vec![],
                 default_server: false,
                 root: root.to_path_buf(),
@@ -10491,6 +11060,7 @@ mod tests {
                 sub_filter: Default::default(),
                 if_modified_since: None,
                 listen: "127.0.0.1:0".parse().unwrap(),
+                fastcgi: Default::default(),
                 server_name: vec![],
                 default_server: false,
                 root: root.to_path_buf(),
@@ -10702,6 +11272,7 @@ mod tests {
                 sub_filter: Default::default(),
                 if_modified_since: None,
                 listen: "127.0.0.1:0".parse().unwrap(),
+                fastcgi: Default::default(),
                 server_name: vec![],
                 default_server: false,
                 root: root.to_path_buf(),
@@ -11515,6 +12086,7 @@ mod tests {
                 sub_filter: Default::default(),
                 if_modified_since: None,
                 listen: "127.0.0.1:0".parse().unwrap(),
+                fastcgi: Default::default(),
                 server_name: vec![],
                 default_server: false,
                 root: root.to_path_buf(),
@@ -11667,6 +12239,7 @@ mod tests {
                 proxy_intercept_errors: None,
                 if_modified_since: None,
                 listen: "127.0.0.1:0".parse().unwrap(),
+                fastcgi: Default::default(),
                 server_name: vec![],
                 default_server: false,
                 root: root.to_path_buf(),
@@ -11676,6 +12249,7 @@ mod tests {
                     sub_filter: Default::default(),
                     if_modified_since: None,
                     kind: LocationKind::Prefix,
+                    fastcgi: Default::default(),
                     regex: None,
                     prefix: "/images/".into(),
                     root: None,
@@ -11792,6 +12366,7 @@ mod tests {
                 proxy_intercept_errors: None,
                 if_modified_since: None,
                 listen: "127.0.0.1:0".parse().unwrap(),
+                fastcgi: Default::default(),
                 server_name: vec![],
                 default_server: false,
                 root: root.to_path_buf(),
@@ -11801,6 +12376,7 @@ mod tests {
                     sub_filter: Default::default(),
                     if_modified_since: None,
                     kind: LocationKind::Regex,
+                    fastcgi: Default::default(),
                     regex: Some(crate::config::compile_regex(r"^/img/(.+)$", false).unwrap()),
                     prefix: r"^/img/(.+)$".into(),
                     root: None,
@@ -11908,6 +12484,7 @@ mod tests {
                 concat: Default::default(),
                 sub_filter: Default::default(),
                 kind,
+                fastcgi: Default::default(),
                 regex: rx,
                 if_modified_since: None,
                 prefix: prefix.into(),
@@ -11945,6 +12522,7 @@ mod tests {
                 proxy_intercept_errors: None,
                 if_modified_since: None,
                 listen: "127.0.0.1:0".parse().unwrap(),
+                fastcgi: Default::default(),
                 server_name: vec![],
                 default_server: false,
                 root: root.to_path_buf(),
@@ -12055,6 +12633,7 @@ mod tests {
                 proxy_intercept_errors: None,
                 if_modified_since: None,
                 listen: "127.0.0.1:0".parse().unwrap(),
+                fastcgi: Default::default(),
                 server_name: vec![],
                 default_server: false,
                 root: root.to_path_buf(),
@@ -12064,6 +12643,7 @@ mod tests {
                         concat: Default::default(),
                         sub_filter: Default::default(),
                         kind: LocationKind::Regex,
+                        fastcgi: Default::default(),
                         regex: Some(crate::config::compile_regex(r"\.txt$", false).unwrap()),
                         if_modified_since: None,
                         prefix: r"\.txt$".into(),
@@ -12093,6 +12673,7 @@ mod tests {
                         concat: Default::default(),
                         sub_filter: Default::default(),
                         kind: LocationKind::PreferPrefix,
+                        fastcgi: Default::default(),
                         regex: None,
                         if_modified_since: None,
                         prefix: "/priv/".into(),
@@ -12291,6 +12872,7 @@ mod tests {
                 sub_filter: Default::default(),
                 if_modified_since: None,
                 listen: "127.0.0.1:0".parse().unwrap(),
+                fastcgi: Default::default(),
                 server_name: vec![],
                 default_server: false,
                 root: root.to_path_buf(),
@@ -12300,6 +12882,7 @@ mod tests {
                     sub_filter: Default::default(),
                     if_modified_since: None,
                     kind: LocationKind::Prefix,
+                    fastcgi: Default::default(),
                     regex: None,
                     prefix: "/".into(),
                     root: None,
@@ -12491,6 +13074,7 @@ mod tests {
             concat: Default::default(),
             sub_filter: Default::default(),
             kind,
+            fastcgi: Default::default(),
             regex: None,
             if_modified_since: None,
             prefix: prefix.into(),
@@ -12527,6 +13111,7 @@ mod tests {
                 proxy_intercept_errors: None,
                 if_modified_since: None,
                 listen: "127.0.0.1:0".parse().unwrap(),
+                fastcgi: Default::default(),
                 server_name: vec![],
                 default_server: false,
                 root: root.to_path_buf(),
@@ -12628,6 +13213,7 @@ mod tests {
                 proxy_intercept_errors: None,
                 if_modified_since: None,
                 listen: "127.0.0.1:0".parse().unwrap(),
+                fastcgi: Default::default(),
                 server_name: vec![],
                 default_server: false,
                 root: root.to_path_buf(),
@@ -12745,6 +13331,7 @@ mod tests {
                 proxy_intercept_errors: None,
                 if_modified_since: None,
                 listen: "127.0.0.1:0".parse().unwrap(),
+                fastcgi: Default::default(),
                 server_name: vec![],
                 default_server: false,
                 root: root.to_path_buf(),
@@ -12852,6 +13439,7 @@ mod tests {
                 sendfile: Some(true),
                 proxy_intercept_errors: None,
                 listen: "127.0.0.1:0".parse().unwrap(),
+                fastcgi: Default::default(),
                 server_name: vec![],
                 default_server: false,
                 root: root.to_path_buf(),
@@ -12956,6 +13544,7 @@ mod tests {
                 proxy_intercept_errors: None,
                 if_modified_since: None,
                 listen: "127.0.0.1:0".parse().unwrap(),
+                fastcgi: Default::default(),
                 server_name: vec![],
                 default_server: false,
                 root: root.to_path_buf(),
@@ -13043,6 +13632,7 @@ mod tests {
                 sub_filter,
                 if_modified_since: None,
                 listen: "127.0.0.1:0".parse().unwrap(),
+                fastcgi: Default::default(),
                 server_name: vec![],
                 default_server: false,
                 root: root.to_path_buf(),
@@ -13195,6 +13785,7 @@ mod tests {
                     sub_filter: Default::default(),
                     if_modified_since: None,
                     listen: "127.0.0.1:0".parse().unwrap(),
+                    fastcgi: Default::default(),
                     server_name: vec![],
                     default_server: false,
                     root: root.to_path_buf(),
@@ -13203,6 +13794,7 @@ mod tests {
                         concat,
                         sub_filter: Default::default(),
                         kind: LocationKind::Prefix,
+                        fastcgi: Default::default(),
                         regex: None,
                         if_modified_since: None,
                         prefix: "/c".into(),
@@ -13523,6 +14115,7 @@ mod tests {
                 sub_filter: Default::default(),
                 if_modified_since: None,
                 listen: "127.0.0.1:0".parse().unwrap(),
+                fastcgi: Default::default(),
                 server_name: vec![],
                 default_server: false,
                 root: PathBuf::from("/nonexistent-proxy-test"),
@@ -13533,6 +14126,7 @@ mod tests {
                         concat: Default::default(),
                         sub_filter: Default::default(),
                         kind: LocationKind::Prefix,
+                        fastcgi: Default::default(),
                         regex: None,
                         if_modified_since: None,
                         prefix,
@@ -14508,6 +15102,7 @@ mod tests {
         fn sc(listen: &str, flagged: bool) -> crate::config::ServerConfig {
             crate::config::ServerConfig {
                 listen: listen.parse().unwrap(),
+                fastcgi: Default::default(),
                 server_name: vec![],
                 default_server: flagged,
                 root: Default::default(),
@@ -14699,6 +15294,7 @@ mod tests {
                 sub_filter: Default::default(),
                 if_modified_since: None,
                 listen: "127.0.0.1:0".parse().unwrap(),
+                fastcgi: Default::default(),
                 server_name: vec![],
                 default_server: false,
                 root: PathBuf::from("/nonexistent-proxy-test"),
@@ -14707,6 +15303,7 @@ mod tests {
                     concat: Default::default(),
                     sub_filter: Default::default(),
                     kind: LocationKind::Prefix,
+                    fastcgi: Default::default(),
                     regex: None,
                     if_modified_since: None,
                     prefix: "/".to_string(),
@@ -15067,6 +15664,7 @@ mod tests {
 
             if_modified_since: None,
             listen: "127.0.0.1:0".parse().unwrap(),
+            fastcgi: Default::default(),
             server_name: names.iter().map(|s| s.to_string()).collect(),
             default_server: false,
             root: root.to_path_buf(),
@@ -15161,6 +15759,7 @@ mod tests {
 
             if_modified_since: None,
             listen: "127.0.0.1:0".parse().unwrap(),
+            fastcgi: Default::default(),
             server_name: vec![],
             default_server: false,
             root: root.to_path_buf(),
@@ -15311,6 +15910,7 @@ mod tests {
                 sub_filter: Default::default(),
                 if_modified_since: None,
                 listen: "127.0.0.1:0".parse().unwrap(),
+                fastcgi: Default::default(),
                 server_name: vec![],
                 default_server: false,
                 root: PathBuf::from("/nonexistent"),
@@ -15405,6 +16005,544 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    // ---- fastcgi module pipeline tests (fake responder — a protocol
+    // mirror of php-fpm; cf. ngx_http_fastcgi_module) ----
+
+    /// Responder reply stream: STDOUT chunks (each padded) + END_REQUEST.
+    fn fpm_response(chunks: &[&[u8]]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for c in chunks {
+            let pad = crate::fastcgi::padding_for(c.len());
+            crate::fastcgi::write_record_header(
+                &mut out,
+                crate::fastcgi::FCGI_STDOUT,
+                c.len(),
+                pad,
+            );
+            out.extend_from_slice(c);
+            out.extend_from_slice(&vec![0u8; pad]);
+        }
+        // END_REQUEST: app_status 0 + protocol_status COMPLETE
+        crate::fastcgi::write_record_header(&mut out, crate::fastcgi::FCGI_END_REQUEST, 8, 0);
+        out.extend_from_slice(&0u32.to_be_bytes());
+        out.push(0);
+        out.extend_from_slice(&[0u8; 3]);
+        out
+    }
+
+    /// Decode a PARAMS blob (name/value length-prefixed pairs).
+    fn decode_params(blob: &[u8]) -> Vec<(String, String)> {
+        let read_len = |b: &[u8], i: usize| -> (usize, usize) {
+            if b[i] < 128 {
+                (b[i] as usize, i + 1)
+            } else {
+                (
+                    ((b[i] as usize & 0x7f) << 24)
+                        | ((b[i + 1] as usize) << 16)
+                        | ((b[i + 2] as usize) << 8)
+                        | b[i + 3] as usize,
+                    i + 4,
+                )
+            }
+        };
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < blob.len() {
+            let (nl, i1) = read_len(blob, i);
+            let (vl, i2) = read_len(blob, i1);
+            out.push((
+                String::from_utf8_lossy(&blob[i2..i2 + nl]).into_owned(),
+                String::from_utf8_lossy(&blob[i2 + nl..i2 + nl + vl]).into_owned(),
+            ));
+            i = i2 + nl + vl;
+        }
+        out
+    }
+
+    /// What the fake responder captured from one request.
+    #[derive(Default, Clone)]
+    struct FpmCapture {
+        params: Vec<(String, String)>,
+        body: Vec<u8>,
+    }
+
+    /// Spawn the fake responder: accepts one connection, reads the
+    /// request opening (PARAMS accumulation + STDIN until the empty
+    /// terminator), records the capture, and replies with the canned
+    /// response stream. `close_silent` accepts and drops the connection
+    /// without replying (the premature-close scenario).
+    fn spawn_fake_fpm(
+        response: Vec<u8>,
+        close_silent: bool,
+    ) -> (
+        std::net::SocketAddr,
+        Arc<std::sync::Mutex<Option<FpmCapture>>>,
+        std::thread::JoinHandle<()>,
+    ) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let capture: Arc<std::sync::Mutex<Option<FpmCapture>>> = Arc::new(Mutex::new(None));
+        let cap = capture.clone();
+        let h = std::thread::spawn(move || {
+            let (mut stream, _) = match listener.accept() {
+                Ok(v) => v,
+                Err(_) => return,
+            };
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
+            if close_silent {
+                drop(stream);
+                return;
+            }
+            let mut params_blob: Vec<u8> = Vec::new();
+            let mut body: Vec<u8> = Vec::new();
+            let mut buf: Vec<u8> = Vec::new();
+            let mut tmp = [0u8; 65536];
+            let mut done = false;
+            while !done {
+                let n = match stream.read(&mut tmp) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => n,
+                };
+                buf.extend_from_slice(&tmp[..n]);
+                // consume complete records (header → content → padding)
+                loop {
+                    if buf.len() < 8 {
+                        break;
+                    }
+                    let len = ((buf[4] as usize) << 8) | buf[5] as usize;
+                    let pad = buf[6] as usize;
+                    if buf.len() < 8 + len + pad {
+                        break;
+                    }
+                    let rtype = buf[1];
+                    let payload = buf[8..8 + len].to_vec();
+                    buf.drain(..8 + len + pad);
+                    match rtype {
+                        crate::fastcgi::FCGI_PARAMS => params_blob.extend_from_slice(&payload),
+                        crate::fastcgi::FCGI_STDIN => {
+                            if payload.is_empty() {
+                                done = true; // the empty STDIN terminates the body
+                            } else {
+                                body.extend_from_slice(&payload);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            *cap.lock().unwrap() = Some(FpmCapture {
+                params: decode_params(&params_blob),
+                body,
+            });
+            let _ = stream.write_all(&response);
+            let _ = stream.flush();
+            drop(stream);
+        });
+        (addr, capture, h)
+    }
+
+    /// Fastcgi test server config (server-level pass + params; the
+    /// handler claims every request — registry order: fastcgi before
+    /// static). `gzip_on` enables the http-level gzip for the filter-
+    /// chain scenario.
+    fn fcgi_config(
+        target: String,
+        root: PathBuf,
+        params: Vec<(String, String)>,
+        gzip_on: bool,
+    ) -> Arc<HttpConfig> {
+        fcgi_config_inner(target, root, params, gzip_on, None)
+    }
+
+    /// `fcgi_config` with a server-level split regex (for
+    /// `fastcgi_split_path_info` tests).
+    fn fcgi_config_split(
+        target: String,
+        root: PathBuf,
+        params: Vec<(String, String)>,
+        split_pat: &str,
+    ) -> Arc<HttpConfig> {
+        let rx = crate::config::CompiledRegex::new(split_pat, false).unwrap();
+        fcgi_config_inner(target, root, params, false, Some(rx))
+    }
+
+    fn fcgi_config_inner(
+        target: String,
+        root: PathBuf,
+        params: Vec<(String, String)>,
+        gzip_on: bool,
+        split: Option<crate::config::CompiledRegex>,
+    ) -> Arc<HttpConfig> {
+        Arc::new(HttpConfig {
+            sub_filter: Default::default(),
+            sendfile: None,
+            proxy_intercept_errors: None,
+            if_modified_since: Default::default(),
+            servers: vec![ServerConfig {
+                sub_filter: Default::default(),
+                if_modified_since: None,
+                listen: "127.0.0.1:0".parse().unwrap(),
+                fastcgi: crate::config::FastcgiConf {
+                    pass: Some(target),
+                    params,
+                    split,
+                },
+                server_name: vec![],
+                default_server: false,
+                root,
+                index: vec!["index.html".into()],
+                locations: vec![],
+                etag: false,
+                autoindex: false,
+                error_pages: None,
+                client_max_body_size: None,
+                gzip: crate::config::GzipOverride::default(),
+                proxy_pass: None,
+                proxy_timeout: Default::default(),
+                ssl: false,
+                reuseport: false,
+                ssl_certificate: None,
+                ssl_certificate_key: None,
+                keepalive_timeout: None,
+                client_header_timeout: None,
+                sendfile: None,
+                proxy_intercept_errors: None,
+                resolver: None,
+                resolver_timeout: None,
+                max_ranges: None,
+                next_upstream: None,
+                next_upstream_tries: None,
+                next_upstream_timeout: None,
+            }],
+            access_log: None,
+            log_formats: Vec::new(),
+            error_pages: vec![],
+            client_max_body_size: crate::config::DEFAULT_CLIENT_MAX_BODY_SIZE,
+            gzip: if gzip_on {
+                crate::gzip::GzipConfig {
+                    enabled: true,
+                    min_length: 1,
+                    types: vec!["text/html".to_string()],
+                    ..Default::default()
+                }
+            } else {
+                crate::gzip::GzipConfig::default()
+            },
+            upstreams: vec![],
+            module_kv: Vec::new(),
+            keepalive_timeout: None,
+            client_header_timeout: None,
+            resolver: None,
+            resolver_timeout: None,
+            max_ranges: crate::config::DEFAULT_MAX_RANGES,
+            next_upstream: crate::config::DEFAULT_NEXT_UPSTREAM,
+            next_upstream_tries: 0,
+            next_upstream_timeout: std::time::Duration::ZERO,
+        })
+    }
+
+    /// One canned HTTP response (status line + headers + blank line +
+    /// body) as a single responder STDOUT record.
+    fn canned(status_line: &str, headers: &[&str], body: &[u8]) -> Vec<u8> {
+        let mut stream = format!("{}\r\n", status_line).into_bytes();
+        for h in headers {
+            stream.extend_from_slice(format!("{}\r\n", h).as_bytes());
+        }
+        stream.extend_from_slice(b"\r\n");
+        stream.extend_from_slice(body);
+        fpm_response(&[&stream])
+    }
+
+    #[test]
+    fn fastcgi_get_basic_and_params() {
+        let root = test_root("fcgi-basic");
+        let body = b"<html>hello from php</html>";
+        let resp = canned(
+            "HTTP/1.1 200 OK",
+            &[
+                "Content-Type: text/html",
+                &format!("Content-Length: {}", body.len()),
+            ],
+            body,
+        );
+        // the fake responder's address is needed in the config up front
+        let (faddr, capture, fh) = spawn_fake_fpm(resp, false);
+        let config = fcgi_config(
+            faddr.to_string(),
+            root.to_path_buf(),
+            vec![("FFASTCGI".to_string(), "demo".to_string())],
+            false,
+        );
+        let (jh, handle, addr) = spawn_config(config);
+        let mut s = connect(addr);
+        s.set_read_timeout(Some(std::time::Duration::from_secs(10)))
+            .unwrap();
+        s.write_all(b"GET /index.php?a=1&b=2 HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut r = BufReader::new(s);
+        let mr = read_message(&mut r);
+        assert_eq!(mr.status, 200);
+        assert_eq!(mr.body, body);
+        let h = |name: &str| {
+            mr.headers
+                .iter()
+                .find(|(n, _)| n.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v.clone())
+        };
+        assert_eq!(h("content-type").as_deref(), Some("text/html"));
+        handle.stop();
+        jh.join().unwrap();
+        fh.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
+        let cap = capture.lock().unwrap().clone().expect("responder 捕获");
+        let p = |name: &str| {
+            cap.params
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, v)| v.clone())
+        };
+        assert_eq!(p("REQUEST_METHOD").as_deref(), Some("GET"));
+        assert_eq!(p("SCRIPT_NAME").as_deref(), Some("/index.php"));
+        assert_eq!(
+            p("SCRIPT_FILENAME").as_deref(),
+            Some(root.join("index.php").to_str().unwrap())
+        );
+        assert_eq!(p("DOCUMENT_ROOT").as_deref(), Some(root.to_str().unwrap()));
+        assert_eq!(p("QUERY_STRING").as_deref(), Some("a=1&b=2"));
+        assert_eq!(p("REQUEST_URI").as_deref(), Some("/index.php?a=1&b=2"));
+        assert_eq!(p("HTTP_HOST").as_deref(), Some("t"));
+        assert_eq!(p("GATEWAY_INTERFACE").as_deref(), Some("CGI/1.1"));
+        assert!(p("SERVER_SOFTWARE")
+            .as_deref()
+            .unwrap_or("")
+            .starts_with("anginx/"));
+        assert_eq!(p("SERVER_PROTOCOL").as_deref(), Some("HTTP/1.1"));
+        assert_eq!(p("FFASTCGI").as_deref(), Some("demo"));
+        assert!(cap.body.is_empty());
+    }
+
+    #[test]
+    fn fastcgi_post_body_relay() {
+        let root = test_root("fcgi-post");
+        let resp = canned(
+            "HTTP/1.1 200 OK",
+            &["Content-Type: text/plain", "Content-Length: 2"],
+            b"ok",
+        );
+        let (faddr, capture, fh) = spawn_fake_fpm(resp, false);
+        let config = fcgi_config(faddr.to_string(), root.to_path_buf(), vec![], false);
+        let (jh, handle, addr) = spawn_config(config);
+        let mut s = connect(addr);
+        s.set_read_timeout(Some(std::time::Duration::from_secs(10)))
+            .unwrap();
+        s.write_all(b"POST /index.php HTTP/1.1\r\nHost: t\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 10\r\nConnection: close\r\n\r\nhello-fcgi")
+            .unwrap();
+        let mut r = BufReader::new(s);
+        let mr = read_message(&mut r);
+        assert_eq!(mr.status, 200);
+        assert_eq!(mr.body, b"ok");
+        handle.stop();
+        jh.join().unwrap();
+        fh.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
+        let cap = capture.lock().unwrap().clone().expect("responder 捕获");
+        assert_eq!(cap.body, b"hello-fcgi");
+        let p = |name: &str| {
+            cap.params
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, v)| v.clone())
+        };
+        assert_eq!(p("REQUEST_METHOD").as_deref(), Some("POST"));
+        assert_eq!(p("CONTENT_LENGTH").as_deref(), Some("10"));
+        assert_eq!(
+            p("CONTENT_TYPE").as_deref(),
+            Some("application/x-www-form-urlencoded")
+        );
+    }
+
+    #[test]
+    fn fastcgi_status_passthrough() {
+        // a real responder response passes through as-is for any status
+        // (cf. finish_proxy — no error_page intercept on real responses)
+        let root = test_root("fcgi-status");
+        let resp = canned(
+            "HTTP/1.1 404 Not Found",
+            &["Content-Type: text/plain", "Content-Length: 9"],
+            b"not found",
+        );
+        let (faddr, _capture, fh) = spawn_fake_fpm(resp, false);
+        let config = fcgi_config(faddr.to_string(), root.to_path_buf(), vec![], false);
+        let (jh, handle, addr) = spawn_config(config);
+        let mut s = connect(addr);
+        s.set_read_timeout(Some(std::time::Duration::from_secs(10)))
+            .unwrap();
+        s.write_all(b"GET /missing.php HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut r = BufReader::new(s);
+        let mr = read_message(&mut r);
+        assert_eq!(mr.status, 404);
+        assert_eq!(mr.body, b"not found");
+        handle.stop();
+        jh.join().unwrap();
+        fh.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fastcgi_premature_close_502() {
+        // the responder accepts and drops without replying — cf. the
+        // vendor's "upstream prematurely closed FastCGI stdout" → 502
+        let root = test_root("fcgi-close");
+        let (faddr, _capture, fh) = spawn_fake_fpm(Vec::new(), true);
+        let config = fcgi_config(faddr.to_string(), root.to_path_buf(), vec![], false);
+        let (jh, handle, addr) = spawn_config(config);
+        let mut s = connect(addr);
+        s.set_read_timeout(Some(std::time::Duration::from_secs(10)))
+            .unwrap();
+        s.write_all(b"GET /index.php HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut r = BufReader::new(s);
+        let mr = read_message(&mut r);
+        assert_eq!(mr.status, 502);
+        handle.stop();
+        jh.join().unwrap();
+        fh.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fastcgi_large_response_multichunk() {
+        // 200KB response across multiple STDOUT records — the scanner
+        // accumulates across records/reads; the assembled body is exact
+        let root = test_root("fcgi-big");
+        let total = 200 * 1024usize;
+        let body: Vec<u8> = (0..total).map(|i| (i % 251) as u8).collect();
+        let mut head = b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n".to_vec();
+        head.extend_from_slice(format!("Content-Length: {}\r\n\r\n", total).as_bytes());
+        let mut chunks: Vec<Vec<u8>> = Vec::new();
+        let mut first = head.clone();
+        first.extend_from_slice(&body[..4096]);
+        chunks.push(first);
+        for c in body[4096..].chunks(40960) {
+            chunks.push(c.to_vec());
+        }
+        let chunk_refs: Vec<&[u8]> = chunks.iter().map(|c| c.as_slice()).collect();
+        let resp = fpm_response(&chunk_refs);
+        let (faddr, _capture, fh) = spawn_fake_fpm(resp, false);
+        let config = fcgi_config(faddr.to_string(), root.to_path_buf(), vec![], false);
+        let (jh, handle, addr) = spawn_config(config);
+        let mut s = connect(addr);
+        s.set_read_timeout(Some(std::time::Duration::from_secs(20)))
+            .unwrap();
+        s.write_all(b"GET /big.php HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut r = BufReader::new(s);
+        let mr = read_message(&mut r);
+        assert_eq!(mr.status, 200);
+        assert_eq!(mr.body.len(), total);
+        assert_eq!(mr.body, body);
+        handle.stop();
+        jh.join().unwrap();
+        fh.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fastcgi_gzip_filter_chain() {
+        // the responder body rides the response-filter chain (cf.
+        // finish_proxy): text/html + Accept-Encoding: gzip → compressed
+        let root = test_root("fcgi-gzip");
+        // a compressible body above the test config's min_length
+        let body: Vec<u8> = std::iter::repeat_n(b'a', 4096).collect();
+        let mut stream = b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n".to_vec();
+        stream.extend_from_slice(format!("Content-Length: {}\r\n\r\n", body.len()).as_bytes());
+        stream.extend_from_slice(&body);
+        let resp = fpm_response(&[&stream]);
+        let (faddr, _capture, fh) = spawn_fake_fpm(resp, false);
+        let config = fcgi_config(faddr.to_string(), root.to_path_buf(), vec![], true);
+        let (jh, handle, addr) = spawn_config(config);
+        let mut s = connect(addr);
+        s.set_read_timeout(Some(std::time::Duration::from_secs(10)))
+            .unwrap();
+        s.write_all(b"GET /index.php HTTP/1.1\r\nHost: t\r\nAccept-Encoding: gzip\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut r = BufReader::new(s);
+        let mr = read_message(&mut r);
+        assert_eq!(mr.status, 200);
+        let ce = mr
+            .headers
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case("content-encoding"))
+            .map(|(_, v)| v.clone());
+        assert_eq!(ce.as_deref(), Some("gzip"), "gzip 过滤器应作用于响应体");
+        // gzip magic bytes — the body is genuinely compressed
+        assert_eq!(&mr.body[..2], &[0x1f, 0x8b]);
+        handle.stop();
+        jh.join().unwrap();
+        fh.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fastcgi_split_path_info_relay() {
+        // server-level split: /index.php/about → script /index.php +
+        // PATH_INFO /about (cf. ngx_http_fastcgi_split's captures[])
+        let root = test_root("fcgi-split");
+        let body = b"path-info ok";
+        let resp = canned(
+            "HTTP/1.1 200 OK",
+            &[
+                "Content-Type: text/html",
+                &format!("Content-Length: {}", body.len()),
+            ],
+            body,
+        );
+        let (faddr, capture, fh) = spawn_fake_fpm(resp, false);
+        let config = fcgi_config_split(
+            faddr.to_string(),
+            root.to_path_buf(),
+            vec![],
+            "^(.+\\.php)(/.+)$",
+        );
+        let (jh, handle, addr) = spawn_config(config);
+        let mut s = connect(addr);
+        s.set_read_timeout(Some(std::time::Duration::from_secs(10)))
+            .unwrap();
+        s.write_all(b"GET /index.php/about?x=1 HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut r = BufReader::new(s);
+        let mr = read_message(&mut r);
+        assert_eq!(mr.status, 200);
+        assert_eq!(mr.body, body);
+        handle.stop();
+        jh.join().unwrap();
+        fh.join().unwrap();
+        let _ = fs::remove_dir_all(&root);
+        let cap = capture.lock().unwrap().clone().expect("responder 捕获");
+        let p = |name: &str| {
+            cap.params
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, v)| v.clone())
+        };
+        assert_eq!(p("SCRIPT_NAME").as_deref(), Some("/index.php"));
+        assert_eq!(
+            p("SCRIPT_FILENAME").as_deref(),
+            Some(root.join("index.php").to_str().unwrap())
+        );
+        assert_eq!(p("PATH_INFO").as_deref(), Some("/about"));
+        assert_eq!(
+            p("PATH_TRANSLATED").as_deref(),
+            Some(root.join("about").to_str().unwrap())
+        );
+        // DOCUMENT_URI keeps the full normalized path (cf. $document_uri
+        // = r->uri); REQUEST_URI the raw URI + query (cf. r->unparsed_uri)
+        assert_eq!(p("DOCUMENT_URI").as_deref(), Some("/index.php/about"));
+        assert_eq!(p("REQUEST_URI").as_deref(), Some("/index.php/about?x=1"));
+        assert_eq!(p("QUERY_STRING").as_deref(), Some("x=1"));
+    }
+
     #[test]
     fn proxy_read_timeout_504() {
         // slow backend response (1.5s) + read timeout 200ms → 504 (cf.
@@ -15420,6 +16558,7 @@ mod tests {
                 sub_filter: Default::default(),
                 if_modified_since: None,
                 listen: "127.0.0.1:0".parse().unwrap(),
+                fastcgi: Default::default(),
                 server_name: vec![],
                 default_server: false,
                 root: PathBuf::from("/nonexistent"),
@@ -15725,6 +16864,7 @@ mod tests {
                 sub_filter: Default::default(),
                 if_modified_since: None,
                 listen: "127.0.0.1:0".parse().unwrap(),
+                fastcgi: Default::default(),
                 server_name: vec![],
                 default_server: false,
                 root: root.clone(),
@@ -16052,6 +17192,7 @@ mod tests {
                 sub_filter: Default::default(),
                 if_modified_since: None,
                 listen: "127.0.0.1:0".parse().unwrap(),
+                fastcgi: Default::default(),
                 server_name: vec![],
                 default_server: false,
                 root: root.clone(),
@@ -16060,6 +17201,7 @@ mod tests {
                     concat: Default::default(),
                     sub_filter: Default::default(),
                     kind: LocationKind::Prefix,
+                    fastcgi: Default::default(),
                     regex: None,
                     if_modified_since: None,
                     prefix: "/".into(),
@@ -16570,6 +17712,7 @@ mod tests {
 
             if_modified_since: None,
             listen: "127.0.0.1:0".parse().unwrap(),
+            fastcgi: Default::default(),
             server_name: names.into_iter().map(String::from).collect(),
             default_server: false,
             root: root.clone(),
@@ -16709,6 +17852,7 @@ mod tests {
             sub_filter: Default::default(),
             if_modified_since: None,
             listen: "127.0.0.1:0".parse().unwrap(),
+            fastcgi: Default::default(),
             server_name: names.into_iter().map(String::from).collect(),
             default_server: false,
             root,

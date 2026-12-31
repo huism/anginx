@@ -311,6 +311,25 @@ pub struct ProxyPassConfig {
     pub uri: Option<String>,
 }
 
+/// FastCGI location configuration (subset of ngx_http_fastcgi_module —
+/// v1 scope: an IP-literal `fastcgi_pass` target + literal
+/// `fastcgi_param` values; unix-socket targets, variable-valued
+/// params, split_path_info and the upstream keepalive pool are
+/// deferred).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FastcgiConf {
+    /// `fastcgi_pass host:port` — the responder target (IP literal,
+    /// config-time validated; `None` = unset).
+    pub pass: Option<String>,
+    /// `fastcgi_param name value` entries in declaration order
+    /// (appended after the standard parameter set at request time).
+    pub params: Vec<(String, String)>,
+    /// `fastcgi_split_path_info regex` — the URI split into script
+    /// name + path info (cf. ngx_http_fastcgi_module's split regex;
+    /// `None` = the whole URI is the script, no path info).
+    pub split: Option<CompiledRegex>,
+}
+
 /// A single server in an upstream group (subset of
 /// `ngx_http_upstream_server_t`). `weight`: weighted round-robin
 /// scheduling weight (http_server's `rr_pick`, mirrors
@@ -656,6 +675,10 @@ pub struct ServerConfig {
     /// Server-level `proxy_pass` (mirrors ngx_http_proxy_module
     /// NGX_HTTP_SRV_CONF)
     pub proxy_pass: Option<ProxyPassConfig>,
+    /// Server-level FastCGI configuration (`fastcgi_pass` /
+    /// `fastcgi_param`; mirrored at location level with the location
+    /// override semantics below)
+    pub fastcgi: FastcgiConf,
     /// Server-level proxy timeout override (proxy_*_timeout
     /// NGX_HTTP_SRV_CONF)
     pub proxy_timeout: ProxyTimeoutOverride,
@@ -829,6 +852,10 @@ pub struct LocationConfig {
     /// Location-level `proxy_pass` (NGX_HTTP_LOC_CONF: overrides the
     /// server level)
     pub proxy_pass: Option<ProxyPassConfig>,
+    /// Location-level FastCGI configuration (NGX_HTTP_LOC_CONF:
+    /// `fastcgi_pass` overrides the server level; `fastcgi_param`
+    /// entries append to the inherited ones)
+    pub fastcgi: FastcgiConf,
     /// Location-level proxy timeout override (NGX_HTTP_LOC_CONF)
     pub proxy_timeout: ProxyTimeoutOverride,
     /// Location-level `keepalive_timeout` (`None` = inherit from the
@@ -916,6 +943,37 @@ impl ServerConfig {
     ) -> Option<&'a ProxyPassConfig> {
         loc.and_then(|l| l.proxy_pass.as_ref())
             .or(self.proxy_pass.as_ref())
+    }
+
+    /// FastCGI target inheritance (location overrides server —
+    /// mirrors the NGX_HTTP_LOC_CONF merge of ngx_http_fastcgi_module).
+    pub fn effective_fastcgi_pass<'a>(
+        &'a self,
+        loc: Option<&'a LocationConfig>,
+    ) -> Option<&'a str> {
+        loc.and_then(|l| l.fastcgi.pass.as_deref())
+            .or(self.fastcgi.pass.as_deref())
+    }
+
+    /// FastCGI parameter merge (server-level entries first, location
+    /// entries appended — v1 simplification of the vendor's
+    /// ngx_conf_merge array inheritance).
+    pub fn effective_fastcgi_params(&self, loc: Option<&LocationConfig>) -> Vec<(String, String)> {
+        let mut v = self.fastcgi.params.clone();
+        if let Some(l) = loc {
+            v.extend(l.fastcgi.params.iter().cloned());
+        }
+        v
+    }
+
+    /// FastCGI split-path-info inheritance (location overrides server —
+    /// cf. the vendor's merge: `split_regex == NULL → prev`).
+    pub fn effective_fastcgi_split<'a>(
+        &'a self,
+        loc: Option<&'a LocationConfig>,
+    ) -> Option<&'a CompiledRegex> {
+        loc.and_then(|l| l.fastcgi.split.as_ref())
+            .or(self.fastcgi.split.as_ref())
     }
 
     /// `client_max_body_size` inheritance.
@@ -1822,6 +1880,66 @@ pub(crate) fn parse_proxy_pass(d: &Directive) -> Result<ProxyPassConfig, ConfigE
     Ok(ProxyPassConfig { host, port, uri })
 }
 
+/// `fastcgi_pass host:port` parse (cf. ngx_http_fastcgi_module's
+/// pass target; v1 scope: an IP-literal target — the resolver /
+/// unix-socket forms are deferred, the error names the directive for
+/// the config-check message).
+pub(crate) fn parse_fastcgi_pass(d: &Directive) -> Result<String, ConfigError> {
+    let s = first_arg(d, "fastcgi_pass")?;
+    // fastcgi_pass carries no URI part (cf. the vendor's target being
+    // a pure addr) — a '/' tail is rejected up front
+    if s.contains('/') {
+        return Err(ConfigError::LocationInvalid(format!(
+            "fastcgi_pass takes no URI part, got '{}'",
+            s
+        )));
+    }
+    let (hostport, _) = match s.rsplit_once(':') {
+        Some(v) => v,
+        None => {
+            return Err(ConfigError::LocationInvalid(format!(
+                "fastcgi_pass requires host:port, got '{}'",
+                s
+            )))
+        }
+    };
+    let (host, _port) = split_hostport(hostport, &s)?;
+    // IP-literal validation (bracketed IPv6 tolerated — the v1 target
+    // set is IP literals only)
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    if bare.parse::<std::net::IpAddr>().is_err() {
+        return Err(ConfigError::LocationInvalid(format!(
+            "fastcgi_pass host must be an IP literal, got '{}'",
+            host
+        )));
+    }
+    Ok(s.clone())
+}
+
+/// `fastcgi_param name value` parse (cf. ngx_http_fastcgi_module's
+/// param list; v1 scope: literal values — variable expansion in the
+/// value is deferred).
+pub(crate) fn parse_fastcgi_param(d: &Directive) -> Result<(String, String), ConfigError> {
+    let name = first_arg(d, "fastcgi_param")?;
+    let value = d.args.get(1).cloned().ok_or_else(|| {
+        ConfigError::LocationInvalid("fastcgi_param requires a name and a value".to_string())
+    })?;
+    if name.is_empty() || value.is_empty() {
+        return Err(ConfigError::LocationInvalid(
+            "fastcgi_param requires a non-empty name and value".to_string(),
+        ));
+    }
+    Ok((name, value))
+}
+
+/// `fastcgi_split_path_info regex` parse (cf. ngx_http_fastcgi_module's
+/// split regex — the URI splits into script name + path info; compiled
+/// at config time, failure → ConfigError).
+pub(crate) fn parse_fastcgi_split_path_info(d: &Directive) -> Result<CompiledRegex, ConfigError> {
+    let s = first_arg(d, "fastcgi_split_path_info")?;
+    CompiledRegex::new(&s, false)
+}
+
 /// Upstream block parsing (subset of `ngx_http_upstream.c`'s server
 /// directive): `server addr[:port] [weight=N] ...;`.
 ///
@@ -1991,6 +2109,7 @@ pub(crate) fn parse_server_with(
     let mut gzip_over = GzipOverride::default();
     let mut sub_filter_over = SubFilterOverride::default();
     let mut proxy_pass: Option<ProxyPassConfig> = None;
+    let mut fastcgi = FastcgiConf::default();
     let mut proxy_timeout_over = ProxyTimeoutOverride::default();
     let mut keepalive_timeout: Option<Duration> = None;
     let mut client_header_timeout: Option<Duration> = None;
@@ -2024,6 +2143,7 @@ pub(crate) fn parse_server_with(
             gzip_over: &mut gzip_over,
             sub_filter_over: &mut sub_filter_over,
             proxy_pass: &mut proxy_pass,
+            fastcgi: &mut fastcgi,
             proxy_timeout: &mut proxy_timeout_over,
             locations: &mut locations,
             keepalive_timeout: &mut keepalive_timeout,
@@ -2061,6 +2181,7 @@ pub(crate) fn parse_server_with(
         gzip: gzip_over,
         sub_filter: sub_filter_over,
         proxy_pass,
+        fastcgi,
         proxy_timeout: proxy_timeout_over,
         keepalive_timeout,
         client_header_timeout,
@@ -2175,6 +2296,7 @@ pub(crate) fn parse_location_with(
     let mut sub_filter_over = SubFilterOverride::default();
     let mut concat_over = ConcatOverride::default();
     let mut proxy_pass: Option<ProxyPassConfig> = None;
+    let mut fastcgi = FastcgiConf::default();
     let mut proxy_timeout_over = ProxyTimeoutOverride::default();
     let mut keepalive_timeout: Option<Duration> = None;
     let mut client_header_timeout: Option<Duration> = None;
@@ -2209,6 +2331,7 @@ pub(crate) fn parse_location_with(
                 sub_filter_over: &mut sub_filter_over,
                 concat_over: &mut concat_over,
                 proxy_pass: &mut proxy_pass,
+                fastcgi: &mut fastcgi,
                 proxy_timeout: &mut proxy_timeout_over,
                 keepalive_timeout: &mut keepalive_timeout,
                 client_header_timeout: &mut client_header_timeout,
@@ -2254,6 +2377,7 @@ pub(crate) fn parse_location_with(
         sub_filter: sub_filter_over,
         concat: concat_over,
         proxy_pass,
+        fastcgi,
         proxy_timeout: proxy_timeout_over,
         keepalive_timeout,
         client_header_timeout,
@@ -4441,5 +4565,141 @@ mod tests {
             cfg.servers[0].proxy_pass.as_ref().unwrap().uri.as_deref(),
             Some("/$$lit")
         );
+    }
+
+    /// Directive constructor for parse-function unit tests.
+    fn dir(name: &str, args: &[&str]) -> Directive {
+        Directive {
+            name: name.to_string(),
+            args: args.iter().map(|s| s.to_string()).collect(),
+            block: None,
+            line: 1,
+        }
+    }
+
+    #[test]
+    fn fastcgi_pass_forms_and_errors() {
+        // valid IPv4 literal
+        let d = dir("fastcgi_pass", &["127.0.0.1:9000"]);
+        assert_eq!(parse_fastcgi_pass(&d).unwrap(), "127.0.0.1:9000");
+        // bracketed IPv6 tolerated (v1 target set: IP literals only)
+        let d = dir("fastcgi_pass", &["[::1]:9000"]);
+        assert_eq!(parse_fastcgi_pass(&d).unwrap(), "[::1]:9000");
+        // URI part rejected (cf. the vendor's addr-only target)
+        let d = dir("fastcgi_pass", &["127.0.0.1:9000/uri"]);
+        assert!(matches!(
+            parse_fastcgi_pass(&d),
+            Err(ConfigError::LocationInvalid(_))
+        ));
+        // missing port
+        let d = dir("fastcgi_pass", &["127.0.0.1"]);
+        assert!(matches!(
+            parse_fastcgi_pass(&d),
+            Err(ConfigError::LocationInvalid(_))
+        ));
+        // hostname (non-IP) rejected in v1
+        let d = dir("fastcgi_pass", &["backend:9000"]);
+        assert!(matches!(
+            parse_fastcgi_pass(&d),
+            Err(ConfigError::LocationInvalid(_))
+        ));
+        // missing argument
+        let d = dir("fastcgi_pass", &[]);
+        assert!(matches!(
+            parse_fastcgi_pass(&d),
+            Err(ConfigError::LocationNoBlockArg(_))
+        ));
+    }
+
+    #[test]
+    fn fastcgi_param_forms_and_errors() {
+        let d = dir("fastcgi_param", &["SCRIPT_FILENAME", "/srv/app/index.php"]);
+        assert_eq!(
+            parse_fastcgi_param(&d).unwrap(),
+            (
+                "SCRIPT_FILENAME".to_string(),
+                "/srv/app/index.php".to_string()
+            )
+        );
+        // missing value
+        let d = dir("fastcgi_param", &["ONLY_NAME"]);
+        assert!(matches!(
+            parse_fastcgi_param(&d),
+            Err(ConfigError::LocationInvalid(_))
+        ));
+        // empty name / value
+        let d = dir("fastcgi_param", &["", "v"]);
+        assert!(matches!(
+            parse_fastcgi_param(&d),
+            Err(ConfigError::LocationInvalid(_))
+        ));
+    }
+
+    #[test]
+    fn fastcgi_split_path_info_forms_and_errors() {
+        let d = dir("fastcgi_split_path_info", &["^(.+\\.php)(/.+)$"]);
+        let rx = parse_fastcgi_split_path_info(&d).unwrap();
+        // capture semantics: group 1 = script name, group 2 = path info
+        // (group 0 excluded — cf. ngx_http_fastcgi_split's captures[])
+        let caps = rx.captures("/index.php/about").unwrap();
+        assert_eq!(caps[0].as_deref(), Some("/index.php"));
+        assert_eq!(caps[1].as_deref(), Some("/about"));
+        // optional group 2 not participating → None (no path info)
+        let rx2 = CompiledRegex::new("^(.+\\.php)$", false).unwrap();
+        let caps2 = rx2.captures("/index.php").unwrap();
+        assert_eq!(caps2[0].as_deref(), Some("/index.php"));
+        assert_eq!(caps2.len(), 1);
+        // invalid regex → config-time error (cf. PCRE compile EMERG)
+        let d = dir("fastcgi_split_path_info", &["([unclosed"]);
+        assert!(parse_fastcgi_split_path_info(&d).is_err());
+    }
+
+    #[test]
+    fn fastcgi_inheritance_server_vs_location() {
+        let block = http_block(
+            r#"
+            server {
+                listen 8080;
+                fastcgi_pass 127.0.0.1:9000;
+                fastcgi_param SERVER_SOFTWARE anginx;
+                fastcgi_split_path_info ^(.+\.php)(/.+)$;
+
+                location /php {
+                    fastcgi_pass 127.0.0.1:9001;
+                    fastcgi_param PHP_VALUE x=1;
+                }
+
+                location /plain {
+                    root /srv;
+                }
+            }
+        "#,
+        );
+        let cfg = parse_http(&block).unwrap();
+        let s = &cfg.servers[0];
+        let loc = |p: &str| s.locations.iter().find(|l| l.prefix == p).unwrap();
+
+        // pass: location overrides server
+        assert_eq!(
+            s.effective_fastcgi_pass(Some(loc("/php"))),
+            Some("127.0.0.1:9001")
+        );
+        assert_eq!(
+            s.effective_fastcgi_pass(Some(loc("/plain"))),
+            Some("127.0.0.1:9000")
+        );
+        // params: server entries first, location entries appended
+        let params = s.effective_fastcgi_params(Some(loc("/php")));
+        assert_eq!(
+            params,
+            vec![
+                ("SERVER_SOFTWARE".to_string(), "anginx".to_string()),
+                ("PHP_VALUE".to_string(), "x=1".to_string()),
+            ]
+        );
+        // split: inherited from server when the location sets none
+        assert!(s.effective_fastcgi_split(Some(loc("/plain"))).is_some());
+        assert!(s.effective_fastcgi_split(None).is_some());
+        assert!(s.effective_fastcgi_split(Some(loc("/php"))).is_some());
     }
 }

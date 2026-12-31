@@ -12,12 +12,13 @@ use std::sync::Arc;
 use ngx_conf::Directive;
 
 use super::{
-    static_request_of, CmdContext, CommandDef, FilterCtx, HttpModule, LogCtx, ModuleRegistry,
-    Phase, PhaseCtx, PhaseHandlers, PhaseOutcome, ProxyPlan, ScopeMut,
+    static_request_of, CmdContext, CommandDef, FastcgiPlan, FilterCtx, HttpModule, LogCtx,
+    ModuleRegistry, Phase, PhaseCtx, PhaseHandlers, PhaseOutcome, ProxyPlan, ScopeMut,
 };
 use crate::config::{
-    self, parse_access_log, parse_bool_flag, parse_error_page, parse_listen, parse_proxy_pass,
-    parse_size, parse_try_files, parse_upstream, ConfigError, LocationKind, ServerConfig,
+    self, parse_access_log, parse_bool_flag, parse_error_page, parse_fastcgi_param,
+    parse_fastcgi_pass, parse_fastcgi_split_path_info, parse_listen, parse_proxy_pass, parse_size,
+    parse_try_files, parse_upstream, ConfigError, LocationKind, ServerConfig,
 };
 use crate::parse::Method;
 use crate::response::{error_page, HttpResponse};
@@ -1265,6 +1266,229 @@ fn proxy_content_handler(ctx: &PhaseCtx<'_>) -> PhaseOutcome {
 }
 
 // ---------------------------------------------------------------------------
+// fastcgi (cf. ngx_http_fastcgi_module.c)
+// ---------------------------------------------------------------------------
+
+/// FastCGI module: the `fastcgi_pass` / `fastcgi_param` directives plus
+/// a CONTENT-phase handler producing a `FastcgiPlan`; the io_uring
+/// responder pipeline is executed by `http_server` (decision/execution
+/// separation, cf. the proxy module). v1 scope: HTTP/1.1 clients,
+/// IP-literal targets, fully buffered responses, literal param values.
+pub struct FastcgiModule;
+
+const FASTCGI_COMMANDS: &[CommandDef] = &[
+    CommandDef {
+        name: "fastcgi_pass",
+        contexts: &[CmdContext::Server, CmdContext::Location],
+    },
+    CommandDef {
+        name: "fastcgi_param",
+        contexts: &[CmdContext::Server, CmdContext::Location],
+    },
+    CommandDef {
+        name: "fastcgi_split_path_info",
+        contexts: &[CmdContext::Server, CmdContext::Location],
+    },
+];
+
+impl HttpModule for FastcgiModule {
+    fn name(&self) -> &'static str {
+        "fastcgi"
+    }
+    fn commands(&self) -> &'static [CommandDef] {
+        FASTCGI_COMMANDS
+    }
+    fn phase_handlers(&self) -> &'static PhaseHandlers {
+        static HANDLERS: PhaseHandlers = PhaseHandlers {
+            request: &[(Phase::Content, fastcgi_content_handler)],
+            filter: &[],
+            log: &[],
+        };
+        &HANDLERS
+    }
+    fn apply_command(
+        &self,
+        d: &Directive,
+        scope: &mut ScopeMut<'_>,
+        _reg: &ModuleRegistry,
+    ) -> Result<(), ConfigError> {
+        match d.name.as_str() {
+            "fastcgi_pass" => {
+                let target = parse_fastcgi_pass(d)?;
+                if let Some(s) = scope.server.as_mut() {
+                    s.fastcgi.pass = Some(target);
+                } else if let Some(l) = scope.location.as_mut() {
+                    l.fastcgi.pass = Some(target);
+                }
+                Ok(())
+            }
+            "fastcgi_param" => {
+                let pv = parse_fastcgi_param(d)?;
+                if let Some(s) = scope.server.as_mut() {
+                    s.fastcgi.params.push(pv);
+                } else if let Some(l) = scope.location.as_mut() {
+                    l.fastcgi.params.push(pv);
+                }
+                Ok(())
+            }
+            "fastcgi_split_path_info" => {
+                let rx = parse_fastcgi_split_path_info(d)?;
+                if let Some(s) = scope.server.as_mut() {
+                    s.fastcgi.split = Some(rx);
+                } else if let Some(l) = scope.location.as_mut() {
+                    l.fastcgi.split = Some(rx);
+                }
+                Ok(())
+            }
+            other => Err(ConfigError::LocationInvalid(format!(
+                "fastcgi: unhandled directive '{}'",
+                other
+            ))),
+        }
+    }
+
+    /// fastcgi accepts any method (cf. handler dispatch: when
+    /// fastcgi_pass matches, the method is not restricted to GET/HEAD —
+    /// PHP scripts handle POST/PUT/etc.)
+    fn accepts_any_method_for(
+        &self,
+        server: &ServerConfig,
+        loc: Option<&crate::config::LocationConfig>,
+    ) -> bool {
+        server.effective_fastcgi_pass(loc).is_some()
+    }
+}
+
+/// Standard + user parameter list for the request (cf. the vendor's
+/// fastcgi_params defaults + the pass_request_headers HTTP_* loop +
+/// the user `fastcgi_param` entries). v1: SCRIPT_FILENAME maps through
+/// the effective root (the alias mapping is deferred); param values are
+/// literal (no variable expansion).
+fn fastcgi_params_of(ctx: &PhaseCtx<'_>) -> Vec<(String, String)> {
+    let uri = String::from_utf8_lossy(ctx.normalized).into_owned();
+    let mut p: Vec<(String, String)> = Vec::with_capacity(24);
+    // split_path_info (cf. ngx_http_fastcgi_module's split application:
+    // the regex splits the URI into script name + path info; a
+    // non-matching URI keeps the whole URI as the script with no path
+    // info — the vendor's NGX_REGEX_NO_MATCHED branch)
+    let (script, path_info) = match ctx.server.effective_fastcgi_split(ctx.loc) {
+        Some(rx) => match rx.captures(&uri) {
+            Some(caps) => (
+                caps.first()
+                    .and_then(|s| s.clone())
+                    .unwrap_or_else(|| uri.clone()),
+                caps.get(1).and_then(|s| s.clone()).unwrap_or_default(),
+            ),
+            None => (uri.clone(), String::new()),
+        },
+        None => (uri.clone(), String::new()),
+    };
+    let script_path = ctx.root.join(script.trim_start_matches('/'));
+    p.push((
+        "SCRIPT_FILENAME".into(),
+        script_path.to_string_lossy().into_owned(),
+    ));
+    p.push(("SCRIPT_NAME".into(), script.clone()));
+    // PATH_INFO / PATH_TRANSLATED when the split produced a tail (cf.
+    // the standard fastcgi_params pair)
+    if !path_info.is_empty() {
+        p.push(("PATH_INFO".into(), path_info.clone()));
+        p.push((
+            "PATH_TRANSLATED".into(),
+            ctx.root
+                .join(path_info.trim_start_matches('/'))
+                .to_string_lossy()
+                .into_owned(),
+        ));
+    }
+    p.push(("DOCUMENT_URI".into(), uri.clone()));
+    p.push((
+        "DOCUMENT_ROOT".into(),
+        ctx.root.to_string_lossy().into_owned(),
+    ));
+    p.push(("REQUEST_METHOD".into(), ctx.req.line.method.as_str().into()));
+    // REQUEST_URI: the original raw URI + query (cf. r->unparsed_uri)
+    let mut request_uri = String::from_utf8_lossy(&ctx.req.line.uri).into_owned();
+    if let Some(args) = ctx.req.line.args.as_deref() {
+        request_uri.push('?');
+        request_uri.push_str(&String::from_utf8_lossy(args));
+    }
+    p.push(("REQUEST_URI".into(), request_uri));
+    p.push((
+        "QUERY_STRING".into(),
+        ctx.req
+            .line
+            .args
+            .as_deref()
+            .map(|a| String::from_utf8_lossy(a).into_owned())
+            .unwrap_or_default(),
+    ));
+    p.push(("GATEWAY_INTERFACE".into(), "CGI/1.1".into()));
+    p.push((
+        "SERVER_SOFTWARE".into(),
+        concat!("anginx/", env!("CARGO_PKG_VERSION")).into(),
+    ));
+    p.push((
+        "SERVER_PROTOCOL".into(),
+        format!(
+            "HTTP/{}.{}",
+            ctx.req.line.version.major, ctx.req.line.version.minor
+        ),
+    ));
+    p.push(("REMOTE_ADDR".into(), ctx.remote_addr.into()));
+    // CONTENT_TYPE / CONTENT_LENGTH when present (cf. the vendor's
+    // skip_empty param semantics)
+    if let Some(ct) = ctx.req.header("content-type") {
+        p.push((
+            "CONTENT_TYPE".into(),
+            String::from_utf8_lossy(ct).into_owned(),
+        ));
+    }
+    if let Some(cl) = ctx.req.header("content-length") {
+        p.push((
+            "CONTENT_LENGTH".into(),
+            String::from_utf8_lossy(cl).into_owned(),
+        ));
+    }
+    // HTTP_* from the request headers (cf. the vendor's
+    // pass_request_headers loop: "HTTP_" prefix, uppercased, '-' → '_';
+    // the stored names are lowercased by the parser; content-type /
+    // content-length are covered by the CONTENT_* params above)
+    for h in &ctx.req.headers {
+        let name = String::from_utf8_lossy(&h.name).into_owned();
+        if name == "content-type" || name == "content-length" {
+            continue;
+        }
+        let mut key = String::with_capacity(name.len() + 5);
+        key.push_str("HTTP_");
+        for c in name.chars() {
+            if c == '-' {
+                key.push('_');
+            } else {
+                key.extend(c.to_uppercase());
+            }
+        }
+        p.push((key, String::from_utf8_lossy(&h.value).into_owned()));
+    }
+    // user fastcgi_param entries (appended after the standard set)
+    p.extend(ctx.server.effective_fastcgi_params(ctx.loc));
+    p
+}
+
+/// CONTENT handler (cf. the dispatch timing of ngx_http_fastcgi_handler):
+/// no fastcgi_pass configured → Next (proxy/static fallback order
+/// applies).
+fn fastcgi_content_handler(ctx: &PhaseCtx<'_>) -> PhaseOutcome {
+    let Some(pass) = ctx.server.effective_fastcgi_pass(ctx.loc) else {
+        return PhaseOutcome::Next;
+    };
+    PhaseOutcome::Fastcgi(FastcgiPlan {
+        target: pass.to_string(),
+        params: fastcgi_params_of(ctx),
+    })
+}
+
+// ---------------------------------------------------------------------------
 // static (cf. ngx_http_static_module.c)
 // ---------------------------------------------------------------------------
 
@@ -1474,6 +1698,7 @@ pub fn default_modules() -> Vec<Arc<dyn HttpModule>> {
         Arc::new(GzipModule),
         Arc::new(TryFilesModule),
         Arc::new(ProxyModule), // CONTENT before static (fallback-order contract)
+        Arc::new(FastcgiModule), // CONTENT before static (fastcgi locations claim)
         Arc::new(ConcatModule), // CONTENT before static (concat hit delivers merged)
         Arc::new(StaticModule),
     ]
@@ -1563,6 +1788,7 @@ mod tests {
             proxy_intercept_errors: None,
             if_modified_since: None,
             listen: SocketAddr::from(([127, 0, 0, 1], 0)),
+            fastcgi: Default::default(),
             server_name: vec![],
             default_server: false,
             root: PathBuf::from("html"),
@@ -1821,6 +2047,7 @@ mod tests {
     fn loc_base() -> crate::config::LocationConfig {
         crate::config::LocationConfig {
             kind: crate::config::LocationKind::Prefix,
+            fastcgi: Default::default(),
             sendfile: None,
             proxy_intercept_errors: None,
             prefix: "/".into(),

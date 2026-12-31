@@ -16,7 +16,19 @@
   (no functional gap under the buffered architecture; throughput
   superseded by session 22 — see the report's session-22 section
   and the "Last updated" bullet below)
-- **Last updated**: 2026-12-30 (session 39: **example
+- **Last updated**: 2026-12-30 (session 40: **FastCGI
+  module (形态B) landed — the full protocol layer (record framing /
+  request assembly / incremental response scanner / status inference
+  incl. the php-fpm `Status:`-header shape), `fastcgi_pass` /
+  `fastcgi_param` / `fastcgi_split_path_info` directives with
+  inheritance, and the `FastcgiSession` pipeline state machine
+  (gzip filter chain applies; h2 → 501); workspace 722 → 746,
+  clippy/fmt clean; real php-fpm 8.3 e2e verified in the dev VM
+  (params exact, 404 passthrough, split path info); Typecho v1.3
+  demo deployed in the VM through anginx (wizard automated, homepage
+  / posts / feeds / admin console all verified) — details in the
+  session-40 record below**.
+  Session 39: **example
   data-volume test expansion — backend `/api/data` deterministic
   bulk endpoint + test.sh group J (13 assertions: 1MiB proxied
   response sha256 over h1/h2c/TLS-h2, 256KiB chunked streaming,
@@ -534,6 +546,47 @@ Below are historical "next steps" records (all completed/closed):
     still dropped
 - Test growth: Linux 326 → 336 (http 230 → 240); host-side pure
   logic 179
+
+## Session 40 record (2026-12-30: FastCGI module (形态B) — full protocol layer + split_path_info, real php-fpm e2e verified; Typecho v1.3 demo deployed in the dev VM; branch `feat/fastcgi-module`)
+
+> Trigger: user directives — "搜索PHP的相关网站，可部署anginx用于demo的网站。" then "形态B+完整网站Typecho。形态B的开发在新分支开发，经过验证测试完整在创建PR合并，完整网站不用上传git中，仅在服务器上部署运行即可，本地也可存储一份用于本地快速测试。" (search for PHP websites deployable with anginx as a demo; then: form B — develop the FastCGI module on a new branch with full verification before PR + merge; the complete website (Typecho) stays out of git — deploy/run on the server, keep a local copy for quick local testing).
+
+### Research → decision
+
+- anginx had no FastCGI client; two demo forms were presented — A (proxy to an external PHP HTTP server) vs B (native FastCGI module against php-fpm). The user chose **B + the complete Typecho site**.
+
+### FastCGI module (LANDED)
+
+- `crates/ngx-http/src/fastcgi.rs` — the protocol layer (cf. the FastCGI spec rev 1.4 + ngx_http_fastcgi_module): 8-byte record framing (65535 content cap, NV length encoding, 8-byte padding), `build_request` (BEGIN_REQUEST role=RESPONDER + PARAMS + empty-PARAMS terminator + STDIN 32KiB chunks + empty-STDIN terminator — cf. ngx_http_fastcgi_send_request), `RecordScanner` (incremental STDOUT/STDERR/END_REQUEST; the END_REQUEST payload accumulates across feeds; version≠1 → protocol error), `assemble_response` (optional status line; inference status line → `Status:` header → Location→302 → 200; the `Status` header is always hidden from the client — cf. ngx_http_fastcgi_hide_headers).
+- Directives: `fastcgi_pass` (IP literal, no URI part), `fastcgi_param` (literal values), `fastcgi_split_path_info` (regex; cf. ngx_http_fastcgi_split — capture 1 = script, capture 2 = path info, non-match keeps the whole URI) — server + location contexts; `FastcgiConf { pass, params, split }` + `effective_*` inheritance (location overrides server; params concatenate server++location).
+- `FastcgiModule` registered between proxy and concat; the CONTENT handler produces a `FastcgiPlan`; `accepts_any_method_for` true when a pass is configured.
+- Pipeline: a dedicated `FastcgiSession` slab state machine (Connecting → Sending → Reading) mirrors `ProxySession` — own `DeadlineKind` entries (FastcgiConnect/Send/Read), fixed 60s per-phase timeouts, the ≤64KiB synchronous write fast path with async fallback, STDERR → error log ("FastCGI sent in stderr"), completion → assemble → the response filter chain (gzip applies to buffered FastCGI bodies) → LOG → apply. h2 + fastcgi → 501 (the h2 stream-task architecture carries its own upstream state machine — deferred, ledger open row).
+
+### Wire quirk found in e2e (fixed — ledger row added)
+
+- php-fpm 8.3 sends the response status as a `Status:` header, **not** a status line; the first assembler inferred 200 and leaked the header to the client (missing script → 200 instead of 404). Fixed: the header is extracted before inference, parsed (malformed → 502) and always hidden. Verified live: missing.php → 404 + "File not found." body passthrough.
+
+### split_path_info (required by Typecho)
+
+- Typecho's non-rewrite URLs (`/index.php/about`) need the URI split into script + PATH_INFO. Implemented per the vendor semantics; integration test + live e2e (SCRIPT_NAME/PATH_INFO/PATH_TRANSLATED/DOCUMENT_URI/REQUEST_URI/QUERY_STRING all verified against a real php-fpm).
+
+### Verification
+
+- workspace **722 → 746** (13 protocol unit tests + 7 integration tests + 4 config parse tests); clippy zero warnings; fmt clean; comment-language self-checks 0.
+- Real php-fpm e2e in the dev VM (php-fpm 8.3.6, TCP pool 127.0.0.1:9000; anginx debug binary on :18099): GET/query/POST param sets exact (method/script/uri/query/host/gateway=CGI/1.1/software=anginx/0.1.0), 404 passthrough, split path info, multi-chunk responses.
+
+### Typecho demo (NOT in git — VM deploy + local copy)
+
+- Local copy `~/code/typecho` (Typecho v1.3.0); VM deploy `/tmp/typecho-demo` (copied from the host copy; `usr/` + the root dir www-data-owned for config.inc.php / the SQLite db / uploads).
+- php-fpm under systemd (TCP pool 127.0.0.1:9000; php-mbstring + php-sqlite3 installed); the manual instance was retired to avoid the port conflict.
+- anginx config: `listen 18098`; `location = /` with SCRIPT_FILENAME/SCRIPT_NAME param overrides (php-fpm takes the **last** duplicate param — verified empirically); `location ~ ^(.+\.php)(/.*)?$` + `fastcgi_split_path_info` + `fastcgi_pass`.
+- Install wizard automated with three curl POSTs (step=1 env check → step=2 Pdo_SQLite/dbFile → step=3 admin account): config.inc.php + usr/typecho.db written; demo admin credentials created (admin / a session-local demo password — not the user's real credentials).
+- Site verified through anginx: homepage `/` (200 via the `location = /` override), `/index.php`, post `/index.php/archives/1/` (content ✓), page `/index.php/start-page.html`, category/author/monthly-archive URLs, RSS/Atom feeds (correct content-types), xmlrpc endpoint, admin `/admin/login.php` (200), the login flow (3/3 fresh cycles reproducible), console pages (write-post/manage-posts/index → 200), theme CSS static serving, themed 404.
+- Observation (not reproducible, no anginx mechanism identified): the first admin dashboard access after login redirected to welcome.php despite the cookie pair validating offline (`hashValidate` true); three subsequent fresh login cycles all passed immediately. Noted for monitoring on the server deploy.
+
+### Status & next
+
+- 形态B closed: the module is implemented, tested (24 new) and e2e-verified against real php-fpm and a complete Typecho site. Next: PR + merge (user pre-authorized), then the server redeploy + the Typecho server deployment (aliyun). Residuals are tracked in the ledger open row (streaming relay, keepalive pool, timeout directives, unix sockets, fastcgi_index, variable params, h2).
 
 ## Session 39 record (2026-12-30: example data-volume test expansion — three real defects surfaced by the new tests fixed (h2 stream-window replenish / chunked body limit basis / gzip on proxied responses); branch `feat/example-data-volume-tests`)
 

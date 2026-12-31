@@ -26,6 +26,7 @@
 13. [进程模型与信号运维](#13-进程模型与信号运维)
 14. [keepalive 与 pipelining](#14-keepalive-与-pipelining)
 15. [模块组装与增删](#15-模块组装与增删)
+16. [FastCGI 中继：fastcgi_pass](#16-fastcgi-中继fastcgi_pass)
 
 ---
 
@@ -539,6 +540,60 @@ let reg = ModuleRegistry::new(
 
 验证：`cargo test -p ngx-http --test modules_assembly`
 （6 测试：自定义指令/过滤器生效、Access 503 短路、移除后果、顺序语义）。
+
+---
+
+## 16. FastCGI 中继：fastcgi_pass
+
+经 php-fpm 服务 PHP（或任意 FastCGI 响应端）——完整 Typecho 站点经
+anginx 端到端验证所用的形态：
+
+```nginx
+server {
+    listen 8098;
+    root /srv/typecho;
+
+    # homepage: direct script dispatch (php-fpm takes the LAST
+    # duplicate fastcgi_param — verified empirically)
+    location = / {
+        fastcgi_pass 127.0.0.1:9000;
+        fastcgi_param SCRIPT_FILENAME /srv/typecho/index.php;
+        fastcgi_param SCRIPT_NAME /index.php;
+    }
+
+    # /index.php and /index.php/<path-info> (the non-rewrite URL
+    # shape) — the split regex maps the URI onto SCRIPT_NAME +
+    # PATH_INFO (mirrors ngx_http_fastcgi_split)
+    location ~ ^(.+\.php)(/.*)?$ {
+        fastcgi_pass 127.0.0.1:9000;
+        fastcgi_split_path_info ^(.+\.php)(/.+)$;
+    }
+}
+```
+
+php-fpm 侧——TCP 池（v1 目标集为 IP 字面量）：
+
+```ini
+; /etc/php/8.3/fpm/pool.d/www.conf
+listen = 127.0.0.1:9000
+```
+
+行为要点：
+
+- 请求组装对照 ngx_http_fastcgi_send_request：BEGIN_REQUEST
+  （role RESPONDER）+ PARAMS + 空 PARAMS 终止 + STDIN body 分块
+  （32KiB、padding）+ 空 STDIN 终止。
+- 标准 CGI 参数由请求派生（SCRIPT_FILENAME / SCRIPT_NAME / PATH_INFO /
+  PATH_TRANSLATED / DOCUMENT_URI / DOCUMENT_ROOT / REQUEST_METHOD /
+  REQUEST_URI / QUERY_STRING / GATEWAY_INTERFACE / SERVER_SOFTWARE /
+  SERVER_PROTOCOL / REMOTE_ADDR / CONTENT_* / HTTP_*）；`fastcgi_param`
+  条目追加（v1 仅字面量值——无变量展开）。
+- 响应全量缓冲、END_REQUEST 时组装；状态推断（状态行 → `Status:` 头 →
+  Location→302 → 200——php-fpm 发送 `Status:` 头形态，对客户端隐藏）；
+  STDERR 记录进错误日志；缓冲 body 经过滤器链（gzip 适用）。
+- 失败：连接/发送/读取超时 → 504（每阶段固定 60s）；协议错误 /
+  提前关闭 → 502。仅 HTTP/1.1 客户端（h2 + fastcgi → 501）；v1
+  范围偏差见 [user-guide.md](user-guide.zh.md) §8。
 
 ---
 

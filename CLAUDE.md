@@ -36,15 +36,19 @@
   插件化、流式架构、h2c proxy_pass、USR2 升级链、死连接重试、
   multipart range、h2 双层流控/PRIORITY 等），详见
   `docs/ROADMAP.md`
-- 测试基线：Linux 内 722 测试全过；覆盖率（行）91.99% /（区域）
+- 测试基线：Linux 内 746 测试全过；覆盖率（行）91.99% /（区域）
   91.77%（会话 28 llvm-cov 复测，分支基）
 - 进度日志：`docs/PROGRESS.md`（每次开发结束必须更新）
 - 下一步：见 `docs/PROGRESS.md` 顶部"下一步"一节（台账尾部已处理
   ——会话 37：gzip 观察关闭 + open-first 落地；会话 38：CI h2 窗口
   测试 flake 根因修复（早期流级 WU 被懒创建表项丢弃）；会话 39：
   example 数据量测试扩展（套件 88 → 101）+ 三缺陷修复（h2 流级窗口
-  补给 / chunked 限制解码量口径 / gzip 代理响应）；余 B/D 残差
-  刻画（需 perf 剖析驱动）与外部依赖项：CI remote 化、wrk 基准）
+  补给 / chunked 限制解码量口径 / gzip 代理响应）；会话 40：FastCGI
+  模块（形态B）落地（fastcgi_pass / fastcgi_param /
+  fastcgi_split_path_info + FastcgiSession 管线，workspace 746）+
+  Typecho v1.3 演示部署于开发 VM（不入库）；余 B/D 残差刻画（需
+  perf 剖析驱动）、FastCGI v1 余留（台账开放条目）与外部依赖项：
+  服务器重部署 + Typecho 服务器部署、CI remote 化、wrk 基准）
 
 ## 开发约定（必须遵守）
 
