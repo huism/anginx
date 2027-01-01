@@ -309,3 +309,80 @@ slice is cross-checked with the bench harness when feasible.
   demo-site restart smoke) and demo server (rebuild + suite 101/101 +
   demo-site restart + deploy smoke incl. public endpoints). Full
   narrative in `docs/PROGRESS.md` session-46 record; PR #45.
+- **Session 46, Phase B started**: PR #44/#45 merged into main
+  (5c00e86/dc6ea3a); branch `refactor/split-config-modules` created
+  from main. Inventory: `config.rs` 5,160 — consts ~19 / HttpConfig
+  struct ~79 / config structs+overrides+resolver ~560 / ServerConfig·
+  LocationConfig·CompiledRegex + matching ~490 / impl HttpConfig ×2
+  (effective_* resolution + find_* lookups) ~375 / ConfigError ~119 /
+  parse entry + directive helpers ~980 / **66 inline tests ~2,483**.
+  `modules/builtin.rs` 2,483 — 10 module structs+command tables+
+  handlers (Core 420 / Fastcgi 323 / Proxy 198 / TryFiles 189 /
+  SubFilter 158 / Concat 138 / Gzip 123 / AccessLog 119 / Static 56 /
+  Ssl 55) / default_modules+default_registry assembly ~25 / **7
+  inline tests ~645**. `modules/mod.rs` 843 (registry/phase engine/
+  scopes/contexts/helpers + 5 tests + `pub use builtin::*`). Slice
+  plan: **B1** scaffold (config.rs → config/mod.rs pure move) →
+  **B2** config subtree (mod.rs re-exports / types.rs / http.rs —
+  HttpConfig+resolution+lookups, a separate change reason from the
+  structs so §5.3's tree gains http.rs by cohesion / server.rs /
+  parse.rs / error.rs; re-exports mirror each item's exact
+  visibility — `pub use` vs `pub(crate) use` — keeping
+  `crate::config::*` paths and API surface stable) → **B3** config
+  tests split by domain (66) → **B4** builtin per-module files
+  (small six first, then core/proxy/fastcgi;
+  default_modules/default_registry → mod.rs as the registry-assembly
+  point, cf. ngx_http.c's `ngx_http_modules[]`; module structs
+  re-exported so `crate::modules::*` paths stay stable). Watch
+  items: `static` is a Rust keyword — modules/static.rs needs
+  `mod r#static;` or a renamed file (verify at B4); private helper
+  fns must stay co-located with their users or gain
+  `pub(in crate::config)` for cross-submodule/test access (Phase A's
+  E0624 lesson); config tests live in config::tests (descendants of
+  config) so private items of parse/server submodules are NOT
+  visible to them without widening.- **Session 46, Phase B landed**: 5 commits on
+  `refactor/split-config-modules` (kickoff inventory → B1 scaffold →
+  B2 config subtree → B3 config tests by domain → B4 builtin per-module
+  files); PR #46. Final shape: `config/` = mod.rs 94 lines (module doc +
+  visibility-mirrored re-exports + the 6 DEFAULT_* consts + the tests
+  decl) + error 112 / http 469 / types 590 / server 579 / parse 965 +
+  tests/ 6 files (shared harness mod 33 + parse 29 / server 8 / http 7 /
+  upstream 14 / fastcgi 8 = 66 tests). `modules/` = 10 module files
+  (core 433 / fastcgi 514 / sub_filter 372 / gzip 243 / proxy 206 /
+  try_files 197 / access_log 192 / concat 139 / static 64 / ssl 61 —
+  each with an English doc header + nginx cf. mapping) + testkit.rs
+  (cfg(test) shared harness: the 5 builders, pub-injected) + mod.rs
+  (registry / phase engine / scopes + the 10 mod decls + 10 struct
+  re-exports + default_modules/default_registry assembly — the
+  registry-assembly point, cf. the ngx_modules[] order contract) + the
+  inline registry tests kept. Deviations from the §5.3 design tree:
+  config gains http.rs (HttpConfig + effective-resolution/lookups = a
+  separate change reason from the structs); the 7 builtin tests stay
+  co-located in their 4 tested modules (they call the cluster-private
+  handler fns directly — co-location keeps them private, zero widening;
+  unit tests follow their source), the 5 shared builders went to
+  testkit.rs rather than a tests/ tree; the `static` module =
+  `mod r#static;` (keyword — rustc file lookup verified with a scratch
+  experiment). Mechanisms & lessons: visibility-mirrored re-exports
+  (pub use vs pub(crate) use per the original visibility — both
+  crate::config::* and crate::modules::* paths and the API surface stay
+  stable); rustfmt wraps long use groups (the surface scanner must
+  handle multi-line groups); indented test-block imports are invisible
+  to column-0 import parsers (dedent the tests-header region only —
+  fn-body-local uses are not hoisted); `use super::*;` parses with base
+  "super::*" (filter bases ending in "*" or the glob leaks into the
+  rendered imports); duplicate pool entries render twice → E0252
+  (dedupe by (base, members)); test-only imports go test-local (the
+  lib/test dual-mode warning split); comment false positives in
+  need-analysis get pruned per file; the QUIT-restart ops lesson
+  (details in local memory, not the repo): signal the MASTER pid —
+  quitting a worker leaves the master alive, which respawns an
+  old-binary worker holding the port (the new bind then fails with
+  EADDRINUSE); drain waits must poll while master or workers are alive
+  and confirm the port is released before restarting. Gates per slice:
+  workspace suite 803/803 ×4, dual-mode zero warnings, clippy
+  --all-targets -D warnings, fmt clean. Dual-environment verification
+  passed: VM (suite + example suite 101/101 + demo-site instances
+  restarted, deploy smoke passed, fresh inodes) and demo server
+  (rebuild + deploy exit 0 + suite 101/101 + demo-site restart +
+  deploy smoke passed incl. public endpoints, fresh inodes).

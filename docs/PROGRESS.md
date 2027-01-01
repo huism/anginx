@@ -16,12 +16,15 @@
   (no functional gap under the buffered architecture; throughput
   superseded by session 22 — see the report's session-22 section
   and the "Last updated" bullet below)
-- **Last updated**: 2026-12-31 (session 46: **refactoring program
-  kickoff — Phase A: http_server.rs (22,438 lines) decomposed into the
-  nginx-mirrored module tree (25 files, largest 2,325 lines; pure code
+- **Last updated**: 2026-12-31 (session 46: **refactoring program —
+  Phase A + B landed: http_server.rs (22,438 lines) → nginx-mirrored
+  module tree (25 files, largest 2,325; merged PR #44/#45); config.rs
+  (5,160) → config/ subtree (mod 94 + error/http/types/server/parse +
+  tests/ 66 by domain) and modules/builtin.rs (2,483) → 10 per-module
+  files + testkit.rs + mod.rs registry assembly (PR #46) — pure code
   movement, zero logic change; workspace suite 803/803 at every slice;
-  dual-environment verification passed); design + discipline saved in
-  docs/refactoring.md (PR #44) — details in the session-46 record
+  dual-environment verification passed; design + discipline saved in
+  docs/refactoring.md — details in the session-46 record
   below**. Session 45: **external-dependency
   closure — CI remote-ization verified (Actions enabled; ci.yml runs
   on every PR and main push); demo suite redeployed on the latest
@@ -342,15 +345,22 @@
 
 ## Next steps
 
-> **Session 46 (refactoring program)**: Phase A landed on branch
-> `refactor/split-http-server` — http_server.rs (22,438 lines) decomposed
-> into the nginx-mirrored module tree (25 files; the 193 inline tests
-> split into http_server/tests/ by domain; PR pending merge). Next per
-> the program (docs/refactoring.md): Phase B `refactor/split-config-modules`
-> (config.rs 5.2k → config/ subtree; modules/builtin.rs 2.5k → per-module
-> files), then C (remaining large files, evidence-driven), D (server-state
-> decoupling), E (rust-idiomatic pass + coverage re-measure). The
-> feature/perf priority queue below remains valid.
+> **Session 46 (refactoring program)**: Phase A landed and merged —
+> http_server.rs (22,438 lines) decomposed into the nginx-mirrored
+> module tree (25 files; the 193 inline tests split into
+> http_server/tests/ by domain); design + discipline in
+> docs/refactoring.md. PR #44 (design) / #45 (implementation) merged
+> into main (5c00e86 / dc6ea3a), merged branches cleaned up. Phase B
+> landed and merged — config.rs (5,160) → config/ subtree (mod.rs 94 +
+> error/http/types/server/parse + tests/ 66 by domain) and
+> modules/builtin.rs (2,483) → 10 per-module files + testkit.rs +
+> mod.rs registry assembly (PR #46); pure code movement, zero logic
+> change, per-slice gates 803/803 + dual-environment verification
+> passed (details in the session-46 record below). Then per the
+> program (docs/refactoring.md §6): C (remaining large files,
+> evidence-driven), D (server-state decoupling), E (rust-idiomatic
+> pass + coverage re-measure). The feature/perf priority queue below
+> remains valid.
 >
 > **The candidate development task pool is fully completed
 > (session 14): P0 #1–#6, P1 #7–#11, P2 #12–#16, P3 #17–#18 all
@@ -622,7 +632,7 @@ Below are historical "next steps" records (all completed/closed):
 - Test growth: Linux 326 → 336 (http 230 → 240); host-side pure
   logic 179
 
-## Session 46 record (2026-12-31: refactoring program kickoff — Phase A: http_server.rs (22.4k lines) decomposed into the nginx-mirrored module tree; branch `refactor/split-http-server`)
+## Session 46 record (2026-12-31: refactoring program — Phase A: http_server.rs (22.4k lines) → nginx-mirrored module tree (merged PR #44/#45); Phase B: config.rs (5.2k) → config/ subtree + modules/builtin.rs (2.5k) → per-module files (PR #46); branches `refactor/split-http-server` / `refactor/split-config-modules`)
 
 The user approved the refactoring program (2026-12-31) and granted
 autonomous execution (no per-step confirmation): nginx-mirrored
@@ -706,9 +716,47 @@ a green suite is not verification of the new binary — check the deploy
 exit code and running-process inode freshness (a stale binary can mask a
 build failure).
 
-**Next**: Phase B `refactor/split-config-modules` (config.rs 5.2k →
-config/ subtree; modules/builtin.rs 2.5k → modules/<name>.rs per module);
-the phase plan lives in docs/refactoring.md §6.
+**Phase B (same session, branch `refactor/split-config-modules`,
+PR #46)**: config.rs (5,160) → config/ subtree: mod.rs 94 lines
+(module doc + visibility-mirrored re-exports — `pub use` vs
+`pub(crate) use` per the original visibility, keeping the
+crate::config::* paths and the API surface stable + the 6 DEFAULT_*
+consts + the tests decl) + error 112 / http 469 / types 590 / server
+579 / parse 965 (the design tree gains http.rs — HttpConfig with its
+effective-resolution/find lookups is a separate change reason from
+the structs); the 66 inline tests → config/tests/ by domain (shared
+harness mod 33 + parse 29 / server 8 / http 7 / upstream 14 /
+fastcgi 8; child files carry `use super::*` + explicit
+crate::config surface imports — the glob-of-glob chain is not relied
+upon). modules/builtin.rs (2,483) → 10 per-module files (cf.
+ngx_http_*_module.c; `static` via `mod r#static;` — Rust keyword,
+rustc file lookup verified) + testkit.rs (cfg(test) shared harness:
+the 5 builders, pub-injected) + mod.rs registry assembly
+(default_modules/default_registry moved there — the registry-assembly
+point, cf. the ngx_modules[] order contract) + 10 struct re-exports
+(crate::modules::* stable); the 7 builtin tests stay co-located in
+their 4 tested modules (they call the cluster-private handler fns
+directly — co-location keeps them private, zero widening; unit tests
+follow their source). Mechanism & lesson records: rustfmt wraps long
+use groups (surface scans must handle multi-line groups); indented
+test-block imports are invisible to column-0 parsers (dedent the
+tests-header region only — fn-body-local uses are not hoisted);
+`use super::*;` parses with base "super::*" (filter "*" bases or the
+glob leaks into rendered imports); duplicate pool entries render
+twice → E0252 (dedupe by (base, members)); test-only imports go
+test-local (the lib/test dual-mode warning split); comment
+false-positives in need-analysis pruned per file; the QUIT-restart
+ops lesson (details in local memory, not the repo): signal the MASTER
+pid — quitting a worker leaves the master alive, which respawns an
+old-binary worker holding the port. Gates per slice: workspace suite
+803/803 ×4 + dual-mode zero warnings + clippy --all-targets
+-D warnings + fmt. Dual-environment verification passed: VM (example
+suite 101/101 + demo-site instances restarted, deploy smoke passed,
+fresh inodes) and demo server (deploy exit 0 + suite 101/101 +
+demo-site restart + public smoke passed + fresh inodes).
+
+**Next**: Phase C `refactor/split-remaining-large` (§5.4 items,
+evidence-driven); the phase plan lives in docs/refactoring.md §6.
 
 ## Session 45 record (2026-12-31: external-dependency closure — CI remote verification + demo-suite redeploy on both environments + wrk benchmark unblocked; branch `feat/bench-wrk`)
 

@@ -43,9 +43,14 @@
 - 下一步：见 `docs/PROGRESS.md` 顶部"下一步"一节（会话 46 已处理
   ——**重构专项开启**：阶段 A http_server.rs（22,438 行）分解为
   nginx 对照模块树（25 文件、纯搬移零逻辑变化、每切片 803/803 +
-  双环境验证通过；分支 `refactor/split-http-server`；设计+纪律
-  `docs/refactoring.md`，设计文档 PR #44 待合并）；后续阶段 B–E
-  排队；会话 45 已处理
+  双环境验证通过；PR #44 设计文档 / #45 实现已合入 main——
+  5c00e86/dc6ea3a；设计+纪律 `docs/refactoring.md`）；阶段 B 已
+  落地——config.rs（5,160 行）→ config/ 子树（mod 94 +
+  error/http/types/server/parse + tests/ 66 按域）、
+  modules/builtin.rs（2,483 行）→ 10 每模块文件 + testkit.rs +
+  mod.rs 注册装配（PR #46；纯搬移零逻辑变化、每切片 803/803 +
+  双环境验证通过，机制记录 `docs/refactoring.md` §8）；下一步
+  阶段 C（余项大文件，证据驱动）；会话 45 已处理
   ——外部依赖项全部了结：CI remote 化验证（Actions 启用、ci.yml
   于每个 PR 与 main push 运行，run 历史核实）+ 演示套件两环境
   （VM + 演示服务器）以最新 main 二进制重跑（example 套件 101/101 + 部署冒烟）

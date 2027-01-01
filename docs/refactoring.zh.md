@@ -274,3 +274,63 @@ modules/                    （cf. src/http/modules/——每模块一文件）
   example 101/101 + 演示站重启冒烟）与演示服务器（重建 + 套件
   101/101 + 演示站重启 + 部署冒烟含公网端点）。完整叙事见
   `docs/PROGRESS.md` 会话 46 记录；PR #45。
+- **会话 46，阶段 B 启动**：PR #44/#45 已合入 main
+  （5c00e86/dc6ea3a）；分支 `refactor/split-config-modules` 自 main
+  创建。盘点：`config.rs` 5,160——常量 ~19 / HttpConfig struct ~79 /
+  配置 struct+override+resolver ~560 / ServerConfig·LocationConfig·
+  CompiledRegex+匹配 ~490 / impl HttpConfig ×2（effective_* 解析 +
+  find_* 查找）~375 / ConfigError ~119 / 解析入口+指令助手 ~980 /
+  **66 内联测试 ~2,483**。`modules/builtin.rs` 2,483——10 模块
+  struct+命令表+处理器（Core 420 / Fastcgi 323 / Proxy 198 /
+  TryFiles 189 / SubFilter 158 / Concat 138 / Gzip 123 / AccessLog
+  119 / Static 56 / Ssl 55）/ default_modules+default_registry 装配
+  ~25 / **7 内联测试 ~645**。`modules/mod.rs` 843（注册表/phase
+  引擎/scope/上下文/助手 + 5 测试 + `pub use builtin::*`）。切片
+  计划：**B1** 脚手架（config.rs → config/mod.rs 纯移动）→ **B2**
+  config 子树（mod.rs 再导出 / types.rs / http.rs——HttpConfig+解析+
+  查找，与 struct 属不同变化原因，故 §5.3 树按内聚增加 http.rs /
+  server.rs / parse.rs / error.rs；再导出逐项镜像原可见性——
+  `pub use` 与 `pub(crate) use` 区分——`crate::config::*` 路径与 API
+  面保持稳定）→ **B3** config 测试按域拆分（66）→ **B4** builtin
+  按模块文件（先小六件，后 core/proxy/fastcgi；
+  default_modules/default_registry → mod.rs 作注册装配点，cf.
+  ngx_http.c 的 `ngx_http_modules[]`；模块 struct 再导出保持
+  `crate::modules::*` 路径稳定）。注意项：`static` 是 Rust 关键字
+  ——modules/static.rs 需 `mod r#static;` 或改名（B4 时验证）；
+  私有助手函数须与使用者同驻或加 `pub(in crate::config)` 供跨子
+  模块/测试访问（阶段 A E0624 教训）；config 测试位于
+  config::tests（config 的后代），parse/server 子模块的私有项对其
+  不可见，须按需放宽。- **会话 46，阶段 B 落地**：`refactor/split-config-modules` 上 5 提交
+  （启动盘点 → B1 脚手架 → B2 config 子树 → B3 config 测试按域拆分 →
+  B4 builtin 每模块文件）；PR #46。最终形态：`config/` = mod.rs 94 行
+  （模块文档 + 可见性镜像再导出 + 6 个 DEFAULT_* 常量 + tests 声明）+
+  error 112 / http 469 / types 590 / server 579 / parse 965 + tests/ 6
+  文件（共享 harness mod 33 + parse 29 / server 8 / http 7 / upstream
+  14 / fastcgi 8 = 66 测试）。`modules/` = 10 模块文件（core 433 /
+  fastcgi 514 / sub_filter 372 / gzip 243 / proxy 206 / try_files 197 /
+  access_log 192 / concat 139 / static 64 / ssl 61——每文件英文 doc 头 +
+  nginx cf. 对照）+ testkit.rs（#[cfg(test)] 共享 harness：5 个构建器，
+  pub 注入）+ mod.rs（注册表/phase 引擎/scopes + 10 个 mod 声明 + 10 个
+  struct 再导出 + default_modules/default_registry 装配——注册装配点，
+  cf. ngx_modules[] 顺序契约）+ 内联注册测试保持。相对 §5.3 设计树
+  偏差：config 增 http.rs（HttpConfig + effective 解析/查找与 struct
+  属不同变化原因）；7 个 builtin 测试同址驻留 4 个受测模块（直接调用
+  簇私有 handler——同址保持私有零放宽，单元测试跟随源码）；5 个共享
+  构建器入 testkit.rs 而非 tests/ 树；`static` 模块 = `mod r#static;`
+  （关键字——rustc 文件查找经临时实验验证）。机制与教训：可见性镜像
+  再导出（pub use 与 pub(crate) use 逐项对应原可见性——crate::config::*
+  与 crate::modules::* 路径及 API 面稳定）；rustfmt 折叠长 use 组（表面
+  扫描须支持多行组）；测试块缩进导入对行首导入解析不可见（仅去缩进
+  测试头部区域——函数体内局部 use 不提升）；`use super::*;` 解析 base
+  为 "super::*"（须过滤以 "*" 结尾的 base，否则 glob 泄漏进渲染导入）；
+  重复 pool 条目渲染两次 → E0252（按 (base, members) 去重）；仅测试
+  使用导入置测试本地（lib/test 双模式警告分离）；需求分析的注释误报
+  逐文件修剪；QUIT 重启运维教训（细节存本地记忆不入仓库）：须向
+  MASTER pid 发信号——QUIT worker 会令 master 存活并重生旧二进制
+  worker 占住端口（新实例 bind EADDRINUSE）；排干等待须在 master 或
+  worker 存活期间轮询、确认端口释放后再重启。每切片门禁：workspace
+  套件 803/803 ×4、双模式零警告、clippy --all-targets -D warnings、fmt
+  清洁。双环境验证通过：VM（套件 + example 套件 101/101 + 演示站实例
+  重启、部署冒烟通过、新鲜 inode）与演示服务器（重建 + deploy 退出码
+  0 + 套件 101/101 + 演示站重启 + 部署冒烟含公网端点通过、新鲜
+  inode）。

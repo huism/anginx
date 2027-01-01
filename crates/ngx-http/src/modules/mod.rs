@@ -656,15 +656,78 @@ pub fn map_uri_path(loc: Option<&LocationConfig>, root: &Path, uri: &[u8]) -> Op
     crate::static_mod::map_uri_to_path(root, uri)
 }
 
-pub use builtin::*;
+mod access_log;
+mod concat;
+mod core;
+mod fastcgi;
+mod gzip;
+mod proxy;
+mod ssl;
+mod r#static;
+mod sub_filter;
+mod try_files;
 
-#[path = "builtin.rs"]
-mod builtin;
+#[cfg(test)]
+mod testkit;
 
+pub use access_log::AccessLogModule;
+pub use concat::ConcatModule;
+pub use core::CoreModule;
+pub use fastcgi::FastcgiModule;
+pub use gzip::GzipModule;
+pub use proxy::ProxyModule;
+pub use r#static::StaticModule;
+pub use ssl::SslModule;
+pub use sub_filter::SubFilterModule;
+pub use try_files::TryFilesModule;
+
+// ---------------------------------------------------------------------------
+// assembly (cf. auto/modules generating ngx_modules[])
+// ---------------------------------------------------------------------------
+
+/// The default module assembly, following the order nginx's build
+/// system generates for `ngx_modules[]` (`auto/modules`). For custom
+/// assembly, build a `Vec<Arc<dyn HttpModule>>` and pass it to
+/// [`ModuleRegistry::new`] — adding or removing modules changes the
+/// available directives and phase behavior.
+///
+/// ```
+/// use ngx_http::modules::default_modules;
+///
+/// let mods = default_modules();
+/// let names: Vec<&str> = mods.iter().map(|m| m.name()).collect();
+/// assert!(names.contains(&"proxy"));
+/// assert!(names.contains(&"static"));
+/// ```
+pub fn default_modules() -> Vec<Arc<dyn HttpModule>> {
+    vec![
+        Arc::new(CoreModule),
+        Arc::new(SslModule),
+        Arc::new(AccessLogModule),
+        Arc::new(SubFilterModule), // filter order before gzip (replacement acts on the uncompressed body)
+        Arc::new(GzipModule),
+        Arc::new(TryFilesModule),
+        Arc::new(ProxyModule), // CONTENT before static (fallback-order contract)
+        Arc::new(FastcgiModule), // CONTENT before static (fastcgi locations claim)
+        Arc::new(ConcatModule), // CONTENT before static (concat hit delivers merged)
+        Arc::new(StaticModule),
+    ]
+}
+
+/// The default registry instance (the assembly `HttpServer` uses by
+/// default; mirrors nginx's global `ngx_modules[]` array).
+pub fn default_registry() -> ModuleRegistry {
+    ModuleRegistry::new(default_modules())
+}
+
+// ---------------------------------------------------------------------------
+// unit tests (direct tests of the filter/LOG handlers — constructing FilterCtx/LogCtx, no network)
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
 // ---------------------------------------------------------------------------
 // tests
 // ---------------------------------------------------------------------------
-
 #[cfg(test)]
 mod tests {
     use super::*;
